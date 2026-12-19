@@ -1,0 +1,191 @@
+# Spec of `br --no-db ready --json` and `br --no-db blocked --json`
+
+<!-- Every clause comes from a run of the original or from its source, and names its cases behind "Cases:".
+     spec_cases.py compares the names with cases.tsv. -->
+
+Original: br 0.7.6. Goldens: `goldens.json`, 535 cases. The definitions are in `beads_rattle/specs/`, under the same numbers.
+*Refused* means: nothing on standard output, and a status other than 0. `br` says no line number that can be relied on, so the
+goldens don't show which line.
+
+## S1. The command line
+
+- **S1.1** `ready` and `blocked`, each with `--json`. Another word or option is wrong use, with status 2.
+  Cases: cli_unknown, cli_blocked_sort
+- **S1.2** `--sort` is `hybrid`, which is the default, `priority` or `oldest`. Cases: cli_sort_bad, order_by_*
+- **S1.3** `--limit` is a `u64`, and 0 is no limit. Without it, `ready` has no limit, and `blocked` has 50.
+  Cases: cli_limit, cli_limit_*, order_limit, order_blocked_51, order_blocked_limit, order_blocked_limit_*
+
+## S2. Input
+
+### S2.1 Text
+
+The bytes of each line have to be UTF-8: no overlong form, no surrogate, nothing above U+10FFFF. A byte order mark is refused.
+Cases: text_bad_utf8, text_utf8_*, text_bom
+
+### S2.2 Lines
+
+A line ends with LF or with the file. A line with nothing but JSON's white space is skipped. Any other line is one issue, and the
+first bad one refuses the file.
+Cases: text_empty, text_empty_blocked, text_no_newline, text_crlf, text_blank_lines, text_spaces_around, text_conflict,
+text_two_on_a_line, two_faults_line_then_id
+
+### S2.3 JSON
+
+- **S2.3.1** Numbers as in RFC 8259: no leading zero, no `+`, a digit on both sides of the dot. Cases: json_number_*
+- **S2.3.2** Text: the eight short escapes, and `\u` with four hexadecimal digits, of which a surrogate pair is one character.
+  Half a pair is refused, as is a control character. DISC-003: so is `\u0000`, also where `br` ignores it.
+  Cases: json_escapes, json_escape_*, json_tab_in_string, json_string_*, json_delete_raw, json_nul, json_nul_*, json_lone_*,
+  json_pair_then_low, json_high_escape_slash, json_capital_hex
+- **S2.3.3** The words are `true`, `false` and `null`, in lower case. Cases: json_word_*, json_words
+- **S2.3.4** The grammar of arrays and objects, to a depth of 127. DISC-002: `br` ignores the depth of what it ignores.
+  Cases: json_array_*, json_object_comma, json_comma_*, json_colon_twice, json_no_colon, json_key_number, json_wrong_close,
+  json_not_closed, json_after, json_nested, json_deep, json_deep_wrong, json_cut, json_spaces, json_carriage_return
+- **S2.3.5** A line is an object. Cases: json_array, json_scalar, json_empty_object
+
+### S2.4 Fields
+
+The 44 fields of an issue are known, and a known field is there once at most. Any other field is ignored, however often it is there.
+`id`, `title`, `created_at` and `updated_at` have to be there. `null` counts as absent for what is optional, and is refused
+elsewhere. Cases: field_missing_*, field_null_*, field_nulls, field_twice, field_twice_*, field_unknown, json_escape_key
+
+### S2.5 Types
+
+Each known field has one type. Whole numbers are written with digits only, and -0 isn't one. They fit in an `i32`, and a
+comment's number in an `i64`. Cases: field_type_*, field_i32_*, field_gates, field_gates_text, field_priority_exponent, field_all,
+field_odd_texts
+
+### S2.6 Dates
+
+- **S2.6.1** `2026-01-02T03:04:05`, where `t` or a space may stand for `T`. The day has to be in the calendar. DISC-004: a second
+  60 and looser forms are refused. Cases: date_bad_*, date_space, date_lower, date_leap_day, date_leap_day_400, date_leap_second,
+  date_leap_second_fraction, date_one_digit, date_plus_year, date_space_before, date_space_zone, date_two_spaces, date_word
+- **S2.6.2** Then perhaps a dot and digits, of which nine count. Cases: date_fraction_*
+- **S2.6.3** Then `Z`, `z`, or a sign, two digits, a colon and two digits, 23:59 at most. The date is that moment in UTC, and in
+  the years 0 to 9999. Cases: date_offset_*, date_new_year_*, date_leap_back, date_leap_on, date_leap_on_29, date_common_back,
+  date_century_back, date_month_*, date_short_offset, date_unicode_minus, date_year_*
+- **S2.6.4** If `updated_at` is before `created_at`, `created_at` takes its place. Cases: date_updated_first, date_updated_first_by_zone
+- **S2.6.5** A closed issue isn't closed before it was created. Without `closed_at`, its `updated_at` counts, as it was written.
+  For a tombstone only a `closed_at` that is there counts, and for other issues none.
+  Cases: date_closed_first, date_closed_first_open, date_closed_tombstone, date_closed_without, date_closed_with_defer
+
+### S2.7 Ids
+
+A prefix, `-`, a name, and perhaps numbers, each behind a dot. The last `-` ends the prefix. The prefix has 1 to 64 bytes of
+`a-z 0-9 _ - . : #`, the name has 1 to 40 of `a-z 0-9`, and each number fits in a `u32`. No two issues of a file have one id, also if
+one is a wisp. Cases: id_*
+
+### S2.8 Limits
+
+- **S2.8.1** A title has something other than white space, as Unicode has it, and 500 characters at most.
+  Cases: limit_title_*, white_title_*
+- **S2.8.2** `assignee`, `owner`, `created_by` and `source_system` have 200 characters at most.
+  Cases: limit_assignee_*, limit_owner_*, limit_created_by_*, limit_source_system_*
+- **S2.8.3** `priority` is 0 to 4, and `estimated_minutes` 0 to 525960. Cases: limit_priority_*, limit_minutes_*
+- **S2.8.4** `external_ref` has 200 bytes at most, no white space, and no other issue has the same. If it is blank, there is none.
+  DISC-008: white space around it. Cases: limit_external_ref_*, white_external_ref_*
+
+### S2.9 Status
+
+In lower case. `inprogress` is `in_progress`, and `done`, `complete`, `completed`, `finished` and `resolved` are `closed`. Without
+one it is `open`. Any other text is a status of its own, with 50 characters at most. DISC-005: only printable ASCII without a space and
+a colon. Cases: status_*
+
+### S2.10 Type
+
+In lower case. Without one it is `task`. 50 characters at most. DISC-005: only ASCII. Cases: type_*
+
+### S2.11 Labels
+
+1 to 50 bytes of `a-z A-Z 0-9 - _ :` each, in the order of their bytes, and each once. Then 64 at most. Cases: label_*
+
+### S2.12 Dependencies
+
+`issue_id`, `depends_on_id`, `type` and `created_at` have to be there. `issue_id` is the issue's, and `depends_on_id` isn't.
+`metadata` is blank or JSON. DISC-010: in it, a number with an exponent or of more than 300 bytes is refused. DISC-007: so is a target
+that begins with `external:`. Cases: dep_*
+
+### S2.13 Comments
+
+`id`, `issue_id`, `author`, `text` and `created_at` have to be there. `issue_id` is the issue's, the author has 200 bytes at most, and
+neither author nor text is blank. Two comments of an issue with one number have to be equal. DISC-011: also if it isn't positive.
+DISC-006: a `revision` is refused. Cases: comment_*
+
+### S2.14 Wisps
+
+An issue with `ephemeral`, or with `-wisp-` in its id, is checked, and then it is as if it weren't there. DISC-009: its dependencies and
+comments are checked, too. Cases: wisp_*
+
+## S3. What is kept in memory
+
+- **S3.1** For each issue what S4 to S6 need, in the order of the file. The order of the file shows nowhere.
+  Cases: graph_later_line_*, graph_earlier_line_*
+
+## S4. Computations
+
+### S4.1 Who is blocked
+
+- **S4.1.1** `blocks`, `conditional-blocks` and `waits-for` block, and `parent-child` makes a child. Case doesn't count, and `_` is
+  `-`. Other types do nothing here. A dependency on an issue that isn't in the file does nothing, either. Cases: kind_*, graph_missing_*
+- **S4.1.2** An issue blocks others until it is closed or a tombstone. A template blocks nobody.
+  Cases: graph_cycle_*, graph_template_*, graph_pinned_blocker_*, graph_same_pair_*
+- **S4.1.3** A child of a blocked issue is blocked, whatever the parent's status, and so are its children.
+  Cases: graph_chain_*, graph_closed_parent_*, graph_parent_cycle_*
+- **S4.1.4** An epic with a child that isn't closed is blocked. That blocks nobody else. Cases: graph_epic_*
+
+### S4.2 By whom
+
+The reasons are `ID:STATUS`, `ID:parent-blocked` and `ID:child-open`, in the order of their bytes, and each once. What is printed is the
+part before the last colon, so an id can be there twice. Cases: graph_blocked_by_parent_*, graph_refs_order
+
+### S4.3 What is ready
+
+An issue that isn't blocked, isn't pinned, is no template, is `open`, and whose `defer_until`, cut to the second, has come. With
+`--include-deferred` also a `deferred` one, and `defer_until` doesn't count. Cases: ready_*
+
+### S4.4 What is listed as blocked
+
+Each issue with a reason that isn't closed or a tombstone, also a pinned one and a template. Cases: graph_blocked_lists_all_states
+
+## S5. Output
+
+- **S5.1** One line of JSON without spaces, and an LF. `"`, `\`, and what is below 32 are escaped, in the short form if there is one,
+  and else as `\u00` and two small digits. Cases: print_*
+- **S5.2** `ready` is an array. The fields of an issue are in alphabetical order, but for `prerequisites`, which is second. `labels` is
+  always there. Other texts are left out if they are empty. Cases: field_all, field_empty_texts, field_blank_texts
+- **S5.3** `blocked` is an object with `issues`, `total`, `limit`, `offset` and `has_more`. `total` counts all, and `has_more` says that the
+  limit left some out. Cases: field_all_blocked, order_blocked_limit_equal
+- **S5.4** Dates have no fraction, or three, six or nine digits of one, and end with `Z`. Cases: date_fraction_*
+
+## S6. Order
+
+- **S6.1** `hybrid`: priorities 0 and 1 first, and then by `created_at`. `priority`: by priority, and then by `created_at`. `oldest`: by
+  `created_at`. Ties go by id, in the order of bytes. Cases: order_hybrid, order_by_*
+- **S6.2** `blocked`: by priority, then more blockers first, then the newest first, then by id. Cases: order_blocked
+
+## S7. Numbers
+
+- **S7.1** Dates count in seconds, from 1 March of the year -400. With the years 0 to 9999 that is below 2^39. Cases: ready_defer,
+  ready_defer_included
+
+## S8. Effects
+
+- **S8.1** One file is read, and nothing is written but the answer. Status 0 with the answer, 2 for wrong use, and 7 if the file is
+  refused, with one line on standard error. DISC-001. Cases: cli_unknown
+
+## S9. Which error wins
+
+Every refusal looks the same: status 7 and nothing on standard output. The port names the first line that it refuses.
+Cases: two_faults_line_then_id
+
+## S10. Oddities
+
+Copied, since nobody has said otherwise:
+
+- **S10.1** An id can be twice in `blocked_by`, and then counts twice. Cases: graph_blocked_by_parent_blocked
+- **S10.2** A blocker that isn't in the file doesn't block. The query in `br`'s source says the opposite, but the import has removed such
+  dependencies before. Cases: graph_missing_ready
+- **S10.3** A child of a closed issue that has an open blocker is blocked. Cases: graph_closed_parent_ready
+
+## S11. What is slow in the original
+
+- **S11.1** Each run with `--no-db` imports the file into a new database, and asks that.

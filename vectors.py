@@ -1,0 +1,85 @@
+"""Write beads_rattle/proofs/Vectors.antt: each golden that the spec can compute, as an equation.
+
+The cases of differences.tsv are those where `br` answers and the port refuses, each with its DISC number.
+"""
+import base64
+import json
+import pathlib
+
+HERE = pathlib.Path(__file__).parent
+NOW = 1790000000  # as in legacy/oracle.py
+LIMIT = 9000  # bytes of input for one equation
+
+HEAD = """-- Goldens of the original, as computations of the spec. vectors.py writes this: don't edit.
+
+from Prim.Native.Nat use ℕ
+from Rattle.beads_rattle.specs.Answer use blocked, ready
+from Rattle.beads_rattle.types use Order
+from RattleGenerated.Prelude use Err, Ok, Result
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- `br` names no line when it fails.
+abbrev pub is_refused : Result (List ℕ) ℕ → Bool
+is_refused (Ok _) = false
+is_refused (Err _) = true
+"""
+
+
+def unpack(value):
+    """A golden's bytes."""
+    return value.encode() if isinstance(value, str) else base64.b64decode(value["base64"])
+
+
+def listed(data):
+    return "[ " + ", ".join(map(str, data)) + " ]" if data else "[]"
+
+
+def inputs():
+    """Each case's standard input. goldens.json has only its hash, so this reads the third field of cases.tsv."""
+    found = {}
+    for line in (HERE / "cases.tsv").read_text().splitlines():
+        if line.startswith("#"):
+            continue
+        name, _, text = line.split("\t")
+        found[name] = bytes.fromhex(text[4:]) if text.startswith("hex:") else json.loads(text).encode()
+    return found
+
+
+def call(words):
+    """The spec's function for a command line that `br` accepts."""
+    command, words = words[0], [word for word in words[1:] if word != "--json"]
+    options = {"--limit": "0" if command == "ready" else "50", "--sort": "hybrid"}
+    deferred = "false"
+    while words:
+        word = words.pop(0)
+        if word == "--include-deferred":
+            deferred = "true"
+        else:
+            options[word] = words.pop(0)
+    if command == "blocked":
+        return f"blocked {options['--limit']}"
+    return f"ready {NOW} {options['--limit']} Order.{options['--sort'].capitalize()} {deferred}"
+
+
+def main():
+    differences = {
+        line.split("\t")[0] for line in (HERE / "differences.tsv").read_text().splitlines() if line and line[0] != "#"
+    }
+    text_of, lines, left = inputs(), [HEAD], []
+    for name, case in json.loads((HERE / "goldens.json").read_text())["cases"].items():
+        text = text_of[name]
+        if case["exit"] == 2 or len(text) > LIMIT:
+            left.append(name)
+            continue
+        answer = f"{call(case['arguments'])} {listed(text)}"
+        if case["exit"] == 0 and name not in differences:
+            lines.append(f"pub {name} : {answer} ≡ Ok {listed(unpack(case['out']))}\n{name} = refl\n")
+        else:
+            lines.append(f"pub {name} : is_refused ({answer}) ≡ true\n{name} = refl\n")
+    (HERE / "beads_rattle/proofs/Vectors.antt").write_text("\n".join(lines))
+    print(len(lines) - 1, "vectors; left to the running program:", " ".join(left))
+
+
+main()

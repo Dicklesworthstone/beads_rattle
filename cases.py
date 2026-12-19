@@ -1,0 +1,474 @@
+#!/usr/bin/env python3
+"""Writes cases.tsv: each case is a name, a command line and an issues.jsonl.
+
+    python3 -I cases.py > cases.tsv
+
+The list that it wrote is what counts. What `br` answers is in goldens.json, and no answer is here.
+Names begin with the section of docs/SPEC.md that they are about.
+"""
+import json
+
+NOW = 1790000000  # 2026-09-21T14:13:20Z, as in legacy/oracle.py
+T = "2026-01-02T03:04:05Z"
+CASES = []
+READY, BLOCKED = ["ready", "--json"], ["blocked", "--json"]
+
+
+def case(name, text, args=None):
+    assert name not in {c[0] for c in CASES}, name
+    CASES.append((name, args or READY, text))
+
+
+def both(name, text):
+    case(name + "_ready", text)
+    case(name + "_blocked", text, BLOCKED)
+
+
+def issue(id_, **more):
+    """An issue with what is required, and `more`. A value of `...` leaves a field out."""
+    row = {"id": id_, "title": id_.upper(), "created_at": T, "updated_at": T, **more}
+    return {k: v for k, v in row.items() if v is not ...}
+
+
+def dep(a, b, kind="blocks", **more):
+    row = {"issue_id": a, "depends_on_id": b, "type": kind, "created_at": T, **more}
+    return {k: v for k, v in row.items() if v is not ...}
+
+
+def comment(a, **more):
+    row = {"id": 1, "issue_id": a, "author": "me", "text": "hi", "created_at": T, **more}
+    return {k: v for k, v in row.items() if v is not ...}
+
+
+def jsonl(*rows):
+    return "".join((r if isinstance(r, str) else json.dumps(r, separators=(",", ":"), ensure_ascii=False)) + "\n"
+                   for r in rows)
+
+
+def raw(*members):
+    """One line that says exactly this, after the required fields."""
+    head = f'"id":"a-1","title":"x","created_at":"{T}","updated_at":"{T}"'
+    return "{" + ",".join([head, *members]) + "}\n"
+
+
+ONE = jsonl(issue("a-1"))
+
+# ---- S1: the command line
+case("cli_limit", jsonl(issue("a-1"), issue("a-2"), issue("a-3")), READY + ["--limit", "2"])
+case("cli_limit_zero", jsonl(issue("a-1"), issue("a-2")), READY + ["--limit", "0"])
+case("cli_limit_equal", jsonl(issue("a-1"), issue("a-2")), READY + ["--limit", "2"])
+case("cli_limit_large", ONE, READY + ["--limit", "18446744073709551615"])
+case("cli_limit_bad", ONE, READY + ["--limit", "x"])
+case("cli_limit_too_large", ONE, READY + ["--limit", "18446744073709551616"])
+case("cli_sort_bad", ONE, READY + ["--sort", "newest"])
+case("cli_unknown", ONE, READY + ["--frob"])
+case("cli_blocked_sort", ONE, BLOCKED + ["--sort", "oldest"])
+
+# ---- S2.1, S2.2: text and lines
+case("text_empty", "")
+case("text_empty_blocked", "", BLOCKED)
+case("text_no_newline", ONE[:-1])
+case("text_crlf", ONE.replace("\n", "\r\n"))
+case("text_blank_lines", "\n \t\r\n" + ONE + "\n" + jsonl(issue("a-2")) + " ")
+case("text_spaces_around", "  " + ONE[:-1] + " \t\n")
+case("text_bad_utf8", raw('"notes":"\udcff"').encode("utf-8", "surrogateescape"))
+case("text_utf8_cut", ONE.encode() + b"\xc3")
+case("text_utf8_overlong", raw('"notes":"\udcc0\udc80"').encode("utf-8", "surrogateescape"))
+case("text_utf8_surrogate", raw('"notes":"\udced\udca0\udc80"').encode("utf-8", "surrogateescape"))
+case("text_utf8_wide", raw('"notes":"é ‰ 😀 \U0010ffff"'))
+case("text_utf8_above", raw('"notes":"\udcf4\udc90\udc80\udc80"').encode("utf-8", "surrogateescape"))
+case("text_utf8_overlong_three", raw('"notes":"\udce0\udc9f\udcbf"').encode("utf-8", "surrogateescape"))
+case("text_utf8_cut_in_line", raw('"notes":"x"').encode()[:-3] + b"\xc3")
+case("text_bom", "\ufeff" + ONE)
+case("text_conflict", "<<<<<<< ours\n" + ONE)
+case("text_two_on_a_line", ONE[:-1] + ONE)
+
+# ---- S2.3: JSON
+case("json_cut", "{\n")
+case("json_array", "[]\n")
+case("json_scalar", "1\n")
+case("json_array_like_object", '["id","a-1"]\n' + ONE)
+case("json_empty_object", "{}\n")
+case("json_spaces", f'{{ "id" : "a-1" ,\t"title":"x", "created_at":"{T}" , "updated_at" : "{T}" , "labels" : [ "b" , "a" ] }}\n')
+case("json_comma_end", raw()[:-2] + ",}\n")
+case("json_comma_twice", raw()[:-2] + ',,"zz":1}\n')
+case("json_no_colon", raw()[:-2] + ',"zz" 1}\n')
+case("json_colon_twice", raw()[:-2] + ',"zz"::1}\n')
+case("json_key_number", raw()[:-2] + ',1:1}\n')
+case("json_object_open", raw('"zz":1')[:-2] + "\n")
+case("json_after", raw()[:-1] + " 1\n")
+case("json_wrong_close", raw('"zz":[1}'))
+case("json_not_closed", raw('"zz":[1'))
+case("json_array_comma", raw('"zz":[1,]'))
+case("json_array_empty_comma", raw('"zz":[,]'))
+case("json_object_comma", raw('"zz":{"a":1,}'))
+case("json_words", raw('"zz":[true,false,null]'))
+case("json_word_bad", raw('"zz":nul'))
+case("json_word_long", raw('"zz":nulll'))
+case("json_word_upper", raw('"zz":True'))
+case("json_nested", raw('"zz":[[],{},[{"a":[1,{"b":[]}]}]]'))
+case("json_deep", raw('"zz":' + "[" * 300 + "]" * 300))
+case("json_deep_wrong", raw('"zz":' + "[" * 300 + "]" * 299))
+for name, text in {"zero": "0", "minus_zero": "-0", "negative": "-12", "fraction": "1.50", "exponent": "1e5",
+                   "exponent_sign": "1.5E-07", "exponent_plus": "2e+3", "huge": "9" * 40, "huge_exponent": "1e999"}.items():
+    case("json_number_" + name, raw('"zz":' + text))
+for name, text in {"leading_zero": "01", "dot_end": "1.", "dot_start": ".5", "plus": "+1", "minus": "-", "exponent_cut": "1e",
+                   "exponent_sign_cut": "1e+", "two_dots": "1.2.3", "minus_leading_zero": "-01", "letters": "1a",
+                   "two_exponents": "1e2e3"}.items():
+    case("json_number_bad_" + name, raw('"zz":' + text))
+case("json_escapes", raw(r'"notes":"\"\\\/\b\f\n\r\t\u0041\u00e9\u20ac\uD83D\uDE00\u007f\u001f"'))
+case("json_escape_bad", raw(r'"notes":"\x41"'))
+case("json_escape_hex_bad", raw(r'"notes":"\u00g1"'))
+case("json_escape_hex_cut", raw(r'"notes":"\u00e"'))
+case("json_escape_low_alone", raw(r'"notes":"\ude00"'))
+case("json_escape_high_alone", raw(r'"notes":"\ud83d"'))
+case("json_escape_high_then_text", raw(r'"notes":"\ud83dx"'))
+case("json_escape_high_then_escape", raw(r'"notes":"\ud83d\n"'))
+case("json_escape_high_high", raw(r'"notes":"\ud83d\ud83d"'))
+case("json_escape_edges", raw(r'"notes":"\u007f\u0080\u07ff\u0800\ud7ff\ue000\uffff\ud800\udc00\udbff\udfff"'))
+case("json_escape_key", '{"\\u0069d":"a-1","title":"x","created_at":"%s","updated_at":"%s"}\n' % (T, T))
+case("json_escape_high_then_escape_then_low", raw(r'"notes":"\ud83d\n\ude00"'))
+case("json_tab_in_string", raw('"notes":"a\tb"'))
+case("json_string_open", '{"id":"a-1')
+case("json_string_backslash_end", '{"id":"a-1\\')
+case("json_delete_raw", raw('"notes":"a\x7fb"'))
+case("json_nul", raw(r'"notes":"a\u0000b"'))
+
+case("json_carriage_return", ONE.replace(",", ",\r"))
+case("json_lone_in_unknown", raw(r'"zz":"\ud800"'))
+case("json_lone_in_unknown_key", raw(r'"\ud800":1'))
+case("json_nul_in_unknown", raw(r'"zz":"\u0000"'))
+case("json_nul_in_text", raw(r'"sender":"\u0000"'))
+case("json_pair_then_low", raw(r'"notes":"\ud83d\ude00\ude00"'))
+case("json_high_escape_slash", raw(r'"notes":"\ud83d\\ude00"'))
+case("json_capital_hex", raw(r'"notes":"\u00E9\u00AF"'))
+# ---- S2.4, S2.5: the fields
+for key in ("id", "title", "created_at", "updated_at"):
+    case("field_missing_" + key, jsonl(issue("a-1", **{key: ...})))
+    case("field_null_" + key, jsonl(issue("a-1", **{key: None})))
+case("field_twice", raw('"id":"a-1"'))
+case("field_twice_null", raw('"notes":null', '"notes":null'))
+case("field_twice_unknown", raw('"zz":1', '"zz":2'))
+case("field_unknown", raw('"zz":{"id":"b-1"}'))
+case("field_nulls", jsonl(issue("a-1", **{k: None for k in (
+    "description", "design", "acceptance_criteria", "prerequisites", "notes", "assignee", "owner", "estimated_minutes",
+    "created_by", "closed_at", "close_reason", "closed_by_session", "closed_by", "closed_by_agent_name", "closed_by_harness",
+    "closed_by_model", "bypassed_policy", "bypass_reason", "policy_gates_fired", "due_at", "defer_until", "external_ref",
+    "source_system", "source_repo", "source_repo_path", "agent_context", "deleted_at", "deleted_by", "delete_reason",
+    "original_type", "compaction_level", "compacted_at", "compacted_at_commit", "original_size", "sender")})))
+for key in ("status", "priority", "issue_type", "ephemeral", "pinned", "is_template", "labels", "dependencies", "comments"):
+    case("field_null_bad_" + key, jsonl(issue("a-1", **{key: None})))
+for key, value in {"description": 1, "title": 1, "status": 1, "priority": "1", "issue_type": 7, "pinned": 1, "ephemeral": "true",
+                   "is_template": 0, "estimated_minutes": "5", "labels": "x", "dependencies": {}, "comments": {},
+                   "due_at": 5, "closed_at": "soon", "compaction_level": "1", "original_size": 1.5, "bypassed_policy": 1,
+                   "policy_gates_fired": ["a", 1], "agent_context": {"a": 1}, "design": ["x"], "sender": False}.items():
+    case("field_type_" + key, jsonl(issue("a-1", **{key: value})))
+case("field_all", jsonl(issue(
+    "a-1", description="d", design="de", acceptance_criteria="ac", prerequisites="pr", notes="n", assignee="as", owner="ow",
+    estimated_minutes=90, created_by="cb", due_at=T, defer_until=T, external_ref="jira-1", source_system="s", source_repo="r",
+    source_repo_path="/r", agent_context="{}", compaction_level=-1, original_size=2147483647, sender="se", labels=["l"],
+    pinned=False, ephemeral=False, is_template=False)))
+case("field_all_blocked", jsonl(
+    issue("a-1", description="d", design="de", acceptance_criteria="ac", prerequisites="pr", notes="n", assignee="as", owner="ow",
+          estimated_minutes=90, created_by="cb", labels=["l"], dependencies=[dep("a-1", "a-2")]), issue("a-2")), BLOCKED)
+case("field_empty_texts", jsonl(issue("a-1", description="", acceptance_criteria="", prerequisites="", notes="", assignee="",
+                                      owner="", created_by="")))
+case("field_blank_texts", jsonl(issue("a-1", description=" ", notes="\n", assignee=" ")))
+case("field_i32_low", raw('"compaction_level":-2147483648'))
+case("field_i32_too_low", raw('"compaction_level":-2147483649'))
+case("field_i32_too_high", raw('"original_size":2147483648'))
+case("field_i32_minus_zero", raw('"original_size":-0'))
+case("field_i32_exponent", raw('"original_size":1e2'))
+
+case("field_priority_exponent", raw('"priority":1e0'))
+case("field_gates_text", raw('"policy_gates_fired":"a"'))
+case("field_gates", raw('"policy_gates_fired":["a","b"]', '"bypassed_policy":true', '"bypass_reason":"r"'))
+case("field_odd_texts", jsonl(issue("a-1", agent_context="not json", original_type="odd", source_repo_path="x/../y", closed_by="x",
+                                    closed_by_agent_name="y", close_reason="z")))
+# ---- S2.6: dates
+for name, text in {
+        "fraction_1": "2026-01-02T03:04:05.1Z", "fraction_3": "2026-01-02T03:04:05.120Z", "fraction_4": "2026-01-02T03:04:05.1234Z",
+        "fraction_6": "2026-01-02T03:04:05.123456Z", "fraction_7": "2026-01-02T03:04:05.1234567Z",
+        "fraction_9": "2026-01-02T03:04:05.000000001Z", "fraction_zeros": "2026-01-02T03:04:05.000000000Z",
+        "fraction_12": "2026-01-02T03:04:05.123456789999Z", "offset_plus": "2026-01-02T03:04:05+05:30",
+        "offset_minus": "2026-01-02T23:04:05.25-08:00", "offset_zero": "2026-01-02T03:04:05+00:00",
+        "offset_minus_zero": "2026-01-02T03:04:05-00:00", "offset_exact": "2026-01-02T05:30:00+05:30",
+        "offset_to_midnight": "2026-01-02T16:00:00-08:00", "offset_most": "2026-01-02T00:00:00+23:59",
+        "new_year_back": "2026-01-01T00:30:00+01:00", "new_year_on": "2025-12-31T23:30:00-01:00",
+        "leap_back": "2024-03-01T00:30:00+01:00", "common_back": "2025-03-01T00:30:00+01:00", "century_back": "2100-03-01T00:30:00+01:00",
+        "leap_on": "2024-02-28T23:30:00-01:00", "leap_on_29": "2024-02-29T23:30:00-01:00", "month_on": "2026-04-30T23:30:00-01:00",
+        "month_back": "2026-05-01T00:30:00+01:00", "leap_day": "2024-02-29T00:00:00Z", "leap_day_400": "2000-02-29T00:00:00Z",
+        "year_0": "0000-01-01T00:00:00Z", "year_9999": "9999-12-31T23:59:59.999999999Z", "space": "2026-01-02 03:04:05Z",
+        "lower": "2026-01-02t03:04:05z",
+        "bad_year_9999_on": "9999-12-31T23:59:59-01:00", "bad_feb_30": "2026-02-30T00:00:00Z", "bad_feb_29": "2026-02-29T00:00:00Z",
+        "bad_feb_29_century": "2100-02-29T00:00:00Z", "bad_month_0": "2026-00-01T00:00:00Z", "bad_month_13": "2026-13-01T00:00:00Z",
+        "bad_day_0": "2026-01-00T00:00:00Z", "bad_day_31": "2026-04-31T00:00:00Z", "bad_hour_24": "2026-01-02T24:00:00Z",
+        "bad_minute_60": "2026-01-02T03:60:00Z", "bad_second_61": "2026-01-02T03:04:61Z", "bad_no_zone": "2026-01-02T03:04:05",
+        "bad_only_day": "2026-01-02", "bad_dot": "2026-01-02T03:04:05.Z", "bad_offset_24": "2026-01-02T03:04:05+24:00",
+        "bad_offset_minute": "2026-01-02T03:04:05+01:60", "bad_letters": "2026-01-02T03:04:05Zx", "bad_empty": "",
+        "bad_slash": "2026/01/02T03:04:05Z"}.items():
+    case("date_" + name, jsonl(issue("a-1", created_at=text, updated_at="9999-12-31T00:00:00Z" if "9999" not in name else text)))
+case("date_updated_first", jsonl(issue("a-1", created_at="2026-05-01T00:00:00Z")))
+case("date_updated_first_by_zone", jsonl(issue("a-1", created_at="2026-01-02T03:04:05-01:00", updated_at="2026-01-02T03:30:00Z")))
+case("date_closed_first", jsonl(issue("a-1", status="closed", created_at="2026-05-01T00:00:00Z",
+                                      updated_at="2026-05-02T00:00:00Z", closed_at="2026-04-30T00:00:00Z")))
+case("date_closed_first_open", jsonl(issue("a-1", created_at="2026-05-01T00:00:00Z", updated_at="2026-05-02T00:00:00Z",
+                                           closed_at="2026-04-30T00:00:00Z")))
+case("date_closed_tombstone", jsonl(issue("a-1", status="tombstone", created_at="2026-05-01T00:00:00Z",
+                                          updated_at="2026-05-02T00:00:00Z", closed_at="2026-04-30T00:00:00Z")))
+case("date_closed_without", jsonl(issue("a-1", status="closed", created_at="2026-05-01T00:00:00Z")))
+
+for name, text in {"leap_second": "2026-01-02T23:59:60Z", "leap_second_fraction": "2026-01-02T03:04:60.5Z",
+                   "short_offset": "2026-01-02T03:04:05+0530", "unicode_minus": "2026-01-02T03:04:05\u221205:30",
+                   "space_before": " 2026-01-02T03:04:05Z", "two_spaces": "2026-01-02  03:04:05Z", "one_digit": "2026-1-2T3:4:5Z",
+                   "plus_year": "+2026-01-02T03:04:05Z", "word": "2026-01-02T03:04:05 UTC", "space_zone": "2026-01-02T03:04:05 Z",
+                   "bad_year_10000": "+10000-01-02T03:04:05Z", "bad_negative": "-0001-01-02T03:04:05Z",
+                   "bad_before_0": "0000-01-01T00:00:00+01:00", "bad_comma": "2026-01-02T03:04:05,5Z",
+                   "bad_offset_hour": "2026-01-02T03:04:05+05", "bad_no_t": "2026-01-0203:04:05Z"}.items():
+    case("date_" + name, jsonl(issue("a-1", created_at=text, updated_at="9999-12-31T00:00:00Z")))
+for key in ("defer_until", "due_at"):
+    case("date_bad_before_0_" + key, jsonl(issue("a-1", **{key: "0000-01-01T00:00:00+01:00"})))
+    case("date_bad_after_9999_" + key, jsonl(issue("a-1", **{key: "9999-12-31T23:59:59-01:00"})))
+case("date_closed_with_defer", jsonl(issue("a-1", status="closed", defer_until=T), issue("a-2", status="tombstone", deleted_at=T)))
+# ---- S2.7: ids
+for name, text in {"dots": "a-1.2.30", "prefix_marks": "a_b-c.d:e#f-x9", "long_prefix": "p" * 64 + "-1", "long_hash": "a-" + "9" * 40,
+                   "child_max": "a-1.4294967295", "child_zeros": "a-1.0007",
+                   "bad_no_hyphen": "abc", "bad_upper": "A-1", "bad_hash_upper": "a-B", "bad_empty": "", "bad_no_hash": "a-",
+                   "bad_no_prefix": "-a", "bad_prefix_65": "p" * 65 + "-1", "bad_hash_41": "a-" + "9" * 41, "bad_child_empty": "a-1.",
+                   "bad_child_letter": "a-1.x", "bad_child_max": "a-1.4294967296", "bad_space": "a b-1", "bad_accent": "é-1",
+                   "bad_hash_mark": "a-1_2"}.items():
+    case("id_" + name, jsonl(issue(text, title="x")))
+case("id_twice", jsonl(issue("a-1"), issue("a-2"), issue("a-1")))
+case("id_twice_wisp", jsonl(issue("a-wisp-1"), issue("a-wisp-1")))
+
+# ---- S2.8: limits of text and numbers
+case("limit_title_500", jsonl(issue("a-1", title="é" * 500)))
+case("limit_title_501", jsonl(issue("a-1", title="é" * 501)))
+case("limit_title_blank", jsonl(issue("a-1", title=" \t")))
+case("limit_title_empty", jsonl(issue("a-1", title="")))
+for key in ("assignee", "owner", "created_by"):
+    case(f"limit_{key}_200", jsonl(issue("a-1", **{key: "é" * 200})))
+    case(f"limit_{key}_201", jsonl(issue("a-1", **{key: "é" * 201})))
+for name, value in {"0": 0, "4": 4, "5": 5, "minus": -1}.items():
+    case("limit_priority_" + name, jsonl(issue("a-1", priority=value)))
+case("limit_priority_float", raw('"priority":1.0'))
+case("limit_priority_minus_zero", raw('"priority":-0'))
+case("limit_minutes_0", jsonl(issue("a-1", estimated_minutes=0)))
+case("limit_minutes_525960", jsonl(issue("a-1", estimated_minutes=525960)))
+case("limit_minutes_525961", jsonl(issue("a-1", estimated_minutes=525961)))
+case("limit_minutes_minus", jsonl(issue("a-1", estimated_minutes=-1)))
+case("limit_external_ref_200", jsonl(issue("a-1", external_ref="r" * 200)))
+case("limit_external_ref_201", jsonl(issue("a-1", external_ref="r" * 201)))
+case("limit_external_ref_space", jsonl(issue("a-1", external_ref="r s")))
+case("limit_external_ref_around", jsonl(issue("a-1", external_ref=" r ")))
+case("limit_external_ref_twice", jsonl(issue("a-1", external_ref="r"), issue("a-2", external_ref=" r")))
+case("limit_external_ref_same", jsonl(issue("a-1", external_ref="r"), issue("a-2", external_ref="r")))
+case("limit_external_ref_blank_twice", jsonl(issue("a-1", external_ref=""), issue("a-2", external_ref=" ")))
+case("limit_external_ref_wisp", jsonl(issue("a-wisp-1", external_ref="r"), issue("a-2", external_ref="r")))
+
+for name, text in {"nbsp": "\u00a0", "all": "\t\n\u000b\f\r \u0085\u00a0\u1680\u2000\u2005\u200a\u2028\u2029\u202f\u205f\u3000",
+                   "not_us": "\x1c", "not_zero_width": "\u200b", "not_zero_width_more": "\u2060", "not_mongolian": "\u180e",
+                   "not_arrow": "\u2192", "not_kana": "\u3042", "not_accent": "\u00e0"}.items():
+    case("white_title_" + name, jsonl(issue("a-1", title=text)))
+for name, text in {"nbsp": "a\u00a0b", "nbsp_around": "\u00a0b", "vt": "a\u000bb", "not_us": "a\x1cb", "nul": "a\0b"}.items():
+    case("white_external_ref_" + name, jsonl(issue("a-1", external_ref=text)))
+case("limit_source_system_200", jsonl(issue("a-1", source_system="x" * 200)))
+case("limit_source_system_201", jsonl(issue("a-1", source_system="x" * 201)))
+# ---- S2.9, S2.10: status and type
+for name, text in {"upper": "OPEN", "in_progress": "In_Progress", "inprogress": "InProgress", "done": "done", "done_upper": " Done ",
+                   "completed": "Completed", "finished": "finished", "resolved": "resolved", "complete": "complete",
+                   "draft": "draft", "pinned": "pinned", "blocked": "blocked", "deferred": "deferred", "tombstone": "tombstone",
+                   "custom": "Review", "spaced_open": " open", "empty": ""}.items():
+    both("status_" + name, jsonl(issue("a-1", dependencies=[dep("a-1", "a-2")]), issue("a-2", status=text, dependencies=[dep("a-2", "a-3")]),
+                                 issue("a-3")))
+case("status_long_50", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2")]), issue("a-2", status="s" * 50)), BLOCKED)
+case("status_long_51", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2")]), issue("a-2", status="s" * 51)), BLOCKED)
+for name, text in {"bug": "Bug", "epic": "EPIC", "custom": "Tech-Debt", "empty": "", "spaced": " bug", "long_50": "t" * 50,
+                   "long_51": "t" * 51}.items():
+    case("type_" + name, jsonl(issue("a-1", issue_type=text)))
+
+for name, text in {"kelvin": "bloc\u212aed", "accent": "\u00c9", "done_nbsp": "\u00a0done", "done_us": "\x1fdone"}.items():
+    case("status_wide_" + name, jsonl(issue("a-1", status=text), issue("a-2")))
+case("type_accent", jsonl(issue("a-1", issue_type="\u00c9")))
+both("status_colon", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2")]), issue("a-2", status="a:b")))
+# ---- S2.11: labels
+case("label_order", jsonl(issue("a-1", labels=["b", "a", "b", "A", "a:c", "a-b", "a_b", "10", "9"])))
+case("label_long_50", jsonl(issue("a-1", labels=["l" * 50])))
+case("label_long_51", jsonl(issue("a-1", labels=["l" * 51])))
+case("label_empty", jsonl(issue("a-1", labels=[""])))
+case("label_bad", jsonl(issue("a-1", labels=["a b"])))
+case("label_accent", jsonl(issue("a-1", labels=["é"])))
+case("label_number", jsonl(issue("a-1", labels=[1])))
+case("label_64", jsonl(issue("a-1", labels=[f"l{i}" for i in range(64)] + ["l0"])))
+case("label_65", jsonl(issue("a-1", labels=[f"l{i}" for i in range(65)])))
+
+# ---- S2.12: dependencies
+case("dep_self", jsonl(issue("a-1", dependencies=[dep("a-1", "a-1")])))
+case("dep_of_another", jsonl(issue("a-1", dependencies=[dep("a-2", "a-3")])))
+for key in ("issue_id", "depends_on_id", "type", "created_at"):
+    case("dep_missing_" + key, jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", **{key: ...})])))
+case("dep_twice_field", raw('"dependencies":[{"issue_id":"a-1","issue_id":"a-1","depends_on_id":"a-2","type":"blocks","created_at":"%s"}]' % T))
+case("dep_unknown_field", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", zz=1)]), issue("a-2")))
+case("dep_not_object", jsonl(issue("a-1", dependencies=["a-2"])))
+case("dep_bad_date", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", created_at="x")])))
+case("dep_metadata", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", metadata="{\"a\": [1]}", thread_id="t", created_by="me")]), issue("a-2")))
+case("dep_metadata_blank", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", metadata=" ", thread_id=None, created_by=None)]), issue("a-2")))
+case("dep_metadata_null", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", metadata=None)]), issue("a-2")))
+case("dep_metadata_bad", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", metadata="{")]), issue("a-2")))
+case("dep_metadata_scalar", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", metadata="1")]), issue("a-2")))
+case("dep_target_empty", jsonl(issue("a-1", dependencies=[dep("a-1", "")])))
+case("dep_wisp_self", jsonl(issue("a-wisp-1", dependencies=[dep("a-wisp-1", "a-wisp-1")]), issue("a-2")))
+for name, kind in {"blocks": "blocks", "conditional": "conditional-blocks", "waits": "waits-for", "waits_low": "Waits_For",
+                   "conditional_upper": "CONDITIONAL_BLOCKS", "parent_child": "parent-child", "parent_child_low": "parent_child",
+                   "related": "related", "discovered": "discovered-from", "replies": "replies-to", "duplicates": "duplicates",
+                   "supersedes": "supersedes", "caused": "caused-by", "parent": "parent", "custom": "zeta", "empty": ""}.items():
+    both("kind_" + name, jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", kind)]), issue("a-2", dependencies=[dep("a-2", "a-3")]),
+                               issue("a-3")))
+
+for name, text in {"words": "null", "lf": "{\n}", "nothing": "{}", "pair": r'"\ud83d\ude00"', "long_number": "9" * 50,
+                   "depth_126": "[" * 126 + "]" * 126, "depth_127": "[" * 127 + "]" * 127, "bad_depth_128": "[" * 128 + "]" * 128,
+                   "bad_key": "{a:1}", "bad_comma": "[1,]", "bad_quotes": "'a'", "bad_dot": ".5", "bad_two": "1 2",
+                   "bad_control": '"a\tb"', "bad_lone": r'"\ud800"', "huge_number": "1e999", "huge_number_inside": '{"a":[1e400]}',
+                   "exponent": "1e5", "nul": r'"\u0000"', "twice": '{"a":1,"a":2}', "blank_wide": "\u3000", "bom": "\ufeff{}"}.items():
+    case("dep_metadata_" + name, jsonl(issue("a-1", dependencies=[dep("a-1", "c-1", metadata=text)])))
+for name, text in {"odd": "NOT AN ID", "external_only": "external", "external": "external:x:y", "external_upper": "External:x:y"}.items():
+    case("dep_target_" + name, jsonl(issue("a-1", dependencies=[dep("a-1", text)])))
+case("dep_target_external_related", jsonl(issue("a-1", dependencies=[dep("a-1", "external:x:y", "related")])))
+case("dep_self_related", jsonl(issue("a-1", dependencies=[dep("a-1", "a-1", "related")])))
+case("dep_type_long", jsonl(issue("a-1", dependencies=[dep("a-1", "c-1", "k" * 300, created_by="x" * 300, thread_id="y" * 300)])))
+case("dep_type_nul", jsonl(issue("a-1", dependencies=[dep("a-1", "c-1", "a\0b")])))
+case("dep_type_kelvin", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", "bloc\u212as")]), issue("a-2")))
+case("dep_type_accent", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", "\u00c9")]), issue("a-2")))
+# ---- S2.13: comments
+case("comment_good", jsonl(issue("a-1", comments=[comment("a-1"), comment("a-1", id=2)])))
+case("comment_same_twice", jsonl(issue("a-1", comments=[comment("a-1"), comment("a-1")])))
+case("comment_other_issue", jsonl(issue("a-1", comments=[comment("a-2")])))
+for key in ("id", "issue_id", "author", "text", "created_at"):
+    case("comment_missing_" + key, jsonl(issue("a-1", comments=[comment("a-1", **{key: ...})])))
+case("comment_id_text", jsonl(issue("a-1", comments=[comment("a-1", id="1")])))
+case("comment_unknown_field", jsonl(issue("a-1", comments=[comment("a-1", zz=1)])))
+
+case("comment_same_number", jsonl(issue("a-1", comments=[comment("a-1"), comment("a-1", text="b")])))
+case("comment_same_number_author", jsonl(issue("a-1", comments=[comment("a-1"), comment("a-1", id=2), comment("a-1", author="b")])))
+case("comment_same_number_date", jsonl(issue("a-1", comments=[comment("a-1"), comment("a-1", created_at="2026-01-02T03:04:05.1Z")])))
+case("comment_same_but_zone", jsonl(issue("a-1", comments=[comment("a-1"), comment("a-1", created_at="2026-01-02T04:04:05+01:00")])))
+case("comment_same_number_0", jsonl(issue("a-1", comments=[comment("a-1", id=0), comment("a-1", id=0, text="b")])))
+case("comment_same_number_two_issues", jsonl(issue("a-1", comments=[comment("a-1")]), issue("a-2", comments=[comment("a-2")])))
+for name, value in {"minus": -1, "most": 2**63 - 1, "too_large": 2**63, "least": -2**63, "too_small": -2**63 - 1}.items():
+    case("comment_id_" + name, jsonl(issue("a-1", comments=[comment("a-1", id=value)])))
+for name, more in {"author_200": {"author": "é" * 100}, "author_201": {"author": "a" * 201}, "author_blank": {"author": " "},
+                   "text_blank": {"text": " \n"}, "text_nbsp": {"text": "\u00a0"}, "revision_null": {"revision": None},
+                   "revision": {"revision": {"identity": "0" * 64, "generation": 0, "head": "0" * 64, "ancestors": [],
+                                             "state": "active", "updated_at": T, "updated_by": "me"}}}.items():
+    case("comment_" + name, jsonl(issue("a-1", comments=[comment("a-1", **more)])))
+# ---- S2.14: wisps
+both("wisp_by_id", jsonl(issue("a-wisp-1"), issue("a-2", dependencies=[dep("a-2", "a-wisp-1")])))
+both("wisp_by_field", jsonl(issue("a-1", ephemeral=True), issue("a-2", dependencies=[dep("a-2", "a-1")])))
+case("wisp_needs_dashes", jsonl(issue("a-wisp"), issue("wisp-1"), issue("a-wisps-1")))
+case("wisp_is_checked", jsonl(issue("a-wisp-1", priority=9), issue("a-2")))
+case("wisp_parent", jsonl(issue("a-wisp-1", issue_type="epic", dependencies=[dep("a-wisp-1", "a-3")]),
+                          issue("a-2", dependencies=[dep("a-2", "a-wisp-1", "parent-child")]), issue("a-3")), BLOCKED)
+
+# ---- S4: what is blocked, and by whom
+both("graph_missing", jsonl(issue("a-1", dependencies=[dep("a-1", "a-9")])))
+both("graph_missing_parent", jsonl(issue("a-1", dependencies=[dep("a-1", "a-9", "parent-child"), dep("a-1", "a-3")]),
+                                   issue("a-2", dependencies=[dep("a-2", "a-9", "parent-child")]), issue("a-3")))
+both("graph_later_line", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2")]), issue("a-2")))
+both("graph_earlier_line", jsonl(issue("a-2"), issue("a-1", dependencies=[dep("a-1", "a-2")])))
+both("graph_cycle", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2")]), issue("a-2", dependencies=[dep("a-2", "a-1")])))
+both("graph_parent_cycle", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", "parent-child"), dep("a-1", "a-3")]),
+                                 issue("a-2", dependencies=[dep("a-2", "a-1", "parent-child")]), issue("a-3")))
+both("graph_parent_cycle_free", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", "parent-child")]),
+                                      issue("a-2", dependencies=[dep("a-2", "a-1", "parent-child")])))
+both("graph_chain_down", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", "parent-child")]),
+                               issue("a-2", dependencies=[dep("a-2", "a-3", "parent-child")]),
+                               issue("a-3", dependencies=[dep("a-3", "a-4")]), issue("a-4")))
+both("graph_missing_above", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", "parent-child")]),
+                                  issue("a-2", dependencies=[dep("a-2", "a-9")])))
+both("graph_chain_long", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", "parent-child")]),
+                               issue("a-2", dependencies=[dep("a-2", "a-3", "parent-child")]),
+                               issue("a-3", dependencies=[dep("a-3", "a-4", "parent-child")]),
+                               issue("a-4", dependencies=[dep("a-4", "a-5", "parent-child")]),
+                               issue("a-5", dependencies=[dep("a-5", "a-6")]), issue("a-6")))
+both("graph_chain_up", jsonl(issue("a-4"), issue("a-3", dependencies=[dep("a-3", "a-4")]),
+                             issue("a-2", dependencies=[dep("a-2", "a-3", "parent-child")]),
+                             issue("a-1", dependencies=[dep("a-1", "a-2", "parent-child")])))
+both("graph_closed_parent", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", "parent-child")]),
+                                  issue("a-2", status="closed", dependencies=[dep("a-2", "a-3")]), issue("a-3")))
+both("graph_template_parent", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", "parent-child")]),
+                                    issue("a-2", is_template=True, dependencies=[dep("a-2", "a-3")]), issue("a-3")))
+both("graph_template_blocker", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2")]), issue("a-2", is_template=True)))
+both("graph_pinned_blocker", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2")]), issue("a-2", pinned=True)))
+both("graph_epic", jsonl(issue("a-1", issue_type="epic"), issue("a-2", dependencies=[dep("a-2", "a-1", "parent-child")]),
+                         issue("a-3"), issue("a-4", dependencies=[dep("a-4", "a-3", "parent-child")])))
+both("graph_epic_closed_child", jsonl(issue("a-1", issue_type="epic"),
+                                      issue("a-2", status="closed", dependencies=[dep("a-2", "a-1", "parent-child")])))
+both("graph_epic_template_child", jsonl(issue("a-1", issue_type="epic"),
+                                        issue("a-2", is_template=True, dependencies=[dep("a-2", "a-1", "parent-child")])))
+both("graph_epic_in_epic", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", "parent-child")]),
+                                 issue("a-2", issue_type="epic", dependencies=[dep("a-2", "a-3", "parent-child")]),
+                                 issue("a-3", issue_type="epic")))
+both("graph_epic_blocked_too", jsonl(issue("a-1", issue_type="epic", dependencies=[dep("a-1", "a-3")]),
+                                     issue("a-2", dependencies=[dep("a-2", "a-1", "parent-child")]), issue("a-3")))
+both("graph_blocked_by_parent", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2"), dep("a-1", "a-2", "parent-child")]),
+                                      issue("a-2", dependencies=[dep("a-2", "a-3")]), issue("a-3")))
+both("graph_same_pair_two_kinds", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", "waits-for"), dep("a-1", "a-2")]), issue("a-2")))
+both("graph_same_pair_twice", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2"), dep("a-1", "a-2", created_at="2026-01-03T00:00:00Z")]),
+                                    issue("a-2")))
+case("graph_refs_order", jsonl(
+    issue("a-1", dependencies=[dep("a-1", "a-x"), dep("a-1", "a-x.2"), dep("a-1", "a-x.10"), dep("a-1", "a-x0"), dep("a-1", "a:b-1"),
+                               dep("a-1", "a-a")]),
+    issue("a-x", status="zeta"), issue("a-x.2"), issue("a-x.10", status="blocked"), issue("a-x0"), issue("a:b-1"), issue("a-a")), BLOCKED)
+case("graph_blocked_lists_all_states", jsonl(
+    *(issue(f"a-{i}", dependencies=[dep(f"a-{i}", "a-0")], **more) for i, more in enumerate(
+        [{"status": s} for s in ("closed", "tombstone", "deferred", "draft", "in_progress", "blocked", "pinned", "odd")]
+        + [{"pinned": True}, {"is_template": True}, {"defer_until": "2999-01-01T00:00:00Z"}], 1)), issue("a-0")), BLOCKED)
+
+# ---- S4: what is ready
+for name, more in {
+        "in_progress": {"status": "in_progress"}, "pinned": {"pinned": True}, "template": {"is_template": True},
+        "custom": {"status": "review"}, "closed": {"status": "closed"}, "deferred": {"status": "deferred"}}.items():
+    case("ready_not_" + name, jsonl(issue("a-1", **more), issue("a-2")))
+    case("ready_with_deferred_" + name, jsonl(issue("a-1", **more), issue("a-2")), READY + ["--include-deferred"])
+DEFER = jsonl(*(issue(f"a-{name}", defer_until=text) for name, text in {
+    "before": "2026-09-21T14:13:19Z", "now": "2026-09-21T14:13:20Z", "nines": "2026-09-21T14:13:20.999999999Z",
+    "after": "2026-09-21T14:13:21Z", "zone": "2026-09-21T16:13:20+02:00", "zone1": "2026-09-21T16:13:21+02:00",
+    "day": "2026-09-20T23:59:59Z", "tomorrow": "2026-09-22T00:00:00Z", "year": "2025-12-31T23:59:59Z", "leap": "2024-02-29T12:00:00Z",
+    "old": "0000-01-01T00:00:00Z", "far": "9999-12-31T23:59:59Z"}.items()))
+case("ready_defer", DEFER)
+case("ready_defer_included", DEFER, READY + ["--include-deferred"])
+
+ORDER = jsonl(
+    issue("a-9", priority=2, created_at="2026-01-01T00:00:00Z"), issue("a-8", priority=1, created_at="2026-01-03T00:00:00Z"),
+    issue("a-7", priority=0, created_at="2026-01-04T00:00:00Z"), issue("a-6", priority=1, created_at="2026-01-02T00:00:00Z"),
+    issue("a-5", priority=4, created_at="2026-01-01T00:00:00Z"), issue("a-4", priority=3, created_at="2026-01-01T00:00:00.000000001Z"),
+    issue("a-10", priority=2, created_at="2026-01-01T01:00:00+01:00"), issue("a-1", priority=2, created_at="2025-12-31T23:59:59.999999999Z"))
+case("order_hybrid", ORDER)
+for policy in ("hybrid", "priority", "oldest"):
+    case("order_by_" + policy, ORDER, READY + ["--sort", policy])
+case("order_limit", ORDER, READY + ["--limit", "3", "--sort", "priority"])
+BORDER = jsonl(
+    issue("a-0"), issue("a-00"),
+    issue("a-1", priority=2, dependencies=[dep("a-1", "a-0")]),
+    issue("a-2", priority=2, dependencies=[dep("a-2", "a-0"), dep("a-2", "a-00")]),
+    issue("a-3", priority=1, dependencies=[dep("a-3", "a-0")]),
+    issue("a-4", priority=2, created_at="2026-01-02T04:00:00Z", dependencies=[dep("a-4", "a-0")]),
+    issue("a-6", priority=2, dependencies=[dep("a-6", "a-0")]), issue("a-5", priority=2, dependencies=[dep("a-5", "a-0")]))
+case("order_blocked", BORDER, BLOCKED)
+case("order_blocked_limit", BORDER, BLOCKED + ["--limit", "2"])
+case("order_blocked_limit_equal", BORDER, BLOCKED + ["--limit", "6"])
+case("order_blocked_limit_zero", BORDER, BLOCKED + ["--limit", "0"])
+case("order_blocked_51", jsonl(issue("a-0"), *(issue(f"a-{i}", dependencies=[dep(f"a-{i}", "a-0")]) for i in range(1, 52))), BLOCKED)
+
+# ---- S5: what is printed
+case("print_escapes", jsonl(issue("a-1", description="".join(map(chr, range(1, 35))) + "/\\\x7f\x80é\u2028\U0001f600</script>")))
+case("print_title", jsonl(issue("a-1", title='"quoted" \\ \t title')))
+case("print_custom", jsonl(issue("a-1", issue_type='we"ird\\'), issue("a-2", dependencies=[dep("a-2", "a-3")], status='o"dd'), issue("a-3")), BLOCKED)
+
+# ---- S9: two faults at once. All of them are status 7
+case("two_faults_line_then_id", jsonl(issue("a-1"), issue("a-1"), "{"))
+
+print("# name\targuments\tstandard input. Written by cases.py. Don't edit this file, edit that one.")
+for name, args, text in CASES:
+    data = "hex:" + text.hex() if isinstance(text, bytes) else json.dumps(text)
+    print(f"{name}\t{json.dumps(args)}\t{data}")
