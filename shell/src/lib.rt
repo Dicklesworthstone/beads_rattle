@@ -3,17 +3,23 @@
 
 #![targets("x86_64-linux")]
 
-use beads_rattle::text::natural;
-use beads_rattle::Order;
+use beads_rattle::text::{at, contains, natural};
+use beads_rattle::{Filter, Order};
 use std::env;
 use std::fs;
 use std::io::{self, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const USAGE: &str = "usage: beads_rattle [--jsonl FILE] [--now SECONDS] [--no-db] ready --json [--limit N]
+const USAGE: &str = "usage: beads_rattle [--jsonl FILE] [--now SECONDS] ready --json [--limit N]
                     [--sort hybrid|priority|oldest] [--include-deferred]
-       beads_rattle [--jsonl FILE] [--no-db] blocked --json [--limit N]
+       beads_rattle [--jsonl FILE] blocked --json [--limit N]
+       beads_rattle [--jsonl FILE] show --json ID...
+       beads_rattle [--jsonl FILE] list --json [--limit N] [-a|--all] [-s|--status STATUS]...
+                    [-t|--type TYPE]... [-l|--label LABEL]...
+       All take --no-auto-flush and --no-daemon, and all but show take --no-db. They change nothing.
 ";
+
+const FOLDER: &str = ".beads/";
 
 #[unconfined]
 #[partial]
@@ -22,17 +28,29 @@ fn fail(text: &str, status: u8) -> u8 {
     status
 }
 
-/// What the words on the command line say. Each may be there once.
+#[derive(Clone, Copy, PartialEq)]
+enum Command {
+    Ready,
+    Blocked,
+    Show,
+    List,
+}
+
+/// What the words on the command line say. But for ids and what a list is filtered by, each may be there once.
 #[derive(Drop)]
 struct Asked {
-    command: Option<String>,
+    command: Option<Command>,
     path: Option<String>,
     now: Option<u64>,
     limit: Option<u64>,
     order: Option<Order>,
     deferred_too: bool,
     no_db: bool,
+    no_flush: bool,
+    no_daemon: bool,
     json: bool,
+    ids: Vec<Vec<u8>>,
+    filter: Filter,
 }
 
 /// `None`, if it isn't a `u64`. For `natural`, the greatest stands for all that isn't one.
@@ -51,6 +69,12 @@ fn order(word: Option<String>) -> Option<Order> {
     }
 }
 
+/// A value that begins with `-` would be an option.
+fn value(word: Option<String>) -> Option<Vec<u8>> {
+    let word = word?;
+    if at(word.as_bytes(), 0) == 45 { None } else { Some(word.as_bytes().to_vec()) }
+}
+
 #[unconfined]
 #[partial]
 fn asked() -> Option<Asked> {
@@ -62,23 +86,50 @@ fn asked() -> Option<Asked> {
         order: None,
         deferred_too: false,
         no_db: false,
+        no_flush: false,
+        no_daemon: false,
         json: false,
+        ids: Vec::new(),
+        filter: Filter { states: Vec::new(), kinds: Vec::new(), labels: Vec::new(), all: false },
     };
     let mut words = env::args().skip(1);
     while let Some(word) = words.next() {
         match word.as_str() {
-            "ready" | "blocked" if it.command.is_none() => it.command = Some(word),
+            "ready" if it.command.is_none() => it.command = Some(Command::Ready),
+            "blocked" if it.command.is_none() => it.command = Some(Command::Blocked),
+            "show" if it.command.is_none() => it.command = Some(Command::Show),
+            "list" if it.command.is_none() => it.command = Some(Command::List),
             "--jsonl" if it.path.is_none() => it.path = Some(words.next()?),
             "--now" if it.now.is_none() => it.now = Some(number(words.next())?),
             "--limit" if it.limit.is_none() => it.limit = Some(number(words.next())?),
             "--sort" if it.order.is_none() => it.order = Some(order(words.next())?),
             "--include-deferred" if !it.deferred_too => it.deferred_too = true,
             "--no-db" if !it.no_db => it.no_db = true,
+            "--no-auto-flush" if !it.no_flush => it.no_flush = true,
+            "--no-daemon" if !it.no_daemon => it.no_daemon = true,
             "--json" if !it.json => it.json = true,
-            _ => return None,
+            "--all" | "-a" if !it.filter.all => it.filter.all = true,
+            "--status" | "-s" => it.filter.states.push(value(words.next())?),
+            "--type" | "-t" => it.filter.kinds.push(value(words.next())?),
+            "--label" | "-l" => it.filter.labels.push(value(words.next())?),
+            _ => it.ids.push(value(Some(word))?),
         }
     }
-    if it.json { Some(it) } else { None }
+    if it.json && is_fitting(&it) { Some(it) } else { None }
+}
+
+/// Whether the command takes the options that were given.
+fn is_fitting(it: &Asked) -> bool {
+    let Some(command) = it.command else {
+        return false;
+    };
+    let filter = &it.filter;
+    let filtered =
+        filter.all || filter.states.len() != 0 || filter.kinds.len() != 0 || filter.labels.len() != 0;
+    (command == Command::Ready || (it.order.is_none() && !it.deferred_too))
+        && (command == Command::List || !filtered)
+        && (command == Command::Show || it.ids.len() == 0)
+        && (command != Command::Show || (it.limit.is_none() && !it.no_db))
 }
 
 #[unconfined]
@@ -90,43 +141,66 @@ fn clock() -> u64 {
     }
 }
 
+/// DISC-015: whether a file beside the tracker says something that changes what `show` and `list` print.
 #[unconfined]
 #[partial]
-pub fn run<R, B>(ready: R, blocked: B) -> u8
+fn is_set_up_otherwise() -> bool {
+    let says = |name: &str, word: &[u8]| match fs::read(&format!("{FOLDER}{name}")) {
+        Ok(text) => contains(word, &text),
+        Err(_) => false,
+    };
+    env::var("BR_INHERITED_CONTEXT").is_ok()
+        || says("config.yaml", b"inherited_context")
+        || says("policy.yaml", b"statuses")
+        || says("routes.jsonl", b"prefix")
+}
+
+#[unconfined]
+#[partial]
+pub fn run<R, B, S, L>(ready: R, blocked: B, show: S, list: L) -> u8
 where
     R: Fn(u64, u64, Order, bool, &[u8]) -> Result<Vec<u8>, usize> + Drop,
     B: Fn(u64, &[u8]) -> Result<Vec<u8>, usize> + Drop,
+    S: Fn(&[Vec<u8>], &[u8]) -> Result<Vec<u8>, usize> + Drop,
+    L: Fn(u64, &Filter, &[u8]) -> Result<Vec<u8>, usize> + Drop,
     requires readies_any { (arguments : _) → R-Fn.pre ready arguments }
     requires blocks_any { (arguments : _) → B-Fn.pre blocked arguments }
+    requires shows_any { (arguments : _) → S-Fn.pre show arguments }
+    requires lists_any { (arguments : _) → L-Fn.pre list arguments }
 {
     let Some(it) = asked() else {
         return fail(USAGE, 2);
     };
-    let path = it.path.unwrap_or(String::from(".beads/issues.jsonl"));
-    let is_ready = match it.command {
-        Some(command) => command.as_str() == "ready",
-        None => return fail(USAGE, 2),
-    };
-    if !is_ready && (it.order.is_some() || it.deferred_too) {
+    let Some(command) = it.command else {
         return fail(USAGE, 2);
+    };
+    let is_new = command == Command::Show || command == Command::List;
+    if is_new && it.path.is_none() && is_set_up_otherwise() {
+        return fail("error: this folder's config.yaml, policy.yaml or routes.jsonl changes the answer\n", 7);
     }
+    let path = it.path.unwrap_or(format!("{FOLDER}issues.jsonl"));
     let Ok(text) = fs::read(path.as_str()) else {
         return fail(&format!("error: cannot read {path}\n"), 3);
     };
-    let answer = if is_ready {
-        let now = match it.now {
-            Some(now) => now,
-            None => clock(),
-        };
-        ready(now, it.limit.unwrap_or(0), it.order.unwrap_or(Order::Hybrid), it.deferred_too, &text)
-    } else {
-        blocked(it.limit.unwrap_or(50), &text)
+    let answer = match command {
+        Command::Ready => {
+            let now = match it.now {
+                Some(now) => now,
+                None => clock(),
+            };
+            ready(now, it.limit.unwrap_or(0), it.order.unwrap_or(Order::Hybrid), it.deferred_too, &text)
+        }
+        Command::Blocked => blocked(it.limit.unwrap_or(50), &text),
+        Command::Show => show(&it.ids, &text),
+        Command::List => list(it.limit.unwrap_or(0), &it.filter, &text),
     };
     match answer {
         Ok(out) => match io::stdout().write_all(&out) {
             Ok(()) => 0,
             Err(_) => 1,
         },
-        Err(line) => fail(&format!("error: line {line} of {path} is refused\n"), 7), // DISC-001
+        // DISC-001
+        Err(0) => fail("error: there is no such issue or status. Ids have to be whole\n", 7),
+        Err(line) => fail(&format!("error: line {line} of {path} is refused\n"), 7),
     }
 }

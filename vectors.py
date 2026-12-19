@@ -16,7 +16,7 @@ from Prim.Native.Nat use ℕ
 from Rattle.beads_rattle.specs.Answer use blocked, ready
 from Rattle.beads_rattle.specs.Listing use list
 from Rattle.beads_rattle.specs.Show use show
-from Rattle.beads_rattle.types use Filter, Order
+from Rattle.beads_rattle.types use Order
 from RattleGenerated.Prelude use Err, Ok, Result
 from std.Bool use Bool, false, true
 from std.List use List, [], ◌∷◌

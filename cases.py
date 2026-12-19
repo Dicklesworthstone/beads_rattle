@@ -568,6 +568,9 @@ for name, dates in {"early": ("01", "01", "01"), "late": ("01", "01", "03"), "fi
     show("parents_" + name, jsonl(issue("a-1", dependencies=[
         dep("a-1", target, "parent-child", created_at=f"2026-01-{day}T00:00:00Z") for target, day in zip(("a-2", "a-3", "a-2"), dates)]),
         issue("a-2"), issue("a-3")))
+show("parents_fraction", jsonl(issue("a-1", dependencies=[
+    dep("a-1", target, "parent-child", created_at=f"2026-01-01T00:00:00.{part}Z") for target, part in (("a-2", 5), ("a-3", 1), ("a-2", 7))]),
+    issue("a-2"), issue("a-3")))
 show("parents_four", jsonl(issue("a-1", dependencies=[
     dep("a-1", target, "parent_child", created_at=f"2026-01-0{day}T00:00:00Z") for target, day in (("a-2", 5), ("a-3", 1), ("a-2", 5), ("a-3", 1))]),
     issue("a-2"), issue("a-3")))
@@ -610,6 +613,8 @@ show("comments", jsonl(issue("a-1", comments=[
     comment("a-1", id=7, text='q"\n', created_at="2026-01-03T00:00:00Z"), comment("a-1", id=5, author="b", created_at="2026-01-02T00:00:00.5Z"),
     comment("a-1", id=6, created_at="2026-01-03T01:00:00+01:00"), comment("a-1", id=90, created_at="2026-01-01T00:00:00Z")])))
 show("comments_same_twice", jsonl(issue("a-1", comments=[comment("a-1"), comment("a-1", id=2), comment("a-1")])))
+show("comments_same_twice_first", jsonl(issue("a-1", comments=[comment("a-1"), comment("a-1"), comment("a-1", id=5)]),
+                                        issue("a-2", comments=[comment("a-2", id=5), comment("a-2", id=8)])), "a-1", "a-2")
 show("comments_of_others", jsonl(issue("a-1", comments=[comment("a-1")]), issue("a-2", comments=[comment("a-2", id=2)])))
 show("comments_clash_first", jsonl(issue("a-1", comments=[comment("a-1")]), issue("a-2", comments=[comment("a-2")])))
 show("comments_clash_second", jsonl(issue("a-1", comments=[comment("a-1")]), issue("a-2", comments=[comment("a-2")])), "a-2")
@@ -617,6 +622,7 @@ show("comments_clash_elsewhere", jsonl(issue("a-1", comments=[comment("a-1", id=
                                        issue("a-3", comments=[comment("a-3")])))
 show("comments_clash_moves", jsonl(issue("a-1", comments=[comment("a-1")]), issue("a-2", comments=[comment("a-2")]),
                                    issue("a-3", comments=[comment("a-3", id=2)])), "a-3")
+show("comments_clash_more", jsonl(*(issue(f"a-{i}", comments=[comment(f"a-{i}")]) for i in (1, 2, 3))), "a-1", "a-2", "a-3")
 show("comments_clash_wisp", jsonl(issue("a-1", comments=[comment("a-1")]), issue("a-wisp-2", comments=[comment("a-wisp-2")])))
 show("comments_blank_author", jsonl(issue("a-1", comments=[comment("a-1", author=" a ", text=" b\t")])))
 

@@ -16,6 +16,10 @@ DATES = ["2026-01-0%dT03:04:05Z", "2026-01-0%dT03:04:05.120Z", "2026-01-0%dT23:0
 SOON = ["2026-09-21T14:13:20Z", "2026-09-21T14:13:20.5Z", "2026-09-21T14:13:21Z", "2099-01-01T00:00:00Z"]
 
 
+TASKS = ["- [ ] a", "* [x] b ", "  + [X]c", "- [-] d", "-[ ]", "- [\u00a0] e\u2003", "```", "~~~ x", "````", "``` a`b", "text", "",
+         "\t- [\t] f\r", "```\r", "- [x", "-", "\u3000- [ ] \u00e9"]
+
+
 def date(rng, odd):
     return (DATES if odd else DATES[:6])[min(int(rng.expovariate(0.6)), len(DATES) - 1 if odd else 5)] % rng.randint(1, 9)
 
@@ -28,7 +32,7 @@ def dependency(rng, odd, name, names):
 
 def issue(rng, odd, name, names):
     """`odd` allows what `br` refuses."""
-    texts = TEXTS if odd else TEXTS[1:9]
+    texts = TEXTS if odd else TEXTS[1:8]  # U+2028 is white space, and so no title
     it = {"id": name, "title": rng.choice(["T", "T", "T", rng.choice(texts)]), "created_at": date(rng, odd), "updated_at": date(rng, odd)}
     if rng.random() < 0.8:
         it["status"] = rng.choice(STATUSES if odd and rng.random() < 0.05 else STATUSES[:17])
@@ -40,6 +44,8 @@ def issue(rng, odd, name, names):
                 "design", "close_reason", "agent_context"):
         if rng.random() < 0.12:
             it[key] = rng.choice(texts)
+    if rng.random() < 0.15:
+        it["acceptance_criteria"] = "\n".join(rng.choice(TASKS) for _ in range(rng.randint(1, 8)))
     if rng.random() < 0.1:
         it["external_ref"] = rng.choice(texts) if odd else name + "-x"
     for key in ("defer_until", "due_at") + ("closed_at",) * odd:
@@ -59,8 +65,9 @@ def issue(rng, odd, name, names):
         if not odd or rng.random() < 0.97:
             it["dependencies"] = [one for one in it["dependencies"] if one["depends_on_id"] != name]
     if rng.random() < 0.1:
-        it["comments"] = [{"id": rng.randint(1, 3) if odd else i, "issue_id": name, "author": "a", "text": rng.choice(["x", "y", " z"]),
-                           "created_at": date(rng, odd)} for i in range(1, rng.randint(2, 4))]
+        low = rng.choice([0, 0, 0, rng.randint(-2, 9)])
+        it["comments"] = [{"id": rng.randint(1, 3) if odd else low + i, "issue_id": name, "author": "a", "text": rng.choice(["x", "y", " z"]),
+                           "created_at": date(rng, odd)} for i in range(1, rng.randint(2, 5))]
     if rng.random() < 0.1:
         it["whatever"] = {"deep": [[], {}, {"a": [None, True, -1.5e3]}]}
     return it
@@ -86,7 +93,19 @@ def case(rng, _folder):
     data = ("\n".join(lines) + rng.choice(["\n", "", "\n\n", "\r\n"])).encode("utf-8", "surrogatepass")
     if odd and rng.random() < 0.4:
         data = spoil(rng, data)
-    if rng.random() < 0.4:
+    command = rng.choice(["ready", "ready", "blocked", "show", "show", "show", "list", "list"])
+    if command == "show":
+        ids = [rng.choice(names) for _ in range(rng.choice([1, 1, 2, 5]))]
+        ids = [name.upper() if rng.random() < 0.05 else name for name in ids] + ["c-1"] * (rng.random() < 0.03)
+        return ["show", *ids, "--json"], data
+    if command == "list":
+        words = []
+        for option, values, chance in (("--status", STATUSES[8:17] + ["open", "all", "IN_PROGRESS", "nothing"], 0.3),
+                                       ("--type", TYPES[4:11], 0.2), ("--label", LABELS[:7], 0.2)):
+            while rng.random() < chance:
+                words += [option, rng.choice(values)]
+        arguments = ["list", "--json", *words] + ["--all"] * (rng.random() < 0.5)
+    elif command == "blocked":
         arguments = ["blocked", "--json"]
     else:
         arguments = ["ready", "--json"]

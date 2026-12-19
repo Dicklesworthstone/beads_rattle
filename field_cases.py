@@ -1,4 +1,5 @@
-"""For compare_random.py: each field with each kind of value, one at a time. Its length is the count to ask for:
+"""For compare_random.py: each field with each kind of value, one at a time, for three questions. Its length is
+the count to ask for:
 
 python3 -I field_cases.py
 """
@@ -6,6 +7,7 @@ import itertools
 import json
 
 T = "2026-01-02T03:04:05Z"
+QUESTIONS = [["ready", "--json"], ["show", "a-1", "--json"], ["list", "--json", "--all"]]
 ISSUE = """id title status issue_type description design acceptance_criteria prerequisites notes assignee owner created_by external_ref
 source_system source_repo source_repo_path agent_context close_reason closed_by_session closed_by closed_by_agent_name closed_by_harness
 closed_by_model bypass_reason deleted_by delete_reason original_type compacted_at_commit sender closed_at due_at defer_until deleted_at
@@ -31,12 +33,13 @@ def rows():
         yield [{"id": "a-1", "title": "T", "created_at": T, "updated_at": T, "comments": [one]}]
 
 
-table = list(rows())
+table = list(itertools.product(QUESTIONS, rows()))
 calls = itertools.count()
 
 
 def case(_rng, _folder):
-    return ["ready", "--json"], "".join(json.dumps(row) + "\n" for row in table[next(calls) % len(table)]).encode()
+    question, tracker = table[next(calls) % len(table)]
+    return question, "".join(json.dumps(row) + "\n" for row in tracker).encode()
 
 
 if __name__ == "__main__":
