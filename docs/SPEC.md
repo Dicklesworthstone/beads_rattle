@@ -38,7 +38,7 @@ text_two_on_a_line, two_faults_line_then_id
   json_pair_then_low, json_high_escape_slash, json_capital_hex
 - **S2.3.3** The words are `true`, `false` and `null`, in lower case. Cases: json_word_*, json_words
 - **S2.3.4** The grammar of arrays and objects, to a depth of 127. DISC-002: `br` ignores the depth of what it ignores.
-  Cases: json_array_*, json_object_comma, json_comma_*, json_colon_twice, json_no_colon, json_key_number, json_wrong_close,
+  Cases: json_array_*, json_object_comma, json_object_open, json_comma_*, json_colon_twice, json_no_colon, json_key_number, json_wrong_close,
   json_not_closed, json_after, json_nested, json_deep, json_deep_wrong, json_cut, json_spaces, json_carriage_return
 - **S2.3.5** A line is an object. Cases: json_array, json_scalar, json_empty_object
 
