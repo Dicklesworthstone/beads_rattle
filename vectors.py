@@ -14,7 +14,9 @@ HEAD = """-- Goldens of the original, as computations of the spec. vectors.py wr
 
 from Prim.Native.Nat use ℕ
 from Rattle.beads_rattle.specs.Answer use blocked, ready
-from Rattle.beads_rattle.types use Order
+from Rattle.beads_rattle.specs.Listing use list
+from Rattle.beads_rattle.specs.Show use show
+from Rattle.beads_rattle.types use Filter, Order
 from RattleGenerated.Prelude use Err, Ok, Result
 from std.Bool use Bool, false, true
 from std.List use List, [], ◌∷◌
@@ -47,9 +49,34 @@ def inputs():
     return found
 
 
+def texts(words):
+    return "[ " + ", ".join(listed(word.encode()) for word in words) + " ]" if words else "[]"
+
+
+def filtered(words):
+    """The spec's function for `list`."""
+    asked, limit, every = {"--status": [], "--type": [], "--label": []}, "0", "false"
+    short = {"-s": "--status", "-t": "--type", "-l": "--label", "-a": "--all"}
+    while words:
+        word = words.pop(0)
+        word = short.get(word, word)
+        if word == "--all":
+            every = "true"
+        elif word == "--limit":
+            limit = words.pop(0)
+        else:
+            asked[word].append(words.pop(0))
+    states, kinds, labels = map(texts, asked.values())
+    return f"list {limit} (record {{ states = {states}; kinds = {kinds}; labels = {labels}; all = {every} }})"
+
+
 def call(words):
     """The spec's function for a command line that `br` accepts."""
     command, words = words[0], [word for word in words[1:] if word != "--json"]
+    if command == "show":
+        return f"show {texts(words)}"
+    if command == "list":
+        return filtered(words)
     options = {"--limit": "0" if command == "ready" else "50", "--sort": "hybrid"}
     deferred = "false"
     while words:

@@ -474,6 +474,244 @@ case("print_custom", jsonl(issue("a-1", issue_type='we"ird\\'), issue("a-2", dep
 # ---- S9: two faults at once. All of them are status 7
 case("two_faults_line_then_id", jsonl(issue("a-1"), issue("a-1"), "{"))
 
+
+# ---- `show` and `list`, which are asked with a database that has just read the file
+def show(name, text, *ids):
+    case("show_" + name, text, ["show", *(ids or ["a-1"]), "--json"])
+
+
+def listing(name, text, *words):
+    case("list_" + name, text, ["list", "--json", *words])
+
+
+def show_and_list(name, text):
+    show(name, text)
+    listing(name, text, "--all")
+
+
+FULL = issue("a-1", title='First "q" \u00e9', description="d\n\x01x", design="de", acceptance_criteria="- [ ] one\n- [x] two \n",
+             prerequisites="pre", notes="n", status="closed", priority=1, issue_type="bug", assignee="bob", owner="o",
+             estimated_minutes=30, created_by="me", updated_at="2026-01-03T03:04:05.120+01:00", closed_at="2026-02-03T03:04:05Z",
+             close_reason="why", closed_by_session="s", due_at="2026-03-01T00:00:00.5Z", defer_until="2026-03-02T00:00:00Z",
+             external_ref="X-1", source_system="ss", source_repo="r", source_repo_path="/p", agent_context="{}", deleted_at=T,
+             deleted_by="db", delete_reason="dr", original_type="ot", compaction_level=2, compacted_at=T, compacted_at_commit="c",
+             original_size=5, sender="se", pinned=True, bypassed_policy=True, bypass_reason="br", policy_gates_fired=["g"],
+             labels=["z", "b", "z"], comments=[comment("a-1", id=3)])
+TEXT_FIELDS = ("description design acceptance_criteria prerequisites notes assignee owner created_by close_reason closed_by_session "
+               "external_ref source_system source_repo_path deleted_by delete_reason original_type compacted_at_commit sender").split()
+
+# ---- S5.5: one issue with all that it has
+show_and_list("least", ONE)
+show_and_list("full", jsonl(FULL))
+show_and_list("empty_texts", jsonl(issue("a-1", **{key: "" for key in TEXT_FIELDS})))
+show_and_list("blank_texts", jsonl(issue("a-1", **{key: " " for key in TEXT_FIELDS}, source_repo=" ", agent_context=" ")))
+show_and_list("nulls", jsonl(issue("a-1", **{key: None for key in TEXT_FIELDS + [
+    "estimated_minutes", "closed_at", "due_at", "defer_until", "source_repo", "agent_context", "deleted_at", "compaction_level",
+    "compacted_at", "original_size"]})))
+show_and_list("zeros", jsonl(issue("a-1", estimated_minutes=0, compaction_level=0, original_size=0, priority=0)))
+show_and_list("negative", jsonl(issue("a-1", compaction_level=-3, original_size=-2147483648)))
+show_and_list("priority_default", jsonl(issue("a-1")))
+for name, more in {"closed": {"status": "closed", "closed_at": "2026-01-03T00:00:00Z"}, "closed_without_date": {"status": "closed"},
+                   "done_without_date": {"status": "Done", "updated_at": "2026-01-05T01:00:00.25+01:00"},
+                   "open_with_closed_at": {"status": "open", "closed_at": "2026-01-03T00:00:00Z", "close_reason": "cr"},
+                   "closed_updated_first": {"status": "closed", "updated_at": "2026-01-01T00:00:00Z", "closed_at": T},
+                   "updated_first": {"updated_at": "2026-01-01T00:00:00Z"}, "tombstone": {"status": "tombstone"},
+                   "tombstone_deleted": {"status": "tombstone", "deleted_at": T, "deleted_by": "x", "original_type": "bug"},
+                   "template": {"is_template": True}, "pinned": {"pinned": True}, "custom": {"status": "Review", "issue_type": "Odd"},
+                   "dates": {"created_at": "2026-01-02T03:04:05.123456789Z", "updated_at": "2026-01-02 05:04:05.5+01:00",
+                             "due_at": "2026-12-31t23:59:59.000z", "defer_until": "0001-01-01T00:00:00-00:30"}}.items():
+    show_and_list(name, jsonl(issue("a-1", **more)))
+show("wisp", jsonl(issue("a-wisp-1"), issue("a-2")), "a-wisp-1")
+show("ephemeral", jsonl(issue("a-1", ephemeral=True)))
+show("not_ephemeral", jsonl(issue("a-1", ephemeral=False)))
+
+# ---- S1.4: which issues `show` is asked for
+TWO = jsonl(issue("a-1"), issue("a-2", priority=1), issue("ab-12.3"))
+show("two", TWO, "a-2", "a-1")
+show("same_twice", TWO, "a-1", "a-1")
+show("upper", TWO, "A-1")
+show("spaces", TWO, " a-1 ")
+show("child", TWO, "ab-12.3")
+show("missing", TWO, "a-3")
+show("second_missing", TWO, "a-1", "b-9")
+show("empty_id", TWO, "")
+show("part_of_name", TWO, "ab-1.3")
+show("part_of_path", TWO, "ab-12")
+show("part_without_prefix", TWO, "12.3")
+show("part_of_two", jsonl(issue("a-12"), issue("a-13")), "a-1")
+show("part_of_prefix", TWO, "b-12.3")
+show("no_issues", "", "a-1")
+show("refused_file", jsonl(issue("a-1"), issue("a-2", priority=9)))
+show("wide_id", TWO, "\u00e4-1")
+show("upper_wide", jsonl(issue("k-1")), "\u212a-1")
+case("show_nothing", TWO, ["show", "--json"])
+case("show_unknown", ONE, ["show", "a-1", "--json", "--frob"])
+
+# ---- S4.5: relations
+LINKED = jsonl(
+    issue("a-1", dependencies=[dep("a-1", "a-5"), dep("a-1", "a-4", "related"), dep("a-1", "a-3", "parent-child"), dep("a-1", "a-2", "Discovered_From"),
+                               dep("a-1", "a-9", "related"), dep("a-1", "a-6", "odd_kind"), dep("a-1", "a-wisp-7")]),
+    issue("a-2", title='t"2', priority=3), issue("a-3", issue_type="epic", status="in_progress"),
+    issue("a-4", created_at="2026-01-01T00:00:00Z"), issue("a-5", status="Done", priority=1), issue("a-6", priority=0), issue("a-wisp-7"))
+show("dependencies", LINKED)
+listing("dependencies", LINKED, "--all")
+show("dependents", LINKED, "a-2", "a-3", "a-4", "a-5", "a-6")
+for order in (("related", "blocks", "parent-child"), ("parent-child", "related", "blocks"), ("blocks", "parent-child", "related")):
+    text = jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", kind) for kind in order]), issue("a-2"))
+    show("pair_" + order[0].replace("-", "_"), text, "a-1", "a-2")
+    listing("pair_" + order[0].replace("-", "_"), text)
+TWICE = jsonl(issue("a-1", dependencies=[
+    dep("a-1", "a-2"), dep("a-1", "a-2", created_at="2026-01-03T00:00:00Z"), dep("a-1", "a-2", "BLOCKS")]), issue("a-2"))
+show("pair_twice", TWICE, "a-1", "a-2")
+listing("pair_twice", TWICE)
+for name, dates in {"early": ("01", "01", "01"), "late": ("01", "01", "03"), "first": ("03", "01", "01"), "middle": ("01", "02", "02")}.items():
+    show("parents_" + name, jsonl(issue("a-1", dependencies=[
+        dep("a-1", target, "parent-child", created_at=f"2026-01-{day}T00:00:00Z") for target, day in zip(("a-2", "a-3", "a-2"), dates)]),
+        issue("a-2"), issue("a-3")))
+show("parents_four", jsonl(issue("a-1", dependencies=[
+    dep("a-1", target, "parent_child", created_at=f"2026-01-0{day}T00:00:00Z") for target, day in (("a-2", 5), ("a-3", 1), ("a-2", 5), ("a-3", 1))]),
+    issue("a-2"), issue("a-3")))
+show("parent_missing", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", "parent-child"), dep("a-1", "a-9", "parent-child")]), issue("a-2")))
+show("parent_wisp", jsonl(issue("a-1", dependencies=[dep("a-1", "a-wisp-2", "parent-child")]), issue("a-wisp-2")))
+show("relations_order", jsonl(issue("a-1"), *(
+    issue(f"a-{name}", priority=priority, created_at=f"2026-01-0{day}T00:00:00Z", dependencies=[dep(f"a-{name}", "a-1", kind)])
+    for name, priority, day, kind in (("z", 2, 1, "blocks"), ("y", 2, 2, "related"), ("x", 2, 1, "waits-for"), ("w", 0, 1, "blocks"),
+                                      ("v", 4, 1, "blocks"), ("u", 3, 2, "blocks"))), issue("a-t", dependencies=[dep("a-t", "a-1"), dep("a-t", "a-1", "related")])))
+COUNTED = jsonl(
+    issue("a-1", dependencies=[dep("a-1", "a-2"), dep("a-1", "a-2", "related"), dep("a-1", "a-9"), dep("a-1", "a-wisp-4")]),
+    issue("a-2", dependencies=[dep("a-2", "a-3", "parent-child")]), issue("a-3", dependencies=[dep("a-3", "a-2")]),
+    issue("a-wisp-4", dependencies=[dep("a-wisp-4", "a-2")]), issue("a-5", status="closed", dependencies=[dep("a-5", "a-2")]))
+listing("counts", COUNTED)
+
+# ---- S4.6: the rollup
+def tree(*children, root="epic"):
+    return jsonl(issue("a-1", issue_type=root), *(
+        issue(name, **more, dependencies=[dep(name, parent, "parent-child")]) for name, parent, more in children))
+
+
+show("rollup_open", tree(("a-2", "a-1", {}), ("a-3", "a-1", {"status": "closed"})))
+show("rollup_closed", tree(("a-2", "a-1", {"status": "tombstone"}), ("a-3", "a-1", {"status": "closed"})))
+show("rollup_deep", tree(("a-2", "a-1", {}), ("a-3", "a-2", {"status": "in_progress"}), ("a-4", "a-3", {"status": "deferred"}),
+                         ("a-5", "a-4", {"status": "Done"})), "a-1", "a-2", "a-4", "a-5")
+show("rollup_cycle", jsonl(*(issue(f"a-{i}", dependencies=[dep(f"a-{i}", f"a-{i % 3 + 1}", "parent-child")]) for i in (1, 2, 3))))
+show("rollup_diamond", jsonl(issue("a-1"), *(issue(f"a-{i}", dependencies=[dep(f"a-{i}", "a-1", "parent-child")]) for i in (2, 3)),
+                             issue("a-4", status="draft", dependencies=[dep("a-4", "a-2", "parent-child"), dep("a-4", "a-3", "parent-child")])))
+STATES = ("draft", "deferred", "open", "blocked", "in_progress", "pinned", "review", "zeta", "closed", "tombstone")
+for count in range(1, len(STATES) + 1):
+    show(f"rollup_states_{count}", tree(*((f"a-{i}", "a-1", {"status": state}) for i, state in enumerate(STATES[:count], 2))))
+show("rollup_custom", tree(("a-2", "a-1", {"status": "review"}), ("a-3", "a-1", {"status": "alpha"}), ("a-4", "a-1", {"status": "closed"})))
+show("rollup_wisp", tree(("a-wisp-2", "a-1", {}), ("a-3", "a-wisp-2", {})))
+show("rollup_not_by_blocks", jsonl(issue("a-1"), issue("a-2", dependencies=[dep("a-2", "a-1"), dep("a-2", "a-1", "related")])))
+show("rollup_template", tree(("a-2", "a-1", {"is_template": True})))
+show("rollup_many", tree(*((f"a-{i}", "a-1", {}) for i in range(2, 14))))
+
+# ---- S5.6: comments
+show("comments", jsonl(issue("a-1", comments=[
+    comment("a-1", id=7, text='q"\n', created_at="2026-01-03T00:00:00Z"), comment("a-1", id=5, author="b", created_at="2026-01-02T00:00:00.5Z"),
+    comment("a-1", id=6, created_at="2026-01-03T01:00:00+01:00"), comment("a-1", id=90, created_at="2026-01-01T00:00:00Z")])))
+show("comments_same_twice", jsonl(issue("a-1", comments=[comment("a-1"), comment("a-1", id=2), comment("a-1")])))
+show("comments_of_others", jsonl(issue("a-1", comments=[comment("a-1")]), issue("a-2", comments=[comment("a-2", id=2)])))
+show("comments_clash_first", jsonl(issue("a-1", comments=[comment("a-1")]), issue("a-2", comments=[comment("a-2")])))
+show("comments_clash_second", jsonl(issue("a-1", comments=[comment("a-1")]), issue("a-2", comments=[comment("a-2")])), "a-2")
+show("comments_clash_elsewhere", jsonl(issue("a-1", comments=[comment("a-1", id=3)]), issue("a-2", comments=[comment("a-2")]),
+                                       issue("a-3", comments=[comment("a-3")])))
+show("comments_clash_moves", jsonl(issue("a-1", comments=[comment("a-1")]), issue("a-2", comments=[comment("a-2")]),
+                                   issue("a-3", comments=[comment("a-3", id=2)])), "a-3")
+show("comments_clash_wisp", jsonl(issue("a-1", comments=[comment("a-1")]), issue("a-wisp-2", comments=[comment("a-wisp-2")])))
+show("comments_blank_author", jsonl(issue("a-1", comments=[comment("a-1", author=" a ", text=" b\t")])))
+
+BIG = 2**63 - 1
+for name, numbers in {"most": (BIG, BIG), "most_then_1": (BIG, 1), "below": (BIG - 1, BIG - 1), "below_then_most": (BIG - 1, BIG - 1, 5, 5)}.items():
+    text = jsonl(*(issue(f"a-{i}", comments=[comment(f"a-{i}", id=number)]) for i, number in enumerate(numbers, 1)))
+    case("comment_two_issues_" + name, text)
+    show("comments_big_" + name, text, f"a-{len(numbers)}")
+show("comments_not_positive", jsonl(issue("a-1", comments=[comment("a-1", id=-5), comment("a-1", id=7), comment("a-1", id=0)])))
+show("comments_not_positive_twice", jsonl(issue("a-1", comments=[comment("a-1", id=-5), comment("a-1", id=-5), comment("a-1", id=-6)])))
+show("comments_given_then_there", jsonl(issue("a-1", comments=[comment("a-1", id=0), comment("a-1", id=1), comment("a-1", id=2, text="b")])))
+show_and_list("status_is_empty", jsonl(issue("a-1", status="")))
+show_and_list("type_is_empty", jsonl(issue("a-1", issue_type="")))
+listing("status_empty_there", jsonl(issue("a-1", status="")), "--status", "")
+show("rollup_empty_status", tree(("a-2", "a-1", {"status": ""}), ("a-3", "a-2", {"status": ""})))
+show("rollup_empty_status_too", tree(("a-2", "a-1", {"status": ""}), ("a-3", "a-2", {"status": "closed"})))
+
+# ---- S4.7: the checklist
+CHECKLISTS = {
+    "bullets": "- [ ] a\n* [x] b\n+ [X] c\n# [ ] d\n1. [ ] e\n-- [ ] f",
+    "spaces": "  - [ ] a\n\t-\t[x]\tb \n-[ ]c\n-    [ ]    d\n- [ ]\n- [ ] \n-\n- [\n- [ \n- [x\n- \n[ ] e",
+    "markers": "- [-] a\n- [/] b\n- [] c\n- [xx] d\n- [  ] e\n- [\t] f\n- (x) g\n- [x]]\n- [x] [ ] h\n- x [ ] i",
+    "ends": "- [ ] a\r\n- [x] b\r\r\n- [ ] c\rd\n- [ ] e\n\r\n\n- [ ] f",
+    "wide_marker": "- [\u00a0] a\n- [\u2003] b\n- [\u3000] c\n- [\u0085] d\n- [\u200b] e\n- [\u00e9] f",
+    "wide_spaces": "\u00a0- [ ] a\n-\u2003[ ] b\n- [ ]\u3000c d\u00a0\n- [ ] \u00a0\n\u2028- [x] e\u2029\n- [ ] f\u0085g",
+    "wide_text": "- [ ] \u00e9t\u00e9 \U0001f600\n\u00e9 - [ ] no",
+    "fence": "- [ ] a\n```\n- [ ] no\n```\n- [ ] b\n~~~ md\n- [ ] no\n```\n- [ ] no\n~~~~\n- [ ] c",
+    "fence_length": "````\n- [ ] no\n```\n- [ ] no\n`````\n- [ ] a\n``\n- [ ] b",
+    "fence_closer": "```\n- [ ] no\n``` x\n- [ ] no\n```\u00a0\n- [ ] no\n``` \t\n- [ ] a",
+    "fence_opener": "``` a`b\n- [ ] a\n~~~ a`b\n- [ ] no\n~~~\n- [ ] b\n  ```rust\n- [ ] no",
+    "fence_open": "- [ ] a\n```\n- [ ] no",
+    "fence_indent": "\u3000```\n- [ ] no\n \t```\n- [x] a\n- ```\n- [ ] b",
+    "fence_cr": "```\r\n- [ ] no\r\n```\r\n- [ ] a\r\n",
+    "other_fence": "~~~\n- [ ] no\n```\n```\n~~\n~~~\n- [ ] a",
+    "many": "\n".join(f"- [{' x'[i % 2]}] {i}" for i in range(12)),
+    "none": "must work",
+    "escapes": '- [ ] "a" \\ \x01',
+}
+for name, text in CHECKLISTS.items():
+    show("checklist_" + name, jsonl(issue("a-1", acceptance_criteria=text)))
+
+# ---- S4.8: what `list` shows
+MIXED = jsonl(*(issue(f"a-{i}", **more) for i, more in enumerate([
+    {}, {"status": "closed", "issue_type": "bug", "labels": ["x"]}, {"status": "tombstone"}, {"status": "deferred", "labels": ["x", "y"]},
+    {"status": "in_progress", "issue_type": "epic", "labels": ["y"]}, {"status": "review", "issue_type": "Odd"}, {"is_template": True, "labels": ["x"]},
+    {"status": "pinned", "pinned": True}, {"status": "Done", "labels": ["X"]}, {"status": "blocked", "issue_type": "feature"},
+    {"status": "draft", "ephemeral": True, "labels": ["x"]}, {"status": "draft", "issue_type": "chore"}], 1)))
+listing("default", MIXED)
+listing("all", MIXED, "--all")
+listing("empty", "")
+listing("refused_file", jsonl(issue("a-1", priority=9)))
+for state in ("open", "closed", "tombstone", "deferred", "in_progress", "inprogress", "review", "REVIEW", "Closed", "pinned", "blocked", "draft",
+              "done", "nothing", "all", "ALL", " all ", "", " open", "\u00e9"):
+    name = {"REVIEW": "review_upper", "ALL": "all_upper", " all ": "all_spaces", "": "empty", " open": "space", "\u00e9": "wide"}.get(state, state.lower())
+    if state == "Closed":
+        name = "closed_upper"
+    listing("status_" + name, MIXED, "--status", state)
+listing("status_two", MIXED, "--status", "open", "--status", "closed")
+listing("status_same_twice", MIXED, "--status", "open", "--status", "open")
+listing("status_open_and_all", MIXED, "--status", "open", "--all")
+listing("status_tombstone_all", MIXED, "--status", "tombstone", "--all")
+listing("status_all_and_open", MIXED, "--status", "open", "--status", "all")
+listing("status_all_and_unknown", MIXED, "--status", "nothing", "--status", "all")
+listing("status_unknown_and_open", MIXED, "--status", "open", "--status", "nothing")
+listing("status_unused", ONE, "--status", "closed")
+listing("status_only_on_wisp", jsonl(issue("a-1"), issue("a-2", status="odd", ephemeral=True)), "--status", "odd")
+listing("status_only_on_template", jsonl(issue("a-1"), issue("a-2", status="odd", is_template=True)), "--status", "odd")
+listing("status_comma", MIXED, "--status", "open,closed")
+for kind in ("bug", "epic", "odd", "ODD", "task", "nothing", "", " task"):
+    name = {"ODD": "odd_upper", "": "empty", " task": "space"}.get(kind, kind)
+    listing("type_" + name, MIXED, "--type", kind)
+listing("type_two", MIXED, "--type", "epic", "--type", "feature")
+listing("type_all", MIXED, "--type", "bug", "--all")
+for label in ("x", "X", "y", "none", ""):
+    listing("label_" + {"X": "upper", "": "empty"}.get(label, label), MIXED, "--label", label)
+listing("label_two", MIXED, "--label", "x", "--label", "y")
+listing("label_same_twice", MIXED, "--label", "x", "--label", "x", "--all")
+listing("label_all", MIXED, "--label", "x", "--all")
+listing("label_status_type", MIXED, "--label", "y", "--status", "in_progress", "--type", "epic")
+for count in ("0", "1", "3", "7", "8", "18446744073709551615"):
+    listing("limit_" + (count if len(count) < 9 else "most"), MIXED, "--limit", count)
+listing("limit_bad", MIXED, "--limit", "-1")
+listing("limit_too_large", MIXED, "--limit", "18446744073709551616")
+listing("limit_status", MIXED, "--limit", "1", "--status", "closed")
+listing("limit_label", MIXED, "--limit", "1", "--label", "x", "--all")
+listing("limit_97", jsonl(*(issue(f"a-{i}", priority=i % 5) for i in range(1, 101))), "--limit", "97")
+listing("order", ORDER)
+listing("order_limit", ORDER, "--limit", "4")
+listing("order_ties", jsonl(issue("b-1"), issue("a-2"), issue("a-10"), issue("a-1"), issue("a-1.2"), issue("a-1.10")))
+listing("order_all", jsonl(issue("a-1", status="closed"), issue("a-2"), issue("a-3", priority=0, status="closed"), issue("a-4", priority=4)), "--all")
+case("list_short_options", MIXED, ["list", "--json", "-a", "-s", "closed", "-t", "bug", "-l", "x"])
+case("list_unknown", ONE, ["list", "--json", "--frob"])
+case("list_twice", ONE, ["list", "--json", "--all", "--all"])
+case("list_limit_twice", ONE, ["list", "--json", "--limit", "1", "--limit", "1"])
+
 print("# name\targuments\tstandard input. Written by cases.py. Don't edit this file, edit that one.")
 for name, args, text in CASES:
     data = "hex:" + text.hex() if isinstance(text, bytes) else json.dumps(text)

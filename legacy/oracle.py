@@ -6,47 +6,60 @@
 BR is the pinned binary. CLOCK is legacy/fixed_clock.so, which makes `br` believe that it is
 always NOW, below. Both are arguments, so that golden-capture.sh stores their hashes.
 
+`ready` and `blocked` run with --no-db. `show` and `list` run as people run them, with a database: in a new folder
+for each call, so that the database holds what the file says and nothing older.
+
 It adds no behavior, with one exception, which is DISC-001: when `br` refuses its input, this
 prints nothing and exits with 7, whatever `br` printed and whichever status it chose.
-A wrong command line stays status 2, also without its text.
+A wrong command line stays status 2, also without its text. `br` has status 2 for a failing database, too, and then
+it prints an error as JSON. That is a refusal.
 
-`br` needs a folder, so this keeps one workspace and overwrites its one file for each call.
-ORACLE_WS names the folder. Calls that share it wait for each other.
+ORACLE_WS names the folder for all this. Calls of `ready` and `blocked` that share it wait for each other.
 """
+import contextlib
 import fcntl
 import os
 import subprocess
 import sys
+import tempfile
 
 NOW = "1790000000"  # 2026-09-21T14:13:20Z
+WITH_DATABASE = ("show", "list")
+
+
+@contextlib.contextmanager
+def only_one(ws):
+    with open(os.path.join(ws, "lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield ws
 
 
 def main():
-    br, clock, args = sys.argv[1], os.path.abspath(sys.argv[2]), sys.argv[3:]
+    br, clock, args = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), sys.argv[3:]
     here = os.path.dirname(os.path.abspath(__file__))
-    ws = os.environ.get("ORACLE_WS") or os.path.join(here, "..", ".oracle")
-    os.makedirs(os.path.join(ws, ".beads"), exist_ok=True)
+    ws = os.path.abspath(os.environ.get("ORACLE_WS") or os.path.join(here, "..", ".oracle"))
     os.makedirs(os.path.join(ws, "home"), exist_ok=True)
-    with open(os.path.join(ws, "lock"), "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        with open(os.path.join(ws, ".beads", "issues.jsonl"), "wb") as f:
+    fresh = bool(args) and args[0] in WITH_DATABASE
+    with tempfile.TemporaryDirectory(dir=ws) if fresh else only_one(ws) as place:
+        os.makedirs(os.path.join(place, ".beads"), exist_ok=True)
+        with open(os.path.join(place, ".beads", "issues.jsonl"), "wb") as f:
             f.write(sys.stdin.buffer.read())
-        with open(os.path.join(ws, ".beads", "config.yaml"), "w") as f:
+        with open(os.path.join(place, ".beads", "config.yaml"), "w") as f:
             f.write("issue_prefix: zz\n")
         env = {
-            "HOME": os.path.join(os.path.abspath(ws), "home"),
+            "HOME": os.path.join(ws, "home"),
             "PATH": "/usr/bin:/bin",
             "LC_ALL": "C.UTF-8",
             "TZ": "UTC",
             "LD_PRELOAD": clock,
             "FIXED_CLOCK": NOW,
         }
-        run = subprocess.run([br, "--no-db", *args], cwd=ws, env=env, stdout=subprocess.PIPE,
+        run = subprocess.run([br, *([] if fresh else ["--no-db"]), *args], cwd=place, env=env, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, check=False)
     if run.returncode < 0:
         sys.exit(f"oracle: br died of signal {-run.returncode}")
     if run.returncode:
-        sys.exit(2 if run.returncode == 2 else 7)
+        sys.exit(2 if run.returncode == 2 and not run.stdout else 7)
     sys.stdout.buffer.write(run.stdout)
 
 
