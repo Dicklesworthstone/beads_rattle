@@ -17,8 +17,15 @@ real trackers on the build machine.
 | DISC-009 | A wisp with a dependency or a comment that would be refused elsewhere | Skips the wisp before it looks | Refuses | One rule for all issues | open |
 | DISC-010 | `metadata` of a dependency with a number that has an exponent, or more than 300 bytes | Takes it if an `f64` can hold it | Refuses | No floats in the port | open |
 | DISC-011 | Two different comments of one issue with one number of 0 or less | Takes both | Refuses | One rule for all numbers | open |
+| DISC-012 | `show` with a part of an id, or with spaces around it or letters beyond ASCII | Finds the issue if only one fits | Refuses | Hardly anyone does it: of some 3,800 uses with an id in two weeks of sessions, 6 left out the prefix | open |
+| DISC-013 | `list --status` with spaces around `all`, or a status or type with letters beyond ASCII | Takes it, in small letters by Unicode's tables | Refuses | No table of letters in the port | open |
+| DISC-014 | A comment with a number above 2^62 | Takes it, and fails if two issues have 2^63 - 1 | Refuses | Found late: before, the port answered where `br` fails | open |
+| DISC-015 | `show --no-db`, and `show` or `list` in a folder whose `config.yaml` speaks of `inherited_context`, whose `policy.yaml` has `statuses`, or with a `routes.jsonl` | Other fields, other statuses, other folders | Refuses | Three more files that change the answer | open |
 
-Where one answers and the other refuses: the port refuses in DISC-002 to DISC-011, and `br` never refuses where the port answers.
+Where one answers and the other refuses: the port refuses in DISC-002 to DISC-015. **No input is known where `br` refuses and the port
+answers.** That is no proof, since the proof is about the spec. Looked for by the goldens, 16,000 random files, the table of 4,797 files, and
+the real trackers. This page once said "never", and it was wrong: two comments with the number 2^63 - 1 in different issues leave `br` without
+a number to give, and its import fails. A case made by hand showed that, and DISC-014 came from it.
 
 ## Bugs found in the original
 

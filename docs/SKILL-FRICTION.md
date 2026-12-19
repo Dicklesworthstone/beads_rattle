@@ -38,6 +38,29 @@ has what happened, and what was changed in the skill. The changes are in the ski
 | 31 | P, PERFORMANCE | A profile of one tracker hid a loop that is quadratic in the comments of one issue. Another real file showed it | "You know which part takes the time **on real input**" |
 | 32 | P, PERFORMANCE | With 32 threads the port won each comparison, and on one processor it lost two of six. I found that at the end, and should have asked at the start | "The time on one processor too", a row in ANTI-PATTERNS |
 
+## The second round: `show` and `list`
+
+With the skills as they were after the first round. The changes are in the commit of the skills' repository that names this round.
+
+| # | Skill, page | What happened | Change |
+|---|---|---|---|
+| 33 | P, PORT-LOOP | Nothing is said about a finished port that gets more commands. What worked: the same phases in small, with the old goldens as the first gate of all | Section "More of the same original", and a mode in SKILL.md |
+| 34 | P, FIT-SCREEN | "Count the commands that people run" found the two commands. Counting their **options and the forms of their arguments** settled the scope too: of some 3,800 ids given to `show`, 6 were a part of one. So parts are refused | The section on slices says it |
+| 35 | P, TRUTH-AND-GOLDENS | `br show` prints other fields with its database than without. The first port's mode, `--no-db`, would have been the wrong original here, and nothing warned of that | "Pin the mode, for each command" |
+| 36 | P, TRUTH-AND-GOLDENS | Status 2 of `br` is wrong use, and also a failing database. The wrapper took the second for the first, until a case had it | The same page, at wrappers |
+| 37 | P, DISCREPANCIES, HAZARDS | The register said that `br` never refuses where the port answers. That was false for files with two comments of number 2^63 - 1. 10,000 random files, 246 real ones and the proof had not shown it, and a proof can't: it is about the spec. A case with the greatest number **twice** did | "Extremes, in pairs" in HAZARDS, and a warning at the sentence |
+| 38 | P, compare_random.py | My generator made blank titles out of U+2028, so over half of its files were refused by both programs. "PASS, 6000 cases" was true and said little | The script warns if fewer than half have status 0 |
+| 39 | P, golden-capture.sh | 755 cases, three runs each, one at a time: 9 minutes | `--jobs N` |
+| 40 | P, plant-bugs.sh | After a change to the code several bugs had no text to stand on. It named one, and stopped | It names all of them |
+| 41 | P, PLANTED-BUGS | Of 49 wrong programs four were `OTHER`. Two named a function that has another name now, one a fact at the wrong line, and one changed a condition, after which a fact's name was gone. The page had warned of the last | "When the code has changed" |
+| 42 | P, TRUTH-AND-GOLDENS | With a database each question to `br` first reads the whole file. 4,975 questions about the real files would have taken hours. One import for each file, and then all questions: minutes | "Real input that is private" |
+| 43 | P, HAZARDS | Three more files change what `show` and `list` say: settings, a policy with its own statuses, and routes to other folders. Nothing asks "what else does it read?" | A row under "Effects", and `strace` to find them |
+| 44 | M | A trial with 11 open goals prints 300 kB. Reading it took two scripts of my own: one line for each goal, and the facts of one function without the noise | `scripts/goals.py` |
+| 45 | M, PROOF-COOKBOOK | Small things that each cost a trial: a `requires` with a name is a field of `known.requires`, `deref` speaks of `result` first, a pair or a record needs a typed `let`, a set of numbers is asked by `eqb n`, and reserved words are refused behind `use … as`, too | A table, "The shape of a fact" |
+| 46 | P, FAST-TWINS | "With ties, only a stable sort gives the spec's answer" stopped me for a while. If each item carries its place, the place is the last key, and nothing is tied | The section on sorting |
+| 47 | P, FAST-TWINS | Work that is done once and passed along: the caller's proof stayed automatic as each helper's `requires` says *what the argument is*, and its `ensures` is still the plain function of the text | "Do it once, and pass it along" |
+| 48 | P, PERFORMANCE | The first version won four of five comparisons, 22-fold in one, and lost the fifth 6.5-fold: `list --all`. Only a question with many rows shows a step that is quadratic in them | "Time the question with the largest answer" |
+
 What worked as written:
 
 - The order of the phases. The spec was right on 416 of 423 goldens at its first complete check, the other 7 were agreed refusals,

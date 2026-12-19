@@ -73,6 +73,7 @@ def filtered(words):
 def call(words):
     """The spec's function for a command line that `br` accepts."""
     command, words = words[0], [word for word in words[1:] if word != "--json"]
+    words = [word for word in words if word not in ("--no-db", "--no-auto-flush", "--no-daemon")]
     if command == "show":
         return f"show {texts(words)}"
     if command == "list":
@@ -97,7 +98,7 @@ def main():
     text_of, lines, left = inputs(), [HEAD], []
     for name, case in json.loads((HERE / "goldens.json").read_text())["cases"].items():
         text = text_of[name]
-        if case["exit"] == 2 or len(text) > LIMIT:
+        if case["exit"] == 2 or len(text) > LIMIT or name == "show_no_db":  # the shell refuses that one
             left.append(name)
             continue
         answer = f"{call(case['arguments'])} {listed(text)}"

@@ -1,19 +1,29 @@
-# Spec of `br --no-db ready --json` and `br --no-db blocked --json`
+# Spec of `ready`, `blocked`, `show` and `list`, with `--json`
 
 <!-- Every clause comes from a run of the original or from its source, and names its cases behind "Cases:".
      spec_cases.py compares the names with cases.tsv. -->
 
-Original: br 0.7.6. Goldens: `goldens.json`, 553 cases. The definitions are in `beads_rattle/specs/`, under the same numbers.
+Original: br 0.7.6. Goldens: `goldens.json`, 784 cases. `ready` and `blocked` are asked with `--no-db`, `show` and `list` with a
+database that has just read the file. For `list` that makes no difference, and for `show` it does (DISC-015). The definitions are in `beads_rattle/specs/`, under the same numbers.
 *Refused* means: nothing on standard output, and a status other than 0. `br` says no line number that can be relied on, so the
 goldens don't show which line.
 
 ## S1. The command line
 
-- **S1.1** `ready` and `blocked`, each with `--json`. Another word or option is wrong use, with status 2.
-  Cases: cli_unknown, cli_blocked_sort
+- **S1.1** `ready`, `blocked`, `show` and `list`, each with `--json`. Another word or option is wrong use, with status 2, and so is
+  an option that is there twice. `--no-auto-flush` and `--no-daemon` change nothing. DISC-015: `show` refuses `--no-db`.
+  Cases: cli_unknown, cli_blocked_sort, show_unknown, show_limit, show_status, show_no_flush, show_no_db, list_unknown, list_id, list_twice, list_limit_twice
 - **S1.2** `--sort` is `hybrid`, which is the default, `priority` or `oldest`. Cases: cli_sort_bad, order_by_*
 - **S1.3** `--limit` is a `u64`, and 0 is no limit. Without it, `ready` has no limit, and `blocked` has 50.
   Cases: cli_limit, cli_limit_*, order_limit, order_ready_51, order_blocked_51, order_blocked_limit, order_blocked_limit_*
+
+- **S1.4** `show` takes ids, at least one, and shows the issues in the order of the ids, also one twice. An id is there if an issue has
+  it, in any case of ASCII letters. If one isn't there, or is a wisp's, nothing is shown. DISC-012: `br` also takes a part of an id.
+  Cases: show_two, show_same_twice, show_upper, show_child, show_missing, show_second_missing, show_empty_id, show_no_issues,
+  show_nothing, show_wide_id, show_wisp, show_ephemeral, show_part_*, show_spaces, show_upper_wide
+- **S1.5** `list` takes `--status`, `--type` and `--label`, each as often as one likes, `--all`, and `--limit`, which is 0 if it isn't
+  there. `-s`, `-t`, `-l` and `-a` are short for them. A value doesn't begin with `-`.
+  Cases: list_short_options, list_limit_*, list_status_option, list_51
 
 ## S2. Input
 
@@ -110,7 +120,8 @@ that begins with `external:`. Cases: dep_*
 
 `id`, `issue_id`, `author`, `text` and `created_at` have to be there. `issue_id` is the issue's, the author has 200 bytes at most, and
 neither author nor text is blank. Two comments of an issue with one number have to be equal. DISC-011: also if it isn't positive.
-DISC-006: a `revision` is refused. Cases: comment_*
+DISC-006: a `revision` is refused. DISC-014: so is a number above 2^62, since `br` fails on a file where it has no number left to give.
+Cases: comment_*
 
 ### S2.14 Wisps
 
@@ -121,6 +132,12 @@ comments are checked, too. Cases: wisp_*
 
 - **S3.1** For each issue what S4 to S6 need, in the order of the file. The order of the file shows nowhere.
   Cases: graph_later_line_*, graph_earlier_line_*
+
+- **S3.2** Each dependency, of any kind. The kind is in small letters, and `_` is `-` if that makes one of the eleven kinds that `br`
+  knows. Of two with the same target and kind the later one stays, and of two with one date the first.
+  Cases: show_dependencies, show_pair_*, list_pair_*, show_parents_*
+- **S3.3** The numbers of the comments, each comment once. Cases: show_comments_same_twice, show_comments_same_twice_first
+- **S3.4** The number of its line, from which `show` and `list` print it.
 
 ## S4. Computations
 
@@ -148,6 +165,41 @@ An issue that isn't blocked, isn't pinned, is no template, is `open`, and whose 
 
 Each issue with a reason that isn't closed or a tombstone, also a pinned one and a template. Cases: graph_blocked_lists_all_states
 
+### S4.5 Relations
+
+- **S4.5.1** An issue has a relation to another if one has a dependency on the other and both are in the file. A wisp isn't.
+  Cases: show_dependencies, show_dependents, show_parent_wisp
+- **S4.5.2** The parent is the target of the last dependency `parent-child` in the file, of those that count.
+  Cases: show_parents_*, show_parent_missing
+
+### S4.6 The rollup
+
+How many of the issues under it have which status: its children, theirs and so on, each once, and not the issue itself. An empty status
+doesn't count. The status of it all is the one that is furthest on, of those that aren't over: `in_progress`, `blocked`, `open`,
+`deferred`, `draft`, and then all others, of which the last in the order of bytes leads. If all are over, it is `closed`. If nobody is under
+it, there is none. Cases: show_rollup_*
+
+### S4.7 The checklist
+
+In `acceptance_criteria`, a line is a task if it has white space or nothing, then `-`, `*` or `+`, white space or nothing, `[`, one
+character, and `]`. The character is `x` or `X`, and then the task is done, or it is white space. What follows is its text, without the white space
+around it. White space is Unicode's. Lines between two fences are no tasks. A fence is a line that begins with three or more backticks or
+tildes, behind white space. One that opens may have a text behind it, but no backtick behind backticks. One that closes has the same
+character, at least as often, and only spaces and tabs behind it. Cases: show_checklist_*
+
+### S4.8 What `list` shows
+
+- **S4.8.1** No template. Without `--status` and `--all` what isn't closed or a tombstone. With `--all`, or with the status `all`, also
+  what is closed. With another `--status` the issues with one of these, also if `--all` is there.
+  Cases: list_default, list_all, list_empty, list_status_*, list_template, list_tombstone, list_tombstone_deleted
+- **S4.8.2** One of the types, and all of the labels, in the letters that they have. Cases: list_type_*, list_label_*
+- **S4.8.3** A status is read as in S2.9, but `done` and its like are no status. One that `br` doesn't know has to be some issue's, or
+  nothing is shown. DISC-013: letters beyond ASCII and spaces. Cases: list_status_*
+
+### S4.9 Counts
+
+`dependency_count` and `dependent_count` count the relations of S4.5 in each direction. Cases: list_counts, list_dependencies, list_pair_*
+
 ## S5. Output
 
 - **S5.1** One line of JSON without spaces, and an LF. `"`, `\`, and what is below 32 are escaped, in the short form if there is one,
@@ -158,11 +210,31 @@ Each issue with a reason that isn't closed or a tombstone, also a pinned one and
   limit left some out. Cases: field_all_blocked, order_blocked_limit_equal
 - **S5.4** Dates have no fraction, or three, six or nine digits of one, and end with `Z`. Cases: date_fraction_*
 
+- **S5.5** `show` and `list` print all fields of an issue, in the order that `show_full` has. `status`, `priority`, `issue_type`,
+  `created_at`, `updated_at`, `source_repo` (or `.`), `compaction_level` and `original_size` (or 0) are always there, and `labels` if there is one.
+  Texts are left out if they are empty, but for `compacted_at_commit`. `closed_at` is there for what is closed, and is the last change if
+  the file has none. Cases: show_least, show_full, show_empty_texts, show_blank_texts, show_nulls, show_zeros, show_negative,
+  show_priority_default, show_closed, show_closed_*, show_done_without_date, show_open_with_closed_at, show_updated_first,
+  show_tombstone, show_tombstone_deleted, show_template, show_pinned, show_custom, show_dates, show_not_ephemeral, show_status_is_empty,
+  show_type_is_empty, list_least, list_full, list_empty_texts, list_blank_texts, list_nulls, list_zeros, list_negative,
+  list_priority_default, list_closed, list_closed_*, list_done_without_date, list_open_with_closed_at, list_updated_first, list_pinned,
+  list_custom, list_dates, list_type_is_empty
+- **S5.6** Comments have the numbers of the file, in its order, unless an earlier comment has the number or it isn't positive. Then
+  it is the greatest so far and 1. Cases: show_comments, show_comments_*
+- **S5.7** `show` is an array. Behind the fields stand `dependencies`, `dependents`, `comments`, `parent`, `rollup` and
+  `acceptance_items`, each only if there is something in it. Cases: show_dependencies, show_dependents, show_full
+- **S5.8** `list` is an object like that of `blocked`. Behind the fields stand the two counts. Cases: list_counts, list_limit_*, list_no_db,
+  list_refused_file, show_refused_file
+
 ## S6. Order
 
 - **S6.1** `hybrid`: priorities 0 and 1 first, and then by `created_at`. `priority`: by priority, and then by `created_at`. `oldest`: by
   `created_at`. Ties go by id, in the order of bytes. Cases: order_hybrid, order_by_*
 - **S6.2** `blocked`: by priority, then more blockers first, then the newest first, then by id. Cases: order_blocked
+
+- **S6.3** `list`, and the relations of `show`: by priority, then the newest first, then by id. Relations to one issue stay as they are
+  in the file. Cases: list_order, list_order_*, show_relations_order, show_pair_*
+- **S6.4** Comments: by date, then by number. Cases: show_comments
 
 ## S7. Numbers
 
@@ -176,7 +248,8 @@ Each issue with a reason that isn't closed or a tombstone, also a pinned one and
 
 ## S9. Which error wins
 
-Every refusal looks the same: status 7 and nothing on standard output. The port names the first line that it refuses.
+Every refusal looks the same: status 7 and nothing on standard output. The port names the first line that it refuses, or says that the
+question can't be answered.
 Cases: two_faults_line_then_id
 
 ## S10. Oddities
@@ -186,8 +259,11 @@ Copied, since nobody has said otherwise:
 - **S10.1** An id can be twice in `blocked_by`, and then counts twice. Cases: graph_blocked_by_parent_blocked
 - **S10.2** A blocker that isn't in the file doesn't block. The query in `br`'s source says the opposite, but the import has removed such
   dependencies before. Cases: graph_missing_ready
+- **S10.4** `show` numbers comments as a new database would (S5.6). A database that has been in use may have others, where two issues of the
+  file have a comment with one number. Cases: show_comments_clash_*
 - **S10.3** A child of a closed issue that has an open blocker is blocked. Cases: graph_closed_parent_ready
 
 ## S11. What is slow in the original
 
-- **S11.1** Each run with `--no-db` imports the file into a new database, and asks that.
+- **S11.1** Each run with `--no-db` imports the file into a new database, and asks that. With a database it does so once for each change of
+  the file.
