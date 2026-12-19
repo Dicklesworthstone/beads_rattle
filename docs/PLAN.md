@@ -35,13 +35,13 @@ It is also a test of the two skills that it was made with, so `docs/SKILL-FRICTI
 
 | # | Question | Answer, and what I ran to find out |
 |---|---|---|
-| 1 | Runs, and answers the same each time? | Yes, with the clock pinned. 535 cases, three equal runs of each |
+| 1 | Runs, and answers the same each time? | Yes, with the clock pinned. 553 cases, three equal runs of each |
 | 2 | Target is x86-64-v3 Linux? | For this port, yes. `br` itself also runs on macOS and Windows |
 | 3 | A machine to build on? | Yes, with a built checkout |
 | 4 | Which part decides the output? | All of `br` is far too much: an SQL database, sync, dozens of commands. With `--no-db` these two commands are functions of one file, the clock and the options |
 | 5 | Numbers | `i32`, `i64`, dates of the years 0 to 9999. Nothing without bound |
 | 6 | Order | Total: each ends with the id, and ids are unique. No hash order shows |
-| 7 | Libraries that decide output | serde_json (grammar, escapes), chrono (dates), an SQL engine (the import). 430 cases and 100 probes say what they do here |
+| 7 | Libraries that decide output | serde_json (grammar, escapes), chrono (dates), an SQL engine (the import). The goldens and 100 probes say what they do here |
 | 8 | Who wants what | Agents want the same JSON, faster. The owner wants to see what the skills are worth |
 | 9 | Bugs in the original | The owner hasn't been asked. Until they say otherwise: copy what `br` does, and list what is odd (S10) |
 
@@ -73,7 +73,27 @@ Tier: T3. The core is proved, the program around it is tested.
 
 ## 5. Design
 
-Filled in by phase 2.
+Three crates. `beads_rattle` is the core: it opens nothing, prints nothing, and is `#![total]`. `shell` has the options, the one
+file, the streams and the exit status, and gets the two answers as arguments. `tool` is the program.
+
+| Module | Does | Clauses |
+|---|---|---|
+| `text` | UTF-8, white space, small numbers | S2.1, S7 |
+| `json` | A scanner that takes one byte at a time, the grammar, and the parts of the outermost object | S2.3 |
+| `dates` | To seconds since 1 March of the year -400, so that no date is negative | S2.6 |
+| `fields` | Which field may have which kind of value | S2.4, S2.5 |
+| `issues` | One line to an issue, or the number of the line that is refused | S2.2, S2.7 to S2.14, S3 |
+| `graph` | Who is blocked, and why | S4.1, S4.2 |
+| `answer` | Which issues, in which order, and as JSON | S4.3 to S6 |
+| `fast` | The same two answers: runs of bytes 32 at a time, lines on several threads, sets and an index | |
+
+| Decision | Why |
+|---|---|
+| The spec has the shape of the plain loop, from left to right | Then most loops need one invariant: the spec of what is left, with what there is, is the spec of the whole |
+| The scanner is a machine with one step for each byte | A step is a function without a loop. All that is hard is in the table of steps, and a fast version needs one law: what a run of plain bytes does |
+| Sorting by a key that compares as text | One proof about order for three orders |
+| The fast version's contract is the plain one's, word for word | The laws between them are about the spec alone (`proofs/Laws.antt`), and are checked in half a second |
+| The plain `read` and `all_links` stay, as the reference | `ready` and `blocked` in `lib.rt` use them. The check of comments was replaced, as a copy of all that calls it would have been worse |
 
 ## 6. Success
 
@@ -81,7 +101,7 @@ Filled in by phase 2.
 |---|---|---|
 | The spec is the original | all goldens but those of the command line as equations | `check-spec.sh`, `plant-bugs.sh` |
 | The code is the spec, and it ends | no open goal, no axiom, `#![total]` | `bazel build //…` |
-| The program is the original | all goldens, random files, and every real tracker on the build machine | `conform.sh`, `compare_random.py`, `corpus.py` |
+| The program is the original | all goldens, random files, and every real tracker on the build machine | `conform.sh`, `compare_random.py` with `random_cases.py`, `field_cases.py` and `corpus_cases.py` |
 | Faster than the original | to be measured against `br --no-db` and `br` with its database | one run with all in it |
 
 ## 7. Risks
@@ -89,5 +109,5 @@ Filled in by phase 2.
 | Risk | Sign | Answer |
 |---|---|---|
 | The port answers where `br` refuses | a random case or a real file | Refuse it too. This is the one kind of difference that isn't allowed |
-| The port refuses real files | `corpus.py` counts them | Port that form |
+| The port refuses real files | `corpus_cases.py` counts them | Port that form |
 | A long proof | goals that stay open after three ideas | Report them. Don't weaken the contract |

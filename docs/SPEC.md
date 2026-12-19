@@ -3,7 +3,7 @@
 <!-- Every clause comes from a run of the original or from its source, and names its cases behind "Cases:".
      spec_cases.py compares the names with cases.tsv. -->
 
-Original: br 0.7.6. Goldens: `goldens.json`, 535 cases. The definitions are in `beads_rattle/specs/`, under the same numbers.
+Original: br 0.7.6. Goldens: `goldens.json`, 553 cases. The definitions are in `beads_rattle/specs/`, under the same numbers.
 *Refused* means: nothing on standard output, and a status other than 0. `br` says no line number that can be relied on, so the
 goldens don't show which line.
 

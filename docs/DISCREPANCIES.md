@@ -1,8 +1,8 @@
 # Differences between the port and the original
 
 Every difference is in this table, or it is a bug in the port. All but the first are of one kind: **`br` answers, and the port
-refuses the file**, with status 7 and the number of the line. `differences.tsv` has the cases. None of these forms is in the 220
-trackers that were counted for the plan.
+refuses the file**, with status 7 and the number of the line. `differences.tsv` has the cases. None of these forms is in the 246
+real trackers on the build machine.
 
 | Number | Input | Original | Port | Why | Agreed by |
 |---|---|---|---|---|---|
