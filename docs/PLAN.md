@@ -85,7 +85,7 @@ file, the streams and the exit status, and gets the two answers as arguments. `t
 | `issues` | One line to an issue, or the number of the line that is refused | S2.2, S2.7 to S2.14, S3 |
 | `graph` | Who is blocked, and why | S4.1, S4.2 |
 | `answer` | Which issues, in which order, and as JSON | S4.3 to S6 |
-| `fast` | The same two answers: runs of bytes 32 at a time, lines on several threads, sets and an index | |
+| `fast` | The same two answers: runs of bytes 32 at a time, lines on several threads, sets and an index | Those of `json`, `issues` and `graph` |
 
 | Decision | Why |
 |---|---|
