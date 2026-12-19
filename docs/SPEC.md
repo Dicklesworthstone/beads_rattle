@@ -1,18 +1,20 @@
-# Spec of `ready`, `blocked`, `show` and `list`, with `--json`
+# Spec of `ready`, `blocked`, `show`, `list`, `comments` and `dep cycles`, with `--json`
 
 <!-- Every clause comes from a run of the original or from its source, and names its cases behind "Cases:".
      spec_cases.py compares the names with cases.tsv. -->
 
-Original: br 0.7.6. Goldens: `goldens.json`, 784 cases. `ready` and `blocked` are asked with `--no-db`, `show` and `list` with a
-database that has just read the file. For `list` that makes no difference, and for `show` it does (DISC-015). The definitions are in `beads_rattle/specs/`, under the same numbers.
+Original: br 0.7.6. Goldens: `goldens.json`, 891 cases. `ready` and `blocked` are asked with `--no-db`, and the others with a
+database that has just read the file. For `show` that makes a difference (DISC-015), and for the other three none is known. The definitions are in `beads_rattle/specs/`, under the same numbers.
 *Refused* means: nothing on standard output, and a status other than 0. `br` says no line number that can be relied on, so the
 goldens don't show which line.
 
 ## S1. The command line
 
-- **S1.1** `ready`, `blocked`, `show` and `list`, each with `--json`. Another word or option is wrong use, with status 2, and so is
+- **S1.1** `ready`, `blocked`, `show`, `list`, `comments` and `dep cycles`, each with `--json`. Another word or option is wrong use, with status 2, and so is
   an option that is there twice. `--no-auto-flush` and `--no-daemon` change nothing. DISC-015: `show` refuses `--no-db`.
-  Cases: cli_unknown, cli_blocked_sort, show_unknown, show_limit, show_status, show_no_flush, show_no_db, list_unknown, list_id, list_twice, list_limit_twice
+  Cases: cli_unknown, cli_blocked_sort, show_unknown, show_limit, show_status, show_no_flush, show_no_db, list_unknown, list_id, list_twice, list_limit_twice,
+  comments_limit, comments_no_flush, comments_no_db, comments_no_db_first,
+  cycles_no_db, cycles_twice, cycles_unknown, cycles_word, cycles_limit, cycles_no_word
 - **S1.2** `--sort` is `hybrid`, which is the default, `priority` or `oldest`. Cases: cli_sort_bad, order_by_*
 - **S1.3** `--limit` is a `u64`, and 0 is no limit. Without it, `ready` has no limit, and `blocked` has 50.
   Cases: cli_limit, cli_limit_*, order_limit, order_ready_51, order_blocked_51, order_blocked_limit, order_blocked_limit_*
@@ -24,6 +26,11 @@ goldens don't show which line.
 - **S1.5** `list` takes `--status`, `--type` and `--label`, each as often as one likes, `--all`, and `--limit`, which is 0 if it isn't
   there. `-s`, `-t`, `-l` and `-a` are short for them. A value doesn't begin with `-`.
   Cases: list_short_options, list_limit_*, list_status_option, list_51
+- **S1.6** `comments` takes one id, as `show` does (S1.4), and perhaps the word `list` before it. Without an id it is refused, and after
+  `list` that is wrong use. Cases: comments_list, comments_short, comments_upper, comments_missing, comments_wisp, comments_part,
+  comments_no_id, comments_list_no_id, comments_two_ids, comments_list_two_ids
+- **S1.7** `dep cycles` takes `--include-closed`, which also shows the cycles that are over, and `--blocking-only`, which changes nothing
+  but the field that repeats it. Cases: cycles_both, cycles_blocking
 
 ## S2. Input
 
@@ -200,6 +207,20 @@ character, at least as often, and only spaces and tabs behind it. Cases: show_ch
 
 `dependency_count` and `dependent_count` count the relations of S4.5 in each direction. Cases: list_counts, list_dependencies, list_pair_*
 
+### S4.10 Cycles
+
+- **S4.10.1** An issue waits for the target of each dependency that blocks (S4.1.1), and a parent waits for its children. Here it doesn't
+  matter whether one is closed, or a template. Cases: cycles_parent_*, cycles_kind_*, cycles_status_*, cycles_missing, cycles_missing_over, cycles_wisp,
+  cycles_same_pair_twice, cycles_of_refused
+- **S4.10.2** Two issues are in one ring if each can be reached from the other. So the rings have no issue in common, and an issue alone
+  is none. Cases: cycles_none, cycles_none_over, cycles_one_way, cycles_one_way_over, cycles_tails, cycles_tails_over, cycles_long,
+  cycles_long_over, cycles_long_back, cycles_long_back_over, cycles_ladder, cycles_ladder_over, cycles_empty_file
+- **S4.10.3** Of each ring one way around is shown. It begins with the smallest id, goes to the smallest next one first, as deep as it
+  can, and comes back from a dead end. So it needn't be the shortest, or pass all. Cases: cycles_two, cycles_two_*, cycles_three,
+  cycles_three_*, cycles_smaller_*, cycles_eight, cycles_eight_*, cycles_dead_*, cycles_deep_*, cycles_seen_*, cycles_ids_*,
+  cycles_by_*, cycles_crowd, cycles_crowd_over, cycles_every_arc, cycles_every_arc_over
+- **S4.10.4** A ring of issues that are all closed or tombstones is over. Any other is active. Cases: cycles_closed_*
+
 ## S5. Output
 
 - **S5.1** One line of JSON without spaces, and an LF. `"`, `\`, and what is below 32 are escaped, in the short form if there is one,
@@ -225,6 +246,11 @@ character, at least as often, and only spaces and tabs behind it. Cases: show_ch
   `acceptance_items`, each only if there is something in it. Cases: show_dependencies, show_dependents, show_full
 - **S5.8** `list` is an object like that of `blocked`. Behind the fields stand the two counts. Cases: list_counts, list_limit_*, list_no_db,
   list_refused_file, show_refused_file
+- **S5.9** `dep cycles` is an object with the cycles that are shown, each as a list of ids that ends with the one it begins with, and five
+  numbers and words about them. With `--include-closed` the active ones and those that are over follow once more, each if there are any.
+  Cases: cycles_quoted_status, cycles_none_over, cycles_closed_two, cycles_closed_two_over, cycles_refused_file
+- **S5.10** `comments` is an array of what `show` has under `comments`. It is empty if nobody has said anything.
+  Cases: comments_none, comments_first, comments_refused_file, comments_empty_file
 
 ## S6. Order
 
@@ -234,7 +260,8 @@ character, at least as often, and only spaces and tabs behind it. Cases: show_ch
 
 - **S6.3** `list`, and the relations of `show`: by priority, then the newest first, then by id. Relations to one issue stay as they are
   in the file. Cases: list_order, list_order_*, show_relations_order, show_pair_*
-- **S6.4** Comments: by date, then by number. Cases: show_comments
+- **S6.4** Comments: by date, then by number. Cases: show_comments, comments_list
+- **S6.5** Cycles: by their smallest id, in the order of bytes. Cases: cycles_separate, cycles_separate_over
 
 ## S7. Numbers
 
@@ -245,6 +272,7 @@ character, at least as often, and only spaces and tabs behind it. Cases: show_ch
 
 - **S8.1** One file is read, and nothing is written but the answer. Status 0 with the answer, 2 for wrong use, and 7 if the file is
   refused, with one line on standard error. DISC-001. Cases: cli_unknown
+- **S8.2** `dep cycles` has status 5 with its answer if a cycle is active, whether it is shown or not. Cases: cycles_two, cycles_closed_two
 
 ## S9. Which error wins
 

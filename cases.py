@@ -726,6 +726,111 @@ case("list_id", ONE, ["list", "a-1", "--json"])
 case("list_twice", ONE, ["list", "--json", "--all", "--all"])
 case("list_limit_twice", ONE, ["list", "--json", "--limit", "1", "--limit", "1"])
 
+# ---- S1.6, S5.10: `comments`
+SAID = jsonl(
+    issue("a-1", comments=[comment("a-1", id=4, text='one\n"two"\t\u00e9', created_at="2026-01-01T00:00:00.5+02:00"),
+                           comment("a-1", id=3, author="you", created_at="2025-12-31T21:00:00Z"),
+                           comment("a-1", id=2, created_at="2025-12-31T22:00:00.500Z")]),
+    issue("a-2"), issue("a-wisp-1"),
+    issue("a-3", comments=[comment("a-3", id=3), comment("a-3", id=0, text="new"), comment("a-3", id=0, text="new")]))
+case("comments_list", SAID, ["comments", "list", "a-1", "--json"])
+case("comments_short", SAID, ["comments", "a-1", "--json"])
+case("comments_first", SAID, ["comments", "--json", "a-3"])
+case("comments_upper", SAID, ["comments", "list", "A-1", "--json"])
+case("comments_none", SAID, ["comments", "a-2", "--json"])
+case("comments_missing", SAID, ["comments", "a-9", "--json"])
+case("comments_wisp", SAID, ["comments", "a-wisp-1", "--json"])
+case("comments_part", SAID, ["comments", "3", "--json"])
+case("comments_no_id", SAID, ["comments", "--json"])
+case("comments_list_no_id", SAID, ["comments", "list", "--json"])
+case("comments_two_ids", SAID, ["comments", "a-1", "a-2", "--json"])
+case("comments_list_two_ids", SAID, ["comments", "list", "a-1", "a-2", "--json"])
+case("comments_limit", SAID, ["comments", "a-1", "--json", "--limit", "1"])
+case("comments_no_db", SAID, ["comments", "a-1", "--json", "--no-db"])
+case("comments_no_db_first", SAID, ["comments", "a-3", "--json", "--no-db"])
+case("comments_no_flush", SAID, ["comments", "a-1", "--json", "--no-auto-flush"])
+case("comments_refused_file", SAID + "{", ["comments", "a-1", "--json"])
+case("comments_empty_file", "", ["comments", "a-1", "--json"])
+
+# ---- S4.10, S5.9: `dep cycles`
+CYCLES, OVER = ["dep", "cycles", "--json"], ["dep", "cycles", "--json", "--include-closed"]
+
+
+def web(text, **more):
+    """Issues from a text such as `1>2,3 2>1*`: the first waits for the others. `+` in front of a target makes it a parent."""
+    rows = []
+    for word in text.split():
+        name, _, targets = word.partition(">")
+        over = name.endswith("*")
+        name = name.rstrip("*")
+        deps = [dep(f"a-{name}", "a-" + t.lstrip("+"), "parent-child" if t[0] == "+" else "blocks") for t in targets.split(",") if t]
+        rows.append(issue(f"a-{name}", **({"status": "closed", "closed_at": T} if over else {}), dependencies=deps, **more))
+    return jsonl(*rows)
+
+
+for name, text in {
+    "none": "1 2>1 3>1,2",
+    "two": "1>2 2>1",
+    "three": "1>2 2>3 3>1",
+    "three_back": "3>1 2>3 1>2",
+    "tails": "0>1 1>2 2>1,3 3>4 4",
+    "smaller_outside": "0 1>0,2 2>0,1",
+    "separate": "4>3 3>4 2>1 1>2",
+    "one_way": "1>2 2>1,3 3>4 4>3",
+    "eight": "1>2 2>1,3 3>2",
+    "eight_up": "2>1,3 1>2 3>2",
+    "dead_end": "1>2 2>3,4 3>2 4>1",
+    "deep_first": "1>2 2>3,4 3>4 4>1",
+    "deep_first_back": "4>1 3>4 2>4,3 1>2",
+    "seen_again": "1>2,3 2>4 3>1 4>2,5 5>3",
+    "two_ways": "1>3,2 2>1 3>1",
+    "ids_as_bytes": "10>2 2>10 9>10",
+    "by_bytes": "1>9,10 9>1 10>1",
+    "parent_only": "1>+2 2",
+    "parent_and_blocks": "1>+2,2 2",
+    "parent_ring": "1>+2 2>+1",
+    "parent_turned": "1>+2 2>1",
+    "parent_long": "1>+2 2>+3 3>1",
+    "closed_two": "1*>2 2*>1",
+    "closed_one": "1*>2 2>1",
+    "closed_and_open": "1*>2 2*>1 3>4 4>3",
+    "closed_behind": "1>2 2>1 3*>4 4*>3",
+    "closed_beside": "1*>2 2*>1,3 3",
+    "missing": "1>2 2>3",
+    "long": "12>1 11>12 10>11 9>10 8>9 7>8 6>7 5>6 4>5 3>4 2>3 1>2",
+    "long_back": "1>2 2>3 3>4 4>5 5>6 6>7 7>8 8>9 9>10 10>11 11>12 12>1",
+    "every_arc": "1>2 2>3,4,5,6,7 3>2 4>2 5>2 6>2 7>1",
+    "crowd": "1>2,3,4 2>1,3,4 3>1,2,4 4>1,2,3",
+    "ladder": "1>2 2>1,3 3>4 4>3,5 5>6 6>5",
+}.items():
+    case("cycles_" + name, web(text), CYCLES)
+    case("cycles_" + name + "_over", web(text), OVER)
+RING = web("1>2 2>1")
+case("cycles_empty_file", "", CYCLES)
+case("cycles_blocking", RING, CYCLES + ["--blocking-only"])
+case("cycles_both", web("1*>2 2*>1 3>4 4>3"), ["dep", "cycles", "--include-closed", "--blocking-only", "--json"])
+case("cycles_no_db", RING, CYCLES + ["--no-db"])
+case("cycles_twice", RING, CYCLES + ["--blocking-only", "--blocking-only"])
+case("cycles_unknown", RING, CYCLES + ["--frob"])
+case("cycles_word", RING, CYCLES + ["a-1"])
+case("cycles_limit", RING, CYCLES + ["--limit", "1"])
+case("cycles_no_word", RING, ["dep", "--json"])
+case("cycles_refused_file", RING + "{", CYCLES)
+for kind in ("related", "waits-for", "conditional_blocks", "Blocks", "discovered-from", "odd"):
+    name = kind.lower().replace("-", "_")
+    case("cycles_kind_" + name, jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", kind)]), issue("a-2", dependencies=[dep("a-2", "a-1", kind)])), CYCLES)
+for name, more in {
+    "tombstone": dict(status="tombstone", deleted_at=T), "template": dict(is_template=True), "pinned": dict(status="pinned", pinned=True),
+    "deferred": dict(status="deferred"), "odd": dict(status="odd"), "empty": dict(status=""),
+}.items():
+    case("cycles_status_" + name, web("1>2 2>1", **more), OVER)
+case("cycles_wisp", jsonl(issue("a-1", dependencies=[dep("a-1", "a-wisp-2")]), issue("a-wisp-2", dependencies=[dep("a-wisp-2", "a-1")])), CYCLES)
+case("cycles_quoted_status", jsonl(issue("a-1", status='o"k', dependencies=[dep("a-1", "a-2")]), issue("a-2", dependencies=[dep("a-2", "a-1")])), CYCLES)
+case("cycles_same_pair_twice", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2"), dep("a-1", "a-2", "waits-for"), dep("a-1", "a-2")]),
+                                     issue("a-2", dependencies=[dep("a-2", "a-1")])), CYCLES)
+case("cycles_of_refused", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2"), dep("a-1", "external:p:c")]),
+                                issue("a-2", dependencies=[dep("a-2", "a-1")])), CYCLES)
+
 print("# name\targuments\tstandard input. Written by cases.py. Don't edit this file, edit that one.")
 for name, args, text in CASES:
     data = "hex:" + text.hex() if isinstance(text, bytes) else json.dumps(text)

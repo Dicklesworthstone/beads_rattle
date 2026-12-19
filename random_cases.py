@@ -93,11 +93,17 @@ def case(rng, _folder):
     data = ("\n".join(lines) + rng.choice(["\n", "", "\n\n", "\r\n"])).encode("utf-8", "surrogatepass")
     if odd and rng.random() < 0.4:
         data = spoil(rng, data)
-    command = rng.choice(["ready", "ready", "blocked", "show", "show", "show", "list", "list"])
+    command = rng.choice(["ready", "ready", "blocked", "show", "show", "show", "list", "list", "comments", "cycles", "cycles"])
     if command == "show":
         ids = [rng.choice(names) for _ in range(rng.choice([1, 1, 2, 5]))]
         ids = [name.upper() if rng.random() < 0.05 else name for name in ids] + ["c-1"] * (rng.random() < 0.03)
         return ["show", *ids, "--json"], data
+    if command == "comments":
+        told = [row["id"] for row in rows if "comments" in row] or names
+        return ["comments", *rng.choice([[], ["list"]]), rng.choice(told), "--json"] + ["--no-db"] * (rng.random() < 0.3), data
+    if command == "cycles":
+        flags = ["--include-closed"] * (rng.random() < 0.7) + ["--blocking-only"] * (rng.random() < 0.1) + ["--no-db"] * (rng.random() < 0.3)
+        return ["dep", "cycles", "--json", *flags], data
     if command == "list":
         words = []
         for option, values, chance in (("--status", STATUSES[8:17] + ["open", "all", "IN_PROGRESS", "nothing"], 0.3),

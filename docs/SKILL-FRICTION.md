@@ -61,6 +61,20 @@ With the skills as they were after the first round. The changes are in the commi
 | 47 | P, FAST-TWINS | Work that is done once and passed along: the caller's proof stayed automatic as each helper's `requires` says *what the argument is*, and its `ensures` is still the plain function of the text | "Do it once, and pass it along" |
 | 48 | P, PERFORMANCE | The first version won four of five comparisons, 22-fold in one, and lost the fifth 6.5-fold: `list --all`. Only a question with many rows shows a step that is quadratic in them | "Time the question with the largest answer" |
 
+## The third round: `comments` and `dep cycles`
+
+| # | Skill, page | What happened | Change |
+|---|---|---|---|
+| 49 | P, cases.py and the scripts that use it | `br dep cycles` answers with status 5 if it finds a cycle. `--refuses` took each status but 0 for a refusal, so right answers counted as refused | `--answers 5`, and how the wrapper keeps real errors apart |
+| 50 | P, PLANTED-BUGS | The bug "one step less" survived, on 891 goldens. The spec's bound on the steps was too large by one, and the code had a special case only for that | "Bounds on steps" |
+| 51 | P, plant_bugs.py | It read each file anew from the live folder before each bug. An edit of mine during a long run would have gone into it | It reads its own copy, made once at the start |
+| 52 | P, plant_bugs.py | After a change I wanted 21 of 165 bugs, and `--only` took one word | `--only` more than once, and a word that fits no bug is refused |
+| 53 | P, FAST-TWINS | "A shortcut that proposes, and a test that decides" was about one row of a table. The same works for a whole graph: levels that nobody proves, and a test that each link goes up | A second example there, and the question to ask before proving a clever algorithm |
+| 54 | M, PROOF-COOKBOOK | A search with a bound on its steps had no recipe, and counting to `len() + 1` left an overflow goal that can't be closed | "A loop that may run out of steps" |
+| 55 | M, PROOF-COOKBOOK | The contracts of `VecDeque` are equations of lists, which is what a stack under a contract needs. No page said so | "A stack or a queue" |
+| 56 | M, ERROR-TAXONOMY | `elim f x [`, `{true}` without a name, and `.2` of a product that has a name: one trial each | Three rows, with the messages |
+| 57 | M, ERROR-TAXONOMY | A hook of the agent's own tools had made a hidden folder in `proofs/`, as the shell stood there, and the build stopped. The row said "a stray file" | It names this cause |
+
 What worked as written:
 
 - The order of the phases. The spec was right on 416 of 423 goldens at its first complete check, the other 7 were agreed refusals,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`show` and `list` of real trackers, against `br` with a database that has just read the file.
+"""All but `ready` and `blocked`, of real trackers, against `br` with a database that has just read the file.
 
     CORPUS=LIST python3 -I corpus_check.py BR PORT [JOBS]
 
@@ -32,6 +32,8 @@ def questions(path, rng):
     yield ["list", "--json", "--status", "in_progress"]
     if labels:
         yield ["list", "--json", "--label", rng.choice(labels), "--all"]
+    yield ["dep", "cycles", "--json"]
+    yield ["dep", "cycles", "--json", "--include-closed"]
     parents = {d.get("depends_on_id") for row in rows for d in row.get("dependencies") or [] if d.get("type") == "parent-child"}
     numbers = Counter(c.get("id") for row in rows for c in row.get("comments") or [])
     kinds = [rows, [row for row in rows if row["id"] in parents], [row for row in rows if len(row.get("dependencies") or []) > 2],
@@ -45,6 +47,9 @@ def questions(path, rng):
             yield ["show", id_, "--json"]
         if len(ids) > 2:
             yield ["show", *ids[2:], "--json"]
+    said = [row["id"] for row in rows if row.get("comments")]
+    for id_ in rng.sample(said, min(len(said), SHOWN // 5)):
+        yield ["comments", id_, "--json"]
 
 
 def first_difference(a, b):
@@ -53,6 +58,8 @@ def first_difference(a, b):
         a, b = json.loads(a), json.loads(b)
     except ValueError:
         return "no JSON"
+    if isinstance(a, dict) and "cycles" in a:
+        return "cycles"
     if isinstance(a, dict):
         if {k: v for k, v in a.items() if k != "issues"} != {k: v for k, v in b.items() if k != "issues"}:
             return "the page"
@@ -80,11 +87,12 @@ def check(job):
             theirs = subprocess.run([br, *words], cwd=place, env=env, capture_output=True, check=False)
             ours = subprocess.run([port, *words], cwd=place, env=env, capture_output=True, check=False)
             name = words[0]
-            if theirs.returncode:
+            answered = theirs.returncode == 0 or (theirs.returncode == 5 and theirs.stdout.startswith(b'{"cycles":'))
+            if not answered:
                 found[name + ": both refuse" if ours.returncode == 7 else name + ": ONLY BR REFUSES"] += 1
             elif ours.returncode == 7:
                 found[name + ": only the port refuses"] += 1
-            elif ours.returncode == 0 and ours.stdout == theirs.stdout:
+            elif ours.returncode == theirs.returncode and ours.stdout == theirs.stdout:
                 found[name + ": equal"] += 1
             else:
                 found[name + ": DIFFERS"] += 1
