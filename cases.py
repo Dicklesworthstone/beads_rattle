@@ -463,6 +463,7 @@ case("order_blocked", BORDER, BLOCKED)
 case("order_blocked_limit", BORDER, BLOCKED + ["--limit", "2"])
 case("order_blocked_limit_equal", BORDER, BLOCKED + ["--limit", "6"])
 case("order_blocked_limit_zero", BORDER, BLOCKED + ["--limit", "0"])
+case("order_ready_51", jsonl(*(issue(f"a-{i}") for i in range(1, 52))))
 case("order_blocked_51", jsonl(issue("a-0"), *(issue(f"a-{i}", dependencies=[dep(f"a-{i}", "a-0")]) for i in range(1, 52))), BLOCKED)
 
 # ---- S5: what is printed

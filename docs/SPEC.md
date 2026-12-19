@@ -13,7 +13,7 @@ goldens don't show which line.
   Cases: cli_unknown, cli_blocked_sort
 - **S1.2** `--sort` is `hybrid`, which is the default, `priority` or `oldest`. Cases: cli_sort_bad, order_by_*
 - **S1.3** `--limit` is a `u64`, and 0 is no limit. Without it, `ready` has no limit, and `blocked` has 50.
-  Cases: cli_limit, cli_limit_*, order_limit, order_blocked_51, order_blocked_limit, order_blocked_limit_*
+  Cases: cli_limit, cli_limit_*, order_limit, order_ready_51, order_blocked_51, order_blocked_limit, order_blocked_limit_*
 
 ## S2. Input
 
