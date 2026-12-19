@@ -16,7 +16,7 @@ It is also a test of the two skills that it was made with, so `docs/SKILL-FRICTI
 | | |
 |---|---|
 | Where | The owner's repository `beads_rust`. Only the oracle and a copy of the license are in `legacy/` |
-| Version or commit, and checksum | 0.7.6. Source read at `18af240389c4ac11aed33cff43f6b625a31c9c32`. The binary that the goldens came from: SHA-256 `73cbef7f…4b9` (whole in `goldens.json`) |
+| Version or commit, and checksum | 0.7.6. Source read at the tag `v0.7.6`. At first it was read at HEAD, 229 commits later, and the spec had two mistakes from there. The binary that the goldens came from: SHA-256 `73cbef7f…4b9` (whole in `goldens.json`) |
 | How it is built | It is the installed release. Not built here |
 | How it is run | exactly as in `goldens.json`: `legacy/oracle.py` puts standard input in `.beads/issues.jsonl` of a fresh workspace, and runs `br --no-db` in it |
 | Runtime and its version | None. An ELF file for x86-64 Linux |

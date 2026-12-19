@@ -44,14 +44,15 @@ text_two_on_a_line, two_faults_line_then_id
 
 ### S2.4 Fields
 
-The 44 fields of an issue are known, and a known field is there once at most. Any other field is ignored, however often it is there.
+40 fields of an issue are known, and a known field is there once at most. Any other field is ignored, however often it is there.
+The source at HEAD knows four more, `closed_by`, `closed_by_agent_name`, `closed_by_harness` and `closed_by_model`. The binary doesn't.
 `id`, `title`, `created_at` and `updated_at` have to be there. `null` counts as absent for what is optional, and is refused
-elsewhere. Cases: field_missing_*, field_null_*, field_nulls, field_twice, field_twice_*, field_unknown, json_escape_key
+elsewhere. Cases: field_ignored_*, field_missing_*, field_null_*, field_nulls, field_twice, field_twice_*, field_unknown, json_escape_key
 
 ### S2.5 Types
 
 Each known field has one type. Whole numbers are written with digits only, and -0 isn't one. They fit in an `i32`, and a
-comment's number in an `i64`. Cases: field_type_*, field_i32_*, field_gates, field_gates_text, field_priority_exponent, field_all,
+comment's number in an `i64`. `source_repo` and `agent_context` aren't empty. Cases: field_empty_source_repo, field_empty_agent_context, field_type_*, field_i32_*, field_gates, field_gates_text, field_priority_exponent, field_all,
 field_odd_texts
 
 ### S2.6 Dates
@@ -64,9 +65,10 @@ field_odd_texts
   the years 0 to 9999. Cases: date_offset_*, date_new_year_*, date_leap_back, date_leap_on, date_leap_on_29, date_common_back,
   date_century_back, date_month_*, date_short_offset, date_unicode_minus, date_year_*
 - **S2.6.4** If `updated_at` is before `created_at`, `created_at` takes its place. Cases: date_updated_first, date_updated_first_by_zone
-- **S2.6.5** A closed issue isn't closed before it was created. Without `closed_at`, its `updated_at` counts, as it was written.
-  For a tombstone only a `closed_at` that is there counts, and for other issues none.
-  Cases: date_closed_first, date_closed_first_open, date_closed_tombstone, date_closed_without, date_closed_with_defer
+- **S2.6.5** A closed issue or a tombstone isn't closed before it was created. Without `closed_at`, its `updated_at` counts, as
+  it was written. For other issues nothing is compared. The source at HEAD says that a tombstone is let off, too. The binary doesn't.
+  Cases: date_closed_first, date_closed_first_open, date_closed_tombstone, date_closed_tombstone_without, date_closed_without,
+  date_closed_with_defer
 
 ### S2.7 Ids
 

@@ -216,6 +216,11 @@ case("date_closed_first_open", jsonl(issue("a-1", created_at="2026-05-01T00:00:0
                                            closed_at="2026-04-30T00:00:00Z")))
 case("date_closed_tombstone", jsonl(issue("a-1", status="tombstone", created_at="2026-05-01T00:00:00Z",
                                           updated_at="2026-05-02T00:00:00Z", closed_at="2026-04-30T00:00:00Z")))
+case("date_closed_tombstone_without", jsonl(issue("a-1", status="tombstone", created_at="2026-05-01T00:00:00Z")))
+for key in ("closed_by", "closed_by_agent_name", "closed_by_harness", "closed_by_model"):
+    case("field_ignored_" + key, jsonl(issue("a-1", **{key: 5})))
+for key in ("source_repo", "agent_context"):
+    case("field_empty_" + key, jsonl(issue("a-1", **{key: ""})))
 case("date_closed_without", jsonl(issue("a-1", status="closed", created_at="2026-05-01T00:00:00Z")))
 
 for name, text in {"leap_second": "2026-01-02T23:59:60Z", "leap_second_fraction": "2026-01-02T03:04:60.5Z",

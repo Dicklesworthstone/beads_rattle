@@ -1,0 +1,95 @@
+"""Random trackers for compare_random.py: good ones with many links, and ones with a thing or two wrong."""
+import json
+
+STATUSES = ["open"] * 8 + ["in_progress", "blocked", "deferred", "closed", "closed", "tombstone", "pinned", "review",
+            "Open", "DONE", "inprogress", "", "x" * 50, "x" * 51, "a:b", "a b"]
+KINDS = ["blocks"] * 6 + ["parent-child"] * 5 + ["conditional-blocks", "waits-for", "related", "discovered-from",
+         "Blocks", "PARENT_CHILD", "waits_for", "", "caused-by"]
+TYPES = ["task"] * 5 + ["epic"] * 3 + ["bug", "feature", "Epic", "", "docs", "x" * 51]
+TEXTS = ["", "a", "two words", 'q"b\\s/', "line\nline\ttab", "\x01\x1f\x7f", "\u00e9", "\U0001f600", "\u2028", "  ", "\u00a0",
+         "x" * 201, "</script>", "a\u0301"]
+LABELS = ["a", "B", "b", "a-b", "a:b", "z_9", "a", "ab", "", "a b", "x" * 50, "x" * 51]
+DATES = ["2026-01-0%dT03:04:05Z", "2026-01-0%dT03:04:05.120Z", "2026-01-0%dT23:04:05.123456789+05:30",
+         "2026-01-0%dT00:04:05.000001-14:00", "2026-01-0%dT03:04:05+00:00", "2026-02-2%dT03:04:05Z",
+         "2025-02-2%dT03:04:05Z", "2026-01-0%d 03:04:05z", "2026-01-0%dT03:04:60Z", "2026-01-0%dT24:00:00Z", "2026-01-0%d"]
+# The clock of the goldens is 2026-09-21T14:13:20Z.
+SOON = ["2026-09-21T14:13:20Z", "2026-09-21T14:13:20.5Z", "2026-09-21T14:13:21Z", "2099-01-01T00:00:00Z"]
+
+
+def date(rng, odd):
+    return (DATES if odd else DATES[:6])[min(int(rng.expovariate(0.6)), len(DATES) - 1 if odd else 5)] % rng.randint(1, 9)
+
+
+def dependency(rng, odd, name, names):
+    one = {"issue_id": name, "depends_on_id": rng.choice(names + ["gone-1"]), "type": rng.choice(KINDS), "created_at": date(rng, odd)}
+    return one | rng.choice([{}, {}, {"metadata": rng.choice(["", "{}", "[1,2.5]", " "] + ["nope"] * odd)},
+                             {"thread_id": "x", "more": [1, {"a": []}]}])
+
+
+def issue(rng, odd, name, names):
+    """`odd` allows what `br` refuses."""
+    texts = TEXTS if odd else TEXTS[1:9]
+    it = {"id": name, "title": rng.choice(["T", "T", "T", rng.choice(texts)]), "created_at": date(rng, odd), "updated_at": date(rng, odd)}
+    if rng.random() < 0.8:
+        it["status"] = rng.choice(STATUSES if odd and rng.random() < 0.05 else STATUSES[:17])
+    if rng.random() < 0.8:
+        it["priority"] = rng.choice([0, 1, 1, 2, 2, 2, 3, 4] + ([5, -1, 2.0] if odd and rng.random() < 0.03 else []))
+    if rng.random() < 0.6:
+        it["issue_type"] = rng.choice(TYPES if odd and rng.random() < 0.03 else TYPES[:11])
+    for key in ("description", "notes", "assignee", "owner", "created_by", "acceptance_criteria", "prerequisites",
+                "design", "close_reason", "agent_context"):
+        if rng.random() < 0.12:
+            it[key] = rng.choice(texts)
+    if rng.random() < 0.1:
+        it["external_ref"] = rng.choice(texts) if odd else name + "-x"
+    for key in ("defer_until", "due_at") + ("closed_at",) * odd:
+        if rng.random() < 0.12:
+            it[key] = rng.choice([date(rng, odd)] + SOON)
+    if not odd and it.get("status", "").lower() in ("closed", "done", "tombstone"):
+        it["closed_at"] = "2026-03-01T00:00:00Z"
+    for key in ("pinned", "is_template", "ephemeral"):
+        if rng.random() < 0.04:
+            it[key] = rng.random() < 0.7
+    if rng.random() < 0.15:
+        it["estimated_minutes"] = rng.choice([0, 5, 525960, None] + [525961] * odd)
+    if rng.random() < 0.3:
+        it["labels"] = [rng.choice(LABELS if odd and rng.random() < 0.02 else LABELS[:8]) for _ in range(rng.randint(0, 4))]
+    if rng.random() < 0.6:
+        it["dependencies"] = [dependency(rng, odd, name, names) for _ in range(rng.randint(1, 4))]
+        if not odd or rng.random() < 0.97:
+            it["dependencies"] = [one for one in it["dependencies"] if one["depends_on_id"] != name]
+    if rng.random() < 0.1:
+        it["comments"] = [{"id": rng.randint(1, 3) if odd else i, "issue_id": name, "author": "a", "text": rng.choice(["x", "y", " z"]),
+                           "created_at": date(rng, odd)} for i in range(1, rng.randint(2, 4))]
+    if rng.random() < 0.1:
+        it["whatever"] = {"deep": [[], {}, {"a": [None, True, -1.5e3]}]}
+    return it
+
+
+def spoil(rng, data):
+    """One byte more, less or other, or an end that comes too early."""
+    at = rng.randrange(len(data) + 1)
+    byte = bytes([rng.choice(b'"\\{}[],:0-.eEu \n\r\t\x00\x80\xff')])
+    return rng.choice([data[:at] + byte + data[at + rng.randint(0, 1):], data[:at] + data[at + 1:], data[:at]])
+
+
+def case(rng, _folder):
+    count = min(int(rng.expovariate(0.12)) + 1, 40)
+    odd = rng.random() < 0.3
+    forms = ["a-%d", "a-%d", "b-c-%d", "a-%d.1", "a-wisp-%d"] if rng.random() < 0.1 else ["a-%d"]
+    names = [rng.choice(forms) % i for i in range(1, count + 1)]
+    if odd and rng.random() < 0.05:
+        names[-1] = names[0]
+    rows = [issue(rng, odd, name, names) for name in names]
+    rng.shuffle(rows)
+    lines = [json.dumps(row, ensure_ascii=rng.random() < 0.3, separators=rng.choice([(",", ":"), (", ", ": ")])) for row in rows]
+    data = ("\n".join(lines) + rng.choice(["\n", "", "\n\n", "\r\n"])).encode("utf-8", "surrogatepass")
+    if odd and rng.random() < 0.4:
+        data = spoil(rng, data)
+    if rng.random() < 0.4:
+        arguments = ["blocked", "--json"]
+    else:
+        arguments = ["ready", "--json"]
+        arguments += rng.choice([[], [], ["--sort", "priority"], ["--sort", "oldest"], ["--sort", "hybrid"]])
+        arguments += rng.choice([[], [], ["--include-deferred"]])
+    return arguments + rng.choice([[], [], ["--limit", str(rng.randint(0, 6))]]), data
