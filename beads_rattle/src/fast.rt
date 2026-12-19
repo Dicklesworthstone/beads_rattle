@@ -1,0 +1,358 @@
+//! The same answers, sooner. Each public function has the contract of the plain one, word for word.
+
+use crate::answer::{blocked_page, ready_page};
+use crate::graph::blockers;
+use crate::issues::{is_issue, issue, kept};
+use crate::json::{split, step};
+use crate::text::within;
+use crate::{Edge, Issue, Link, Mode, Order, Scan, Token};
+use std::collections::{HashMap, HashSet};
+use std::simd::prelude::*;
+use std::thread;
+
+ghost { use Rattle.beads_rattle.specs.Answer as answers };
+ghost { use Rattle.beads_rattle.specs.Fast as fast };
+ghost { use Rattle.beads_rattle.specs.Graph as graph };
+ghost { use Rattle.beads_rattle.specs.Issues as twin };
+ghost { use Rattle.beads_rattle.specs.Json as json };
+ghost { use Rattle.beads_rattle.specs.Table as tables };
+ghost { use Rattle.beads_rattle.specs.Text as texts };
+ghost { from native.List use get_elem? };
+
+// ---- Runs of bytes of one kind, 32 at a time
+
+const LANES: usize = 32;
+
+/// How many bytes at the front of a text of JSON stand for themselves.
+fn plain(text: &[u8]) -> usize
+    ensures fits { result ≤ length text.now }
+    ensures kind { fast.each fast.is_plain (take result text.now) ≡ true }
+{
+    let mut i = 0;
+    'blocks: while LANES <= text.len() - i {
+        let block: Simd<u8, LANES> = Simd::from_slice(&text[i..]);
+        if block.simd_lt(Simd::splat(32)).any() || block.simd_eq(Simd::splat(34)).any() || block.simd_eq(Simd::splat(92)).any() {
+            break;
+        }
+        i += LANES;
+    }
+    'rest: while i < text.len() {
+        let byte = text[i];
+        if byte < 32 || byte == 34 || byte == 92 {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// How many bytes at the front are ASCII.
+fn ascii(text: &[u8]) -> usize
+    ensures fits { result ≤ length text.now }
+    ensures kind { fast.each fast.is_ascii (take result text.now) ≡ true }
+{
+    let mut i = 0;
+    'blocks: while LANES <= text.len() - i {
+        let block: Simd<u8, LANES> = Simd::from_slice(&text[i..]);
+        if block.simd_ge(Simd::splat(128)).any() {
+            break;
+        }
+        i += LANES;
+    }
+    'rest: while i < text.len() && text[i] < 128 {
+        i += 1;
+    }
+    i
+}
+
+/// How long the line is that begins here.
+fn inside(text: &[u8]) -> usize
+    ensures fits { result ≤ length text.now }
+    ensures kind { fast.each fast.is_inside (take result text.now) ≡ true }
+    ensures ends { (result < length text.now) → get_elem? text.now result ≡ Some 10 }
+{
+    let mut i = 0;
+    'blocks: while LANES <= text.len() - i {
+        let block: Simd<u8, LANES> = Simd::from_slice(&text[i..]);
+        if block.simd_eq(Simd::splat(10)).any() {
+            break;
+        }
+        i += LANES;
+    }
+    'rest: while i < text.len() {
+        if text[i] == 10 {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// S2.1
+pub fn is_utf8(text: &[u8]) -> bool
+    ensures { result ≡ texts.is_utf8 0 128 191 text.now }
+{
+    let (mut left, mut low, mut high, mut bytes) = (0u8, 128u8, 191u8, text);
+    'bytes: while let [first, rest @ ..] = bytes {
+        let byte = *first;
+        if 0 < left {
+            if !within(low, high, byte) {
+                return false;
+            }
+            left -= 1;
+            low = 128;
+            high = 191;
+            bytes = rest;
+        } else if byte < 128 {
+            low = 128;
+            high = 191;
+            bytes = &rest[ascii(rest)..];
+        } else if within(194, 223, byte) {
+            left = 1;
+            low = 128;
+            high = 191;
+            bytes = rest;
+        } else if within(224, 239, byte) {
+            left = 2;
+            low = if byte == 224 { 160 } else { 128 };
+            high = if byte == 237 { 159 } else { 191 };
+            bytes = rest;
+        } else if within(240, 244, byte) {
+            left = 3;
+            low = if byte == 240 { 144 } else { 128 };
+            high = if byte == 244 { 143 } else { 191 };
+            bytes = rest;
+        } else {
+            return false;
+        }
+    }
+    left == 0
+}
+
+/// After the first byte of a text, all that stand for themselves go into it at once.
+pub fn scan(text: &[u8]) -> Option<Vec<Token>>
+    ensures { result ≡ json.scan text.now }
+{
+    let mut s = Scan {
+        tokens: Vec::new(),
+        mode: Mode::Between,
+        part: Vec::new(),
+        code: 0,
+        left: 0,
+        high: 0,
+    };
+    let mut bytes = text;
+    'bytes: while let [byte, rest @ ..] = bytes {
+        step(&mut s, *byte);
+        bytes = rest;
+        if let Mode::InText = s.mode {
+            if s.high == 0 {
+                let n = plain(bytes);
+                s.part.extend_from_slice(&bytes[..n]);
+                bytes = &bytes[n..];
+            }
+        }
+    }
+    step(&mut s, 32);
+    match s.mode {
+        Mode::Between => Some(s.tokens),
+        _ => None,
+    }
+}
+
+// ---- Lines: each by itself, on several threads, and then one after the other
+
+/// `None`, if it is refused, and `Some(None)`, if it is blank.
+fn line_of(text: &[u8]) -> Option<Option<Issue>>
+    ensures { result ≡ fast.line_of text.now }
+{
+    if !is_utf8(text) {
+        return None;
+    }
+    let Some(tokens) = scan(text) else {
+        return None;
+    };
+    if tokens.len() == 0 {
+        return Some(None);
+    }
+    let Some(parts) = split(tokens) else {
+        return None;
+    };
+    if !is_issue(&parts) {
+        return None;
+    }
+    Some(Some(issue(&parts)))
+}
+
+fn lines_here(text: &[u8]) -> Vec<Option<Option<Issue>>>
+    ensures { result ≡ fast.lines_of [] text.now }
+{
+    let (mut out, mut left) = (Vec::new(), text);
+    let mut n = inside(text);
+    'lines: while n < left.len() {
+        out.push(line_of(&left[..n]));
+        left = &left[n + 1..];
+        n = inside(left);
+    }
+    out.push(line_of(left));
+    out
+}
+
+/// On up to `threads` threads. It cuts the text behind the line that has its middle.
+fn lines(text: &[u8], threads: usize) -> Vec<Option<Option<Issue>>>
+    ensures { result ≡ fast.lines_of [] text.now }
+    total_if { 2 + threads < this-call.lock_limit }
+    panics_only_if { ⊥ }
+{
+    if threads < 2 {
+        return lines_here(text);
+    }
+    let half = text.len() / 2;
+    let n = half + inside(&text[half..]);
+    if n == text.len() {
+        return lines_here(text);
+    }
+    let (front, back) = (&text[..n], &text[n + 1..]);
+    let (mut out, mut others) = thread::join(
+        move ||
+            ensures { result ≡ fast.lines_of [] front.now }
+            total_if { 2 + threads / 2 < this-call.lock_limit }
+            panics_only_if { ⊥ }
+        { lines(front, threads / 2) },
+        move ||
+            ensures { result ≡ fast.lines_of [] back.now }
+            total_if { 2 + threads / 2 < this-call.lock_limit }
+            panics_only_if { ⊥ }
+        { lines(back, threads / 2) },
+    );
+    out.append(&mut others);
+    out
+}
+
+/// The issues so far, and what a new one must not have.
+#[derive(Drop)]
+struct Seen {
+    issues: Vec<Issue>,
+    ids: HashSet<Vec<u8>>,
+    externals: HashSet<Vec<u8>>,
+}
+
+fn is_new(new: &Issue, seen: &Seen) -> bool
+    requires { tables.IsGood seen.now }
+    ensures { result ≡ twin.is_new new.now seen.now.issues }
+{
+    let has_id = seen.ids.contains(&new.id);
+    let has_external = seen.externals.contains(&new.external);
+    !has_id && (new.wisp || new.external.len() == 0 || !has_external)
+}
+
+fn add(seen: &mut Seen, new: Issue)
+    requires { tables.IsGood seen.old }
+    ensures { seen.new.issues ≡ seen.old.issues ++ [ new ] }
+    ensures good { tables.IsGood seen.new }
+{
+    seen.ids.insert(new.id.clone());
+    if !new.wisp {
+        seen.externals.insert(new.external.clone());
+    }
+    seen.issues.push(new);
+}
+
+fn joined(lines: Vec<Option<Option<Issue>>>) -> Result<Vec<Issue>, usize>
+    ensures { result ≡ fast.joined 1 [] lines }
+{
+    let mut seen = Seen {
+        issues: Vec::new(),
+        ids: HashSet::new(),
+        externals: HashSet::new(),
+    };
+    let mut before = 0usize;
+    for line in lines {
+        match line {
+            None => return Err(before + 1),
+            Some(None) => {}
+            Some(Some(it)) => {
+                if !is_new(&it, &seen) {
+                    return Err(before + 1);
+                }
+                add(&mut seen, it);
+            }
+        }
+        before += 1;
+    }
+    Ok(seen.issues)
+}
+
+const WORTH_A_THREAD: usize = 1 << 20;
+
+/// To end, `thread::join` needs room below its caller's lock limit. A total `main` has 2^32, so it may call this.
+pub fn read(text: &[u8]) -> Result<Vec<Issue>, usize>
+    ensures { result ≡ twin.read 1 [] [] text.now }
+    total_if { 34 < this-call.lock_limit }
+    panics_only_if { ⊥ }
+{
+    joined(lines(text, (text.len() / WORTH_A_THREAD).min(32)))
+}
+
+// ---- Links, with an index of the ids
+
+/// From the last to the first, so that the first of two equal ids would stay.
+fn index_of(issues: &[Issue]) -> HashMap<Vec<u8>, usize>
+    ensures { fast.IsIndexed (tables.finds result) 0 issues.now }
+{
+    let (mut index, mut at) = (HashMap::new(), issues.len());
+    while 0 < at {
+        at -= 1;
+        index.insert(issues[at].id.clone(), at);
+    }
+    index
+}
+
+fn links(issues: &[Issue], index: &HashMap<Vec<u8>, usize>, edges: &[Edge]) -> Vec<Link>
+    requires { fast.IsIndexed (tables.finds index.now) 0 issues.now }
+    ensures { result ≡ graph.links issues.now edges.now }
+{
+    let mut out = Vec::new();
+    for edge in edges {
+        let to = match index.get(&edge.target) {
+            Some(&at) => at,
+            None => issues.len(),
+        };
+        out.push(Link { to, parent: edge.parent });
+    }
+    out
+}
+
+pub fn all_links(issues: &[Issue]) -> Vec<Vec<Link>>
+    ensures { result ≡ graph.all_links issues.now issues.now }
+{
+    let index = index_of(issues);
+    let mut out = Vec::new();
+    for it in issues {
+        out.push(links(issues, &index, &it.edges));
+    }
+    out
+}
+
+// ---- The two answers
+
+/// To end, `read` needs room below its caller's lock limit.
+pub fn ready(now: u64, limit: u64, order: Order, deferred_too: bool, text: &[u8]) -> Result<Vec<u8>, usize>
+    ensures { result ≡ answers.ready now limit order deferred_too text.now }
+    total_if { 34 < this-call.lock_limit }
+    panics_only_if { ⊥ }
+{
+    let issues = kept(read(text)?);
+    let all = blockers(&issues, &all_links(&issues));
+    Ok(ready_page(now, limit, order, deferred_too, &issues, &all))
+}
+
+pub fn blocked(limit: u64, text: &[u8]) -> Result<Vec<u8>, usize>
+    ensures { result ≡ answers.blocked limit text.now }
+    total_if { 34 < this-call.lock_limit }
+    panics_only_if { ⊥ }
+{
+    let issues = kept(read(text)?);
+    let all = blockers(&issues, &all_links(&issues));
+    Ok(blocked_page(limit, &issues, &all))
+}
