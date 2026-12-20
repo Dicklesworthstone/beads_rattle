@@ -1,0 +1,176 @@
+# AGENTS.md — beads_rattle
+
+> Guidelines for AI coding agents working in this Rattle port of `br`.
+
+---
+
+## RULE 0 - THE FUNDAMENTAL OVERRIDE PREROGATIVE
+
+If I tell you to do something, even if it goes against what follows below, YOU MUST LISTEN TO ME. I AM IN CHARGE, NOT YOU.
+
+---
+
+## RULE 0.5 - NO REWARD HACKING
+
+A port is easy to make look finished. These are forbidden here, by name:
+
+- **Golden regeneration reflex**: never edit `goldens.json`, and never capture again to make a check pass. If a check and a golden
+  disagree, the golden is right.
+- **Spec editing as progress**: changing `beads_rattle/specs/` to close a goal or pass a case is a change of what the port
+  claims, not progress. Each change of the spec needs a golden, or a run of `br`, behind it.
+- **Gate self-weakening**: never weaken a contract, strengthen a `requires`, add an axiom, or drop a case to land a change. If a
+  gate is wrong, show the evidence, and say what its fix lets through.
+- **Tautological tests**: a planted bug counts only if the check fails for the reason named in its `expect`, and the unchanged
+  copy passes. A survivor is never dropped. It has found a hole.
+- **Proof-class inflation**: say "proved" only of what `bazel build //...` with exit 0 proved, "tested" of the rest, and name the
+  two equalities apart. `br` has no meaning in AnTT, so nothing is "proved equal to `br`".
+
+A **self-speedup is MAINTENANCE, not a win**: a win needs `br` live in the SAME invocation, with equal output. **Reporting a loss
+is a success**: one line, revert, next lever.
+
+---
+
+## RULE NUMBER 1: NO FILE DELETION
+
+**YOU ARE NEVER ALLOWED TO DELETE A FILE WITHOUT EXPRESS PERMISSION.** Even a new file that you yourself created, such as a test code file. You have a horrible track record of deleting critically important files or otherwise throwing away tons of expensive work. As a result, you have permanently lost any and all rights to determine that a file or folder should be deleted.
+
+**YOU MUST ALWAYS ASK AND RECEIVE CLEAR, WRITTEN PERMISSION BEFORE EVER DELETING A FILE OR FOLDER OF ANY KIND.**
+
+---
+
+## Irreversible Git & Filesystem Actions — DO NOT EVER BREAK GLASS
+
+1. **Absolutely forbidden commands:** `git reset --hard`, `git clean -fd`, `rm -rf`, or any command that can delete or overwrite code/data must never be run unless the user explicitly provides the exact command and states, in the same message, that they understand and want the irreversible consequences.
+2. **No guessing:** If there is any uncertainty about what a command might delete or overwrite, stop immediately and ask the user for specific approval. "I think it's safe" is never acceptable.
+3. **Safer alternatives first:** When cleanup or rollbacks are needed, request permission to use non-destructive options (`git status`, `git diff`, `git stash`, copying to backups) before ever considering a destructive command.
+4. **Mandatory explicit plan:** Even after explicit user authorization, restate the command verbatim, list exactly what will be affected, and wait for a confirmation that your understanding is correct. Only then may you execute it—if anything remains ambiguous, refuse and escalate.
+5. **Document the confirmation:** When running any approved destructive command, record (in the session notes / final response) the exact user text that authorized it, the command actually run, and the execution time. If that record is absent, the operation did not happen.
+
+---
+
+## Git Branch: ONLY Use `main`, NEVER `master`
+
+**The default branch is `main`. The `master` branch exists only for legacy URL compatibility.**
+
+- **All work happens on `main`**
+- **Never reference `master` in code or docs**
+- **The `master` branch must stay synchronized with `main`**: after pushing to `main`, also push to `master`:
+  ```bash
+  git push origin main:master
+  ```
+
+---
+
+## Privacy
+
+- The real trackers that the port was compared on are private. Their contents, ids, titles and paths never go into this
+  repository: not as cases, goldens, logs or examples. Record counts only, as `docs/PARITY.md` does.
+- `corpus_cases.py` and `corpus_check.py` read the trackers where they are, from a list named by `CORPUS`, which stays outside
+  this folder.
+- No host names, home folders or local mount points in committed files. Paths in scripts come from the environment.
+
+---
+
+## Toolchain: Rattle, AnTT and Bazel
+
+- **Rattle** at commit `3237c149`, x86-64-v3 Linux only. Each checkout says where Rattle is in its own `.bazelrc`
+  (`common --override_module=rattle=/path/to/checkout/rattle`), which git ignores.
+- **The verdict** is `bazel build //...` with exit status 0. A `.dev` trial is not a proof.
+- **The spec alone** checks with `antt`, without the Rattle compiler, against the stand-in types in `alone/types.antt`.
+  Keep them in step with `beads_rattle/src/lib.rt`.
+- **Python 3.11 or later** for the scripts. Run them with `python3 -I`.
+- The core (`beads_rattle/`) is `#![total]`. No axioms, no `unsafe`.
+
+---
+
+## The Method: Two Equalities
+
+```
+br 0.7.6  ==  the spec in AnTT  ==  the code in Rattle
+       tested on goldens          proved by the compiler
+```
+
+The order of work for a command, and never another:
+
+1. **Cases**: in `cases.py`, which writes `cases.tsv`. Look for two errors in one input.
+2. **Goldens**: `golden-capture.sh` runs `br` through `legacy/oracle.py`, three times for each case. Only it writes
+   `goldens.json`.
+3. **Clauses**: in `docs/SPEC.md`. Each names its cases, and each case has a clause (`spec_cases.py`).
+4. **Spec**: in `beads_rattle/specs/`, in the shape of the plain loop. `vectors.py` turns the goldens into equations in
+   `beads_rattle/proofs/Vectors.antt`, and `check-spec.sh` checks them.
+5. **Wrong specs**: one in `bugs.toml` for each decision that a person could get wrong. All must be caught.
+6. **Code**: in `beads_rattle/src/`, one function for each definition of the spec, with `ensures { result ≡ twin.f … }`.
+   Invariants first, then lemmas about the spec, in `beads_rattle/proofs/`.
+7. **Shell and program**: `shell/` and `tool/`. Short, and read line by line.
+8. **Wrong programs**: `code-bugs.toml` and `shell-bugs.toml`. All must be caught.
+9. **Parity**: `built-conform.sh` on all cases, `compare_random.py` on random and real files.
+10. **Speed**: only under the same contract, with `br` in the same run.
+
+A difference from `br` that a person agreed to goes in `docs/DISCREPANCIES.md` with a number, and in `differences.tsv` for
+the cases it explains. Any other difference is a bug.
+
+### The gates
+
+The scripts are those of the skills porting-to-rattle (`$SKILL`) and rattle-mega-skill (`$RATTLE_SKILL`). Paste each one's last
+line into `docs/STATE.md`.
+
+```bash
+python3 -I $SKILL/scripts/spec_cases.py docs/SPEC.md cases.tsv
+python3 -I vectors.py && bash $SKILL/scripts/check-spec.sh --types alone/types.antt beads_rattle
+bash $SKILL/scripts/plant-bugs.sh bugs.toml beads_rattle -- bash $SKILL/scripts/check-spec.sh --types TYPES .
+bazel build //...
+bash $SKILL/scripts/plant-bugs.sh code-bugs.toml . -- bash $RATTLE_SKILL/scripts/rattle-check.sh --build //beads_rattle
+bash $SKILL/scripts/built-conform.sh //tool:beads --no-stderr --refuses differences.tsv --answers 5 cases.tsv goldens.json \
+  -- --jsonl /dev/stdin --now 1790000000
+```
+
+---
+
+## Code Editing Discipline
+
+### No Script-Based Changes
+
+**NEVER** run a script that processes/changes code files in this repo. Brittle regex-based transformations create far more problems than they solve.
+
+- **Always make code changes manually**, even when there are many instances
+- For many simple changes: use parallel subagents
+- For subtle/complex changes: do them methodically yourself
+
+Generated files are the exception, and only their generators write them: `cases.tsv` (`cases.py`), `goldens.json`
+(`golden-capture.sh`), `beads_rattle/proofs/Vectors.antt` (`vectors.py`), `docs/SURFACE.tsv` (`surface.py`).
+
+### No File Proliferation
+
+If you want to change something or add a feature, **revise existing code files in place**.
+
+**NEVER** create variations like `write_v2.rt`, `Write_improved.antt` or `cases_new.py`.
+
+New files are reserved for **genuinely new functionality** that makes zero sense to include in any existing file: a new spec
+module for a new command, say, and its code beside it.
+
+---
+
+## Project Structure
+
+```
+beads_rattle/            the core crate, #![total]
+  specs/                 the spec in AnTT; specs/Lib.antt lists the modules
+  src/                   the code; src/lib.rt has the types and the entry points
+  proofs/                answers to goals; proofs/Lib.antt exports them; Vectors.antt is generated
+shell/                   files, the clock, arguments
+tool/                    the program, //tool:beads and //tool:beads.o3
+alone/types.antt         stand-ins for the core's types
+legacy/                  oracle.py, fixed_clock.c, LICENSE.beads_rust
+docs/                    SPEC.md, DISCREPANCIES.md, PARITY.md, REPORT.md, STATE.md, PLAN.md, SKILL-FRICTION.md, SURFACE.tsv
+```
+
+`docs/STATE.md` is the first thing to read when you take over: the phase, the gates' last lines, and what is next.
+
+---
+
+## Before You Commit
+
+- The gates that the change touches, with their last lines in `docs/STATE.md`
+- `ubs` on the changed Python files
+- `git diff --cached --name-only`: name the files, never `git add .` on a tree that others work in
+- No private data (see Privacy)

@@ -21,7 +21,7 @@ It is also a test of the two skills that it was made with, so `docs/SKILL-FRICTI
 | How it is run | exactly as in `goldens.json`: `legacy/oracle.py` puts standard input in `.beads/issues.jsonl` of a fresh workspace, and runs `br --no-db` in it |
 | Runtime and its version | None. An ELF file for x86-64 Linux |
 | Pinned for repeatable output | `LC_ALL=C.UTF-8`, `TZ=UTC`, and the clock at 1790000000 by `legacy/fixed_clock.c` (`LD_PRELOAD`) |
-| License | MIT with a rider on who may use it. Its owner asked for this port. It stays private, and is published by nobody but them |
+| License | MIT with a rider on who may use it. Its owner asked for this port, and published it on 2026-12-20 under the same license |
 
 ### Rattle, pinned
 
