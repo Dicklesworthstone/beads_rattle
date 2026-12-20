@@ -950,6 +950,42 @@ add("labels", jsonl(issue("a-1", labels=["z", "b", "z", "B"])), "a-1", "hi", "--
 add("dependencies", jsonl(issue("a-1", dependencies=[dep("a-1", "a-3", "related"), dep("a-1", "a-2"), dep("a-1", "a-2", "parent-child")]),
                           issue("a-2"), issue("a-3")), "a-1", "hi", "--json")
 add("unknown_fields", jsonl(issue("a-1", whatever={"deep": [1]}, zzz=None)), "a-1", "hi", "--json")
+# What the export keeps of the dependencies (S12.8). With --no-db every line is written, so each case shows all of them.
+for name, first, second in (("blocks_found", "blocks", "discovered-from"), ("found_blocks", "discovered-from", "blocks"),
+                            ("blocks_blocks", "blocks", "blocks"), ("related_related", "related", "related"),
+                            ("parents", "parent-child", "parent-child"), ("blocks_related", "blocks", "related")):
+    add("deps_back_" + name, jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", first)]),
+                                   issue("a-2", dependencies=[dep("a-2", "a-1", second, created_at="2026-01-03T00:00:00Z")])),
+        "a-1", "hi", "--json", "--no-db")
+add("deps_kinds", jsonl(issue("a-1", dependencies=[dep("a-1", f"a-{n}", kind) for n, kind in enumerate(
+    ("Blocks", "BLOCKS", "parent_child", "Parent-Child", "waits_for", "custom-kind", "", "Custom_Kind", "Caused_By"), start=2)]),
+    *(issue(f"a-{n}") for n in range(2, 11))), "a-1", "hi", "--json", "--no-db")
+GONE = jsonl(issue("a-1", dependencies=[dep("a-1", "gone-1"), dep("a-1", "a-2", "related"), dep("a-1", "a-3"),
+                                         dep("a-1", "a-4-wisp-x", "related")]),
+             issue("a-2", status="tombstone"), issue("a-3", ephemeral=True), issue("a-4-wisp-x"))
+add("deps_gone", GONE, "a-1", "hi", "--json")
+add("deps_gone_no_db", GONE, "a-1", "hi", "--json", "--no-db")  # refused: the export would lose the wisps
+add("deps_gone_tombstone", jsonl(issue("a-1", dependencies=[dep("a-1", "gone-1"), dep("a-1", "a-2", "related")]),
+                                 issue("a-2", status="tombstone")), "a-1", "hi", "--json", "--no-db")
+# A tombstone anywhere in the file: br takes another path (retention), which sorts the lines by id (add_random_0).
+for name, more in (("plain", {}), ("deleted_long_ago", {"deleted_at": "2026-01-01T00:00:00Z"}),
+                   ("deleted_lately", {"deleted_at": "2026-09-20T00:00:00Z"}),
+                   ("deleted_31_days_ago", {"deleted_at": "2026-08-21T14:13:19Z"}),
+                   ("deleted_30_days_ago", {"deleted_at": "2026-08-22T14:13:21Z"})):
+    UNSORTED = jsonl(issue("a-3"), issue("a-1"), issue("a-2", status="tombstone", **more))
+    add("tomb_" + name, UNSORTED, "a-1", "hi", "--json")
+    add("tomb_" + name + "_no_db", UNSORTED, "a-1", "hi", "--json", "--no-db")
+add("tomb_none", jsonl(issue("a-3"), issue("a-1"), issue("a-2", status="closed")), "a-1", "hi", "--json")
+add("deps_twice", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", created_by="one", metadata='{"n":1}'),
+                                                   dep("a-1", "a-2", created_at="2026-01-05T00:00:00Z", created_by="two"),
+                                                   dep("a-1", "a-2", "BLOCKS", created_by="three")]), issue("a-2")),
+    "a-1", "hi", "--json", "--no-db")
+add("deps_back_twice", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", "related")]),
+                             issue("a-2", dependencies=[dep("a-2", "a-1", "blocks"), dep("a-2", "a-1", "waits-for")])),
+    "a-1", "hi", "--json", "--no-db")
+add("deps_back_db", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", "blocks")]),
+                          issue("a-2", dependencies=[dep("a-2", "a-1", "discovered-from", created_at="2026-01-03T00:00:00Z")])),
+    "a-2", "hi", "--json")
 add("lines_kept", '{"id": "a-2", "title": "two", "created_at": "2026-01-02T03:04:05Z", "updated_at": "2026-01-02T03:04:05Z", "zzz": 1}\r\n'
     "\n  \n" + jsonl(issue("a-1")) + '{"title":"three","id":"a-3","created_at":"2026-01-02T03:04:05+01:00","updated_at":"2026-01-02T03:04:05Z"}',
     "a-1", "hi", "--json")
@@ -977,6 +1013,28 @@ for name, stamp in (("throttled", "20260921_141318_000000000"), ("too_old", "202
         before=["@bundle"])
 add("history_budget", bundle(**{"issues.jsonl": ONE, ".br_history__issues.20260920_000000_000000000.jsonl": "old\n" * 20}),
     "a-1", "hi", "--json", before=["@bundle", "@BR_HISTORY_MAX_BYTES=60"])
+
+
+
+def random_files():
+    """Good files of random_cases.py, with fixed seeds: the export line on many shapes of issues (S12.8)."""
+    import importlib.util
+    import pathlib
+    import random
+    spec = importlib.util.spec_from_file_location("random_cases", pathlib.Path(__file__).with_name("random_cases.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    for seed in range(40):
+        rng = random.Random(1000 + seed)
+        names = ["a-%d" % i for i in range(1, rng.randint(2, 12))]
+        rows = [module.issue(rng, False, name, names) for name in names]
+        rng.shuffle(rows)
+        text = jsonl(*rows)
+        target = rng.choice([row["id"] for row in rows if row.get("status", "open").lower() != "tombstone"] or names)
+        add(f"random_{seed}", text, target, "hi", "--json", *(["--no-db"] * (seed % 2)))
+
+
+random_files()
 
 print("# name\targuments\tstandard input. Written by cases.py. Don't edit this file, edit that one.")
 for name, args, text in CASES:
