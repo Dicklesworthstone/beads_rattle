@@ -18,7 +18,7 @@ commit that wrote this page. Both pass the same goldens. Everything below about 
 | S9 which error wins | the core | The number of the line is in the contract. `br` gives no number, so nothing compares it | proved, and not compared |
 | S12 `comments add` | `write::comments_add`; `shell/src/write.rt` for the locks, the history, the file and `last-touched` | `ensures result ≡ twin.comments_add …` for the answer and the new file. 201 goldens of `comments add`, each with the files it left | proved (core), tested (shell) |
 | S13 the folder around the file | `shell/src/setup.rt`, `shell/src/store.rt` | Goldens `setup_*`, `add_setup_*`, `db_*`, `add_db_*`. `legacy/yamldiff`, `store_check.py` | tested |
-| DISC-002 … DISC-022 | | 114 goldens that the port refuses, by name in `differences.tsv`, with status 7 | excluded |
+| DISC-002 … DISC-022 | | 117 goldens that the port refuses, by name in `differences.tsv`, with status 7 | excluded |
 
 What `br` does is behind "proved" only as far as the goldens and the comparisons below say it. The proofs speak of the spec.
 
@@ -27,7 +27,7 @@ What `br` does is behind "proved" only as far as the goldens and the comparisons
 ```
 build:               bazel build //...   exit 0, no axiom
 check-spec:          ADMITTED, 34 modules, 2061 declarations, 0 refused; 1076 equations
-conform:             PASS, 1104 equal, 114 refused as agreed, 1218 cases; the same for both programs
+conform:             PASS, 1104 equal, 117 refused as agreed, 1221 cases; the same for both programs
 field table:         compare_random.py, field_cases.py: PASS, 14,391 cases (each field with each kind of value), 192
                      refused, 0 differing
 random input:        compare_random.py, random_cases.py, 6,000 files of seed 41: PASS, 0 differing, 20 refused
@@ -38,7 +38,7 @@ br's database:       store_check.py on copies of 147: 13 refused by the setup; o
 YAML reader:         legacy/yamldiff: 4,000,000 made-up files and 4,000,000 actors, 0 dangerous; 230 real files alike
 plant-bugs (spec):   209 of 209 caught
 plant-bugs (code):   96 of 96 caught
-plant-bugs (shell):  PENDING_SHELL
+plant-bugs (shell):  132 of 132 caught, one of them after a case was added for it (round 14)
 ```
 
 conform runs with `--no-stderr --refuses differences.tsv --answers 5 --refusal 7 --state-after 1e`.
@@ -65,3 +65,4 @@ and nothing else.
 | 11 | Real trackers, with the rule of round 8 | It refused 1,709 of 9,097 questions, where the round before refused none: 53 trackers carry the folder on their lines, and `br` prints the same | The rule compares each row's folder with its line's |
 | 12 | `br`'s import, read for what it skips without a flag | Its equality leaves out the folder: a line that got one at an equal `updated_at` is skipped, and the rule of round 8 answered there. A count of rows against lines let through an expired tombstone's row beside an ephemeral line | Each row of `issues` has to be an issue of the file. 10 goldens, made by `br` |
 | 13 | A draft of `update`'s cases, one for each rule of `br`'s validator on a record of the file, with `show` beside each | `br`'s import applies the same rules, so `show` refuses each record that `update` refuses. One of 38: an id of 107 bytes (a 64-byte prefix, a 40-byte hash and `.1`), which `br` refuses above 105 and the reader of S2 reads | Open: the next commit bounds the id, with its cases |
+| 14 | All 132 wrong shells on this code | One survived: the actor's empty value let through. Its case writes `actor:` with nothing after the colon, which an earlier check refuses, so no case came to the value | Three cases with a space after the colon (`add_setup_actor_list_spaced`, `_comment_only`, `_spaced_empty`), refused as DISC-020. Caught by the first |

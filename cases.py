@@ -1189,6 +1189,10 @@ for name, config, more in (
         ("actor_null", "actor: ~\n", []),
         ("actor_number", "actor: 0x10\n", []),
         ("actor_list", "actor:\n- carol\n- dan\n", []),
+        # With a space after the colon and nothing more on the line, or only a comment: what follows decides.
+        ("actor_list_spaced", "actor: \n- carol\n- dan\n", []),
+        ("actor_comment_only", "actor: # me\n", []),
+        ("actor_spaced_empty", "actor: \n", []),
         ("env_actor_mixed", "", ["@BD_Actor=eve"]),
         ("ignored", IGNORED, [])):
     add("setup_" + name, configured(config), "a-1", "hi", "--json", before=["@bundle", *more])

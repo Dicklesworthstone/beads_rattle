@@ -9,12 +9,13 @@ Last gates, on the tree of the commit that wrote this page. The build host ran t
 porting-to-rattle, as AGENTS.md has them:
 
 ```
-check-spec:          ADMITTED, 34 modules, 2061 declarations, 0 refused; 1076 equations (vectors.py, goldens b6499c8a…)
+check-spec:          ADMITTED, 34 modules, 2061 declarations, 0 refused; 1076 equations (vectors.py, goldens c6c1b467…)
 plant-bugs (spec):   209 planted, 209 CAUGHT
 build:               bazel build //...  exit 0
 plant-bugs (code):   96 planted, 96 CAUGHT
-plant-bugs (shell):  PENDING_SHELL
-conform (beads):     {"verdict": "PASS", "passed": 1104, "refused_as_agreed": 114, "failed": 0, "unclear": 0, "pending": 0, "cases": 1218}
+plant-bugs (shell):  132 of 132 CAUGHT in three runs on this code: 98 (1 SURVIVED, shell_setup_actor_empty_value), 33,
+                     and that one again after add_setup_actor_list_spaced: {"verdict": "PASS", "planted": 1, "CAUGHT": 1}
+conform (beads):     {"verdict": "PASS", "passed": 1104, "refused_as_agreed": 117, "failed": 0, "unclear": 0, "pending": 0, "cases": 1221}
 conform (beads.o3):  the same
 random:              {"verdict": "PASS", "cases": 6000, "seed": 41, "differing": [], "refused": 20}
 field table:         {"verdict": "PASS", "cases": 14391, "seed": 1, "differing": [], "refused": 192}
