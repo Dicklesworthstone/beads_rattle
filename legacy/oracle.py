@@ -65,8 +65,26 @@ def only_one(ws):
         yield ws
 
 
+def command_words(args):
+    """The command and its subcommand, as clap finds them: past options, such as a global option before the command,
+    and past the values of br's three global options that take one in the next word. With the aliases of cli/mod.rs."""
+    words, i = [], 0
+    while i < len(args) and len(words) < 2:
+        word = args[i]
+        if word == "--":
+            break
+        if word.startswith("-") and word != "-":
+            i += 2 if word in ("--db", "--actor", "--lock-timeout") else 1
+            continue
+        words.append({"comment": "comments"}.get(word, word) if not words
+                     else {"rm": "remove"}.get(word, word) if words == ["dep"] else word)
+        i += 1
+    return tuple(words)
+
+
 def writes(args):
-    return any(tuple(args[:len(words)]) == words for words in WRITES)
+    found = command_words(args)
+    return any(found[:len(words)] == words for words in WRITES)
 
 
 def named_database(place):
