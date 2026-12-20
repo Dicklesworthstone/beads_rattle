@@ -967,6 +967,26 @@ add("deps_gone", GONE, "a-1", "hi", "--json")
 add("deps_gone_no_db", GONE, "a-1", "hi", "--json", "--no-db")  # refused: the export would lose the wisps
 add("deps_gone_tombstone", jsonl(issue("a-1", dependencies=[dep("a-1", "gone-1"), dep("a-1", "a-2", "related")]),
                                  issue("a-2", status="tombstone")), "a-1", "hi", "--json", "--no-db")
+# Fields of the export line that the cases above leave open (S12.8).
+add("export_bypass_false", jsonl(issue("a-1", bypassed_policy=False, bypass_reason="", policy_gates_fired=[])), "a-1", "hi", "--json")
+add("export_bypass_reason_only", jsonl(issue("a-1", bypass_reason="r", policy_gates_fired=["z", "a", "z"])), "a-1", "hi", "--json")
+add("export_bypass_gates", jsonl(issue("a-1", bypassed_policy=True, policy_gates_fired=["z", "a", "z", ""])), "a-1", "hi", "--json")
+add("export_comments_same_twice", jsonl(issue("a-1", comments=[comment("a-1", id=2), comment("a-1", id=2)])), "a-1", "hi", "--json")
+add("export_link_fields", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", metadata=' {"a": 1, "b":[ ]} ', created_by="", thread_id=""),
+                                                         dep("a-1", "a-3", metadata="\t", created_by=" ", thread_id=" t ")]),
+                                issue("a-2"), issue("a-3")), "a-1", "hi", "--json")
+add("export_link_nulls", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", metadata=None, created_by=None, thread_id=None)]),
+                               issue("a-2")), "a-1", "hi", "--json")
+add("export_flags", jsonl(issue("a-1", ephemeral=False, pinned=False, is_template=True, estimated_minutes=0, original_size=0,
+                                compaction_level=0, compacted_at_commit="")), "a-1", "hi", "--json")
+add("export_comments_tied", jsonl(issue("a-1", comments=[
+    comment("a-1", id=1, author="b", text="x"), comment("a-1", id=2, author="a", text="y"), comment("a-1", id=3, author="a", text="x"),
+    comment("a-1", id=4, author="a", text="x", created_at="2026-01-02T03:04:05.5Z"),
+    comment("a-1", id=5, author="a", text="x", created_at="2026-01-02T04:04:05+01:00")])), "a-1", "hi", "--json")
+add("export_wisp_comments", jsonl(issue("a-0-wisp-q", comments=[comment("a-0-wisp-q", id=9)]),
+                                  issue("a-1", comments=[comment("a-1", id=2)])), "a-1", "hi", "--json")
+add("export_others_no_db", jsonl(issue("a-2", created_at="2026-01-05T00:00:00Z", updated_at="2026-01-01T00:00:00Z", status="closed"),
+                                 issue("a-1"), issue("a-10", issue_type="Bug", status="Open")), "a-1", "hi", "--json", "--no-db")
 # A tombstone anywhere in the file: br takes another path (retention), which sorts the lines by id (add_random_0).
 for name, more in (("plain", {}), ("deleted_long_ago", {"deleted_at": "2026-01-01T00:00:00Z"}),
                    ("deleted_lately", {"deleted_at": "2026-09-20T00:00:00Z"}),

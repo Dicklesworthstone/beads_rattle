@@ -319,9 +319,10 @@ Copied, since nobody has said otherwise:
 `br` runs with its database, as agents run it, in a folder that has only the file: so what it writes is what a database that has just
 read the file writes. The answer is standard output, the status, and the files after the command (legacy/oracle.py prints them).
 
-- **S12.1** The file is read as for the commands that read, and a write refuses more: an id that isn't in the file, a tombstone, two
-  comments of one issue with one number. The id is whole, in any case (S1.4); `br` also takes the end of one (DISC-012).
-  Cases: add_missing, add_tombstone, add_comments_renumbered, add_empty_file, add_refused_file, add_upper_id, add_partial_id
+- **S12.1** The file is read as for the commands that read, and a write refuses more: an id that isn't in the file or is a wisp's,
+  and a tombstone. Two equal comments of an issue with one number are written once (S3.3). The id is whole, in any case (S1.4);
+  `br` also takes the end of one (DISC-012). Cases: add_missing, add_tombstone, add_comments_renumbered, add_empty_file,
+  add_refused_file, add_upper_id, add_partial_id, add_export_comments_same_twice, add_random_*
 - **S12.2** The text: the file of `--file`, or `-m`/`--message`, or the words, joined by one space, in that order. Refused if it is
   blank, holds a NUL, or the file can't be read. `-f -` reads standard input, which is empty here. Cases: add_words, add_message*,
   add_file*, add_no_text, add_empty, add_blank, add_wide_blank, add_escapes, add_text_like_option
@@ -335,19 +336,29 @@ read the file writes. The answer is standard output, the status, and the files a
   add_comments_not_positive, add_comments_shared_number, add_created_later
 - **S12.6** The answer: with `--json` the comment as one object and a line feed, also with `-q`; without it `Comment added to ID`.
   Cases: add_first, add_plain, add_quiet
-- **S12.7** The issue's line becomes its export line, in its place. Every other line stays, without the `\r` and `\n` at its end and
-  with one `\n`; lines that are blank go. Cases: add_lines_kept, add_full_other, add_next_number
-- **S12.8** The export line is the record of S5.5 without `source_repo_path`, with `bypassed_policy`, `bypass_reason` and
-  `policy_gates_fired` behind `closed_by_session`, then `labels`, `dependencies` and `comments`, each if there is one. Dependencies are
-  sorted by their target, then type, with `created_by` (`import` if none), `metadata` (`{}` if none) and `thread_id`. Comments are
-  sorted by date, author, text and number. Cases: add_full, add_dated, add_labels, add_dependencies, add_comments_sorted,
-  add_unknown_fields, add_closed, add_closed_without_date
+- **S12.7** The issue's line becomes its export line, in its place. Every other line stays, without the `\r` at its end and with
+  one `\n`; lines that are blank go. If an issue of the file that isn't a wisp is a tombstone, the lines are sorted by their ids, as
+  bytes: `br` then takes the path that keeps tombstones, and none of them is too old to be kept. Cases: add_lines_kept, add_full_other,
+  add_next_number, add_tomb_*, add_random_*
+- **S12.8** The export line is the record of S5.5 without `source_repo_path`, and with `updated_at` now. If `bypassed_policy` is true,
+  `bypassed_policy`, `bypass_reason` (if not empty) and `policy_gates_fired` (as it is, if not empty) stand behind `closed_by_session`;
+  else none of them. Then `labels`, `dependencies` and `comments`, each if there is one.
+  - **S12.8.1** A dependency stays if its target is an issue of the file that isn't a wisp; a tombstone counts. Of two with one target
+    and one kind S3.2 keeps one. Each is `issue_id`, `depends_on_id`, `type` as in S3.2, `created_at`, `created_by` (`import` if it isn't
+    there or is null), `metadata` (`{}` if it is blank, else as it is) and `thread_id` (empty if none), sorted by target, then type, as
+    bytes. Cases: add_dependencies, add_deps_*, add_export_link_*, add_random_*
+  - **S12.8.2** Comments have the numbers of S5.6, with the new one, sorted by date, author, text and number. Cases:
+    add_comments_sorted, add_export_comments_*, add_export_wisp_comments
+  Cases: add_full, add_dated, add_labels, add_unknown_fields, add_closed, add_closed_without_date, add_export_bypass_*,
+  add_export_flags, add_random_*
 - **S12.9** Before the file changes, a copy of it goes to `.beads/.br_history/issues.YYYYMMDD_HHMMSS_NNNNNNNNN.jsonl`, named by now,
   with `.meta.json` beside it that has its SHA-256. Not if the latest copy has that SHA-256, or is less than 5 seconds old. Copies older
   than 30 days go, and all but the newest 100. Cases: add_history_*
 - **S12.10** `.beads/last-touched` is the id and the actor, each with a line feed. `issues.jsonl` and it get mode 600, the history the
   mode of the umask. The locks `.write.lock`, `.br-db-write-H.lock` and `.br-jsonl-write-H.lock` stay, also after a refusal, where H
   begins a SHA-256 of the path. Cases: all add_*
-- **S12.11** With `--no-db` the whole file is written as export lines, in the order of the ids. Cases: add_no_db
+- **S12.11** With `--no-db` each issue that isn't a wisp is written as its export line, in the order of the ids, as bytes. The others
+  keep their `updated_at` (S2.6.4). Refused if the file has a wisp: `br` won't write a file that lost issues. Cases: add_no_db,
+  add_deps_gone_no_db, add_deps_gone_tombstone, add_export_others_no_db, add_tomb_*_no_db, add_random_*
 - **S12.12** With `--no-auto-flush` `br` writes its database and not the file. The port has none, and refuses (DISC-019).
   Cases: add_no_auto_flush

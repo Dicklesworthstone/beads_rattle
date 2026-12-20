@@ -3,14 +3,17 @@
 The cases of differences.tsv are those where `br` answers and the port refuses, each with its DISC number.
 """
 import base64
+import hashlib
 import json
 import pathlib
 
 HERE = pathlib.Path(__file__).parent
 NOW = 1790000000  # as in legacy/oracle.py
 LIMIT = 9000  # bytes of input for one equation
-OF_THE_SHELL = ("show_no_db", "comments_no_id")  # it refuses these without asking the core
-PENDING = ("add_",)  # captured, and the spec has no function for them yet: conform.sh --pending add_
+OF_THE_SHELL = ("show_no_db", "comments_no_id", "add_no_auto_flush")  # it refuses these without asking the core
+PENDING = ()  # captured, and the spec has no function for them yet: conform.sh --pending
+SHOWN_NOW = b"2026-09-21T14:13:20Z"  # NOW, as br prints it
+ACTORS = ("BD_ACTOR", "BEADS_ACTOR", "USER", "LOGNAME", "USERNAME")
 
 HEAD = """-- Goldens of the original, as computations of the spec. vectors.py writes this: don't edit.
 
@@ -20,6 +23,8 @@ from Rattle.beads_rattle.specs.Cycles use cycles
 from Rattle.beads_rattle.specs.Listing use list
 from Rattle.beads_rattle.specs.Search use search
 from Rattle.beads_rattle.specs.Show use comments, show
+from Rattle.beads_rattle.specs.Dates use date, or_no_date
+from Rattle.beads_rattle.specs.Write use comments_add
 from Rattle.beads_rattle.types use Order
 from RattleGenerated.Prelude use Err, Ok, Result
 from std.Bool use Bool, false, true
@@ -43,13 +48,13 @@ def listed(data):
 
 
 def inputs():
-    """Each case's standard input. goldens.json has only its hash, so this reads the third field of cases.tsv."""
+    """Each case's arguments and standard input. goldens.json has only a hash of the input, so this reads cases.tsv."""
     found = {}
     for line in (HERE / "cases.tsv").read_text().splitlines():
         if line.startswith("#"):
             continue
-        name, _, text = line.split("\t")
-        found[name] = bytes.fromhex(text[4:]) if text.startswith("hex:") else json.loads(text).encode()
+        name, arguments, text = line.split("\t")
+        found[name] = (json.loads(arguments), bytes.fromhex(text[4:]) if text.startswith("hex:") else json.loads(text).encode())
     return found
 
 
@@ -72,6 +77,46 @@ def filtered(words):
             asked[word].append(words.pop(0))
     states, kinds, labels = map(texts, asked.values())
     return f"list {limit} (record {{ states = {states}; kinds = {kinds}; labels = {labels}; all = {every} }})"
+
+
+def option(words, *names):
+    """The value of the last of these options, and the words without them."""
+    value, rest = None, []
+    while words:
+        word = words.pop(0)
+        if word in names and words:
+            value = words.pop(0)
+        else:
+            rest.append(word)
+    return value, rest
+
+
+def added(arguments, text):
+    """`comments add`: the spec's call, and the issues.jsonl that it reads. S12.2 to S12.4 are the shell's: this applies
+    them to the case's words, and the goldens check that, too. None if the text comes from a file that isn't there."""
+    env = {word[1:].split("=", 1)[0]: word.split("=", 1)[1] for word in arguments if word.startswith("@") and "=" in word}
+    files = json.loads(text) if "@bundle" in arguments else {".beads/issues.jsonl": text}
+    config = dict(line.split(": ", 1) for line in files.get(".beads/config.yaml", "").splitlines() if ": " in line)
+    words = [word for word in arguments if not word.startswith("@")][2:]
+    after = words[words.index("--") + 1:] if "--" in words else []  # after `--` every word is text
+    words = words[:words.index("--")] if "--" in words else words
+    path, words = option(words, "-f", "--file")
+    if path is not None and path != "-" and path not in files:
+        return None  # the shell can't read it
+    message, words = option(words, "-m", "--message")
+    message = message if path is None else "" if path == "-" else files[path]  # `-` is standard input: empty here
+    author, words = option(words, "--author")
+    actor, words = option(words, "--actor")
+    _, words = option(words, "--lock-timeout")
+    flags = {word for word in words if word.startswith("-")}
+    words = [word for word in words if not word.startswith("-")] + after
+    target, said = words[0], message if message is not None else " ".join(words[1:])
+    layer = next((one for one in (actor, env.get("BD_ACTOR"), config.get("actor")) if one and one.strip()), None)
+    who = next((one for one in (author, layer, *map(env.get, ACTORS)) if one and one.strip()), "unknown")
+    now = f"(or_no_date (date {listed(SHOWN_NOW)}))"
+    call = (f"comments_add {now} {str('--no-db' in flags).lower()} {str('--json' in flags).lower()} {listed(target.encode())}"
+            f" {listed(who.encode())} {listed(said.encode())}")
+    return call, files[".beads/issues.jsonl"].encode()
 
 
 def call(words):
@@ -107,11 +152,28 @@ def main():
     differences = {
         line.split("\t")[0] for line in (HERE / "differences.tsv").read_text().splitlines() if line and line[0] != "#"
     }
-    text_of, lines, left, pending = inputs(), [HEAD], [], 0
+    text_of, lines, left, pending, stale = inputs(), [HEAD], [], 0, []
     for name, case in json.loads((HERE / "goldens.json").read_text())["cases"].items():
-        text = text_of[name]
-        if name.startswith(PENDING):
+        arguments, text = text_of[name]
+        if arguments != case["arguments"] or hashlib.sha256(text).hexdigest() != case["stdin_sha256"]:
+            stale.append(name)  # the case changed after its capture: conform.sh calls it UNCLEAR
+            continue
+        if PENDING and name.startswith(PENDING):
             pending += 1
+            continue
+        if [word for word in case["arguments"] if not word.startswith("@")][:2] == ["comments", "add"]:
+            made = added(case["arguments"], text.decode())
+            if case["exit"] == 2 or made is None or len(made[1]) > LIMIT or name in OF_THE_SHELL:
+                left.append(name)
+                continue
+            answer = f"{made[0]} {listed(made[1])}"
+            out, _, files = unpack(case["out"]).partition(b"\x1e")
+            if case["exit"] == 0 and name not in differences:
+                file = next(content for path, mode, content in json.loads(files) if path == ".beads/issues.jsonl")
+                lines.append(f"pub {name} : {answer} ≡ Ok (record {{ out = {listed(out)}; file = {listed(file.encode())} }})\n"
+                             f"{name} = refl\n")
+            else:
+                lines.append(f"pub {name} : is_refused ({answer}) ≡ true\n{name} = refl\n")
             continue
         if case["exit"] == 2 or len(text) > LIMIT or name in OF_THE_SHELL:
             left.append(name)
@@ -125,7 +187,8 @@ def main():
         else:
             lines.append(f"pub {name} : is_refused ({answer}) ≡ true\n{name} = refl\n")
     (HERE / "beads_rattle/proofs/Vectors.antt").write_text("\n".join(lines))
-    print(len(lines) - 1, "vectors; pending:", pending, "; left to the running program:", " ".join(left))
+    print(len(lines) - 1, "vectors; pending:", pending, "; changed since they were captured:", " ".join(stale) or "none",
+          "; left to the running program:", " ".join(left))
 
 
 main()
