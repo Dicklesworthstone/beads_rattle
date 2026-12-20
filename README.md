@@ -202,7 +202,8 @@ The 8 commands and 21 options here (5 of them in part) answered 49.6% of 510,875
 ## How It Is Checked
 
 The gates, and what each said last, are in [docs/STATE.md](docs/STATE.md). The commands come from the skills porting-to-rattle and
-rattle-mega-skill.
+rattle-mega-skill. The table is for the eight commands that read, on the tree before the write code. That code,
+`beads_rattle/src/write.rt`, has open goals until its proofs are in, and `bazel build //...` fails on it until then.
 
 | Gate | Shows | Last |
 |---|---|---|
