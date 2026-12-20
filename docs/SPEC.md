@@ -313,3 +313,41 @@ Copied, since nobody has said otherwise:
 
 - **S11.1** Each run with `--no-db` imports the file into a new database, and asks that. With a database it does so once for each change of
   the file.
+
+## S12. `comments add`, the first command that writes
+
+`br` runs with its database, as agents run it, in a folder that has only the file: so what it writes is what a database that has just
+read the file writes. The answer is standard output, the status, and the files after the command (legacy/oracle.py prints them).
+
+- **S12.1** The file is read as for the commands that read, and a write refuses more: an id that isn't in the file, a tombstone, two
+  comments of one issue with one number. The id is whole, in any case (S1.4); `br` also takes the end of one (DISC-012).
+  Cases: add_missing, add_tombstone, add_comments_renumbered, add_empty_file, add_refused_file, add_upper_id, add_partial_id
+- **S12.2** The text: the file of `--file`, or `-m`/`--message`, or the words, joined by one space, in that order. Refused if it is
+  blank, holds a NUL, or the file can't be read. `-f -` reads standard input, which is empty here. Cases: add_words, add_message*,
+  add_file*, add_no_text, add_empty, add_blank, add_wide_blank, add_escapes, add_text_like_option
+- **S12.3** The author: `--author` unless it is blank, then the actor of S12.4 if it comes from `--actor`, `BD_ACTOR` or the config,
+  then the first of `BD_ACTOR`, `BEADS_ACTOR`, `USER`, `LOGNAME`, `USERNAME` that isn't blank, then `unknown`. Refused if longer than
+  200 bytes. Cases: add_author*, add_actor, add_env_*, add_config_actor
+- **S12.4** The actor, in `last-touched`: `--actor`, `BD_ACTOR` or `actor` of `.beads/config.yaml`, then `USER`, then `unknown`.
+  Cases: add_env_*, add_actor, add_author_and_actor, add_config_actor
+- **S12.5** The comment's number is the greatest that S5.6 gives in the file, plus one, or 1. Its date is now. The issue's
+  `updated_at` becomes now, also when it was made later. Cases: add_first, add_next_number, add_on_one_with_comments,
+  add_comments_not_positive, add_comments_shared_number, add_created_later
+- **S12.6** The answer: with `--json` the comment as one object and a line feed, also with `-q`; without it `Comment added to ID`.
+  Cases: add_first, add_plain, add_quiet
+- **S12.7** The issue's line becomes its export line, in its place. Every other line stays, without the `\r` and `\n` at its end and
+  with one `\n`; lines that are blank go. Cases: add_lines_kept, add_full_other, add_next_number
+- **S12.8** The export line is the record of S5.5 without `source_repo_path`, with `bypassed_policy`, `bypass_reason` and
+  `policy_gates_fired` behind `closed_by_session`, then `labels`, `dependencies` and `comments`, each if there is one. Dependencies are
+  sorted by their target, then type, with `created_by` (`import` if none), `metadata` (`{}` if none) and `thread_id`. Comments are
+  sorted by date, author, text and number. Cases: add_full, add_dated, add_labels, add_dependencies, add_comments_sorted,
+  add_unknown_fields, add_closed, add_closed_without_date
+- **S12.9** Before the file changes, a copy of it goes to `.beads/.br_history/issues.YYYYMMDD_HHMMSS_NNNNNNNNN.jsonl`, named by now,
+  with `.meta.json` beside it that has its SHA-256. Not if the latest copy has that SHA-256, or is less than 5 seconds old. Copies older
+  than 30 days go, and all but the newest 100. Cases: add_history_*
+- **S12.10** `.beads/last-touched` is the id and the actor, each with a line feed. `issues.jsonl` and it get mode 600, the history the
+  mode of the umask. The locks `.write.lock`, `.br-db-write-H.lock` and `.br-jsonl-write-H.lock` stay, also after a refusal, where H
+  begins a SHA-256 of the path. Cases: all add_*
+- **S12.11** With `--no-db` the whole file is written as export lines, in the order of the ids. Cases: add_no_db
+- **S12.12** With `--no-auto-flush` `br` writes its database and not the file. The port has none, and refuses (DISC-019).
+  Cases: add_no_auto_flush

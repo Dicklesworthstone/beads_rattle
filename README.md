@@ -1,11 +1,16 @@
 # beads_rattle
 
-`br ready --json` and `br blocked --json`, as `br --no-db` answers them from `.beads/issues.jsonl`, in
-[Rattle](https://github.com/anthropics/rattle). For every input, the code is proved to compute what `beads_rattle/specs/` says, and
-to end without a panic. That the spec is what `br` 0.7.6 does is tested. `docs/REPORT.md` says how far each goes.
+The commands of `br` 0.7.6 that read, ported to [Rattle](https://github.com/anthropics/rattle): `ready`, `blocked`, `show`, `list`,
+`comments`, `dep cycles` and `search`, with `--json`, from `.beads/issues.jsonl`. For every input, the code is proved to compute what
+`beads_rattle/specs/` says, and to end without a panic. That the spec is what `br` does is tested. `docs/REPORT.md` says how far each
+goes.
+
+It isn't all of `br`. `docs/SURFACE.tsv` lists every command and option of `br`, with 30 days of use: 8 of 101 commands and 21
+of 521 options are there (5 of them in part), and they answer about half of what agents ran. What is missing is mostly the commands that write.
 
 It may refuse a file that `br` reads (`docs/DISCREPANCIES.md`), and then it says which line. No file is known where the two
-answer differently.
+answer differently, but for DISC-017: on large trackers `br search` loses some issues, by a bug in its SQL engine, and the port
+doesn't.
 
 ## Build
 

@@ -10,6 +10,7 @@ HERE = pathlib.Path(__file__).parent
 NOW = 1790000000  # as in legacy/oracle.py
 LIMIT = 9000  # bytes of input for one equation
 OF_THE_SHELL = ("show_no_db", "comments_no_id")  # it refuses these without asking the core
+PENDING = ("add_",)  # captured, and the spec has no function for them yet: conform.sh --pending add_
 
 HEAD = """-- Goldens of the original, as computations of the spec. vectors.py writes this: don't edit.
 
@@ -106,9 +107,12 @@ def main():
     differences = {
         line.split("\t")[0] for line in (HERE / "differences.tsv").read_text().splitlines() if line and line[0] != "#"
     }
-    text_of, lines, left = inputs(), [HEAD], []
+    text_of, lines, left, pending = inputs(), [HEAD], [], 0
     for name, case in json.loads((HERE / "goldens.json").read_text())["cases"].items():
         text = text_of[name]
+        if name.startswith(PENDING):
+            pending += 1
+            continue
         if case["exit"] == 2 or len(text) > LIMIT or name in OF_THE_SHELL:
             left.append(name)
             continue
@@ -121,7 +125,7 @@ def main():
         else:
             lines.append(f"pub {name} : is_refused ({answer}) ≡ true\n{name} = refl\n")
     (HERE / "beads_rattle/proofs/Vectors.antt").write_text("\n".join(lines))
-    print(len(lines) - 1, "vectors; left to the running program:", " ".join(left))
+    print(len(lines) - 1, "vectors; pending:", pending, "; left to the running program:", " ".join(left))
 
 
 main()

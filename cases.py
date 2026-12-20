@@ -878,6 +878,106 @@ search("refused_file", FOUND + "{", "needle")
 search("empty_file", "", "needle")
 search("empty_and_refused", FOUND + "{", "")
 
+
+
+# ---- S12: comments add. The answer, and the files after it (legacy/oracle.py)
+def add(name, text, *words, before=()):
+    case("add_" + name, text, [*before, "comments", "add", *words])
+
+
+def bundle(**files):
+    """A folder: issues.jsonl, config.yaml and what else the case names, by its path under .beads/ with / as __."""
+    out = {".beads/config.yaml": "issue_prefix: zz\n"}
+    out.update({".beads/" + path.replace("__", "/"): data for path, data in files.items()})
+    return json.dumps(out, ensure_ascii=False)
+
+
+TALKED = jsonl(issue("a-1"), issue("a-2", comments=[comment("a-2", id=7), comment("a-2", id=3, text="older", created_at="2026-01-01T00:00:00Z")]),
+               issue("a-3"))
+add("first", ONE, "a-1", "hello", "--json")
+add("next_number", TALKED, "a-1", "hello", "--json")
+add("on_one_with_comments", TALKED, "a-2", "third", "--json")
+add("words", ONE, "a-1", "two", "words", " three ", "--json")
+add("message", ONE, "a-1", "-m", "by -m", "--json")
+add("message_long", ONE, "a-1", "--message", "by --message", "--json")
+add("message_and_words", ONE, "a-1", "words", "-m", "the message", "--json")
+add("no_text", ONE, "a-1", "--json")
+add("empty", ONE, "a-1", "", "--json")
+add("blank", ONE, "a-1", " \t\n", "--json")
+add("wide_blank", ONE, "a-1", "\u3000\u00a0", "--json")
+add("escapes", ONE, "a-1", 'q"b\\s/ line\nline\ttab \x01\x1f\x7f \u00e9 \U0001f600 \u2028 </script>', "--json")
+add("text_like_option", ONE, "a-1", "--", "-x", "--json")
+add("file", bundle(**{"issues.jsonl": ONE, "note.txt": "from a file\n"}), "a-1", "--file", ".beads/note.txt", "--json", before=["@bundle"])
+add("file_short", bundle(**{"issues.jsonl": ONE, "note.txt": "f"}), "a-1", "-f", ".beads/note.txt", "--json", before=["@bundle"])
+add("file_and_message", bundle(**{"issues.jsonl": ONE, "note.txt": "file wins"}), "a-1", "-f", ".beads/note.txt", "-m", "m", "--json",
+    before=["@bundle"])
+add("file_missing", ONE, "a-1", "--file", ".beads/none.txt", "--json")
+add("file_blank", bundle(**{"issues.jsonl": ONE, "note.txt": " \n"}), "a-1", "-f", ".beads/note.txt", "--json", before=["@bundle"])
+add("file_nul", bundle(**{"issues.jsonl": ONE, "note.txt": "a\x00b"}), "a-1", "-f", ".beads/note.txt", "--json", before=["@bundle"])
+add("file_stdin", ONE, "a-1", "-f", "-", "--json")
+add("author", ONE, "a-1", "hi", "--author", "ann", "--json")
+add("actor", ONE, "a-1", "hi", "--actor", "bob", "--json")
+add("author_and_actor", ONE, "a-1", "hi", "--author", "ann", "--actor", "bob", "--json")
+add("author_blank", ONE, "a-1", "hi", "--author", " ", "--actor", "bob", "--json")
+add("author_200", ONE, "a-1", "hi", "--author", "x" * 200, "--json")
+add("author_201", ONE, "a-1", "hi", "--author", "x" * 201, "--json")
+add("author_wide_200", ONE, "a-1", "hi", "--author", "\u00e9" * 100, "--json")
+add("author_wide_201", ONE, "a-1", "hi", "--author", "\u00e9" * 100 + "x", "--json")
+for variable in ("USER", "LOGNAME", "USERNAME", "BD_ACTOR", "BEADS_ACTOR"):
+    add("env_" + variable.lower(), ONE, "a-1", "hi", "--json", before=[f"@{variable}=v-{variable.lower()}"])
+add("env_order", ONE, "a-1", "hi", "--json", before=["@USERNAME=u3", "@LOGNAME=u2", "@USER=u1", "@BEADS_ACTOR=u0"])
+add("env_blank", ONE, "a-1", "hi", "--json", before=["@BD_ACTOR= ", "@USER=u1"])
+add("env_and_actor", ONE, "a-1", "hi", "--actor", "bob", "--json", before=["@USER=u1"])
+add("config_actor", bundle(**{"issues.jsonl": ONE, "config.yaml": "issue_prefix: zz\nactor: carol\n"}), "a-1", "hi", "--json",
+    before=["@bundle", "@USER=u1"])
+add("missing", TALKED, "a-9", "hi", "--json")
+add("upper_id", TALKED, "A-1", "hi", "--json")
+add("partial_id", TALKED, "1", "hi", "--json")
+add("tombstone", jsonl(issue("a-1", status="tombstone", deleted_at=T)), "a-1", "hi", "--json")
+add("closed", jsonl(issue("a-1", status="closed", closed_at=T)), "a-1", "hi", "--json")
+add("closed_without_date", jsonl(issue("a-1", status="closed")), "a-1", "hi", "--json")
+add("plain", ONE, "a-1", "hi")
+add("quiet", ONE, "a-1", "hi", "-q", "--json")
+add("no_db", TALKED, "a-1", "hi", "--json", "--no-db")
+add("no_auto_flush", TALKED, "a-1", "hi", "--json", "--no-auto-flush")
+add("lock_timeout", ONE, "a-1", "hi", "--json", "--lock-timeout", "5")
+add("refused_file", ONE + "{\n", "a-1", "hi", "--json")
+add("empty_file", "", "a-1", "hi", "--json")
+add("full", jsonl(FULL), "a-1", "hi", "--json")
+add("full_other", jsonl(FULL, issue("a-2")), "a-2", "hi", "--json")
+add("dated", jsonl(issue("a-1", created_at="2026-01-01T02:00:00.5+02:00", updated_at="2026-01-01T00:00:00.123456789Z")), "a-1", "hi", "--json")
+add("labels", jsonl(issue("a-1", labels=["z", "b", "z", "B"])), "a-1", "hi", "--json")
+add("dependencies", jsonl(issue("a-1", dependencies=[dep("a-1", "a-3", "related"), dep("a-1", "a-2"), dep("a-1", "a-2", "parent-child")]),
+                          issue("a-2"), issue("a-3")), "a-1", "hi", "--json")
+add("unknown_fields", jsonl(issue("a-1", whatever={"deep": [1]}, zzz=None)), "a-1", "hi", "--json")
+add("lines_kept", '{"id": "a-2", "title": "two", "created_at": "2026-01-02T03:04:05Z", "updated_at": "2026-01-02T03:04:05Z", "zzz": 1}\r\n'
+    "\n  \n" + jsonl(issue("a-1")) + '{"title":"three","id":"a-3","created_at":"2026-01-02T03:04:05+01:00","updated_at":"2026-01-02T03:04:05Z"}',
+    "a-1", "hi", "--json")
+add("comments_renumbered", jsonl(issue("a-1", comments=[comment("a-1", id=0), comment("a-1", id=-2, text="b")]),
+                                 issue("a-2", comments=[comment("a-2", id=1, text="c"), comment("a-2", id=1, text="d")])), "a-2", "hi", "--json")
+add("comments_not_positive", jsonl(issue("a-1", comments=[comment("a-1", id=0), comment("a-1", id=-2, text="b")]), issue("a-2")),
+    "a-2", "hi", "--json")
+add("comments_shared_number", jsonl(issue("a-1", comments=[comment("a-1", id=4)]), issue("a-2", comments=[comment("a-2", id=4, text="d")])),
+    "a-2", "hi", "--json")
+add("created_later", jsonl(issue("a-1", created_at="2099-01-01T00:00:00Z", updated_at="2099-01-01T00:00:00Z")), "a-1", "hi", "--json")
+add("comments_sorted", jsonl(issue("a-1", comments=[comment("a-1", id=5, text="late", created_at="2026-01-05T00:00:00Z"),
+                                                    comment("a-1", id=2, text="early", created_at="2026-01-01T00:00:00Z"),
+                                                    comment("a-1", id=4, author="a", created_at="2026-01-05T00:00:00Z")])), "a-1", "hi", "--json")
+add("history_same", bundle(**{"issues.jsonl": ONE, ".br_history__issues.20260920_000000_000000000.jsonl": ONE,
+                              ".br_history__issues.20260920_000000_000000000.jsonl.meta.json":
+                              '{"target":{"kind":"relative","path":"issues.jsonl"},"protected":false,"raw_sha256":"%s"}'
+                              % __import__("hashlib").sha256(ONE.encode()).hexdigest()}), "a-1", "hi", "--json", before=["@bundle"])
+add("history_older", bundle(**{"issues.jsonl": ONE, ".br_history__issues.20260920_000000_000000000.jsonl": "old\n"}),
+    "a-1", "hi", "--json", before=["@bundle"])
+add("history_recent", bundle(**{"issues.jsonl": ONE, ".br_history__issues.20260921_141300_000000000.jsonl": "old\n"}),
+    "a-1", "hi", "--json", before=["@bundle"])
+for name, stamp in (("throttled", "20260921_141318_000000000"), ("too_old", "20260801_000000_000000000"),
+                    ("future", "20261001_000000_000000000"), ("odd_name", "2026092_141300_000000000")):
+    add("history_" + name, bundle(**{"issues.jsonl": ONE, f".br_history__issues.{stamp}.jsonl": "old\n"}), "a-1", "hi", "--json",
+        before=["@bundle"])
+add("history_budget", bundle(**{"issues.jsonl": ONE, ".br_history__issues.20260920_000000_000000000.jsonl": "old\n" * 20}),
+    "a-1", "hi", "--json", before=["@bundle", "@BR_HISTORY_MAX_BYTES=60"])
+
 print("# name\targuments\tstandard input. Written by cases.py. Don't edit this file, edit that one.")
 for name, args, text in CASES:
     data = "hex:" + text.hex() if isinstance(text, bytes) else json.dumps(text)

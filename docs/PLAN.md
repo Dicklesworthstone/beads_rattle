@@ -60,9 +60,13 @@ refusal is in `docs/DISCREPANCIES.md`.
 | `br --no-db blocked --json [--limit N]` | `src/cli/commands/blocked.rs` |
 | Reading and checking `issues.jsonl`, as far as it decides these | `src/sync/mod.rs`, `src/model/mod.rs`, `src/validation/mod.rs`, `src/util/id.rs` |
 
+Later slices, in the order of their use, are in `docs/SURFACE.tsv` (`surface.py` writes it from `br`'s own `--help` and 30 days of
+sessions, and stops if an option that is called present is in no case): `show`, `list`, `comments`, `dep cycles` and `search` came in
+rounds two to four.
+
 | Not ported | Class | Why |
 |---|---|---|
-| All other commands | scope | Most of them write |
+| All other commands | scope | Most of them write. Next, by use: `comments add`, `update`, `sync`, `create`, `close`, `dep add` |
 | The database, and so `br` without `--no-db` | library | An SQL engine. There the answer also depends on what is in the cache |
 | Text and TOON output, colors | scope | Agents read the JSON |
 | The filters of `ready` and `blocked` (type, label, assignee, priority, parent) | scope | Each is one more test on an issue. Later, if someone wants them |
@@ -111,3 +115,49 @@ file, the streams and the exit status, and gets the two answers as arguments. `t
 | The port answers where `br` refuses | a random case or a real file | Refuse it too. This is the one kind of difference that isn't allowed |
 | The port refuses real files | `corpus_cases.py` counts them | Port that form |
 | A long proof | goals that stay open after three ideas | Report them. Don't weaken the contract |
+
+## 8. Writes, the next rounds
+
+Probed on 20 December 2026 with `br` 0.7.6, and read in `src/sync/mod.rs` at the tag. With its database, as agents run it:
+
+| What | `br` does | Where |
+|---|---|---|
+| A change to issues that have a line | Their lines are replaced in place by the canonical form, every other line and the order stay as they are. If no line changes, the file isn't written | `try_existing_line_auto_flush`, `scan_existing_jsonl_replacements` |
+| A new issue, or one that is removed | All lines are written in the order of their ids, the old ones as they were | `read_jsonl_lines_by_id`, `write_jsonl_lines_atomically` (GitHub #404) |
+| The canonical form | serde's order of the fields of `Issue`, without `source_repo_path`; labels sorted and once each; dependencies and comments sorted; dates in UTC | `normalize_issue_for_export`, `model/mod.rs` |
+| Beside the file | `.beads/.br_history/issues.<time>.jsonl`, the old file byte for byte, with `.meta.json` that has its SHA-256; `.beads/last-touched`, the id and the actor | `sync/history.rs` |
+| With `--no-db` | The whole file is rewritten in the canonical form. So the two modes leave different files | |
+
+`Record.antt` already has most of the canonical form: `fields_shown` is the record that `show` prints. The goldens of a write will
+hold standard output, the status, and the files after the command: `issues.jsonl`, `last-touched`, and the backup with its meta.
+Not compared: `beads.db` and the engine's files beside it, and lock files with random names (a row in DISCREPANCIES when the first
+write comes).
+
+Found after that, by `probe_canon.py`, `probe_writes2.py` and `list_left.py` on the build machine:
+
+| What | Found |
+|---|---|
+| The canonical line, in the two modes | `br --no-db update ALL --title Z` and `br update ALL --title Z` with its database wrote the same line for every issue of 45 random files. So the full rewrite of `--no-db` shows the canonical line of each issue |
+| A change that changes nothing | With its database, `br` doesn't rewrite that line. `--no-db` rewrites the whole file anyway |
+| Writes refuse more than reads | An issue that `update` can't find, a tombstone, and a preflight check `json_valid` of the whole file, on files that `ready` and `list` read. Statuses 3, 4 and 7, with a JSON error |
+| `comments add` | The comment's id is the largest in the file plus one. Author: `--author`, the actor, `BD_ACTOR`, `BEADS_ACTOR`, `USER`, `LOGNAME`, `USERNAME`, `unknown`. Actor: `actor` of the config, `USER`, `unknown`. `updated_at` becomes now. Without a text: status 4 |
+| `last-touched` | The id and the actor (not the author), each with a newline |
+| The other lines | Kept, but each ends with `\n` alone (`\r` and missing ends are fixed), and blank lines are dropped. A new id makes the whole file sorted by id |
+| Modes | `issues.jsonl` and `last-touched` become 600. The history follows the umask |
+| `.br_history` | A backup of the file before each write, `issues.YYYYMMDD_HHMMSS_<ns>.jsonl` with `.meta.json` (SHA-256 of it). Skipped when it equals the latest backup or the latest is younger than a floor; at most 100 and 30 days, from `config.yaml`. The goldens need folders that already have a history |
+| Locks | `.write.lock`, `.br-jsonl-write-<h>.lock` and `.br-db-write-<h>.lock`, where `<h>` is the start of a SHA-256 of a tag and the canonical path, and `.sync.lock` with a database. They stay behind. The port has to take the same locks as `br`, or the two can't be run on one folder at the same time |
+
+The shell of the goldens will be one script for both: a fresh folder, an environment given by words `@NAME=VALUE`, and after a
+write a line `\x1e` with every file, its mode and its bytes, but `beads.db*` and `.br_recovery/`. A lock's name is shown as
+`<path-hash>` when it is the hash of that folder's path.
+
+To decide, by the owner:
+
+1. **`--no-auto-flush`** (with 12,423 of 71,033 `comments add` in 30 days). `br` then changes only its database, and the file later.
+   The port has no database. Until it has a store of its own, it has to refuse that option.
+2. **The database.** The port won't write `beads.db`. `br` reads the newer file at its next run. A case that runs the port and
+   then `br` on one folder will show whether that holds in every mode.
+3. **SHA-256** for the backup's meta: a port with a spec, as any other function.
+
+Order: the canonical form and the two ways of writing the file, then `comments add`, `update`, `close`, `create` (its ids), and
+`sync --flush-only`, `--status`, `--import-only`.
