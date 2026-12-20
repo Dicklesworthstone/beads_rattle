@@ -3,8 +3,10 @@
 
 #![targets("x86_64-linux")]
 
-use beads_rattle::text::{at, contains, natural};
-use beads_rattle::{Answer, Filter, Order};
+mod write;
+
+use beads_rattle::text::{at, contains, lowered, natural};
+use beads_rattle::{Answer, Date, Filter, Order, Written};
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -19,7 +21,10 @@ const USAGE: &str = "usage: beads_rattle [--jsonl FILE] [--now SECONDS] ready --
        beads_rattle [--jsonl FILE] comments [list] --json ID
        beads_rattle [--jsonl FILE] dep cycles --json [--include-closed] [--blocking-only]
        beads_rattle [--jsonl FILE] search --json [--limit N] [-a|--all] TEXT
-       All take --no-auto-flush and --no-daemon, and all but show take --no-db. They change nothing.
+       beads_rattle [--now SECONDS] comments add [--json] [-q] [--author NAME] [--actor NAME] [--lock-timeout MS]
+                    [-m TEXT | -f FILE] ID [TEXT]... [-- TEXT...]
+       All take --no-auto-flush and --no-daemon, and all but show take --no-db. Only comments add changes
+       anything: .beads/issues.jsonl, its history and last-touched. It refuses --no-auto-flush.
        dep cycles ends with status 5 if there are cycles.
 ";
 
@@ -41,11 +46,19 @@ enum Command {
     Comments,
     Cycles,
     Search,
+    Add,
 }
 
 /// What the words on the command line say. But for ids and what a list is filtered by, each may be there once.
+/// For `comments add` the first id is the issue's, and the others are the words of the text.
 #[derive(Drop)]
 struct Asked {
+    message: Option<Vec<u8>>,
+    file: Option<String>,
+    author: Option<Vec<u8>>,
+    actor: Option<Vec<u8>>,
+    quiet: bool,
+    lock_timeout: Option<u64>,
     command: Option<Command>,
     path: Option<String>,
     now: Option<u64>,
@@ -86,10 +99,29 @@ fn value(word: Option<String>) -> Option<Vec<u8>> {
     if at(word.as_bytes(), 0) == 45 { None } else { Some(word.as_bytes().to_vec()) }
 }
 
+/// The value of `-f`: a path, or `-` for standard input.
+fn path(word: Option<String>) -> Option<String> {
+    let word = word?;
+    if at(word.as_bytes(), 0) == 45 && word.as_str() != "-" { None } else { Some(word) }
+}
+
+fn bytes_of(value: &Option<Vec<u8>>) -> Option<&[u8]> {
+    match value {
+        Some(bytes) => Some(bytes.as_slice()),
+        None => None,
+    }
+}
+
 #[unconfined]
 #[partial]
 fn asked() -> Option<Asked> {
     let mut it = Asked {
+        message: None,
+        file: None,
+        author: None,
+        actor: None,
+        quiet: false,
+        lock_timeout: None,
         command: None,
         path: None,
         now: None,
@@ -107,11 +139,26 @@ fn asked() -> Option<Asked> {
         blocking: false,
     };
     let mut is_after_comments = false;
+    // After `--`, all words are the text of a comment.
+    let mut only_words = false;
     let mut words = env::args().skip(1);
     while let Some(word) = words.next() {
+        if only_words {
+            it.ids.push(word.into_bytes());
+            continue;
+        }
         let may_be_list = is_after_comments;
         is_after_comments = false;
+        let adding = matches!(it.command, Some(Command::Add));
         match word.as_str() {
+            "add" if may_be_list => it.command = Some(Command::Add),
+            "--" if adding => only_words = true,
+            "-m" | "--message" if adding && it.message.is_none() => it.message = Some(value(words.next())?),
+            "-f" | "--file" if adding && it.file.is_none() => it.file = Some(path(words.next())?),
+            "--author" if adding && it.author.is_none() => it.author = Some(value(words.next())?),
+            "--actor" if adding && it.actor.is_none() => it.actor = Some(value(words.next())?),
+            "-q" | "--quiet" if adding && !it.quiet => it.quiet = true,
+            "--lock-timeout" if adding && it.lock_timeout.is_none() => it.lock_timeout = Some(number(words.next())?),
             "ready" if it.command.is_none() => it.command = Some(Command::Ready),
             "blocked" if it.command.is_none() => it.command = Some(Command::Blocked),
             "show" if it.command.is_none() => it.command = Some(Command::Show),
@@ -146,7 +193,8 @@ fn asked() -> Option<Asked> {
             _ => it.ids.push(value(Some(word))?),
         }
     }
-    if it.json && is_fitting(&it) { Some(it) } else { None }
+    let adding = matches!(it.command, Some(Command::Add));
+    if (it.json || adding) && is_fitting(&it) { Some(it) } else { None }
 }
 
 /// Whether the command takes the options that were given.
@@ -161,6 +209,7 @@ fn is_fitting(it: &Asked) -> bool {
         && (command == Command::List || command == Command::Search || !filter.all)
         && (command == Command::Cycles || (!it.over_too && !it.blocking))
         && match command {
+            Command::Add => it.limit.is_none() && it.ids.len() != 0 && it.path.is_none(),
             Command::Show => it.limit.is_none() && !it.no_db,
             Command::Comments => it.limit.is_none() && (it.ids.len() == 1 || (it.ids.len() == 0 && !it.listed)),
             Command::Cycles => it.limit.is_none() && it.ids.len() == 0,
@@ -192,9 +241,100 @@ fn is_set_up_otherwise() -> bool {
         || says("routes.jsonl", b"prefix")
 }
 
+/// `comments add` (S12): the locks first, as `br` takes them, then the answer of the proved core, then the history, the
+/// file and `last-touched`. The locks are held until the end.
 #[unconfined]
 #[partial]
-pub fn run<R, B, S, L, C, Y, F>(ready: R, blocked: B, show: S, list: L, comments: C, cycles: Y, search: F) -> u8
+fn adding<A>(it: Asked, add: A) -> u8
+where
+    A: Fn(&Date, bool, bool, &[u8], &[u8], &[u8], &[u8]) -> Result<Written, usize> + Drop,
+    requires adds_any { (arguments : _) → A-Fn.pre add arguments }
+{
+    let Some(_locks) = write::locked(it.lock_timeout.unwrap_or(30000)) else {
+        return fail("error: another writer holds the lock of .beads/\n", 7);
+    };
+    if it.no_flush {
+        // DISC-019
+        return fail("error: --no-auto-flush keeps a change in a database, and the port has none\n", 7);
+    }
+    let Ok(text) = fs::read(format!("{FOLDER}issues.jsonl").as_str()) else {
+        return fail("error: cannot read .beads/issues.jsonl\n", 7);
+    };
+    let at = write::now(it.now);
+    let Some(clock) = write::clock_of(at) else {
+        return fail("error: the clock doesn't give a date\n", 7);
+    };
+    let Some(id) = it.ids.first() else {
+        return fail(USAGE, 2);
+    };
+    let words = if let Some(path) = &it.file {
+        match write::text_from(path.as_str()) {
+            Some(text) => text,
+            None => return fail("error: the file of --file can't be read, has more than 10 MiB, or isn't UTF-8\n", 7),
+        }
+    } else if let Some(message) = &it.message {
+        message.clone()
+    } else {
+        let mut joined = Vec::new();
+        let mut i = 1usize;
+        while i < it.ids.len() {
+            if let Some(word) = it.ids.get(i) {
+                if 1 < i {
+                    joined.push(32);
+                }
+                joined.extend_from_slice(word);
+            }
+            i += 1;
+        }
+        joined
+    };
+    let Ok(actor) = write::layer_actor(bytes_of(&it.actor)) else {
+        // DISC-015
+        return fail("error: actor in .beads/config.yaml is in a form that the port doesn't read\n", 7);
+    };
+    let author = write::author_of(bytes_of(&it.author), bytes_of(&actor));
+    match add(&clock, it.no_db, it.json, id, &author, &words, &text) {
+        Ok(written) => {
+            if !write::back_up(at, &text) || !write::replace(&written.file) {
+                return fail("error: the history or the new file couldn't be written\n", 1);
+            }
+            write::touch(&lowered(id), bytes_of(&write::process_actor(bytes_of(&actor))));
+            if it.quiet && !it.json {
+                return 0;
+            }
+            match io::stdout().write_all(&written.out) {
+                Ok(()) => 0,
+                Err(_) => 1,
+            }
+        }
+        Err(0) => {
+            // `br` copies the file into the history before it finds that --no-db would lose a wisp (S12.11). That is
+            // the one refusal that depends on --no-db: the proved answer without it tells.
+            if it.no_db && add(&clock, false, it.json, id, &author, &words, &text).is_ok() {
+                let _ = write::back_up(at, &text);
+            }
+            fail(
+                "error: no such issue, or a tombstone; or a text that is blank or holds a NUL; or an author of more than \
+                 200 bytes; or --no-db with a wisp\n",
+                7,
+            )
+        }
+        Err(line) => fail(&format!("error: line {line} of .beads/issues.jsonl is refused\n"), 7),
+    }
+}
+
+#[unconfined]
+#[partial]
+pub fn run<R, B, S, L, C, Y, F, A>(
+    ready: R,
+    blocked: B,
+    show: S,
+    list: L,
+    comments: C,
+    cycles: Y,
+    search: F,
+    add: A,
+) -> u8
 where
     R: Fn(u64, u64, Order, bool, &[u8]) -> Result<Vec<u8>, usize> + Drop,
     B: Fn(u64, &[u8]) -> Result<Vec<u8>, usize> + Drop,
@@ -203,6 +343,7 @@ where
     C: Fn(&[u8], &[u8]) -> Result<Vec<u8>, usize> + Drop,
     Y: Fn(bool, bool, &[u8]) -> Result<Answer, usize> + Drop,
     F: Fn(u64, bool, &[u8], &[u8]) -> Result<Vec<u8>, usize> + Drop,
+    A: Fn(&Date, bool, bool, &[u8], &[u8], &[u8], &[u8]) -> Result<Written, usize> + Drop,
     requires readies_any { (arguments : _) → R-Fn.pre ready arguments }
     requires blocks_any { (arguments : _) → B-Fn.pre blocked arguments }
     requires shows_any { (arguments : _) → S-Fn.pre show arguments }
@@ -210,6 +351,7 @@ where
     requires comments_any { (arguments : _) → C-Fn.pre comments arguments }
     requires cycles_any { (arguments : _) → Y-Fn.pre cycles arguments }
     requires searches_any { (arguments : _) → F-Fn.pre search arguments }
+    requires adds_any { (arguments : _) → A-Fn.pre add arguments }
 {
     let Some(it) = asked() else {
         return fail(USAGE, 2);
@@ -220,6 +362,9 @@ where
     let is_plain = command == Command::Ready || command == Command::Blocked;
     if !is_plain && it.path.is_none() && is_set_up_otherwise() {
         return fail("error: this folder's config.yaml, policy.yaml or routes.jsonl changes the answer\n", 7);
+    }
+    if command == Command::Add {
+        return adding(it, add);
     }
     let path = it.path.unwrap_or(format!("{FOLDER}issues.jsonl"));
     let Ok(text) = fs::read(path.as_str()) else {
@@ -245,6 +390,7 @@ where
             Some(asked) => search(it.limit.unwrap_or(50), it.filter.all, asked, &text),
             None => Err(0),
         },
+        Command::Add => Err(0),
         Command::Cycles => match cycles(it.blocking, it.over_too, &text) {
             Ok(it) => {
                 status = it.status;

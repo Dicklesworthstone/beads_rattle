@@ -12,7 +12,8 @@ call, so that the database holds what the file says and nothing older. The port 
 
 Words before the command, for both:
     @NAME=VALUE   an environment variable that `br` reads: one of ENVIRONMENT, below
-    @bundle       standard input is a JSON object of files under .beads/ (path to text), instead of issues.jsonl alone
+    @bundle       standard input is a JSON object of files under .beads/ (path to text), instead of issues.jsonl alone. A
+                  text that begins with `hex:` is the file's bytes in hex, as after a write: so a file needn't be UTF-8
 
 After a command that writes, a byte 0x1e and one line of JSON follow the answer: every file in the folder, as
 [path, mode, text], but those of the database (DATABASE, below): the port has none (DISC-018). A lock's name with the
@@ -125,8 +126,10 @@ def main():
             if not path.startswith(".beads/") or ".." in path.split("/"):
                 sys.exit(f"oracle: {path} isn't under .beads/")
             os.makedirs(os.path.dirname(os.path.join(place, path)), exist_ok=True)
+            if isinstance(data, str):
+                data = bytes.fromhex(data[4:]) if data.startswith("hex:") else data.encode("utf-8")
             with open(os.path.join(place, path), "wb") as f:
-                f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+                f.write(data)
         command = [program, *([] if fresh else ["--no-db"]), *args] if clock else [program, "--now", NOW, *args]
         run = subprocess.run(command, cwd=place, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, check=False)

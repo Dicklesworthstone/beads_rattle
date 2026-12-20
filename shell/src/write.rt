@@ -1,0 +1,864 @@
+//! `comments add` around its answer: the locks, the history, the new file and `last-touched` (S12.9, S12.10). What the
+//! command prints and what the file becomes come from `beads_rattle::write::comments_add`, which is proved. This part
+//! decides only where they go, and the goldens test it. It follows `br` 0.7.6: src/sync/history.rs, src/sync/mod.rs,
+//! src/util/mod.rs and src/cli/commands/comments.rs.
+
+use beads_rattle::dates::date;
+use beads_rattle::fields::{find, flag_in, text_in};
+use beads_rattle::json::parts_of;
+use beads_rattle::record::parts_of_line;
+use beads_rattle::text::{is_blank, is_same, natural, white_at};
+use beads_rattle::Date;
+use std::env;
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const HISTORY: &str = ".beads/.br_history";
+const FILE: &str = ".beads/issues.jsonl";
+/// Where the new file is written before it takes the old one's place.
+const NEW_FILE: &str = ".beads/.issues.jsonl.beads_rattle";
+/// `Date.at` counts seconds from 1 March of the year -400. 1970 begins this many seconds later.
+const TO_1970: u64 = 865565 * 86400;
+const DAY: u64 = 86400;
+const NANOS: i128 = 1000000000;
+/// The most bytes that the text of a comment may have, from a file or standard input.
+const MOST_TEXT: usize = 10485760;
+/// The history keeps the newest 100 copies of a file, none older than 30 days. A copy is made only if the latest is 5
+/// seconds old or more. All copies with a sidecar together have a budget of bytes, which `BR_HISTORY_MAX_BYTES` changes.
+const MOST_COPIES: usize = 100;
+const MOST_AGE: i128 = 30 * 86400 * 1000000000;
+const LEAST_SECONDS: i128 = 5;
+const BUDGET: u64 = 1073741824;
+
+/// A moment: seconds since 1970, and nanoseconds.
+#[derive(Clone, Copy)]
+pub struct Moment {
+    pub seconds: u64,
+    pub nanos: u32,
+}
+
+/// `--now`, or the clock.
+#[unconfined]
+#[partial]
+pub fn now(asked: Option<u64>) -> Moment {
+    if let Some(seconds) = asked {
+        return Moment { seconds, nanos: 0 };
+    }
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(since) => Moment { seconds: since.as_secs(), nanos: since.subsec_nanos() },
+        Err(_) => Moment { seconds: 0, nanos: 0 },
+    }
+}
+
+// ---- Bytes
+
+fn byte(text: &[u8], i: usize) -> u8 {
+    match text.get(i) {
+        Some(&value) => value,
+        None => 0,
+    }
+}
+
+fn is_digit(value: u8) -> bool {
+    48 <= value && value <= 57
+}
+
+/// How many digits stand from `from` on.
+fn digits_at(text: &[u8], from: usize) -> usize {
+    let mut count = 0usize;
+    while is_digit(byte(text, from.wrapping_add(count))) {
+        count = count.wrapping_add(1);
+    }
+    count
+}
+
+fn number_in(text: &[u8], from: usize, count: usize) -> u64 {
+    let (mut value, mut i) = (0u64, 0usize);
+    while i < count {
+        value = value.wrapping_mul(10).wrapping_add(u64::from(byte(text, from.wrapping_add(i)).wrapping_sub(48)));
+        i += 1;
+    }
+    value
+}
+
+fn digit(value: u64) -> u8 {
+    match b"0123456789abcdef".get(value as usize) {
+        Some(&shown) => shown,
+        None => 48,
+    }
+}
+
+fn push_digits(out: &mut Vec<u8>, value: u64, width: u32) {
+    let (mut place, mut i) = (1u64, 1u32);
+    while i < width {
+        place = place.wrapping_mul(10);
+        i = i.wrapping_add(1);
+    }
+    while place > 0 {
+        out.push(digit(value / place % 10));
+        place /= 10;
+    }
+}
+
+fn starts(text: &[u8], start: &[u8]) -> bool {
+    match text.get(..start.len()) {
+        Some(front) => is_same(front, start),
+        None => false,
+    }
+}
+
+fn holds(text: &[u8], value: u8) -> bool {
+    for &one in text {
+        if one == value {
+            return true;
+        }
+    }
+    false
+}
+
+/// How many bytes the white character has that ends `text`, or 0: `white_at`, from the other end.
+fn white_before(text: &[u8]) -> usize {
+    let size = text.len();
+    let mut wide = 3usize;
+    while 0 < wide {
+        if wide <= size {
+            if let Some(last) = text.get(size - wide..) {
+                if white_at(last) == wide {
+                    return wide;
+                }
+            }
+        }
+        wide -= 1;
+    }
+    0
+}
+
+/// Without white space at either end, by Unicode's `White_Space`, as Rust's `str::trim`.
+pub fn trimmed(text: &[u8]) -> &[u8] {
+    let mut left = text;
+    loop {
+        let size = white_at(left);
+        if size == 0 {
+            break;
+        }
+        match left.get(size..) {
+            Some(rest) => left = rest,
+            None => break,
+        }
+    }
+    loop {
+        let size = white_before(left);
+        if size == 0 {
+            break;
+        }
+        match left.get(..left.len().wrapping_sub(size)) {
+            Some(rest) => left = rest,
+            None => break,
+        }
+    }
+    left
+}
+
+// ---- SHA-256 (FIPS 180-4), for the names of the locks and the history's sidecars
+
+const ROUNDS: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
+    0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+    0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+    0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
+    0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+fn word_at(data: &[u8], at: usize) -> u32 {
+    (u32::from(byte(data, at)) << 24)
+        | (u32::from(byte(data, at.wrapping_add(1))) << 16)
+        | (u32::from(byte(data, at.wrapping_add(2))) << 8)
+        | u32::from(byte(data, at.wrapping_add(3)))
+}
+
+fn word(words: &[u32], i: usize) -> u32 {
+    match words.get(i) {
+        Some(&value) => value,
+        None => 0,
+    }
+}
+
+fn push_word(out: &mut Vec<u8>, value: u32) {
+    out.push(digit(u64::from(value >> 28)));
+    out.push(digit(u64::from((value >> 24) & 15)));
+    out.push(digit(u64::from((value >> 20) & 15)));
+    out.push(digit(u64::from((value >> 16) & 15)));
+    out.push(digit(u64::from((value >> 12) & 15)));
+    out.push(digit(u64::from((value >> 8) & 15)));
+    out.push(digit(u64::from((value >> 4) & 15)));
+    out.push(digit(u64::from(value & 15)));
+}
+
+/// The SHA-256 of the bytes, as 64 small hex digits.
+pub fn sha256(data: &[u8]) -> Vec<u8> {
+    let rounds = ROUNDS;
+    let mut state: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let mut message = data.to_vec();
+    let bits = (data.len() as u64).wrapping_mul(8);
+    message.push(128);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    let mut shift = 0u32;
+    while shift < 8 {
+        message.push(digit_byte(bits, shift));
+        shift += 1;
+    }
+    let mut words = [0u32; 64];
+    let mut at = 0usize;
+    while at < message.len() {
+        let mut t = 0usize;
+        while t < 16 {
+            words[t] = word_at(&message, at.wrapping_add(t * 4));
+            t += 1;
+        }
+        while t < 64 {
+            let (a, b) = (word(&words, t.wrapping_sub(15)), word(&words, t.wrapping_sub(2)));
+            let low = a.rotate_right(7) ^ a.rotate_right(18) ^ (a >> 3);
+            let high = b.rotate_right(17) ^ b.rotate_right(19) ^ (b >> 10);
+            words[t] = word(&words, t.wrapping_sub(16)).wrapping_add(low).wrapping_add(word(&words, t.wrapping_sub(7))).wrapping_add(high);
+            t += 1;
+        }
+        let (mut a, mut b, mut c, mut d) = (state[0], state[1], state[2], state[3]);
+        let (mut e, mut f, mut g, mut h) = (state[4], state[5], state[6], state[7]);
+        t = 0;
+        while t < 64 {
+            let big_e = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let choice = (e & f) ^ (!e & g);
+            let first = h.wrapping_add(big_e).wrapping_add(choice).wrapping_add(word(&rounds, t)).wrapping_add(word(&words, t));
+            let big_a = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let most = (a & b) ^ (a & c) ^ (b & c);
+            let second = big_a.wrapping_add(most);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(first);
+            d = c;
+            c = b;
+            b = a;
+            a = first.wrapping_add(second);
+            t += 1;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+        at = at.wrapping_add(64);
+    }
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < 8 {
+        push_word(&mut out, state[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Byte `which` of the 8 of `value`, the highest first.
+fn digit_byte(value: u64, which: u32) -> u8 {
+    let mut rest = value;
+    let mut i = which;
+    while i < 7 {
+        rest /= 256;
+        i += 1;
+    }
+    match u8::try_from(rest % 256) {
+        Ok(one) => one,
+        Err(_) => 0,
+    }
+}
+
+// ---- Dates
+
+/// Year, month and day of a day counted from 1970 (H. Hinnant's `civil_from_days`).
+fn civil(days: u64) -> (u64, u64, u64) {
+    let z = days.wrapping_add(719468);
+    let era = z / 146097;
+    let of_era = z.wrapping_sub(era.wrapping_mul(146097));
+    let year_of_era = of_era.wrapping_sub(of_era / 1460).wrapping_add(of_era / 36524).wrapping_sub(of_era / 146096) / 365;
+    let of_year =
+        of_era.wrapping_sub(year_of_era.wrapping_mul(365).wrapping_add(year_of_era / 4).wrapping_sub(year_of_era / 100));
+    let shifted = of_year.wrapping_mul(5).wrapping_add(2) / 153;
+    let day = of_year.wrapping_sub(shifted.wrapping_mul(153).wrapping_add(2) / 5).wrapping_add(1);
+    let month = if shifted < 10 { shifted.wrapping_add(3) } else { shifted.wrapping_sub(9) };
+    let year = year_of_era.wrapping_add(era.wrapping_mul(400)).wrapping_add(if month <= 2 { 1 } else { 0 });
+    (year, month, day)
+}
+
+/// The moment in RFC 3339 with nine digits of the fraction if `dashes`, else as `br` names a copy: chrono's
+/// `%Y%m%d_%H%M%S_%f`.
+fn written(at: Moment, dashes: bool) -> Vec<u8> {
+    let (year, month, day) = civil(at.seconds / DAY);
+    let rest = at.seconds % DAY;
+    let mut out = Vec::new();
+    push_digits(&mut out, year, 4);
+    if dashes {
+        out.push(45);
+    }
+    push_digits(&mut out, month, 2);
+    if dashes {
+        out.push(45);
+    }
+    push_digits(&mut out, day, 2);
+    out.push(if dashes { 84 } else { 95 });
+    push_digits(&mut out, rest / 3600, 2);
+    if dashes {
+        out.push(58);
+    }
+    push_digits(&mut out, rest / 60 % 60, 2);
+    if dashes {
+        out.push(58);
+    }
+    push_digits(&mut out, rest % 60, 2);
+    out.push(if dashes { 46 } else { 95 });
+    push_digits(&mut out, u64::from(at.nanos), 9);
+    if dashes {
+        out.push(90);
+    }
+    out
+}
+
+/// The moment as the proved reader of dates takes it, from RFC 3339 with nine digits of the fraction. `None` if that
+/// reader doesn't come back to the same moment, which would be a mistake in `civil`: then nothing is written.
+pub fn clock_of(at: Moment) -> Option<Date> {
+    let when = date(&written(at, true))?;
+    if when.at != at.seconds.wrapping_add(TO_1970) || when.nanos != at.nanos {
+        return None;
+    }
+    Some(when)
+}
+
+/// In nanoseconds since 1 March of the year -400.
+fn nanos_of(at: Moment) -> i128 {
+    i128::from(at.seconds.wrapping_add(TO_1970)).wrapping_mul(NANOS).wrapping_add(i128::from(at.nanos))
+}
+
+// ---- The history (S12.9)
+
+#[derive(Drop)]
+struct Saved {
+    name: String,
+    /// When, in nanoseconds since 1 March of the year -400.
+    when: i128,
+    size: u64,
+    /// Whether it is a copy of `issues.jsonl`, by its sidecar, or else by its name.
+    ours: bool,
+    protected: bool,
+    /// How many bytes its sidecar has, if it was read.
+    sidecar: Option<u64>,
+    /// The SHA-256 that its sidecar names, or nothing.
+    sha: Vec<u8>,
+}
+
+/// `br`'s `^(.+?)\.(\d{8}_\d{6}(?:_\d{1,9})?)(\.\d+)?$`, on a name without `.jsonl`: whether the stem is `issues`, and when.
+fn stem_and_when(name: &[u8]) -> Option<(bool, i128)> {
+    let mut dot = 1usize;
+    while dot < name.len() {
+        if byte(name, dot) == 46 {
+            if let (Some(stem), Some(rest)) = (name.get(..dot), name.get(dot.wrapping_add(1)..)) {
+                if let Some(when) = when_of(rest) {
+                    return Some((is_same(stem, b"issues"), when));
+                }
+            }
+        }
+        dot += 1;
+    }
+    None
+}
+
+/// chrono's `%Y%m%d_%H%M%S_%f`, whose `%f` is a number of nanoseconds, or `%Y%m%d_%H%M%S`; then `.` and a number.
+fn when_of(rest: &[u8]) -> Option<i128> {
+    if digits_at(rest, 0) != 8 || byte(rest, 8) != 95 || digits_at(rest, 9) != 6 {
+        return None;
+    }
+    let (mut end, mut nanos) = (15usize, 0u64);
+    if byte(rest, 15) == 95 {
+        let count = digits_at(rest, 16);
+        if count == 0 || 9 < count {
+            return None;
+        }
+        nanos = number_in(rest, 16, count);
+        end = 16usize.wrapping_add(count);
+    }
+    if byte(rest, end) == 46 {
+        let count = digits_at(rest, end.wrapping_add(1));
+        if count == 0 {
+            return None;
+        }
+        end = end.wrapping_add(1).wrapping_add(count);
+    }
+    if end != rest.len() {
+        return None;
+    }
+    let mut text = Vec::new();
+    text.extend_from_slice(rest.get(0..4)?);
+    text.push(45);
+    text.extend_from_slice(rest.get(4..6)?);
+    text.push(45);
+    text.extend_from_slice(rest.get(6..8)?);
+    text.push(84);
+    text.extend_from_slice(rest.get(9..11)?);
+    text.push(58);
+    text.extend_from_slice(rest.get(11..13)?);
+    text.push(58);
+    text.extend_from_slice(rest.get(13..15)?);
+    text.push(90);
+    let when = date(&text)?;
+    Some(i128::from(when.at).wrapping_mul(NANOS).wrapping_add(i128::from(nanos)))
+}
+
+/// What a copy's sidecar says: whose copy it is, whether it is protected, its size, and its SHA-256.
+#[unconfined]
+#[partial]
+fn sidecar_of(name: &str, by_name: bool) -> (bool, bool, Option<u64>, Vec<u8>) {
+    let path = format!("{HISTORY}/{name}.meta.json");
+    let found = match fs::symlink_metadata(path.as_str()) {
+        Ok(found) => found,
+        // Without a sidecar the name says whose copy it is.
+        Err(error) => {
+            if error.kind() == io::ErrorKind::NotFound {
+                return (by_name, false, None, Vec::new());
+            }
+            return (false, false, None, Vec::new());
+        }
+    };
+    if !found.is_file() {
+        return (false, false, None, Vec::new());
+    }
+    let Ok(text) = fs::read(path.as_str()) else {
+        return (false, false, None, Vec::new());
+    };
+    let parts = parts_of_line(&text);
+    let target = parts_of(find(b"target", &parts));
+    let (kind, place) = (text_in(b"kind", &target), text_in(b"path", &target));
+    let is_relative = is_same(kind, b"relative");
+    if !is_relative && !is_same(kind, b"absolute") {
+        return (false, false, None, Vec::new());
+    }
+    (is_relative && is_same(place, b"issues.jsonl"), flag_in(b"protected", &parts), Some(found.len()), text_in(b"raw_sha256", &parts).to_vec())
+}
+
+/// The copies in `.br_history`, in the folder's order. Names that aren't UTF-8 are no copies, as for `br`.
+#[unconfined]
+#[partial]
+fn copies() -> Vec<Saved> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(HISTORY) else {
+        return out;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let bytes = name.as_bytes();
+        if !(6 <= bytes.len() && is_same(bytes.get(bytes.len() - 6..).unwrap_or(b""), b".jsonl")) {
+            continue;
+        }
+        let Some((by_name, when)) = stem_and_when(bytes.get(..bytes.len() - 6).unwrap_or(b"")) else {
+            continue;
+        };
+        let Ok(found) = fs::symlink_metadata(format!("{HISTORY}/{name}").as_str()) else {
+            continue;
+        };
+        if !found.is_file() {
+            continue;
+        }
+        let (ours, protected, sidecar, sha) = sidecar_of(&name, by_name);
+        out.push(Saved { name, when, size: found.len(), ours, protected, sidecar, sha });
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn remove(name: &str) {
+    let _ = fs::remove_file(format!("{HISTORY}/{name}").as_str());
+    let _ = fs::remove_file(format!("{HISTORY}/{name}.meta.json").as_str());
+}
+
+/// Whether to copy `old`: not if the latest copy of the file has the same bytes, or is younger than 5 seconds, by whole
+/// seconds toward 0. A copy from the future isn't young.
+#[unconfined]
+#[partial]
+fn is_needed(old: &[u8], sha: &[u8], now: i128, all: &[Saved]) -> bool {
+    let mut latest: Option<&Saved> = None;
+    for copy in all {
+        if copy.ours && !copy.protected {
+            latest = match latest {
+                Some(best) if copy.when <= best.when => Some(best),
+                _ => Some(copy),
+            };
+        }
+    }
+    let Some(latest) = latest else {
+        return true;
+    };
+    let same = if latest.sha.len() != 0 {
+        is_same(&latest.sha, sha)
+    } else {
+        match fs::read(format!("{HISTORY}/{}", latest.name).as_str()) {
+            Ok(bytes) => is_same(&bytes, old),
+            Err(_) => false,
+        }
+    };
+    if same {
+        return false;
+    }
+    let age = now.wrapping_sub(latest.when) / NANOS;
+    !(0 <= age && age < LEAST_SECONDS)
+}
+
+/// Opens a new copy, `issues.STAMP.jsonl` or `issues.STAMP.N.jsonl`, where neither it nor its sidecar is.
+#[unconfined]
+#[partial]
+fn new_copy(at: Moment) -> Option<(String, File)> {
+    let stamp = String::from_utf8(written(at, false)).ok()?;
+    let mut tried = 0u32;
+    while tried < 1024 {
+        let name = if tried == 0 { format!("issues.{stamp}.jsonl") } else { format!("issues.{stamp}.{tried}.jsonl") };
+        if fs::symlink_metadata(format!("{HISTORY}/{name}.meta.json").as_str()).is_err() {
+            match OpenOptions::new().write(true).create_new(true).open(format!("{HISTORY}/{name}").as_str()) {
+                Ok(file) => return Some((name, file)),
+                Err(error) => {
+                    if error.kind() != io::ErrorKind::AlreadyExists {
+                        return None;
+                    }
+                }
+            }
+        }
+        tried += 1;
+    }
+    None
+}
+
+/// Copies `old` into the history before the file changes, with its sidecar, and lets the oldest go (S12.9). False if
+/// that failed.
+#[unconfined]
+#[partial]
+pub fn back_up(at: Moment, old: &[u8]) -> bool {
+    if fs::create_dir_all(HISTORY).is_err() {
+        return false;
+    }
+    let sha = sha256(old);
+    let now = nanos_of(at);
+    if !is_needed(old, &sha, now, &copies()) {
+        return true;
+    }
+    let Some((name, mut file)) = new_copy(at) else {
+        return false;
+    };
+    let copied = file.write_all(old).is_ok() && file.sync_all().is_ok();
+    drop(file);
+    let mut sidecar = b"{\"target\":{\"kind\":\"relative\",\"path\":\"issues.jsonl\"},\"protected\":false,\"raw_sha256\":\"".to_vec();
+    sidecar.extend_from_slice(&sha);
+    sidecar.extend_from_slice(b"\"}");
+    let noted = copied
+        && match OpenOptions::new().write(true).create_new(true).open(format!("{HISTORY}/{name}.meta.json").as_str()) {
+            Ok(mut meta) => meta.write_all(&sidecar).is_ok() && meta.sync_all().is_ok(),
+            Err(_) => false,
+        };
+    if !noted {
+        let _ = fs::remove_file(format!("{HISTORY}/{name}").as_str());
+        return false;
+    }
+    rotate(now);
+    true
+}
+
+fn pair_size(copy: &Saved) -> u64 {
+    match copy.sidecar {
+        Some(size) => copy.size.saturating_add(size),
+        None => copy.size,
+    }
+}
+
+/// The copies of the file older than 30 days go, and all but the newest 100. Then, of all copies with a sidecar, the
+/// oldest go while they have more bytes than the budget, but never the newest.
+#[unconfined]
+#[partial]
+fn rotate(now: i128) {
+    let all = copies();
+    let cutoff = now.wrapping_sub(MOST_AGE);
+    for copy in &all {
+        if !copy.ours || copy.protected {
+            continue;
+        }
+        let mut newer = 0usize;
+        for other in &all {
+            if other.ours && !other.protected && copy.when < other.when {
+                newer = newer.saturating_add(1);
+            }
+        }
+        if copy.when < cutoff || MOST_COPIES <= newer {
+            remove(&copy.name);
+        }
+    }
+    let budget = match env::var("BR_HISTORY_MAX_BYTES") {
+        Ok(text) => {
+            let value = trimmed(text.as_bytes());
+            let number = natural(value);
+            if number == u64::MAX && !is_same(value, b"18446744073709551615") { BUDGET } else { number }
+        }
+        Err(_) => BUDGET,
+    };
+    let mut kept: Vec<Saved> = Vec::new();
+    let mut total = 0u64;
+    for copy in copies() {
+        if !copy.protected && copy.sidecar.is_some() {
+            total = total.saturating_add(pair_size(&copy));
+            kept.push(copy);
+        }
+    }
+    while budget < total && 1 < kept.len() {
+        let mut oldest = 0usize;
+        let mut i = 1usize;
+        while i < kept.len() {
+            if let (Some(it), Some(best)) = (kept.get(i), kept.get(oldest)) {
+                if it.when < best.when || (it.when == best.when && it.name < best.name) {
+                    oldest = i;
+                }
+            }
+            i += 1;
+        }
+        if kept.len() <= oldest {
+            return;
+        }
+        let gone = kept.swap_remove(oldest);
+        total = total.saturating_sub(pair_size(&gone));
+        remove(&gone.name);
+    }
+}
+
+// ---- The locks (S12.10)
+
+/// The locks that `br` takes, held until they are dropped.
+#[derive(Drop)]
+pub struct Locks {
+    workspace: File,
+    database: File,
+    file: File,
+}
+
+/// `br`'s name for the lock on a file of `.beads/`: SHA-256 of a tag and the file's path.
+#[unconfined]
+#[partial]
+fn authority(tag: &[u8], name: &str, form: &str) -> Option<String> {
+    let folder = fs::canonicalize(".beads").ok()?;
+    let mut key = tag.to_vec();
+    key.extend_from_slice(folder.as_os_str().as_bytes());
+    key.push(47);
+    key.extend_from_slice(name.as_bytes());
+    let digest = String::from_utf8(sha256(&key).get(..24)?.to_vec()).ok()?;
+    Some(format!(".beads/{form}{digest}.lock"))
+}
+
+/// Opens a lock's file, and waits for the lock as long as `--lock-timeout` says, in milliseconds.
+#[unconfined]
+#[partial]
+fn lock(path: &str, wait: u64) -> Option<File> {
+    let file = OpenOptions::new().read(true).write(true).create(true).open(path).ok()?;
+    let mut waited = 0u64;
+    loop {
+        if file.try_lock().is_ok() {
+            return Some(file);
+        }
+        if wait <= waited {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(10));
+        waited = waited.saturating_add(10);
+    }
+}
+
+/// `.write.lock`, then the database's lock and the file's, as `br` takes them. Their files stay, also after a refusal.
+#[unconfined]
+#[partial]
+pub fn locked(wait: u64) -> Option<Locks> {
+    let workspace = lock(".beads/.write.lock", wait)?;
+    let database = lock(&authority(b"beads-rust-database-write-authority-v1\0", "beads.db", ".br-db-write-")?, wait)?;
+    let file = lock(&authority(b"beads-rust-jsonl-write-authority-v1\0", "issues.jsonl", ".br-jsonl-write-")?, wait)?;
+    Some(Locks { workspace, database, file })
+}
+
+// ---- The text, the author and the actor (S12.2 to S12.4)
+
+/// What `-f` names: a file, or standard input for `-`. `None` if it can't be read, has more than 10 MiB, or isn't UTF-8.
+#[unconfined]
+#[partial]
+pub fn text_from(path: &str) -> Option<Vec<u8>> {
+    let bytes = if path == "-" {
+        let mut bytes = Vec::new();
+        io::stdin().read_to_end(&mut bytes).ok()?;
+        bytes
+    } else {
+        fs::read(path).ok()?
+    };
+    if MOST_TEXT < bytes.len() || std::str::from_utf8(&bytes).is_err() {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// `actor` of `.beads/config.yaml`, if it is a plain value on a line of its own. `Err` if it is there in a form that this
+/// reader doesn't take, such as a block, an alias, or a quoted text with quotes or escapes in it (DISC-015).
+#[unconfined]
+#[partial]
+fn configured_actor() -> Result<Option<Vec<u8>>, ()> {
+    let Ok(text) = fs::read(".beads/config.yaml") else {
+        return Ok(None);
+    };
+    let mut found = None;
+    let mut rest: &[u8] = &text;
+    while rest.len() != 0 {
+        let mut end = 0usize;
+        while end < rest.len() && byte(rest, end) != 10 {
+            end += 1;
+        }
+        let line = rest.get(..end).unwrap_or(b"");
+        rest = rest.get(end.wrapping_add(1)..).unwrap_or(b"");
+        if !starts(line, b"actor") && !starts(line, b"\"actor") && !starts(line, b"'actor") {
+            continue;
+        }
+        if !starts(line, b"actor:") {
+            return Err(());
+        }
+        let mut value = trimmed(line.get(6..).unwrap_or(b""));
+        let mut at = 0usize;
+        while at < value.len() {
+            if byte(value, at) == 32 && byte(value, at.wrapping_add(1)) == 35 {
+                value = trimmed(value.get(..at).unwrap_or(b""));
+                break;
+            }
+            at += 1;
+        }
+        let (first, last) = (byte(value, 0), byte(value, value.len().wrapping_sub(1)));
+        if 2 <= value.len() && (first == 34 || first == 39) && last == first {
+            value = value.get(1..value.len() - 1).unwrap_or(b"");
+            if holds(value, 92) || holds(value, 34) || holds(value, 39) {
+                return Err(());
+            }
+        } else if holds(b"|>&*!%@`[{\"'#", first) {
+            return Err(());
+        }
+        found = Some(value.to_vec());
+    }
+    Ok(found)
+}
+
+/// The actor of the configuration: `--actor`, then `BD_ACTOR`, then `actor` of `config.yaml`, trimmed. The first that is
+/// there decides, also if it is blank. `Err` as for `configured_actor`.
+#[unconfined]
+#[partial]
+pub fn layer_actor(asked: Option<&[u8]>) -> Result<Option<Vec<u8>>, ()> {
+    let value = match asked {
+        Some(actor) => Some(actor.to_vec()),
+        None => match env::var("BD_ACTOR") {
+            Ok(actor) => Some(actor.into_bytes()),
+            Err(_) => configured_actor()?,
+        },
+    };
+    Ok(match value {
+        Some(actor) => {
+            if is_blank(&actor) {
+                None
+            } else {
+                Some(trimmed(&actor).to_vec())
+            }
+        }
+        None => None,
+    })
+}
+
+/// The author (S12.3): `--author` unless it is blank, then the actor of the configuration, then the first of five
+/// variables that isn't blank, as it is, then `unknown`.
+#[unconfined]
+#[partial]
+pub fn author_of(asked: Option<&[u8]>, actor: Option<&[u8]>) -> Vec<u8> {
+    if let Some(author) = asked {
+        if !is_blank(author) {
+            return author.to_vec();
+        }
+    }
+    if let Some(actor) = actor {
+        return actor.to_vec();
+    }
+    for name in ["BD_ACTOR", "BEADS_ACTOR", "USER", "LOGNAME", "USERNAME"] {
+        if let Ok(value) = env::var(name) {
+            if !is_blank(value.as_bytes()) {
+                return value.into_bytes();
+            }
+        }
+    }
+    b"unknown".to_vec()
+}
+
+/// The actor of the process, for `last-touched` (S12.4): that of the configuration, then `USER` trimmed, then `unknown`.
+/// None if it holds a line break.
+#[unconfined]
+#[partial]
+pub fn process_actor(actor: Option<&[u8]>) -> Option<Vec<u8>> {
+    let chosen = match actor {
+        Some(actor) => actor.to_vec(),
+        None => match env::var("USER") {
+            Ok(user) => {
+                if is_blank(user.as_bytes()) {
+                    b"unknown".to_vec()
+                } else {
+                    trimmed(user.as_bytes()).to_vec()
+                }
+            }
+            Err(_) => b"unknown".to_vec(),
+        },
+    };
+    if holds(&chosen, 10) || holds(&chosen, 13) {
+        return None;
+    }
+    Some(chosen)
+}
+
+// ---- The files
+
+/// The new file takes the old one's place at once, with mode 600.
+#[unconfined]
+#[partial]
+pub fn replace(text: &[u8]) -> bool {
+    let Ok(mut file) = OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(NEW_FILE) else {
+        return false;
+    };
+    let written = file.set_permissions(Permissions::from_mode(0o600)).is_ok() && file.write_all(text).is_ok() && file.sync_all().is_ok();
+    drop(file);
+    written && fs::rename(NEW_FILE, FILE).is_ok()
+}
+
+/// `last-touched`: the id, and the actor if there is one, each with a line feed. Mode 600 if it is new. Errors don't count.
+#[unconfined]
+#[partial]
+pub fn touch(id: &[u8], actor: Option<&[u8]>) {
+    let mut text = id.to_vec();
+    text.push(10);
+    if let Some(actor) = actor {
+        text.extend_from_slice(actor);
+        text.push(10);
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(".beads/last-touched") {
+        let _ = file.write_all(&text);
+    }
+}

@@ -1045,6 +1045,57 @@ for name, stamp in (("throttled", "20260921_141318_000000000"), ("too_old", "202
         before=["@bundle"])
 add("history_budget", bundle(**{"issues.jsonl": ONE, ".br_history__issues.20260920_000000_000000000.jsonl": "old\n" * 20}),
     "a-1", "hi", "--json", before=["@bundle", "@BR_HISTORY_MAX_BYTES=60"])
+# What the shell decides alone, each found by a planted bug in the shell that survived the cases above (shell-bugs.toml).
+
+
+def sidecar(text, protected=False, kind="relative", path="issues.jsonl"):
+    return '{"target":{"kind":"%s","path":"%s"},"protected":%s,"raw_sha256":"%s"}' % (
+        kind, path, "true" if protected else "false", __import__("hashlib").sha256(text.encode()).hexdigest())
+
+
+def copies(*stamps, text="old\n", **more):
+    """A copy of issues.jsonl in .br_history for each stamp, with a sidecar if `more` says how."""
+    out = {}
+    for stamp in stamps:
+        out[f".br_history__issues.{stamp}.jsonl"] = text
+        if more:
+            out[f".br_history__issues.{stamp}.jsonl.meta.json"] = sidecar(text, **more)
+    return out
+
+
+add("author_spaced", ONE, "a-1", "hi", "--author", " ann ", "--json")
+add("actor_spaced", ONE, "a-1", "hi", "--actor", " bob ", "--json")
+add("env_user_spaced", ONE, "a-1", "hi", "--json", before=["@USER= u1 "])
+add("config_and_env_actor", bundle(**{"issues.jsonl": ONE, "config.yaml": "issue_prefix: zz\nactor: carol\n"}), "a-1", "hi", "--json",
+    before=["@bundle", "@BD_ACTOR=dan"])
+add("config_actor_quoted", bundle(**{"issues.jsonl": ONE, "config.yaml": 'issue_prefix: zz\nactor: "carol"\n'}), "a-1", "hi", "--json",
+    before=["@bundle"])
+add("config_actor_comment", bundle(**{"issues.jsonl": ONE, "config.yaml": "issue_prefix: zz\nactor: carol # me\n"}), "a-1", "hi",
+    "--json", before=["@bundle"])
+add("quiet_plain", ONE, "a-1", "hi", "-q")
+add("file_not_utf8", bundle(**{"issues.jsonl": ONE, "note.txt": "hex:61ff0a"}), "a-1", "-f", ".beads/note.txt", "--json",
+    before=["@bundle"])
+# 30 days to the nanosecond: the first stays, and the second goes.
+add("history_30_days", bundle(**{"issues.jsonl": ONE, **copies("20260822_141320_000000000")}), "a-1", "hi", "--json", before=["@bundle"])
+add("history_30_days_1ns", bundle(**{"issues.jsonl": ONE, **copies("20260822_141319_999999999")}), "a-1", "hi", "--json",
+    before=["@bundle"])
+# 100 copies, a minute apart: with the new one the first goes.
+add("history_hundred", bundle(**{"issues.jsonl": ONE, **copies(*(f"20260901_{n // 60:02}{n % 60:02}00_000000000" for n in range(100)))}),
+    "a-1", "hi", "--json", before=["@bundle"])
+add("history_budget_verified", bundle(**{"issues.jsonl": ONE, **copies("20260920_000000_000000000", protected=False)}), "a-1", "hi",
+    "--json", before=["@bundle", "@BR_HISTORY_MAX_BYTES=60"])
+# Protected copies: one 2 seconds old, which would hold the new copy back, and one 51 days old, which would go.
+add("history_protected", bundle(**{"issues.jsonl": ONE, **copies("20260921_141318_000000000", "20260801_000000_000000000", protected=True)}),
+    "a-1", "hi", "--json", before=["@bundle"])
+# A protected copy with the new copy's name: the new one takes the next.
+add("history_collision", bundle(**{"issues.jsonl": ONE, **copies("20260921_141320_000000000", protected=True)}), "a-1", "hi", "--json",
+    before=["@bundle"])
+add("history_suffixed", bundle(**{"issues.jsonl": ONE, **copies("20260921_141318_000000000.2")}), "a-1", "hi", "--json",
+    before=["@bundle"])
+add("history_absolute", bundle(**{"issues.jsonl": ONE, **copies("20260921_141318_000000000", kind="absolute")}), "a-1", "hi", "--json",
+    before=["@bundle"])
+add("history_same_legacy", bundle(**{"issues.jsonl": ONE, **copies("20260920_000000_000000000", text=ONE)}), "a-1", "hi", "--json",
+    before=["@bundle"])
 
 
 
