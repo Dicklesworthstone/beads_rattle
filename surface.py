@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The surface of br: every command, subcommand and option, how often agents used it, and what the port does with it.
 
-    python3 -I surface.py SURFACE.json USAGE.json > docs/SURFACE.tsv
+    python3 -I surface.py docs/surface/br-0.7.6-help.json docs/surface/usage-30d.json > docs/SURFACE.tsv
 
 SURFACE.json lists br's commands and options as its own `--help` gives them (help_walk.py, run on the build machine). USAGE.json has counts of the Bash commands of 30 days of agent sessions,
 counts only. The states are written here by hand, in PORTED. Each option that is called present has to be in some
@@ -16,7 +16,8 @@ import sys
 
 # What the port does, by command. Options that aren't named here are missing.
 PORTED = {
-    (): {"--json": "present", "--no-db": "present", "--no-daemon": "present", "--no-auto-flush": "present"},
+    (): {"--json": "present", "--no-db": "present", "--no-daemon": "present", "--no-auto-flush": "partial",
+         "--actor": "partial", "--lock-timeout": "partial", "--quiet": "partial"},
     ("ready",): {"--limit": "present", "--sort": "present", "--include-deferred": "present"},
     ("blocked",): {"--limit": "present"},
     ("show",): {"[IDS]...": "partial"},
@@ -25,6 +26,8 @@ PORTED = {
     ("comments", "list"): {"<ID>": "partial"},
     ("dep", "cycles"): {"--include-closed": "present", "--blocking-only": "present"},
     ("search",): {"<QUERY>": "partial", "--limit": "present", "--all": "present"},
+    ("comments", "add"): {"<ID>": "partial", "[TEXT]...": "present", "--file": "present", "--author": "present",
+                          "--message": "present"},
 }
 COMMANDS = {words for words in PORTED if words}
 NOTES = {
@@ -33,6 +36,11 @@ NOTES = {
     ("comments", "[ID]"): "whole ids only (DISC-012)",
     ("comments list", "<ID>"): "whole ids only (DISC-012)",
     ("list", "--status"): "ASCII only (DISC-013)",
+    ("comments add", "<ID>"): "whole ids only (DISC-012)",
+    ("", "--no-auto-flush"): "a read ignores it; a write refuses it (DISC-019)",
+    ("", "--actor"): "comments add only",
+    ("", "--lock-timeout"): "comments add only",
+    ("", "--quiet"): "comments add only",
 }
 
 

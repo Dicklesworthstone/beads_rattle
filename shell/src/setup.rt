@@ -1,0 +1,867 @@
+//! What `br` reads besides the file and the arguments: its configuration in four layers, `.beads/metadata.json`, and
+//! variables that move its files (src/config/mod.rs of 0.7.6). The port follows none of it but the actor and the budget
+//! of the history. So it refuses whenever one of these says something that would change the command (DISC-020), and
+//! ignores the rest, as `br` does. Each rule has a golden.
+
+use beads_rattle::fields::{find, text_in};
+use beads_rattle::json::scan;
+use beads_rattle::record::parts_of_line;
+use beads_rattle::text::{is_blank, is_same};
+use beads_rattle::{Part, Token};
+use std::env;
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{self, IsTerminal};
+use std::os::unix::ffi::OsStrExt;
+
+/// What a command is, for the rules.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    /// `ready` and `blocked`, which the goldens run with `--no-db`.
+    Plain,
+    Read,
+    Show,
+    Write,
+}
+
+fn byte(text: &[u8], i: usize) -> u8 {
+    match text.get(i) {
+        Some(&value) => value,
+        None => 0,
+    }
+}
+
+fn starts(text: &[u8], start: &[u8]) -> bool {
+    match text.get(..start.len()) {
+        Some(front) => is_same(front, start),
+        None => false,
+    }
+}
+
+/// Without spaces and tabs at either end.
+fn stripped(text: &[u8]) -> &[u8] {
+    let mut left = text;
+    while byte(left, 0) == 32 || byte(left, 0) == 9 {
+        left = left.get(1..).unwrap_or(b"");
+    }
+    while left.len() != 0 && (byte(left, left.len() - 1) == 32 || byte(left, left.len() - 1) == 9) {
+        left = left.get(..left.len() - 1).unwrap_or(b"");
+    }
+    left
+}
+
+/// A key as `br` looks it up: trimmed, in small letters, `_` as `-`. `None` beyond ASCII, where Unicode's small letters
+/// could make one of the keys below out of other letters.
+fn normal(key: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for &one in stripped(key) {
+        if 128 <= one {
+            return None;
+        }
+        out.push(if 65 <= one && one <= 90 { one + 32 } else if one == 95 { 45 } else { one });
+    }
+    Some(out)
+}
+
+/// Where the value of a key begins: after the first `:` that a space or the end follows. `None` without one.
+fn colon(content: &[u8]) -> Option<usize> {
+    let mut at = 0usize;
+    while at < content.len() {
+        if byte(content, at) == 58 && (at + 1 == content.len() || byte(content, at + 1) == 32) {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Whether YAML takes a text as it is: UTF-8, with no control character but the tab, and no break of a line but `\n` and
+/// `\r\n`. `br`'s parser refuses some of the rest, and takes others as breaks: U+0085, U+2028, U+2029.
+fn is_printable(text: &[u8]) -> bool {
+    if std::str::from_utf8(text).is_err() {
+        return false;
+    }
+    let mut at = 0usize;
+    while at < text.len() {
+        let one = byte(text, at);
+        let next = byte(text, at.wrapping_add(1));
+        let third = byte(text, at.wrapping_add(2));
+        if (one < 32 && one != 9 && one != 10 && !(one == 13 && next == 10)) || one == 127 {
+            return false;
+        }
+        // U+0080 to U+009F, U+2028, U+2029, U+FEFF, U+FFFE and U+FFFF, in UTF-8.
+        if (one == 194 && 128 <= next && next <= 159)
+            || (one == 226 && next == 128 && (third == 168 || third == 169))
+            || (one == 239 && ((next == 187 && third == 191) || (next == 191 && (third == 190 || third == 191))))
+        {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// Without a comment: from a `#` after a space or a tab on.
+fn uncommented(value: &[u8]) -> &[u8] {
+    let mut at = 0usize;
+    while at < value.len() {
+        if byte(value, at) == 35 && (at == 0 || byte(value, at - 1) == 32 || byte(value, at - 1) == 9) {
+            return stripped(value.get(..at).unwrap_or(b""));
+        }
+        at += 1;
+    }
+    stripped(value)
+}
+
+/// Whether a value is a header of a text over the next lines: `|` or `>`, perhaps with one `-` or `+` and one digit.
+fn is_block_header(value: &[u8]) -> bool {
+    let start = byte(value, 0);
+    if (start != 124 && start != 62) || 3 < value.len() {
+        return false;
+    }
+    let (mut signs, mut digits) = (0usize, 0usize);
+    for &one in value.get(1..).unwrap_or(b"") {
+        if one == 45 || one == 43 {
+            signs = signs.saturating_add(1);
+        } else if 49 <= one && one <= 57 {
+            digits = digits.saturating_add(1);
+        } else {
+            return false;
+        }
+    }
+    signs <= 1 && digits <= 1
+}
+
+/// Whether a text in quotes ends where it should: with `'`, inside which `'` comes in pairs, or with `"`, inside which
+/// there is no `"` and no `\`.
+fn is_quoted(value: &[u8]) -> bool {
+    let quote = byte(value, 0);
+    if value.len() < 2 || byte(value, value.len() - 1) != quote {
+        return false;
+    }
+    let inside = value.get(1..value.len() - 1).unwrap_or(b"");
+    if quote == 34 {
+        return !inside.contains(&34) && !inside.contains(&92);
+    }
+    let mut at = 0usize;
+    while at < inside.len() {
+        if byte(inside, at) == 39 {
+            if byte(inside, at + 1) != 39 {
+                return false;
+            }
+            at += 1;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// The signs with which neither a key nor a plain value may begin.
+const SIGNS: &[u8] = b"-?:,[]{}#&*!|>'\"%@`";
+
+fn is_sign(value: u8) -> bool {
+    for &sign in SIGNS {
+        if value == sign {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a value on a key's line, or an item of a list, is one that this reader takes: nothing, a text in quotes that
+/// ends on its line, a list in brackets of plain words, or a plain text that begins with no sign of YAML and has no `: `.
+fn is_simple_value(value: &[u8]) -> bool {
+    let start = byte(value, 0);
+    if value.len() == 0 {
+        return true;
+    }
+    if start == 34 || start == 39 {
+        return is_quoted(value);
+    }
+    if start == 91 {
+        if byte(value, value.len() - 1) != 93 {
+            return false;
+        }
+        let inside = stripped(value.get(1..value.len() - 1).unwrap_or(b""));
+        if inside.len() == 0 {
+            return true;
+        }
+        // Items of letters, digits, spaces, `-`, `.` and `_`, between commas, none empty, none beginning with `-`.
+        let mut item_start = true;
+        for &one in inside {
+            let word = (48 <= one && one <= 57) || (65 <= one && one <= 90) || (97 <= one && one <= 122);
+            if one == 44 {
+                if item_start {
+                    return false;
+                }
+                item_start = true;
+            } else if one == 32 {
+                continue;
+            } else if word || one == 46 || one == 95 || (one == 45 && !item_start) {
+                item_start = false;
+            } else {
+                return false;
+            }
+        }
+        return !item_start;
+    }
+    if start == 123 {
+        // An empty map, which gives `br` no key.
+        return byte(value, value.len() - 1) == 125 && stripped(value.get(1..value.len() - 1).unwrap_or(b"")).len() == 0;
+    }
+    !is_sign(start) && colon(value).is_none()
+}
+
+/// Whether a plain value is one that `br` doesn't keep: null.
+fn is_null(value: &[u8]) -> bool {
+    is_same(value, b"~") || is_same(value, b"null") || is_same(value, b"Null") || is_same(value, b"NULL")
+}
+
+/// The keys of a YAML file as `br` flattens them, `a.b` for `b` in the map `a`, each as `normal` gives it: those with a
+/// value or a list, and not those of maps or of nothing. `None` for a form that this reader doesn't take: tabs, flow maps,
+/// anchors, aliases, tags, several documents, a key twice, a text over several lines, a line that is no key, or
+/// indentation that a block didn't begin with. Its answers were compared with `br`'s parser on random files.
+pub fn yaml_keys(text: &[u8]) -> Option<Vec<Vec<u8>>> {
+    if !is_printable(text) {
+        return None;
+    }
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    // Every whole key, as it is written, to find one that is there twice.
+    let mut every: Vec<Vec<u8>> = Vec::new();
+    // The open maps, the innermost last: the indentation of their key, that of their own keys (usize::MAX until the
+    // first is read), and their whole key. The file is a map whose keys stand at 0.
+    let mut opened: Vec<usize> = Vec::new();
+    let mut inner: Vec<usize> = Vec::new();
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    // A text after `|` or `>`: the indentation of its key, and that of its first line (usize::MAX until it is read).
+    let mut block: Option<usize> = None;
+    let mut block_at = usize::MAX;
+    // A list: the indentation of its key, and that of its items.
+    let mut list: Option<usize> = None;
+    let mut list_at = usize::MAX;
+    // After a key with a value on its line: a line more indented is no YAML, or a text that goes on.
+    let mut valued: Option<usize> = None;
+    let mut seen_any = false;
+    let mut rest: &[u8] = text;
+    while rest.len() != 0 {
+        let mut end = 0usize;
+        while end < rest.len() && byte(rest, end) != 10 {
+            end += 1;
+        }
+        let mut line = rest.get(..end).unwrap_or(b"");
+        rest = rest.get(end.saturating_add(1)..).unwrap_or(b"");
+        if byte(line, line.len().wrapping_sub(1)) == 13 {
+            line = line.get(..line.len().saturating_sub(1)).unwrap_or(b"");
+        }
+        let mut indent = 0usize;
+        while indent < line.len() && byte(line, indent) == 32 {
+            indent += 1;
+        }
+        let content = line.get(indent..).unwrap_or(b"");
+        if stripped(content).len() == 0 {
+            continue;
+        }
+        // A tab where the indentation ends, also in a text over lines, or where an item begins, or after a colon, which
+        // makes a key of what comes before.
+        if byte(content, 0) == 9 || (is_item(content) && tab_first(content.get(1..).unwrap_or(b""))) || has_colon_tab(content) {
+            return None;
+        }
+        if let Some(at) = block {
+            if block_at == usize::MAX && at < indent {
+                block_at = indent;
+                continue;
+            }
+            if block_at != usize::MAX && block_at <= indent {
+                continue;
+            }
+            if at < indent {
+                return None;
+            }
+            block = None;
+            block_at = usize::MAX;
+        }
+        if byte(content, 0) == 35 {
+            continue;
+        }
+        if let Some(at) = list {
+            // Items of one line each: `br` keeps no key of a list.
+            if list_at == indent && is_item(content) {
+                if !is_simple_value(uncommented(content.get(1..).unwrap_or(b""))) {
+                    return None;
+                }
+                continue;
+            }
+            if at < indent {
+                return None;
+            }
+            list = None;
+            list_at = usize::MAX;
+        }
+        if let Some(at) = valued {
+            if at < indent {
+                return None;
+            }
+            valued = None;
+        }
+        if indent == 0 && (starts(content, b"---") || starts(content, b"...")) {
+            if seen_any || !is_same(stripped(content), b"---") {
+                return None;
+            }
+            seen_any = true;
+            continue;
+        }
+        seen_any = true;
+        if is_item(content) {
+            // The first item of a list: the last key waits for its keys, and has a list instead.
+            let at = *opened.last()?;
+            if *inner.last()? != usize::MAX || indent < at || !is_simple_value(uncommented(content.get(1..).unwrap_or(b""))) {
+                return None;
+            }
+            opened.pop();
+            inner.pop();
+            let whole = names.pop()?;
+            keys.push(normal(&whole)?);
+            list = Some(at);
+            list_at = indent;
+            continue;
+        }
+        let first = byte(content, 0);
+        if is_sign(first) && first != 34 && first != 39 {
+            return None;
+        }
+        // Which map the key is in.
+        loop {
+            let Some(&at) = opened.last() else {
+                if indent != 0 {
+                    return None;
+                }
+                break;
+            };
+            let within = *inner.last()?;
+            if within == usize::MAX && at < indent {
+                inner.pop();
+                inner.push(indent);
+                break;
+            }
+            if within == indent {
+                break;
+            }
+            if within != usize::MAX && within < indent {
+                return None;
+            }
+            opened.pop();
+            inner.pop();
+            names.pop();
+        }
+        let at = colon(content)?;
+        let mut key = stripped(content.get(..at).unwrap_or(b""));
+        if key.len() == 0 {
+            return None;
+        }
+        let quote = byte(key, 0);
+        if quote == 34 || quote == 39 {
+            if key.len() < 2 || byte(key, key.len() - 1) != quote {
+                return None;
+            }
+            key = key.get(1..key.len() - 1).unwrap_or(b"");
+            if key.contains(&92) || key.contains(&34) || key.contains(&39) {
+                return None;
+            }
+        } else if starts(key, b"<<") || key.contains(&35) {
+            return None;
+        }
+        let value = uncommented(content.get(at.saturating_add(1)..).unwrap_or(b""));
+        // `br` joins a key to the one above with a dot, but to an empty one.
+        let mut whole = match names.last() {
+            Some(parent) => {
+                let mut whole = parent.clone();
+                if parent.len() != 0 {
+                    whole.push(46);
+                }
+                whole
+            }
+            None => Vec::new(),
+        };
+        whole.extend_from_slice(key);
+        for known in &every {
+            if is_same(known, &whole) {
+                return None;
+            }
+        }
+        every.push(whole.clone());
+        let name = normal(&whole)?;
+        let start = byte(value, 0);
+        if value.len() == 0 {
+            // A map, a list, or nothing: the next lines tell.
+            opened.push(indent);
+            inner.push(usize::MAX);
+            names.push(whole);
+            continue;
+        }
+        if start == 124 || start == 62 {
+            if !is_block_header(value) {
+                return None;
+            }
+            block = Some(indent);
+            block_at = usize::MAX;
+        } else if !is_simple_value(value) {
+            // `a: b: c`, `a: - b`, flow maps, anchors, aliases, tags.
+            return None;
+        } else {
+            valued = Some(indent);
+            if is_null(value) || byte(value, 0) == 123 {
+                continue;
+            }
+        }
+        keys.push(name);
+    }
+    Some(keys)
+}
+
+fn has_colon_tab(text: &[u8]) -> bool {
+    let mut at = 0usize;
+    while at < text.len() {
+        if byte(text, at) == 58 && byte(text, at.wrapping_add(1)) == 9 {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+/// Whether the first byte after the spaces is a tab.
+fn tab_first(text: &[u8]) -> bool {
+    let mut at = 0usize;
+    while at < text.len() && byte(text, at) == 32 {
+        at += 1;
+    }
+    byte(text, at) == 9
+}
+
+/// A line of a list: `- ` and the item, or `-` alone.
+fn is_item(content: &[u8]) -> bool {
+    starts(content, b"- ") || is_same(content, b"-") || starts(content, b"-\n") || starts(content, b"-\r")
+}
+
+/// The variables that `br` takes as a layer of its configuration, as keys: the name after `BD_` in small letters, as it
+/// is and with `_` as `.` (as `-` it is the same key), and four `BEADS_` variables. `None` for a name beyond ASCII.
+fn variable_keys() -> Option<Vec<Vec<u8>>> {
+    let mut keys = Vec::new();
+    for (name, _) in env::vars_os() {
+        let name = name.as_bytes();
+        if starts(name, b"BD_") {
+            let rest = normal(name.get(3..).unwrap_or(b""))?;
+            let mut dotted = Vec::new();
+            for &one in &rest {
+                dotted.push(if one == 45 { 46 } else { one });
+            }
+            keys.push(rest);
+            keys.push(dotted);
+        }
+    }
+    for (name, key) in [
+        ("BEADS_FLUSH_DEBOUNCE", "flush-debounce"),
+        ("BEADS_IDENTITY", "identity"),
+        ("BEADS_REMOTE_SYNC_INTERVAL", "remote-sync-interval"),
+        ("BEADS_AUTO_START_DAEMON", "no-daemon"),
+    ] {
+        if env::var_os(name).is_some() {
+            keys.push(key.as_bytes().to_vec());
+        }
+    }
+    Some(keys)
+}
+
+/// The configuration files that `br` reads, but the folder's, which `.beads/config.yaml` is.
+#[unconfined]
+#[partial]
+fn home_files() -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    if let Some(home) = env::var_os("HOME") {
+        let home = home.as_bytes();
+        let mut legacy = home.to_vec();
+        legacy.extend_from_slice(b"/.beads/config.yaml");
+        out.push(legacy);
+        let mut user = home.to_vec();
+        user.extend_from_slice(b"/.config/beads/config.yaml");
+        if fs::metadata(OsStr::from_bytes(&user)).is_err() {
+            user = home.to_vec();
+            user.extend_from_slice(b"/.config/bd/config.yaml");
+        }
+        out.push(user);
+    }
+    out
+}
+
+/// The keys of a file, none if there is none, `None` if it can't be read or has a form that `yaml_keys` doesn't take.
+#[unconfined]
+#[partial]
+fn file_keys(path: &[u8]) -> Option<Vec<Vec<u8>>> {
+    match fs::read(OsStr::from_bytes(path)) {
+        Ok(text) => yaml_keys(&text),
+        Err(error) => {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                Some(Vec::new())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn is_one_of(key: &[u8], names: &[&str]) -> bool {
+    for name in names {
+        if is_same(key, name.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Keys that change every ported command: `br` would answer from a database that it no longer fills from the file, or
+/// from the file beside another database (`resolve_jsonl_path`, src/config/mod.rs).
+const ALWAYS: [&str; 6] = ["no-auto-import", "no.auto.import", "sync.auto-import", "sync.auto.import", "db", "database"];
+/// Keys that change `show` and the writes, as `--no-db` does.
+const NO_DB: [&str; 2] = ["no-db", "no.db"];
+/// Keys that change a write: how long to wait for a lock, whether to write the file now, whether to keep a history.
+const WRITES: [&str; 10] = [
+    "lock-timeout",
+    "lock.timeout",
+    "no-auto-flush",
+    "no.auto.flush",
+    "sync.auto-flush",
+    "sync.auto.flush",
+    "no-history",
+    "no.history",
+    "sync.history-enabled",
+    "sync.history.enabled",
+];
+
+fn is_refused_key(key: &[u8], kind: Kind) -> bool {
+    is_one_of(key, &ALWAYS)
+        || ((kind == Kind::Show || kind == Kind::Write) && is_one_of(key, &NO_DB))
+        || (kind == Kind::Write && is_one_of(key, &WRITES))
+}
+
+fn is_set(name: &str) -> bool {
+    match env::var_os(name) {
+        Some(value) => !is_blank(value.as_bytes()),
+        None => false,
+    }
+}
+
+/// How often a key is among the parts.
+fn count_of(key: &[u8], parts: &[Part]) -> usize {
+    let mut count = 0usize;
+    for part in parts {
+        if is_same(&part.key, key) {
+            count = count.saturating_add(1);
+        }
+    }
+    count
+}
+
+/// Whether a field that `br` reads as a text (`Option<String>` if `null` may be) is one, or isn't there.
+fn is_text_or_none(value: &[Token], null: bool) -> bool {
+    match value {
+        [] | [Token::Text(_)] => true,
+        [Token::Null] => null,
+        _ => false,
+    }
+}
+
+/// Whether a field that `br` reads as an `Option<u64>` is null, a whole number of at most 19 digits, or isn't there.
+fn is_count_or_none(value: &[Token]) -> bool {
+    match value {
+        [] | [Token::Null] => true,
+        [Token::Number(digits)] => {
+            if digits.len() == 0 || 19 < digits.len() {
+                return false;
+            }
+            for &one in digits {
+                if one < 48 || 57 < one {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `.beads/metadata.json` as `br` takes it (`Metadata::load`, src/config/mod.rs): right if it isn't there, or if it is one
+/// JSON object in UTF-8 whose `database` and `jsonl_export` are texts, `backend` a text or null, and
+/// `deletions_retention_days` a whole number or null, none of them twice, and which names `issues.jsonl` and, for a write,
+/// `beads.db`, or leaves them blank. `br` fails on a wrong type or a field twice, and reads other files for other names.
+#[unconfined]
+#[partial]
+fn is_plain_metadata(kind: Kind) -> bool {
+    let Ok(text) = fs::read(".beads/metadata.json") else {
+        return fs::metadata(".beads/metadata.json").is_err();
+    };
+    if std::str::from_utf8(&text).is_err() {
+        return false;
+    }
+    let parts = parts_of_line(&text);
+    if parts.len() == 0 {
+        // `{}` has no parts and is right. Anything else without parts is no object.
+        return match scan(&text) {
+            Some(tokens) => match tokens.as_slice() {
+                [Token::Mark(123), Token::Mark(125)] => true,
+                _ => false,
+            },
+            None => false,
+        };
+    }
+    for key in ["database", "jsonl_export", "backend", "deletions_retention_days"] {
+        if 1 < count_of(key.as_bytes(), &parts) {
+            return false;
+        }
+    }
+    if !is_text_or_none(find(b"database", &parts), false)
+        || !is_text_or_none(find(b"jsonl_export", &parts), false)
+        || !is_text_or_none(find(b"backend", &parts), true)
+        || !is_count_or_none(find(b"deletions_retention_days", &parts))
+    {
+        return false;
+    }
+    let file = text_in(b"jsonl_export", &parts);
+    let base = text_in(b"database", &parts);
+    (is_blank(file) || is_same(file, b"issues.jsonl")) && (kind != Kind::Write || is_blank(base) || is_same(base, b"beads.db"))
+}
+
+/// Whether a path is a file, as `Path::is_file` says: through links.
+#[unconfined]
+#[partial]
+fn is_file(path: &str) -> bool {
+    match fs::metadata(path) {
+        Ok(info) => info.is_file(),
+        Err(_) => false,
+    }
+}
+
+/// Whether `br` would read the `.beads` of the main checkout instead of this one: here is a linked git worktree, whose
+/// `.git` is a file, and `.beads` has no database of its own by the name that `metadata.json` gives
+/// (`linked_worktree_primary_beads_dir`, src/config/mod.rs). Where it can't find the main checkout it stays, and the port
+/// refuses anyway. Of the real trackers, 85 were in such a folder, and `br` switched in all 69 without a database.
+#[unconfined]
+#[partial]
+fn is_borrowed_folder() -> bool {
+    if !is_file(".git") {
+        return false;
+    }
+    match database_name() {
+        Some(name) => !is_file(format!(".beads/{name}").as_str()),
+        None => true,
+    }
+}
+
+/// The database's file in `.beads/`, as `metadata.json` names it (`Metadata::load`): `beads.db` if it names none, or a
+/// blank one; else the name as it is. None for a name with `/`, or one that isn't UTF-8, which the port doesn't follow.
+#[unconfined]
+#[partial]
+pub fn database_name() -> Option<String> {
+    let mut name = b"beads.db".to_vec();
+    if let Ok(text) = fs::read(".beads/metadata.json") {
+        let parts = parts_of_line(&text);
+        if let [Token::Text(base)] = find(b"database", &parts) {
+            if !is_blank(base) {
+                name = base.clone();
+            }
+        }
+    }
+    if name.contains(&47) {
+        return None;
+    }
+    String::from_utf8(name).ok()
+}
+
+/// What `br` fails on, or follows to another place, while it loads its configuration and resolves its paths, before it
+/// takes a lock (`ConfigPaths::resolve`, `load_startup_config`): variables that aren't UTF-8, a layer's YAML that this
+/// doesn't read, `metadata.json` that isn't plain, `BEADS_DIR` and `BEADS_JSONL`, a redirect and a worktree. A write refuses
+/// for these before it takes `.write.lock`, and for the rest of `is_set_up_otherwise` holding it, as `br` leaves the lock
+/// when it fails to open its database.
+#[unconfined]
+#[partial]
+pub fn is_unloadable(kind: Kind) -> bool {
+    // `br` reads all variables with `env::vars` (ConfigLayer::from_env), which panics on a name or value that isn't UTF-8.
+    for (name, value) in env::vars_os() {
+        if std::str::from_utf8(name.as_bytes()).is_err() || std::str::from_utf8(value.as_bytes()).is_err() {
+            return true;
+        }
+    }
+    if is_set("BEADS_DIR") || is_set("BEADS_JSONL") || !is_plain_metadata(kind) {
+        return true;
+    }
+    // Another folder: the one `.beads/redirect` names (routing.rs), or the main checkout's.
+    if fs::metadata(".beads/redirect").is_ok() || is_borrowed_folder() {
+        return true;
+    }
+    // Another file: `br` reads the old name `beads.jsonl` where `issues.jsonl` isn't a file (`discover_jsonl`).
+    if !is_file(".beads/issues.jsonl") && is_file(".beads/beads.jsonl") {
+        return true;
+    }
+    for path in home_files() {
+        if file_keys(&path).is_none() {
+            return true;
+        }
+    }
+    file_keys(b".beads/config.yaml").is_none()
+}
+
+/// Whether `br` would read something here that the port doesn't follow (DISC-015, DISC-020).
+#[unconfined]
+#[partial]
+pub fn is_set_up_otherwise(kind: Kind) -> bool {
+    if is_unloadable(kind) {
+        return true;
+    }
+    if kind != Kind::Plain && env::var_os("BR_INHERITED_CONTEXT").is_some() {
+        return true;
+    }
+    // With BR_STARTUP_CACHE, `br` may take the configuration from a cache of an earlier run.
+    if env::var_os("BR_STARTUP_CACHE").is_some() {
+        return true;
+    }
+    // Another database, whose file beside it `br` reads (`BD_DB` and `BD_DATABASE` are also keys of the variables' layer).
+    for name in ["BD_DB", "BD_DATABASE", "BEADS_DB"] {
+        if let Some(value) = env::var_os(name) {
+            if value.as_bytes().len() != 0 {
+                return true;
+            }
+        }
+    }
+    if kind == Kind::Write && (is_set("BEADS_CACHE_DIR") || env::var_os("BR_HISTORY_MIN_INTERVAL_SECS").is_some()) {
+        return true;
+    }
+    let says = |name: &str, word: &[u8]| match fs::read(format!(".beads/{name}").as_str()) {
+        Ok(text) => beads_rattle::text::contains(word, &text),
+        Err(_) => false,
+    };
+    if kind != Kind::Plain && (says("config.yaml", b"inherited_context") || says("policy.yaml", b"statuses") || says("routes.jsonl", b"prefix")) {
+        return true;
+    }
+    // The layers: the two in the home folder, the folder's own, and the variables.
+    let mut layers: Vec<Vec<Vec<u8>>> = Vec::new();
+    for path in home_files() {
+        let Some(keys) = file_keys(&path) else {
+            return true;
+        };
+        // The port reads the actor only from the folder's file and the variable `BD_ACTOR`.
+        if kind == Kind::Write {
+            for key in &keys {
+                if is_same(key, b"actor") {
+                    return true;
+                }
+            }
+        }
+        layers.push(keys);
+    }
+    let Some(own) = file_keys(b".beads/config.yaml") else {
+        return true;
+    };
+    if kind == Kind::Write {
+        if let Ok(text) = fs::read(".beads/config.yaml") {
+            if !is_plain_actor(&text) {
+                return true;
+            }
+        }
+    }
+    layers.push(own);
+    let Some(variables) = variable_keys() else {
+        return true;
+    };
+    if kind == Kind::Write {
+        for (name, _) in env::vars_os() {
+            let name = name.as_bytes();
+            if starts(name, b"BD_") && !is_same(name, b"BD_ACTOR") {
+                if let Some(rest) = normal(name.get(3..).unwrap_or(b"")) {
+                    if is_same(&rest, b"actor") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    layers.push(variables);
+    for keys in &layers {
+        for key in keys {
+            if is_refused_key(key, kind) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// What `br` makes of `BR_OUTPUT_FORMAT` or `TOON_DEFAULT_FORMAT` (src/cli/mod.rs): 1 for `text`, `plain` or `csv`,
+/// which print as without it, 2 for `json` or `toon`, and 0 for another value, one that isn't UTF-8, or none.
+fn format_in(name: &str) -> u8 {
+    let Ok(value) = env::var(name) else {
+        return 0;
+    };
+    let mut lower = Vec::new();
+    for &one in super::write::trimmed(value.as_bytes()) {
+        lower.push(if 65 <= one && one <= 90 { one + 32 } else { one });
+    }
+    if is_same(&lower, b"text") || is_same(&lower, b"plain") || is_same(&lower, b"csv") {
+        1
+    } else if is_same(&lower, b"json") || is_same(&lower, b"toon") {
+        2
+    } else {
+        0
+    }
+}
+
+/// Whether `br` would print `comments add` without `--json` and `--quiet` otherwise than in plain text (DISC-021): as
+/// JSON or TOON, when `BR_OUTPUT_FORMAT` says so, or `TOON_DEFAULT_FORMAT` and the first says nothing; or in colors, when
+/// standard output is a terminal, `NO_COLOR` is empty or not there, and `TERM` isn't `dumb` (src/output/context.rs).
+#[unconfined]
+#[partial]
+pub fn is_shown_otherwise() -> bool {
+    let first = format_in("BR_OUTPUT_FORMAT");
+    if first == 2 || (first == 0 && format_in("TOON_DEFAULT_FORMAT") == 2) {
+        return true;
+    }
+    let colorless = match env::var_os("NO_COLOR") {
+        Some(value) => value.as_bytes().len() != 0,
+        None => false,
+    };
+    let dumb = match env::var("TERM") {
+        Ok(term) => {
+            let term = term.as_bytes();
+            term.len() == 4 && (byte(term, 0) | 32) == 100 && (byte(term, 1) | 32) == 117 && (byte(term, 2) | 32) == 109 && (byte(term, 3) | 32) == 98
+        }
+        Err(_) => false,
+    };
+    io::stdout().is_terminal() && !colorless && !dumb
+}
+
+/// Whether an actor in the text of `.beads/config.yaml` is on a line of its own that begins with `actor:`, the one form that
+/// the port reads (write.rt). `Actor:` or `"actor":` is the same key for `br`, and so is `actor:` in a map under `"":`.
+fn is_plain_actor(text: &[u8]) -> bool {
+    let mut rest: &[u8] = text;
+    while rest.len() != 0 {
+        let mut end = 0usize;
+        while end < rest.len() && byte(rest, end) != 10 {
+            end += 1;
+        }
+        let mut line = rest.get(..end).unwrap_or(b"");
+        rest = rest.get(end.saturating_add(1)..).unwrap_or(b"");
+        // As yaml_keys reads it: `Actor:\r` is a key.
+        if byte(line, line.len().wrapping_sub(1)) == 13 {
+            line = line.get(..line.len().saturating_sub(1)).unwrap_or(b"");
+        }
+        let Some(at) = colon(line) else {
+            continue;
+        };
+        let key = stripped(line.get(..at).unwrap_or(b""));
+        let bare = if 2 <= key.len() && (byte(key, 0) == 34 || byte(key, 0) == 39) { key.get(1..key.len() - 1).unwrap_or(b"") } else { key };
+        if let Some(name) = normal(bare) {
+            if is_same(&name, b"actor") && !starts(line, b"actor:") {
+                return false;
+            }
+        }
+    }
+    true
+}

@@ -1,0 +1,754 @@
+//! What `br`'s database says about the file (DISC-022): whether its table `dirty_issues` has a row, which are changes that
+//! `br` hasn't written to the file yet, and the hash of the file that its table `metadata` holds, which `br` compares
+//! with the file's before it imports it, and keeps its own newer rows. Then what such a database still holds beside the
+//! file: the ids of `issues`, and their `source_repo_path`. Read from the SQLite file and the committed frames of its WAL,
+//! as the file format describes them, without an engine. Whatever this doesn't know is `None`, and the port refuses there.
+//! store_check.py checks the decision against SQLite on the real trackers, and against `br` on copies of them.
+
+use std::fs;
+
+/// Pages visited in one tree at most, so that a loop in a damaged file ends.
+const LIMIT: usize = 1 << 20;
+
+/// The facts about `br`'s database: whether `dirty_issues` has a row, the hash that `metadata` holds, if it holds one,
+/// and whether `metadata` says that the database holds more than the file, or that the file holds more than the
+/// database, or that a `br sync --merge` is half done (`auto_import_if_stale`, `pending_export_state`). Then what a
+/// database that holds the file's hash, with no flag, can still hold beside it: a row that the export leaves out, such as
+/// a tombstone that expired (`is_expired_tombstone_at`), and a `source_repo_path`. `br` prints that, its export leaves it
+/// out, and its import keeps its own over the file's, also where it skips a row that is otherwise equal (`sync_equals`
+/// doesn't compare it), and sets no flag. So `ids` has each row's id, and `paths` its id and path, as `key_of` puts them.
+#[derive(Drop)]
+pub struct State {
+    pub dirty: bool,
+    pub hash: Option<Vec<u8>>,
+    pub pending: bool,
+    pub ids: Vec<Vec<u8>>,
+    pub paths: Vec<Vec<u8>>,
+}
+
+/// An issue's id and its `source_repo_path` as one key, which two issues share only if both are equal: the id's length in
+/// eight bytes, the lowest first, the id, then 1 and the path, or 0 where there is none.
+fn key_of(id: &[u8], path: Option<&[u8]>) -> Vec<u8> {
+    let mut key: Vec<u8> = Vec::new();
+    let mut rest = id.len();
+    for _ in 0..8 {
+        key.push(match u8::try_from(rest % 256) {
+            Ok(one) => one,
+            Err(_) => 0,
+        });
+        rest /= 256;
+    }
+    key.extend_from_slice(id);
+    match path {
+        Some(path) => {
+            key.push(1);
+            key.extend_from_slice(path);
+        }
+        None => key.push(0),
+    }
+    key
+}
+
+/// Whether a value of `metadata` that `br` reads as a flag is absent or says `quiet`. The port takes no other spelling
+/// as quiet, also where `br` would.
+fn is_quiet(value: &Option<Vec<u8>>, quiet: &[u8]) -> bool {
+    match value {
+        None => true,
+        Some(value) => value.as_slice() == quiet,
+    }
+}
+
+fn byte(text: &[u8], at: usize) -> u8 {
+    match text.get(at) {
+        Some(&value) => value,
+        None => 0,
+    }
+}
+
+/// `a - b`, or `None` below 0.
+fn less(a: usize, b: usize) -> Option<usize> {
+    if a < b { None } else { Some(a.wrapping_sub(b)) }
+}
+
+/// A big-endian number of two bytes.
+fn two(text: &[u8], at: usize) -> Option<usize> {
+    let high = *text.get(at)?;
+    let low = *text.get(at.saturating_add(1))?;
+    Some(usize::from(high).wrapping_mul(256).wrapping_add(usize::from(low)))
+}
+
+/// A big-endian number of four bytes.
+fn four(text: &[u8], at: usize) -> Option<u32> {
+    let mut value = 0u32;
+    let mut i = 0usize;
+    while i < 4 {
+        value = value.wrapping_mul(256).wrapping_add(u32::from(*text.get(at.saturating_add(i))?));
+        i = i.wrapping_add(1);
+    }
+    Some(value)
+}
+
+/// A number of four bytes in the WAL's order: big-endian, or little-endian.
+fn word(text: &[u8], at: usize, big: bool) -> Option<u32> {
+    if big {
+        return four(text, at);
+    }
+    let mut value = 0u32;
+    let mut i = 4usize;
+    while i > 0 {
+        i = i.wrapping_sub(1);
+        value = value.wrapping_mul(256).wrapping_add(u32::from(*text.get(at.saturating_add(i))?));
+    }
+    Some(value)
+}
+
+/// SQLite's varint: seven bits a byte, the first byte first, and all eight of the ninth. The number, and where it ends.
+fn varint(text: &[u8], at: usize) -> Option<(u64, usize)> {
+    let mut value = 0u64;
+    let mut i = 0usize;
+    while i < 9 {
+        let one = *text.get(at.saturating_add(i))?;
+        if i == 8 {
+            return Some((value.wrapping_mul(256).wrapping_add(u64::from(one)), at.saturating_add(9)));
+        }
+        value = value.wrapping_mul(128).wrapping_add(u64::from(one & 127));
+        if one < 128 {
+            return Some((value, at.saturating_add(i).saturating_add(1)));
+        }
+        i = i.wrapping_add(1);
+    }
+    None
+}
+
+/// The WAL's checksum of `data`, which has a multiple of 8 bytes, from `first` on.
+fn checksum(data: &[u8], big: bool, first: (u32, u32)) -> Option<(u32, u32)> {
+    let (mut s0, mut s1) = first;
+    if data.len() % 8 != 0 {
+        return None;
+    }
+    let mut at = 0usize;
+    while at < data.len() {
+        s0 = s0.wrapping_add(word(data, at, big)?).wrapping_add(s1);
+        s1 = s1.wrapping_add(word(data, at.saturating_add(4), big)?).wrapping_add(s0);
+        at = at.saturating_add(8);
+    }
+    Some((s0, s1))
+}
+
+/// The pages as a reader sees them: those of the file, with the frames of each committed transaction of the WAL in
+/// their place, and as many as the last commit says. The size of a page, and the bytes of it that hold data.
+#[derive(Drop)]
+struct Pages {
+    image: Vec<u8>,
+    size: usize,
+    usable: usize,
+    count: usize,
+}
+
+fn pages(main: &[u8], wal: &[u8]) -> Option<Pages> {
+    if main.len() < 100 || main.get(..16)? != b"SQLite format 3\0".as_slice() {
+        return None;
+    }
+    let size = match two(main, 16)? {
+        1 => 65536,
+        other => other,
+    };
+    if size < 512 || size > 65536 || size & size.wrapping_sub(1) != 0 {
+        return None;
+    }
+    // Text in UTF-8.
+    if four(main, 56)? != 1 {
+        return None;
+    }
+    let usable = less(size, usize::from(byte(main, 20)))?;
+    if usable < 480 {
+        return None;
+    }
+    let in_file = main.len() / size;
+    let mut count = in_file;
+    // The page and the place of its bytes in the WAL, of every frame of a committed transaction, in order.
+    let mut committed: Vec<(usize, usize)> = Vec::new();
+    if wal.len() >= 32 {
+        let magic = four(wal, 0)?;
+        if (magic != 0x377f0682 && magic != 0x377f0683) || four(wal, 8)? as usize != size {
+            return None;
+        }
+        let big = magic == 0x377f0683;
+        let (salt1, salt2) = (four(wal, 16)?, four(wal, 20)?);
+        let mut sum = (four(wal, 24)?, four(wal, 28)?);
+        if checksum(wal.get(..24)?, big, (0, 0))? != sum {
+            return None;
+        }
+        let mut pending: Vec<(usize, usize)> = Vec::new();
+        let mut at = 32usize;
+        let frame = size.saturating_add(24);
+        while at.saturating_add(frame) <= wal.len() {
+            let number = four(wal, at)? as usize;
+            let after = four(wal, at.saturating_add(4))? as usize;
+            if four(wal, at.saturating_add(8))? != salt1 || four(wal, at.saturating_add(12))? != salt2 || number == 0 {
+                break;
+            }
+            sum = checksum(wal.get(at..at.saturating_add(8))?, big, sum)?;
+            let data = at.saturating_add(24);
+            sum = checksum(wal.get(data..data.saturating_add(size))?, big, sum)?;
+            if (four(wal, at.saturating_add(16))?, four(wal, at.saturating_add(20))?) != sum {
+                break;
+            }
+            pending.push((number, data));
+            if after != 0 {
+                for &one in pending.iter() {
+                    committed.push(one);
+                }
+                pending.clear();
+                count = after;
+            }
+            at = at.saturating_add(frame);
+        }
+    }
+    // A commit can't make the database larger than the pages that it has.
+    let mut highest = in_file;
+    for &(number, _) in committed.iter() {
+        if number > highest {
+            highest = number;
+        }
+    }
+    if count == 0 || count > highest || count > in_file.saturating_add(committed.len()) {
+        return None;
+    }
+    // The last committed frame of each page, plus 1; 0 for none.
+    let mut latest: Vec<usize> = Vec::new();
+    while latest.len() <= count {
+        latest.push(0);
+    }
+    for &(number, data) in committed.iter() {
+        if let Some(slot) = latest.get_mut(number) {
+            *slot = data.saturating_add(1);
+        }
+    }
+    let mut image: Vec<u8> = Vec::new();
+    let mut number = 1usize;
+    while number <= count {
+        let slot = match latest.get(number) {
+            Some(&slot) => slot,
+            None => 0,
+        };
+        if slot != 0 {
+            let start = slot.wrapping_sub(1);
+            image.extend_from_slice(wal.get(start..start.saturating_add(size))?);
+        } else {
+            let start = number.wrapping_sub(1).saturating_mul(size);
+            match main.get(start..start.saturating_add(size)) {
+                Some(bytes) => image.extend_from_slice(bytes),
+                None => {
+                    let mut k = 0usize;
+                    while k < size {
+                        image.push(0);
+                        k = k.wrapping_add(1);
+                    }
+                }
+            }
+        }
+        number = number.wrapping_add(1);
+    }
+    Some(Pages { image, size, usable, count })
+}
+
+fn page(pages: &Pages, number: usize) -> Option<&[u8]> {
+    if number == 0 || number > pages.count {
+        return None;
+    }
+    let start = number.wrapping_sub(1).saturating_mul(pages.size);
+    pages.image.get(start..start.saturating_add(pages.size))
+}
+
+/// The payload of a cell of a table's leaf, which begins at `at` in the page and has `total` bytes, with the pages it
+/// overflows to.
+fn payload(pages: &Pages, place: &[u8], at: usize, total: usize) -> Option<Vec<u8>> {
+    let usable = pages.usable;
+    let most = less(usable, 35)?;
+    let room = less(usable, 4)?;
+    if room == 0 {
+        return None;
+    }
+    let local = if total <= most {
+        total
+    } else {
+        let least = less(less(usable, 12)?.saturating_mul(32) / 255, 23)?;
+        let more = least.saturating_add(less(total, least)? % room);
+        if more <= most { more } else { least }
+    };
+    let end = at.saturating_add(local);
+    if end > usable {
+        return None;
+    }
+    let mut out = place.get(at..end)?.to_vec();
+    if local < total {
+        let mut next = four(place, end)? as usize;
+        let mut seen = 0usize;
+        while out.len() < total {
+            seen = seen.wrapping_add(1);
+            if next == 0 || seen > LIMIT {
+                return None;
+            }
+            let over = page(pages, next)?;
+            next = four(over, 0)? as usize;
+            let take = usable.min(less(total, out.len())?.saturating_add(4));
+            out.extend_from_slice(over.get(4..take)?);
+        }
+        if next != 0 {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// The payloads of the rows of a table's tree, in the order of their rowids, but at most `most` of them.
+fn rows(pages: &Pages, root: usize, most: usize) -> Option<Vec<Vec<u8>>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    stack.push(root);
+    let mut seen = 0usize;
+    loop {
+        let Some(number) = stack.pop() else {
+            break;
+        };
+        seen = seen.wrapping_add(1);
+        if seen > LIMIT {
+            return None;
+        }
+        let place = page(pages, number)?;
+        let head: usize = if number == 1 { 100 } else { 0 };
+        let cells = two(place, head.saturating_add(3))?;
+        let kind = byte(place, head);
+        if kind == 0x0d {
+            let mut i = 0usize;
+            while i < cells {
+                if out.len() >= most {
+                    return Some(out);
+                }
+                let at = two(place, head.saturating_add(8).saturating_add(i.saturating_mul(2)))?;
+                let (total, at) = varint(place, at)?;
+                let (_, at) = varint(place, at)?;
+                out.push(payload(pages, place, at, total as usize)?);
+                i = i.wrapping_add(1);
+            }
+        } else if kind == 0x05 {
+            // The right child first, so that it comes off the stack last.
+            stack.push(four(place, head.saturating_add(8))? as usize);
+            let mut i = cells;
+            while i > 0 {
+                i = i.wrapping_sub(1);
+                let at = two(place, head.saturating_add(12).saturating_add(i.saturating_mul(2)))?;
+                stack.push(four(place, at)? as usize);
+            }
+        } else {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// A value of a record, as far as this needs to tell them apart.
+#[derive(Drop)]
+enum Value {
+    Null,
+    Number(u64),
+    Text(Vec<u8>),
+    Other,
+}
+
+/// The values of a record: its header of serial types, then the values. Numbers only if they aren't below 0.
+fn record(data: &[u8]) -> Option<Vec<Value>> {
+    let (size, mut at) = varint(data, 0)?;
+    if size > data.len() as u64 {
+        return None;
+    }
+    let size = size as usize;
+    let mut kinds: Vec<u64> = Vec::new();
+    while at < size {
+        let (kind, next) = varint(data, at)?;
+        kinds.push(kind);
+        at = next;
+    }
+    if at != size {
+        return None;
+    }
+    let mut values: Vec<Value> = Vec::new();
+    for &kind in kinds.iter() {
+        let width: usize = match kind {
+            0 | 8 | 9 => 0,
+            1 => 1,
+            2 => 2,
+            3 => 3,
+            4 => 4,
+            5 => 6,
+            6 | 7 => 8,
+            10 | 11 => return None,
+            _ => (kind.wrapping_sub(12) / 2) as usize,
+        };
+        let raw = data.get(at..at.saturating_add(width))?;
+        at = at.saturating_add(width);
+        values.push(match kind {
+            0 => Value::Null,
+            8 => Value::Number(0),
+            9 => Value::Number(1),
+            1 | 2 | 3 | 4 | 5 | 6 => {
+                if byte(raw, 0) >= 128 {
+                    Value::Other
+                } else {
+                    let mut value = 0u64;
+                    for &one in raw.iter() {
+                        value = value.wrapping_mul(256).wrapping_add(u64::from(one));
+                    }
+                    Value::Number(value)
+                }
+            }
+            7 => Value::Other,
+            _ => {
+                if kind % 2 == 1 {
+                    Value::Text(raw.to_vec())
+                } else {
+                    Value::Other
+                }
+            }
+        });
+    }
+    Some(values)
+}
+
+/// Keeps the value of a key of `metadata`. False if the key came before, or its value isn't a text.
+fn put(slot: &mut Option<Vec<u8>>, value: Option<&[u8]>) -> bool {
+    if slot.is_some() {
+        return false;
+    }
+    match value {
+        Some(value) => {
+            *slot = Some(value.to_vec());
+            true
+        }
+        None => false,
+    }
+}
+
+fn text_of(values: &[Value], i: usize) -> Option<&[u8]> {
+    match values.get(i) {
+        Some(Value::Text(text)) => Some(text.as_slice()),
+        _ => None,
+    }
+}
+
+/// The facts, from the bytes of the database and of its WAL (empty if there is none).
+pub fn state_of(main: &[u8], wal: &[u8]) -> Option<State> {
+    let pages = pages(main, wal)?;
+    // The schema: type, name, tbl_name, rootpage, sql.
+    let (mut dirty_root, mut metadata_root, mut issues_root) = (0usize, 0usize, 0usize);
+    let mut issues_sql: Vec<u8> = Vec::new();
+    let schema = rows(&pages, 1, usize::MAX)?;
+    for row in schema.iter() {
+        let values = record(row)?;
+        if text_of(&values, 0) != Some(b"table".as_slice()) {
+            continue;
+        }
+        let root = match values.get(3) {
+            Some(Value::Number(root)) => *root as usize,
+            _ => return None,
+        };
+        let sql = text_of(&values, 4).unwrap_or(b"");
+        let name = text_of(&values, 1);
+        let is_dirty = name == Some(b"dirty_issues".as_slice());
+        let is_metadata = name == Some(b"metadata".as_slice());
+        let is_issues = name == Some(b"issues".as_slice());
+        if is_dirty || is_metadata || is_issues {
+            // A table of rows by their keys is another kind of tree.
+            if beads_rattle::text::contains(b"without rowid", &beads_rattle::text::lowered(sql)) || root == 0 {
+                return None;
+            }
+            if is_dirty {
+                if dirty_root != 0 {
+                    return None;
+                }
+                dirty_root = root;
+            } else if is_metadata {
+                if metadata_root != 0 {
+                    return None;
+                }
+                metadata_root = root;
+            } else {
+                if issues_root != 0 {
+                    return None;
+                }
+                issues_root = root;
+                issues_sql = sql.to_vec();
+            }
+        }
+    }
+    if dirty_root == 0 || metadata_root == 0 || issues_root == 0 {
+        return None;
+    }
+    let dirty = !rows(&pages, dirty_root, 1)?.is_empty();
+    // metadata: key, value. `br` asks for the value of a key, and two rows of one key would leave it to the order.
+    // `needs_flush`: rows that only the database has. `jsonl_unimported_source`: rows that only the file has, which `br`
+    // imports and merges. `jsonl_row_receipt_version`: other than 1, a database of a later `br`. A row of
+    // `sync_merge_pending_v1` or `_v2`: a merge half done, which `br` refuses to go on from.
+    let mut hash: Option<Vec<u8>> = None;
+    let mut flush: Option<Vec<u8>> = None;
+    let mut unimported: Option<Vec<u8>> = None;
+    let mut receipt: Option<Vec<u8>> = None;
+    let mut merging = false;
+    let stored = rows(&pages, metadata_root, usize::MAX)?;
+    for row in stored.iter() {
+        let values = record(row)?;
+        let Some(key) = text_of(&values, 0) else {
+            continue;
+        };
+        let value = text_of(&values, 1);
+        let known = if key == b"sync_merge_pending_v1".as_slice() || key == b"sync_merge_pending_v2".as_slice() {
+            merging = true;
+            true
+        } else if key == b"jsonl_content_hash".as_slice() {
+            put(&mut hash, value)
+        } else if key == b"needs_flush".as_slice() {
+            put(&mut flush, value)
+        } else if key == b"jsonl_unimported_source".as_slice() {
+            put(&mut unimported, value)
+        } else if key == b"jsonl_row_receipt_version".as_slice() {
+            put(&mut receipt, value)
+        } else {
+            true
+        };
+        if !known {
+            return None;
+        }
+    }
+    let pending = merging || !is_quiet(&flush, b"false") || !is_quiet(&unimported, b"false") || !is_quiet(&receipt, b"1");
+    // issues: each row's id and source_repo_path, which `br` reads as none if it is NULL or empty (`get_non_empty_str`).
+    // A row that is shorter than the table, written before the column was added, has the column's default there: NULL if
+    // it has none, and the port doesn't compute another. A table without the column has no paths.
+    let (id_column, _) = column_of(&issues_sql, b"id")??;
+    let column = column_of(&issues_sql, b"source_repo_path")?;
+    let issues = rows(&pages, issues_root, usize::MAX)?;
+    let mut ids: Vec<Vec<u8>> = Vec::new();
+    let mut paths: Vec<Vec<u8>> = Vec::new();
+    for row in issues.iter() {
+        let values = record(row)?;
+        let id = match values.get(id_column) {
+            Some(Value::Text(id)) => id.as_slice(),
+            _ => return None,
+        };
+        let path = match column {
+            None => None,
+            Some((column, has_default)) => match values.get(column) {
+                Some(Value::Null) => None,
+                Some(Value::Text(path)) if path.is_empty() => None,
+                Some(Value::Text(path)) => Some(path.as_slice()),
+                None if !has_default => None,
+                _ => return None,
+            },
+        };
+        ids.push(key_of(id, None));
+        paths.push(key_of(id, path));
+    }
+    Some(State { dirty, hash, pending, ids, paths })
+}
+
+/// Whether a byte can be in a name of SQLite that has no quotes.
+fn is_name(one: u8) -> bool {
+    (one >= b'a' && one <= b'z') || (one >= b'A' && one <= b'Z') || (one >= b'0' && one <= b'9') || one == b'_'
+        || one == b'$' || one >= 128
+}
+
+/// Whether the first word of an item of `CREATE TABLE`, in small letters, begins a constraint of the table.
+fn is_constraint(word: &[u8]) -> bool {
+    word == b"constraint".as_slice() || word == b"primary".as_slice() || word == b"unique".as_slice()
+        || word == b"check".as_slice() || word == b"foreign".as_slice()
+}
+
+/// Where the column `wanted` (in small letters) is among the columns of a table, from the text that created it, as SQLite
+/// reads it: the items between the outer parentheses, apart from the table's constraints, without comments, and a name in
+/// quotes without them, in any case. With it, whether the column has a default, which stands for a value that a short row
+/// leaves out. `Some(None)` if no column has the name, `None` if the text is beyond this.
+fn column_of(sql: &[u8], wanted: &[u8]) -> Option<Option<(usize, bool)>> {
+    let mut at = 0usize;
+    while at < sql.len() && byte(sql, at) != b'(' {
+        at = at.wrapping_add(1);
+    }
+    at = at.saturating_add(1);
+    let mut items: Vec<Vec<u8>> = Vec::new();
+    let mut item: Vec<u8> = Vec::new();
+    let mut depth = 0usize;
+    loop {
+        if at >= sql.len() {
+            // No `)` closes the parentheses.
+            return None;
+        }
+        let one = byte(sql, at);
+        let next = byte(sql, at.wrapping_add(1));
+        if one == b'-' && next == b'-' {
+            while at < sql.len() && byte(sql, at) != 10 {
+                at = at.wrapping_add(1);
+            }
+            item.push(32);
+        } else if one == b'/' && next == b'*' {
+            at = at.wrapping_add(2);
+            while at < sql.len() && !(byte(sql, at) == b'*' && byte(sql, at.wrapping_add(1)) == b'/') {
+                at = at.wrapping_add(1);
+            }
+            at = at.saturating_add(2);
+            item.push(32);
+        } else if one == b'\'' || one == b'"' || one == b'`' || one == b'[' {
+            let end = if one == b'[' { b']' } else { one };
+            let from = at;
+            at = at.wrapping_add(1);
+            loop {
+                if at >= sql.len() {
+                    return None;
+                }
+                if byte(sql, at) == end {
+                    // The quote twice is the quote once, in the name.
+                    if end != b']' && byte(sql, at.wrapping_add(1)) == end {
+                        at = at.wrapping_add(2);
+                        continue;
+                    }
+                    break;
+                }
+                at = at.wrapping_add(1);
+            }
+            at = at.wrapping_add(1);
+            item.extend_from_slice(sql.get(from..at)?);
+        } else if one == b',' && depth == 0 {
+            items.push(item);
+            item = Vec::new();
+            at = at.wrapping_add(1);
+        } else if one == b')' && depth == 0 {
+            items.push(item);
+            break;
+        } else {
+            if one == b'(' {
+                depth = depth.saturating_add(1);
+            } else if one == b')' {
+                depth = depth.wrapping_sub(1);
+            }
+            item.push(one);
+            at = at.wrapping_add(1);
+        }
+    }
+    let mut place = 0usize;
+    for each in items.iter() {
+        let mut from = 0usize;
+        while from < each.len() && is_space(byte(each, from)) {
+            from = from.wrapping_add(1);
+        }
+        let text = each.get(from..).unwrap_or(b"");
+        if text.is_empty() {
+            continue;
+        }
+        let first = byte(text, 0);
+        let quoted = first == b'"' || first == b'`' || first == b'[' || first == b'\'';
+        let mut to = if quoted { 1usize } else { 0usize };
+        if quoted {
+            let end = if first == b'[' { b']' } else { first };
+            while to < text.len() && byte(text, to) != end {
+                to = to.wrapping_add(1);
+            }
+        } else {
+            while to < text.len() && is_name(byte(text, to)) {
+                to = to.wrapping_add(1);
+            }
+        }
+        let name = beads_rattle::text::lowered(text.get(if quoted { 1usize } else { 0usize }..to).unwrap_or(b""));
+        if !quoted && is_constraint(&name) {
+            continue;
+        }
+        if name.as_slice() == wanted {
+            let has_default = beads_rattle::text::contains(b"default", &beads_rattle::text::lowered(text));
+            return Some(Some((place, has_default)));
+        }
+        place = place.wrapping_add(1);
+    }
+    Some(None)
+}
+
+/// `br`'s hash of the file (`compute_jsonl_hash`, src/sync/mod.rs): SHA-256 of each line that isn't blank, without the
+/// white space of ASCII around it, and `\n` after it.
+pub fn file_hash(text: &[u8]) -> Vec<u8> {
+    let mut lines: Vec<u8> = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut end = 0usize;
+        while end < rest.len() && byte(rest, end) != 10 {
+            end = end.wrapping_add(1);
+        }
+        if end < rest.len() {
+            end = end.wrapping_add(1);
+        }
+        let line = rest.get(..end).unwrap_or(b"");
+        rest = rest.get(end..).unwrap_or(b"");
+        let mut from = 0usize;
+        let mut to = line.len();
+        while from < to && is_space(byte(line, from)) {
+            from = from.wrapping_add(1);
+        }
+        while to > from && is_space(byte(line, to.wrapping_sub(1))) {
+            to = to.wrapping_sub(1);
+        }
+        if from < to {
+            lines.extend_from_slice(line.get(from..to).unwrap_or(b""));
+            lines.push(10);
+        }
+    }
+    super::write::sha256(&lines)
+}
+
+/// White space as Rust's `u8::is_ascii_whitespace` has it: no vertical tab.
+fn is_space(one: u8) -> bool {
+    one == 32 || one == 9 || one == 10 || one == 12 || one == 13
+}
+
+/// Whether the file, as the port reads it, lacks a row of the database: a row whose key (`key_of`) no issue of the file
+/// has. With `paths` the keys have the paths of the rows and of the lines (an empty one is none), else only the ids. True
+/// also where the port refuses the file. An issue of the file that the database lacks is one that `br` didn't import, and
+/// the port leaves out, too (S3).
+fn lacks_a_row(file: &[u8], rows: &[Vec<u8>], paths: bool) -> bool {
+    let Ok(issues) = beads_rattle::fast::read(file) else {
+        return true;
+    };
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    for issue in issues.iter() {
+        let parts = beads_rattle::record::parts_of_line(beads_rattle::record::line_at(issue.line, file));
+        let path = beads_rattle::fields::text_in(b"source_repo_path", &parts);
+        keys.push(key_of(&issue.id, if !paths || path.is_empty() { None } else { Some(path) }));
+    }
+    keys.sort_unstable();
+    rows.iter().any(|row| keys.binary_search(row).is_err())
+}
+
+/// Whether `br`'s database may hold what the file doesn't, or `br` would import the file into it first: then the port
+/// doesn't know what `br` answers. False if there is no database. `name` is the database's file in `.beads/`. Paths
+/// matter only to a command that `reads`: `br` prints them, and its export leaves them out.
+#[unconfined]
+#[partial]
+pub fn is_ahead_of(name: &str, file: &[u8], reads: bool) -> bool {
+    let path = format!(".beads/{name}");
+    let main = match fs::read(path.as_str()) {
+        Ok(main) => main,
+        Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
+    };
+    let wal = match fs::read(format!("{path}-wal").as_str()) {
+        Ok(wal) => wal,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return true;
+            }
+            Vec::new()
+        }
+    };
+    match state_of(&main, &wal) {
+        Some(state) => {
+            state.dirty
+                || state.pending
+                || state.hash != Some(file_hash(file))
+                || lacks_a_row(file, if reads { &state.paths } else { &state.ids }, reads)
+        }
+        None => true,
+    }
+}

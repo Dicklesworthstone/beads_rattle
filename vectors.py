@@ -3,6 +3,7 @@
 The cases of differences.tsv are those where `br` answers and the port refuses, each with its DISC number.
 """
 import base64
+import gzip
 import hashlib
 import json
 import pathlib
@@ -11,9 +12,14 @@ HERE = pathlib.Path(__file__).parent
 NOW = 1790000000  # as in legacy/oracle.py
 LIMIT = 9000  # bytes of input for one equation
 OF_THE_SHELL = ("show_no_db", "comments_no_id", "add_no_auto_flush")  # it refuses these without asking the core
+# S13, the folder around the file: the configuration, the terminal, `br`'s database. The spec has no clause about them, and the
+# goldens test them on the program alone.
+OF_THE_FOLDER = ("setup_", "add_setup_", "add_format_", "add_tty", "db_", "add_db_")
 PENDING = ()  # captured, and the spec has no function for them yet: conform.sh --pending
 SHOWN_NOW = b"2026-09-21T14:13:20Z"  # NOW, as br prints it
 ACTORS = ("BD_ACTOR", "BEADS_ACTOR", "USER", "LOGNAME", "USERNAME")
+# Unicode's White_Space, which Rust's `str::trim` takes off. Python's `str.strip()` takes off more, such as U+001C.
+WHITE = "\t\n\x0b\x0c\r \x85\xa0\u1680" + "".join(map(chr, range(0x2000, 0x200B))) + "\u2028\u2029\u202f\u205f\u3000"
 
 HEAD = """-- Goldens of the original, as computations of the spec. vectors.py writes this: don't edit.
 
@@ -91,12 +97,47 @@ def option(words, *names):
     return value, rest
 
 
+def bundled(value):
+    """A file of a bundle, as legacy/oracle.py writes it."""
+    if value.startswith("hex:"):
+        return bytes.fromhex(value[4:])
+    if value.startswith("gz:"):
+        return gzip.decompress(base64.b64decode(value[3:], validate=True))
+    return value.encode()
+
+
+def configured_actor(text):
+    """`actor` of config.yaml, as the shell reads it (shell/src/write.rt, `actor_in`): the last line `actor: VALUE`,
+    trimmed, without a comment after ` #`, and without the quotes around it. ValueError where the shell refuses it."""
+    found = None
+    for line in text.split("\n"):
+        if not line.startswith(("actor", '"actor', "'actor")):
+            continue
+        if not line.startswith("actor: "):
+            raise ValueError(line)
+        value = line[6:].strip(WHITE)
+        for at in range(len(value) - 1):
+            if value[at] in " \t" and value[at + 1] == "#":
+                value = value[:at].strip(WHITE)
+                break
+        if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
+            value = value[1:-1]
+            if any(one in value for one in "\\\"'"):
+                raise ValueError(line)
+        elif not value or value[0] in "0123456789+-.~|>&*!%@`[{\"'#" or value.lower() in ("null", "true", "false"):
+            raise ValueError(line)
+        found = value
+    return found
+
+
 def added(arguments, text):
     """`comments add`: the spec's call, and the issues.jsonl that it reads. S12.2 to S12.4 are the shell's: this applies
-    them to the case's words, and the goldens check that, too. None if the text comes from a file that isn't there."""
+    them to the case's words as the shell does, and the goldens check that, too. None where the shell decides without
+    the core: a file that it can't read as text, a configuration that it refuses, and `-q` without `--json` (S12.6),
+    where it prints nothing of the core's answer."""
     env = {word[1:].split("=", 1)[0]: word.split("=", 1)[1] for word in arguments if word.startswith("@") and "=" in word}
-    files = json.loads(text) if "@bundle" in arguments else {".beads/issues.jsonl": text}
-    config = dict(line.split(": ", 1) for line in files.get(".beads/config.yaml", "").splitlines() if ": " in line)
+    files = ({path: bundled(value) for path, value in json.loads(text).items() if isinstance(value, str)}
+             if "@bundle" in arguments else {".beads/issues.jsonl": text})
     words = [word for word in arguments if not word.startswith("@")][2:]
     after = words[words.index("--") + 1:] if "--" in words else []  # after `--` every word is text
     words = words[:words.index("--")] if "--" in words else words
@@ -104,19 +145,33 @@ def added(arguments, text):
     if path is not None and path != "-" and path not in files:
         return None  # the shell can't read it
     message, words = option(words, "-m", "--message")
-    message = message if path is None else "" if path == "-" else files[path]  # `-` is standard input: empty here
+    try:
+        message = message if path is None else "" if path == "-" else files[path].decode()  # `-`: stdin, empty here
+        config = files.get(".beads/config.yaml", b"").decode()
+    except UnicodeDecodeError:
+        return None
     author, words = option(words, "--author")
     actor, words = option(words, "--actor")
     _, words = option(words, "--lock-timeout")
     flags = {word for word in words if word.startswith("-")}
+    if flags & {"-q", "--quiet"} and "--json" not in flags:
+        return None
     words = [word for word in words if not word.startswith("-")] + after
     target, said = words[0], message if message is not None else " ".join(words[1:])
-    layer = next((one for one in (actor, env.get("BD_ACTOR"), config.get("actor")) if one and one.strip()), None)
-    who = next((one for one in (author, layer, *map(env.get, ACTORS)) if one and one.strip()), "unknown")
+    # The first of the three that is there decides, also if it is blank (write.rt, `layer_actor`).
+    if actor is None and "BD_ACTOR" not in env:
+        try:
+            actor = configured_actor(config)
+        except ValueError:
+            return None
+    elif actor is None:
+        actor = env["BD_ACTOR"]
+    layer = actor.strip(WHITE) if actor is not None and actor.strip(WHITE) else None
+    who = next((one for one in (author, layer, *map(env.get, ACTORS)) if one and one.strip(WHITE)), "unknown")
     now = f"(or_no_date (date {listed(SHOWN_NOW)}))"
     call = (f"comments_add {now} {str('--no-db' in flags).lower()} {str('--json' in flags).lower()} {listed(target.encode())}"
             f" {listed(who.encode())} {listed(said.encode())}")
-    return call, files[".beads/issues.jsonl"].encode()
+    return call, files[".beads/issues.jsonl"]
 
 
 def call(words):
@@ -152,8 +207,11 @@ def main():
     differences = {
         line.split("\t")[0] for line in (HERE / "differences.tsv").read_text().splitlines() if line and line[0] != "#"
     }
-    text_of, lines, left, pending, stale = inputs(), [HEAD], [], 0, []
-    for name, case in json.loads((HERE / "goldens.json").read_text())["cases"].items():
+    # port-doctor.sh compares this with goldens.json: after each capture, run this again, and check-spec.sh.
+    goldens = (HERE / "goldens.json").read_bytes()
+    head = HEAD + f"-- from goldens.json sha256 {hashlib.sha256(goldens).hexdigest()}\n"
+    text_of, lines, left, pending, stale = inputs(), [head], [], 0, []
+    for name, case in json.loads(goldens)["cases"].items():
         arguments, text = text_of[name]
         if arguments != case["arguments"] or hashlib.sha256(text).hexdigest() != case["stdin_sha256"]:
             stale.append(name)  # the case changed after its capture: conform.sh calls it UNCLEAR
@@ -161,8 +219,11 @@ def main():
         if PENDING and name.startswith(PENDING):
             pending += 1
             continue
+        if name.startswith(OF_THE_FOLDER):
+            left.append(name)
+            continue
         if [word for word in case["arguments"] if not word.startswith("@")][:2] == ["comments", "add"]:
-            made = added(case["arguments"], text.decode())
+            made = added(case["arguments"], text)
             if case["exit"] == 2 or made is None or len(made[1]) > LIMIT or name in OF_THE_SHELL:
                 left.append(name)
                 continue

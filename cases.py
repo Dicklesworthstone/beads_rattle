@@ -7,6 +7,7 @@ The list that it wrote is what counts. What `br` answers is in goldens.json, and
 Names begin with the section of docs/SPEC.md that they are about.
 """
 import json
+import pathlib
 
 NOW = 1790000000  # 2026-09-21T14:13:20Z, as in legacy/oracle.py
 T = "2026-01-02T03:04:05Z"
@@ -885,10 +886,13 @@ def add(name, text, *words, before=()):
     case("add_" + name, text, [*before, "comments", "add", *words])
 
 
-def bundle(**files):
-    """A folder: issues.jsonl, config.yaml and what else the case names, by its path under .beads/ with / as __."""
+def bundle(home=None, root=None, **files):
+    """A folder: issues.jsonl, config.yaml and what else the case names, by its path under .beads/ with / as __; the files
+    of a home folder of its own, by their path in it, in `home`; and others in the folder, by their path, in `root`."""
     out = {".beads/config.yaml": "issue_prefix: zz\n"}
     out.update({".beads/" + path.replace("__", "/"): data for path, data in files.items()})
+    out.update({"~/" + path: data for path, data in (home or {}).items()})
+    out.update(root or {})
     return json.dumps(out, ensure_ascii=False)
 
 
@@ -1096,6 +1100,169 @@ add("history_absolute", bundle(**{"issues.jsonl": ONE, **copies("20260921_141318
     before=["@bundle"])
 add("history_same_legacy", bundle(**{"issues.jsonl": ONE, **copies("20260920_000000_000000000", text=ONE)}), "a-1", "hi", "--json",
     before=["@bundle"])
+
+
+# ---- What br reads besides the file and the arguments (DISC-020, DISC-021): its configuration, .beads/metadata.json, the
+# variables, and whether standard output is a terminal. Each rule of shell/src/setup.rt has a case where br answers
+# otherwise, which the port refuses, and one where br answers as without it, which the port answers.
+def configured(config, home=None, **files):
+    return bundle(home=home, **{"issues.jsonl": ONE, "config.yaml": "issue_prefix: zz\n" + config, **files})
+
+
+OTHER = jsonl(issue("a-1", title="other file"), issue("a-9"))
+IGNORED = ("sync-branch: main\nissue-prefix: qq\nno-daemon: true\nauto-start-daemon: false\ndefault_type: bug\n"
+           "allow_legacy_ids: true\nproject: x\n")
+LIST = ["list", "--json"]
+case("setup_list_no_auto_import", configured("no-auto-import: true\n"), ["@bundle", *LIST])
+case("setup_list_sync_auto_import", configured("sync:\n  auto_import: false\n"), ["@bundle", *LIST])
+case("setup_list_env_no_auto_import", ONE, ["@BD_NO_AUTO_IMPORT=true", *LIST])
+case("setup_show_no_db", configured("no-db: true\n"), ["@bundle", "show", "a-1", "--json"])
+case("setup_list_no_db", configured("no-db: true\n"), ["@bundle", *LIST])
+case("setup_list_ignored", configured(IGNORED), ["@bundle", *LIST])
+case("setup_list_not_yaml", configured("a: b: c\n"), ["@bundle", *LIST])
+case("setup_list_metadata_other", configured("", **{"beads.jsonl": OTHER,
+     "metadata.json": '{"database":"beads.db","jsonl_export":"beads.jsonl"}'}), ["@bundle", *LIST])
+case("setup_list_metadata_plain", configured("", **{"metadata.json": '{"database":"beads.db","jsonl_export":"issues.jsonl"}'}),
+     ["@bundle", *LIST])
+case("setup_list_metadata_broken", configured("", **{"metadata.json": "{"}), ["@bundle", *LIST])
+case("setup_list_env_jsonl", configured("", **{"other.jsonl": OTHER}), ["@bundle", "@BEADS_JSONL=.beads/other.jsonl", *LIST])
+case("setup_ready_env_dir", configured("", **{"inner__issues.jsonl": OTHER, "inner__config.yaml": "issue_prefix: zz\n"}),
+     ["@bundle", "@BEADS_DIR=.beads/inner", "ready", "--json"])
+case("setup_list_home", configured("", home={".config/beads/config.yaml": "no-auto-import: true\n"}), ["@bundle", *LIST])
+case("setup_list_home_bd", configured("", home={".config/bd/config.yaml": "no-auto-import: true\n"}), ["@bundle", *LIST])
+case("setup_list_home_bd_shadowed", configured("", home={".config/beads/config.yaml": "issue_prefix: qq\n",
+     ".config/bd/config.yaml": "no-auto-import: true\n"}), ["@bundle", *LIST])
+case("setup_list_home_legacy", configured("", home={".beads/config.yaml": "no-auto-import: true\n"}), ["@bundle", *LIST])
+case("setup_ready_inherited", ONE, ["@BR_INHERITED_CONTEXT=x", "ready", "--json"])
+# metadata.json as br's struct reads it: the types of its four fields, each once, and the names it gives.
+for name, metadata, more in (
+        ("empty", "{}", {}),
+        ("pretty", '{\n  "database": "beads.db",\n  "jsonl_export": "issues.jsonl"\n}\n', {}),
+        ("unknown", '{"x": [1, {"y": 2}], "backend": "sqlite", "deletions_retention_days": 3}', {}),
+        ("database_number", '{"database": 5}', {}),
+        ("export_null", '{"jsonl_export": null}', {}),
+        ("twice", '{"database": "beads.db", "database": "beads.db"}', {}),
+        ("backend_number", '{"backend": 1}', {}),
+        ("days_text", '{"deletions_retention_days": "x"}', {}),
+        ("days_negative", '{"deletions_retention_days": -1}', {}),
+        ("escaped_key", '{"jsonl\\u005fexport": "beads.jsonl"}', {"beads.jsonl": OTHER}),
+        ("export_spaced", '{"jsonl_export": " issues.jsonl"}', {}),
+        ("export_blank", '{"jsonl_export": "  "}', {}),
+        ("database_other", '{"database": "beads_v2.db", "jsonl_export": "issues.jsonl"}', {})):
+    case("setup_list_metadata_" + name, configured("", **{"metadata.json": metadata, **more}), ["@bundle", *LIST])
+# Without issues.jsonl br reads beads.jsonl. With another database it reads the file beside that one.
+case("setup_list_beads_jsonl_only", bundle(**{"beads.jsonl": OTHER}), ["@bundle", *LIST])
+case("setup_list_db_elsewhere", configured("db: sub/beads.db\n", **{"sub__issues.jsonl": OTHER}), ["@bundle", *LIST])
+case("setup_list_db_same", configured("db: beads.db\n"), ["@bundle", *LIST])
+case("setup_list_env_bd_db", configured("", **{"sub__issues.jsonl": OTHER}), ["@bundle", "@BD_DB=.beads/sub/beads.db", *LIST])
+case("setup_list_env_beads_db_empty", ONE, ["@BEADS_DB=", *LIST])
+# Another folder: the one .beads/redirect names, or in a linked git worktree without a database the main checkout's. Where
+# br finds no main checkout, as for a submodule, it stays, and the port refuses anyway.
+MAIN = {".git": "gitdir: main/.git/worktrees/w\n", "main/.git/worktrees/w/commondir": "../..\n",
+        "main/.beads/issues.jsonl": OTHER, "main/.beads/config.yaml": "issue_prefix: zz\n"}
+case("setup_list_worktree", configured("", root=MAIN), ["@bundle", *LIST])
+add("setup_worktree", configured("", root=MAIN), "a-1", "hi", "--json", before=["@bundle"])
+case("setup_list_submodule", configured("", root={".git": "gitdir: modules/x\n", "modules/x/HEAD": "ref: refs/heads/main\n"}),
+     ["@bundle", *LIST])
+case("setup_list_redirect", configured("", **{"redirect": "other\n", "other__issues.jsonl": OTHER,
+     "other__config.yaml": "issue_prefix: zz\n"}), ["@bundle", *LIST])
+case("setup_list_redirect_followed", configured("", **{"redirect": "../other/.beads\n"}, root={
+     "other/.beads/issues.jsonl": OTHER, "other/.beads/config.yaml": "issue_prefix: zz\n"}), ["@bundle", *LIST])
+# br reads every variable with env::vars, which panics on one that isn't UTF-8, BD_ or not. With BR_STARTUP_CACHE it may
+# take its configuration from a cache.
+case("setup_ready_env_not_utf8", ONE, ["@USER=hex:ff", "ready", "--json"])
+case("setup_list_env_bd_not_utf8", ONE, ["@BD_NOTE=hex:c328", *LIST])
+add("setup_env_not_utf8", ONE, "a-1", "hi", "--json", before=["@BR_X=hex:80"])
+case("setup_list_startup_cache", ONE, ["@BR_STARTUP_CACHE=1", *LIST])
+for name, config, more in (
+        ("no_db", "no-db: true\n", []),
+        ("auto_flush_off", "sync:\n  auto_flush: false\n", []),
+        ("env_no_auto_flush", "", ["@BD_NO_AUTO_FLUSH=true"]),
+        ("history_off", "sync:\n  history_enabled: false\n", []),
+        ("env_no_history", "", ["@BD_NO_HISTORY=true"]),
+        ("lock_timeout", "lock-timeout: 5000\n", []),
+        ("db", "db: .beads/other.db\n", []),
+        ("env_beads_db", "", ["@BEADS_DB=.beads/other.db"]),
+        ("env_bd_database", "", ["@BD_DATABASE=.beads/other.db"]),
+        ("env_cache_dir", "", ["@BEADS_CACHE_DIR=.beads/cache"]),
+        ("actor_capital", "Actor: carol\n", []),
+        ("actor_null", "actor: ~\n", []),
+        ("actor_number", "actor: 0x10\n", []),
+        ("actor_list", "actor:\n- carol\n- dan\n", []),
+        ("env_actor_mixed", "", ["@BD_Actor=eve"]),
+        ("ignored", IGNORED, [])):
+    add("setup_" + name, configured(config), "a-1", "hi", "--json", before=["@bundle", *more])
+add("setup_metadata_database", configured("", **{"metadata.json": '{"database":"beads_v2.db","jsonl_export":"issues.jsonl"}'}),
+    "a-1", "hi", "--json", before=["@bundle"])
+add("setup_home_actor", configured("", home={".config/beads/config.yaml": "actor: hx\n"}), "a-1", "hi", "--json",
+    before=["@bundle"])
+# A copy 2 seconds old holds a new one back, but not with the interval at 0.
+add("setup_history_interval", configured("", **copies("20260921_141318_000000000")), "a-1", "hi", "--json",
+    before=["@bundle", "@BR_HISTORY_MIN_INTERVAL_SECS=0"])
+# How br prints without --json: as the variables say, and in colors to a terminal (DISC-021).
+add("format_json", ONE, "a-1", "hi", before=["@BR_OUTPUT_FORMAT=json"])
+add("format_text", ONE, "a-1", "hi", before=["@BR_OUTPUT_FORMAT= Text "])
+add("format_toon_after_other", ONE, "a-1", "hi", before=["@BR_OUTPUT_FORMAT=yaml", "@TOON_DEFAULT_FORMAT=toon"])
+add("format_csv_over_json", ONE, "a-1", "hi", before=["@BR_OUTPUT_FORMAT=csv", "@TOON_DEFAULT_FORMAT=json"])
+add("format_quiet", ONE, "a-1", "hi", "-q", before=["@BR_OUTPUT_FORMAT=json"])
+add("tty", ONE, "a-1", "hi", before=["@tty"])
+add("tty_json", ONE, "a-1", "hi", "--json", before=["@tty"])
+add("tty_no_color", ONE, "a-1", "hi", before=["@tty", "@NO_COLOR=1"])
+add("tty_no_color_empty", ONE, "a-1", "hi", before=["@tty", "@NO_COLOR="])
+add("tty_term_dumb", ONE, "a-1", "hi", before=["@tty", "@TERM=DUMB"])
+# br's database, as br made it (legacy/databases/make.py). Where it may hold what the file doesn't, br answers from it,
+# and the port refuses (DISC-022): a row of dirty_issues, another hash, needs_flush, a path, a row more. Where it holds
+# the file, both answer alike. With --no-db br doesn't open it. `ready` and `blocked` aren't here: the oracle runs them with --no-db.
+DATABASES = json.loads((pathlib.Path(__file__).parent / "legacy" / "databases" / "databases.json").read_text())
+
+
+def stored(kind, text, name="beads.db", **more):
+    """A folder with the database of `kind`, its files named after `name`, and `text` as issues.jsonl, or, with None, the
+    file and the metadata.json that br left with it."""
+    files = {path.replace("beads.db", name, 1): data for path, data in DATABASES[kind].items()}
+    return bundle(**({} if text is None else {"issues.jsonl": text}), **files, **more)
+
+
+FILE = jsonl(issue("a-1", title="FILE"))
+case("db_list_clean", stored("clean", ONE), ["@bundle", *LIST])
+case("db_list_dirty", stored("dirty", ONE), ["@bundle", *LIST])
+case("db_list_newer", stored("newer", FILE), ["@bundle", *LIST])
+case("db_list_kept", stored("kept", FILE), ["@bundle", *LIST])
+case("db_list_other_file", stored("clean", OTHER), ["@bundle", *LIST])
+case("db_list_named", stored("dirty", ONE, name="other.db", **{"metadata.json": '{"database":"other.db"}'}),
+     ["@bundle", *LIST])
+case("db_list_named_elsewhere", stored("dirty", ONE, **{"metadata.json": '{"database":"other.db"}'}), ["@bundle", *LIST])
+case("db_list_no_db", stored("dirty", ONE), ["@bundle", *LIST, "--no-db"])
+case("db_show_dirty", stored("dirty", ONE), ["@bundle", "show", "a-1", "--json"])
+case("db_list_not_sqlite", bundle(**{"issues.jsonl": ONE, "beads.db": "not a database\n"}), ["@bundle", *LIST])
+case("db_list_empty", bundle(**{"issues.jsonl": ONE, "beads.db": ""}), ["@bundle", *LIST])
+add("db_clean", stored("clean", ONE), "a-1", "hi", "--json", before=["@bundle"])
+add("db_dirty", stored("dirty", ONE), "a-1", "hi", "--json", before=["@bundle"])
+add("db_kept", stored("kept", FILE), "a-1", "hi", "--json", before=["@bundle"])
+add("db_newer", stored("newer", FILE), "a-1", "hi", "--json", before=["@bundle"])
+# A source_repo_path, which br prints, and its export leaves out: a write goes on. A row that the file lacks, a tombstone
+# that expired: br shows it.
+case("db_list_path", stored("path", ONE), ["@bundle", *LIST])
+case("db_show_path", stored("path", ONE), ["@bundle", "show", "a-1", "--json"])
+add("db_path", stored("path", ONE), "a-1", "hi", "--json", before=["@bundle"])
+# The file has the path that br keeps: both print it. Another one: br prints its own. An empty one: br prints none. One
+# that the file got after br imported it without: br skips the row, which is otherwise equal, and prints none.
+case("db_list_path_in_file", stored("path_in_file", None), ["@bundle", *LIST])
+case("db_show_path_in_file", stored("path_in_file", None), ["@bundle", "show", "a-1", "--json"])
+case("db_list_path_other", stored("path_other", None), ["@bundle", *LIST])
+case("db_show_path_other", stored("path_other", None), ["@bundle", "show", "a-1", "--json"])
+add("db_path_in_file", stored("path_in_file", None), "a-1", "hi", "--json", before=["@bundle"])
+case("db_show_path_empty", stored("path_empty", None), ["@bundle", "show", "a-1", "--json"])
+case("db_list_path_added", stored("path_added", None), ["@bundle", *LIST])
+case("db_show_path_added", stored("path_added", None), ["@bundle", "show", "a-1", "--json"])
+case("db_show_tomb", stored("tomb", None), ["@bundle", "show", "a-2", "--json"])
+case("db_list_tomb", stored("tomb", None), ["@bundle", *LIST, "--all"])
+add("db_tomb", stored("tomb", None), "a-1", "hi", "--json", before=["@bundle"])
+# The same row, and a line of an ephemeral issue that br didn't import: as many rows as lines.
+case("db_show_tomb_hidden", stored("tomb_hidden", None), ["@bundle", "show", "a-2", "--json"])
+case("db_list_tomb_hidden", stored("tomb_hidden", None), ["@bundle", *LIST, "--status", "tombstone"])
+# Fewer rows than lines: br imported no ephemeral issue, and the port leaves it out, too (S3).
+case("db_list_skipped", stored("skipped", None), ["@bundle", *LIST])
 
 
 
