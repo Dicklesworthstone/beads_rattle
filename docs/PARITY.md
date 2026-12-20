@@ -1,19 +1,24 @@
 # Parity of beads_rattle
 
-Programs: `tool/beads` (SHA-256 `87003c06…ad01`) and `tool/beads.o3` (`4e1faa6f…cda3`), built by `bazel build //...` from an export
-of commit `41cf941`. Both pass the same goldens. Everything below about random and real files ran on `beads.o3`.
+Programs: `tool/beads` (SHA-256 `db13932f…b5af`) and `tool/beads.o3` (`8fb38f4b…dc23`), built by `bazel build` from the tree of the
+commit that wrote this page. Both pass the same goldens. Everything below about random and real files ran on `beads.o3`.
 
 | Clause | Function | Evidence | Status |
 |---|---|---|---|
-| S1 the command line | `shell::run` | 9 goldens of odd or wrong command lines, the options of all others, 4 planted bugs | tested |
-| S2, S3 input | `fast::read`, `issues::kept` | `ensures result ≡ read 1 [] [] text`. Equations for the goldens | proved |
-| S4.1, S4.2 who blocks | `fast::all_links`, `graph::blockers` | `ensures result ≡ blockers issues` | proved |
-| S4.3, S4.4 what is listed | `answer::is_ready`, `is_blocked` | `ensures` of each | proved |
-| S5 output, S6 order | `answer::ready_page`, `blocked_page` | `ensures` of each | proved |
+| S1 the command line | `shell::run` | Goldens of odd or wrong command lines, the options of all others, planted bugs in `shell-bugs.toml` | tested |
+| S2, S3 input | `issues::kept`, the readers of `fast` | The `ensures` of each command's function. Equations for the goldens | proved |
+| S4.1 to S4.4 who is blocked, what is ready | `fast::ready`, `fast::blocked` | `ensures result ≡ answers.ready …`, `answers.blocked …` | proved |
+| S4.5 to S4.7 relations, rollup, checklist | `fast::show` | `ensures result ≡ shown.show ids text` | proved |
+| S4.8, S4.9 what `list` shows, counts | `fast::list` | `ensures result ≡ listings.list limit filter text` | proved |
+| S4.10 cycles | `fast::cycles` | `ensures result ≡ cycle.cycles blocking over_too text` | proved |
+| S4.11 what is found | `fast::search` | `ensures result ≡ finding.search limit over_too asked text` | proved |
+| S5 output, S6 order | the functions above, and `fast::comments` | The same `ensures`, and `result ≡ shown.comments id text` | proved |
 | S7 numbers | all | No overflow, since the core is `#![total]` | proved |
-| S8 one file, no writing | `shell` | Read line by line | tested |
-| S9 which error wins | `fast::ready`, `fast::blocked` | The number of the line is in the contract. `br` gives no number, so nothing compares it | proved, and not compared |
-| DISC-002 … DISC-011 | | 37 goldens that the port refuses, by name in `differences.tsv` | excluded |
+| S8 effects | `shell` | Read line by line. The goldens of a write hold every file that it left | tested |
+| S9 which error wins | the core | The number of the line is in the contract. `br` gives no number, so nothing compares it | proved, and not compared |
+| S12 `comments add` | `write::comments_add`; `shell/src/write.rt` for the locks, the history, the file and `last-touched` | `ensures result ≡ twin.comments_add …` for the answer and the new file. 201 goldens of `comments add`, each with the files it left | proved (core), tested (shell) |
+| S13 the folder around the file | `shell/src/setup.rt`, `shell/src/store.rt` | Goldens `setup_*`, `add_setup_*`, `db_*`, `add_db_*`. `legacy/yamldiff`, `store_check.py` | tested |
+| DISC-002 … DISC-022 | | 114 goldens that the port refuses, by name in `differences.tsv`, with status 7 | excluded |
 
 What `br` does is behind "proved" only as far as the goldens and the comparisons below say it. The proofs speak of the spec.
 
@@ -21,19 +26,27 @@ What `br` does is behind "proved" only as far as the goldens and the comparisons
 
 ```
 build:               bazel build //...   exit 0, no axiom
-conform:             PASS, 516 equal, 37 refused as agreed, 553 cases
-field table:         PASS, 4797 cases (each field with each kind of value), 64 refused, 0 differing
-random input:        PASS, 6000 cases, seed 11, 12 refused, 0 differing
-real trackers:       PASS, 984 cases (246 files, 4 questions each), 0 refused, 0 differing
-plant-bugs (spec):   86 of 86 caught
-plant-bugs (code):   23 of 23 caught
-plant-bugs (shell):  4 of 4 caught
+check-spec:          ADMITTED, 34 modules, 2061 declarations, 0 refused; 1076 equations
+conform:             PASS, 1104 equal, 114 refused as agreed, 1218 cases; the same for both programs
+field table:         compare_random.py, field_cases.py: PASS, 14,391 cases (each field with each kind of value), 192
+                     refused, 0 differing
+random input:        compare_random.py, random_cases.py, 6,000 files of seed 41: PASS, 0 differing, 20 refused
+real trackers:       corpus_check.py on 246 files, 9,097 questions: 8,782 equal, 239 refused by both, 13 by the port alone
+                     (DISC-016), 63 where br's engine loses issues (DISC-017); 0 wrong, 0 refused without a number
+br's database:       store_check.py on copies of 147: 13 refused by the setup; of 134, 30 answered, all as br with its
+                     database, and 104 refused; the reader decides as SQLite's reading of the rule in all 134
+YAML reader:         legacy/yamldiff: 4,000,000 made-up files and 4,000,000 actors, 0 dangerous; 230 real files alike
+plant-bugs (spec):   209 of 209 caught
+plant-bugs (code):   96 of 96 caught
+plant-bugs (shell):  PENDING_SHELL
 ```
 
-The real trackers are private, and are read where they are. They have 999,544 lines and 4.3 GB, and 163 of them are large enough
-(2 MiB) for the threads. They were compared with `br --no-db`.
+conform runs with `--no-stderr --refuses differences.tsv --answers 5 --refusal 7 --state-after 1e`.
 
-The random files of seeds 2 and 3, 4000 each, passed with the plain version, before the fast one.
+The real trackers are private, and are read where they are. Only counts are recorded. Each was compared in a new folder with
+`br` and a database that has just read the file, which the port then checks as it does in place. In place `br` answers from
+its own database, which the port doesn't read for an answer: there it refuses (DISC-022), unless the database holds the file
+and nothing else.
 
 ## Review rounds
 
@@ -43,3 +56,12 @@ The random files of seeds 2 and 3, 4000 each, passed with the plain version, bef
 | 2 | Random files, and each field with each value, against the draft | `br` at the tag treats tombstones and the fields `closed_by*` otherwise than its source at HEAD. `source_repo` and `agent_context` may not be empty | The source is read at the tag. New goldens, S2.5 |
 | 3 | Real trackers | Nothing | |
 | 4 | Random files against the fast version | Nothing | |
+| 5 | Real trackers, with `search` | 61 of 9,097 questions to `search` differed: `br`'s SQL engine loses rows of a subquery on large trackers | DISC-017 |
+| 6 | Real trackers in their own folders | 6 named another file in their settings, and in 69 of 85 git worktrees `br` read the main checkout | DISC-020, `shell/src/setup.rt` |
+| 7 | Real trackers with `br`'s database, in place | 13 of 142 databases held what their file didn't | DISC-022, `shell/src/store.rt` |
+| 8 | `br` on its own database, on copies of the real ones | Where the port answered, `br` differed in 6 of 33: it printed the folder that each issue was made in, which its export leaves out. Its export's filter then showed a second gap: tombstones that expired | The reader also refuses rows that the file lacks, and for a read, those folders. 22 goldens with databases |
+| 9 | conform, with the refusal's own status | `show --no-db` ended with the usage error, 2 | It refuses with 7 |
+| 10 | The planted bugs, under that conform | A bug of the reader passed the case it named: "not found" ends with 7 as a refusal does (DISC-001) | It names the case where the bug answers |
+| 11 | Real trackers, with the rule of round 8 | It refused 1,709 of 9,097 questions, where the round before refused none: 53 trackers carry the folder on their lines, and `br` prints the same | The rule compares each row's folder with its line's |
+| 12 | `br`'s import, read for what it skips without a flag | Its equality leaves out the folder: a line that got one at an equal `updated_at` is skipped, and the rule of round 8 answered there. A count of rows against lines let through an expired tombstone's row beside an ephemeral line | Each row of `issues` has to be an issue of the file. 10 goldens, made by `br` |
+| 13 | A draft of `update`'s cases, one for each rule of `br`'s validator on a record of the file, with `show` beside each | `br`'s import applies the same rules, so `show` refuses each record that `update` refuses. One of 38: an id of 107 bytes (a 64-byte prefix, a 40-byte hash and `.1`), which `br` refuses above 105 and the reader of S2 reads | Open: the next commit bounds the id, with its cases |

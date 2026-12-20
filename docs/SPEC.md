@@ -324,18 +324,19 @@ read the file writes. The answer is standard output, the status, and the files a
   `br` also takes the end of one (DISC-012). Cases: add_missing, add_tombstone, add_comments_renumbered, add_empty_file,
   add_refused_file, add_upper_id, add_partial_id, add_export_comments_same_twice, add_random_*
 - **S12.2** The text: the file of `--file`, or `-m`/`--message`, or the words, joined by one space, in that order. Refused if it is
-  blank, holds a NUL, or the file can't be read. `-f -` reads standard input, which is empty here. Cases: add_words, add_message*,
-  add_file*, add_no_text, add_empty, add_blank, add_wide_blank, add_escapes, add_text_like_option
+  blank, holds a NUL, or the file can't be read or isn't UTF-8. `-f -` reads standard input, which is empty here. Cases: add_words,
+  add_message*, add_file*, add_no_text, add_empty, add_blank, add_wide_blank, add_escapes, add_text_like_option
 - **S12.3** The author: `--author` unless it is blank, then the actor of S12.4 if it comes from `--actor`, `BD_ACTOR` or the config,
   then the first of `BD_ACTOR`, `BEADS_ACTOR`, `USER`, `LOGNAME`, `USERNAME` that isn't blank, then `unknown`. Refused if longer than
   200 bytes. Cases: add_author*, add_actor, add_env_*, add_config_actor
 - **S12.4** The actor, in `last-touched`: `--actor`, `BD_ACTOR` or `actor` of `.beads/config.yaml`, then `USER`, then `unknown`.
-  Cases: add_env_*, add_actor, add_author_and_actor, add_config_actor
+  The first of the three that is there decides, also if it is blank, and is trimmed; in the file, YAML's quotes and a comment
+  after ` #` are not part of it. Cases: add_env_*, add_actor, add_author_and_actor, add_config_actor
 - **S12.5** The comment's number is the greatest that S5.6 gives in the file, plus one, or 1. Its date is now. The issue's
   `updated_at` becomes now, also when it was made later. Cases: add_first, add_next_number, add_on_one_with_comments,
   add_comments_not_positive, add_comments_shared_number, add_created_later
-- **S12.6** The answer: with `--json` the comment as one object and a line feed, also with `-q`; without it `Comment added to ID`.
-  Cases: add_first, add_plain, add_quiet
+- **S12.6** The answer: with `--json` the comment as one object and a line feed, also with `-q`; without it `Comment added to ID`,
+  and with `-q` nothing, which the shell decides. Cases: add_first, add_plain, add_quiet, add_quiet_plain
 - **S12.7** The issue's line becomes its export line, in its place. Every other line stays, without the `\r` at its end and with
   one `\n`; lines that are blank go. If an issue of the file that isn't a wisp is a tombstone, the lines are sorted by their ids, as
   bytes: `br` then takes the path that keeps tombstones, and none of them is too old to be kept. Cases: add_lines_kept, add_full_other,
@@ -363,3 +364,27 @@ read the file writes. The answer is standard output, the status, and the files a
   add_random_*
 - **S12.12** With `--no-auto-flush` `br` writes its database and not the file. The port has none, and refuses (DISC-019).
   Cases: add_no_auto_flush
+
+## S13. The folder around the file
+
+What `br` reads besides the file and the arguments. These clauses are the shell's (`shell/src/setup.rt`, `shell/src/store.rt`): the
+spec in AnTT has none of them, and only the goldens test them.
+
+- **S13.1** The configuration in four layers (`~/.config/beads` or `~/.config/bd`, `~/.beads`, `.beads/config.yaml`, the variables),
+  `.beads/metadata.json`, `.beads/redirect`, a `.git` that is a file, `.beads/beads.jsonl`, and variables that aren't UTF-8 or move
+  `br`'s files. The port follows the actor and the history's size. Where one of the others says what could change the answer, it
+  refuses, status 7 (DISC-020). A write refuses before `.write.lock` where `br` fails while it loads its configuration, and holding
+  it for the rest, as `br` does. Cases: setup_*, add_setup_*
+- **S13.2** `comments add` without `--json` and `-q` prints as `BR_OUTPUT_FORMAT`, `TOON_DEFAULT_FORMAT` and a terminal say. The port
+  prints the plain text, and refuses where `br` prints otherwise (DISC-021). Cases: add_format_*, add_tty*
+- **S13.3** `br`'s database: `.beads/beads.db`, or the one `metadata.json` names, read with the committed frames of its WAL. Without
+  `--no-db` the port answers only if there is none, or if it has no row in `dirty_issues`, `needs_flush` and
+  `jsonl_unimported_source` are absent or `false`, `jsonl_row_receipt_version` is absent or `1`, there is no `sync_merge_pending_v1`
+  or `_v2`, and `jsonl_content_hash` is the file's: SHA-256 of each line that isn't blank, without the ASCII white space around it
+  (not `\x0b`), and `\n` after it. Each row of `issues` must be an issue that the port reads from the file, by its id: `br` writes
+  no tombstone that has expired, and keeps its row, also where a line that it didn't import stands for it in a count. Lines
+  that the database lacks are lines that `br` didn't import, which S3 leaves out. For a read, the row must also have the
+  `source_repo_path` of that issue's line, where NULL or empty is none: `br` prints its own, and never writes it to the file.
+  Its import compares it with nothing: it skips a row that is otherwise equal, also where the line has another path, and
+  sets no flag. Else, and where it can't read the database or the file, it refuses, status 7 (DISC-022).
+  Cases: db_*, add_db_*

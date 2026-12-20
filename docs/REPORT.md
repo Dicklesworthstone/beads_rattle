@@ -1,30 +1,45 @@
 # Report: a part of `br` in Rattle
 
-**Hold**, for one reason: nobody has agreed yet to the ten kinds of files that the port refuses and `br` reads. All gates pass.
+**Hold**, for two reasons. Nobody has agreed yet to the differences in `docs/DISCREPANCIES.md`, where the port refuses what `br`
+answers. And a bug of the reader, found after the gates passed, is still open: the port reads an id longer than the 105 bytes
+that `br`'s import allows (`docs/STATE.md`; the next commit fixes it). All gates pass.
 
 ## Is it correct
 
 ```
 Port of:    br 0.7.6, SHA-256 73cbef7f…4b9
-Scope:      `ready --json` with --limit, --sort and --include-deferred, and `blocked --json` with --limit, as `br --no-db` answers
-            them from issues.jsonl. Not ported: every other command, filter and format, the database, config.yaml, policy.yaml
-Proved:     ready now limit order deferred_too text ≡ Answer.ready …, and blocked limit text ≡ Answer.blocked …, for all inputs,
-            and they end without a panic if the caller's lock limit is above 34, as a program's `main` has it.
-            bazel build //... exit 0, Rattle 3237c149, axioms: none
-Tested:     spec == original: 547 equations. 510 are what `br` printed, or that it refuses. 37 are the agreed refusals
-            program == original: conform PASS, 516 equal and 37 refused as agreed. 4797 files with each field and kind of value,
-            6000 random files, and 246 real trackers with 4 questions each: no different answer
-Planted:    86 wrong specs, 23 wrong programs and 4 wrong shells, all caught
-Different:  DISC-001 the text and status of errors. DISC-002 to DISC-011 are files that the port refuses and `br` reads, such as
-            a comment with `revision`, a dependency on `external:…`, or a date like 2026-1-2. None is in the 246 trackers
-Not shown:  that `br` follows the spec on files that nobody ran. The shell: it is short, only its safety is proved, and goldens
-            test it. Anything about time and memory. That the number in "line N is refused" is the line that `br` means
+Scope:      9 of br's 101 commands and 29 of its 521 options (10 in part), which answered 63.5% of 510,875 calls by agents
+            in 30 days (docs/SURFACE.tsv): ready, blocked, show, list, comments, comments list, dep cycles and search with
+            --json, and comments add, the first that writes. In a folder whose .beads holds issues.jsonl, or on a file
+            that --jsonl names. Not ported: the other commands and options, every format but JSON, and br's database,
+            which the port reads only to see whether the file says all of it
+Proved:     for each of the nine, the core function that the program calls ≡ its definition in beads_rattle/specs, for
+            all inputs. comments_add ends without a panic. The eight others do if the caller's lock limit is above 34, as a
+            program's main has it. bazel build //... exit 0, Rattle 3237c149, axioms: none
+Tested:     spec == original: 1076 goldens as equations, checked by antt
+            program == original: conform PASS on both builds, 1104 equal and 114 refused as agreed, of 1218 cases.
+            6,000 random files, 14,391 of each field with each kind of value, and 9,097 questions on 246 real trackers:
+            no different answer
+            the shell's reader of br's database, on copies of 147 real ones: where it answers (30), br with its database
+            answers the same. Its YAML reader, against br's library on 4 million made-up files and 230 real ones: no key
+            taken that br doesn't give, none missed
+Planted:    209 wrong specs, 96 wrong programs and PENDING_SHELL wrong shells, all caught
+Different:  DISC-001: errors have other text, and the port ends with 7 for each error and each refusal. DISC-002 to
+            DISC-016: forms of files and arguments that br reads and the port refuses. DISC-017: br search loses issues on
+            large trackers, and the port doesn't. DISC-018: comments add doesn't write br's database. DISC-019 to DISC-022:
+            options, setups and databases where br would answer otherwise than from the file, and the port refuses
+Not shown:  that the shell's reader of br's database decides right on databases unlike the 147 real ones and the 12 that
+            br made for the cases. That br follows the spec on files that nobody ran. The shell: 2,969 lines whose safety
+            alone is proved, tested by the goldens and the planted bugs. Anything about time and memory but the commands
+            below. That the number in "line N is refused" is the line that br means. That a refusal isn't an error: both
+            end with 7, and only their text tells them apart
 ```
 
 ## Is it faster
 
-Medians of 4 or 5 alternating rounds of all programs, whole processes, equal output. AMD EPYC 7282, 64 threads, in use by others
-(load 17). The port is `beads.o3`. All numbers, with spreads, are in `docs/perf/2026-12-19.json`.
+Measured on 2026-12-19 for `ready` and `blocked`, before the other commands were ported. Medians of 4 or 5 alternating rounds of
+all programs, whole processes, equal output. AMD EPYC 7282, 64 threads, in use by others (load 17). The port is `beads.o3`. All
+numbers, with spreads, are in `docs/perf/2026-12-19.json`.
 
 | Tracker | Question | `br --no-db` | `br` with its database | Port | Against the database |
 |---|---|---|---|---|---|
@@ -40,21 +55,20 @@ Medians of 4 or 5 alternating rounds of all programs, whole processes, equal out
 
 **What the comparison leaves out.** The database was filled before the clock ran. That took `br` 17.7 s on the first tracker, and it
 is only needed when the file has changed. `br --no-db` is slow because it fills a database in memory for each question, which says
-nothing about Rust or Rattle. The port reads the file anew each time, and has nothing that can be out of date.
+nothing about Rust or Rattle. The port reads the file anew each time, and has nothing that can be out of date. Since then the
+shell also reads `br`'s database, its setup and its configuration before it answers, and nobody has timed that.
 
 Peak memory for `ready` on the three: the port 122, 162 and 31 MiB, `br` with its database 132, 131 and 85, `br --no-db` 904, 1273 and
 315.
-
-Before the fast version, in an earlier run on the same machine, the port took 1247 ms where it now takes 186.
 
 ## What it cost
 
 | | |
 |---|---|
-| Lines | Original: the six files that were read have 40,700, most of it about other things. Port: 3,243 of core and 141 of shell and program. Spec 1,585, proofs 1,591 without the 1,655 of generated equations |
-| Functions, and goals by hand | 232 functions. 37 answers by hand, 17 of them for the fast versions |
-| Time of a gate | The laws alone 0.4 s, the spec with all equations 5 s, the build with its proofs 11 to 14 s after a change |
-| Days | One, on 2026-12-19, by an agent |
+| Lines | Original: 291,704 of Rust in 130 files at the tag, most of it about other things. Port: 6,220 of core in 20 files, 2,969 of shell in 4, 18 of program. Spec 3,022, proofs 4,687 without the 3,249 of generated equations |
+| Functions, and goals by hand | 451 functions in the core. 102 answers by hand, the names that `beads_rattle/proofs/Lib.antt` exports |
+| Time of a gate | The spec with all equations 7.5 s. A build with its proofs and a conform of all 1218 cases 69 to 88 s |
+| Days | Two, 2026-12-19 and 2026-12-20, by an agent |
 
 ## Evidence
 
@@ -62,6 +76,8 @@ Before the fast version, in an earlier run on the same machine, the port took 12
 |---|---|---|
 | Build, goldens | `bazel build //...`, `built-conform.sh` | `docs/STATE.md` |
 | Field table, random files | `compare_random.py --may-refuse 7` with `field_cases.py` and `random_cases.py` | `docs/PARITY.md` |
-| Real trackers | `compare_random.py --hide` with `corpus_cases.py` | `docs/PARITY.md`. The files are private |
+| Real trackers | `corpus_check.py` | `docs/PARITY.md`. The files are private |
+| `br`'s database | `store_check.py` on copies of the real ones | `docs/DISCREPANCIES.md`, DISC-022 |
+| The YAML reader | `legacy/yamldiff` | `docs/DISCREPANCIES.md`, DISC-020 |
 | Planted bugs | `plant-bugs.sh` with `bugs.toml`, `code-bugs.toml` and `shell-bugs.toml` | `docs/STATE.md` |
 | Times | `bench.sh` of rattle-mega-skill | `docs/perf/2026-12-19.json` |

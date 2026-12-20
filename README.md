@@ -44,7 +44,7 @@ br 0.7.6  ==  the spec in AnTT  ==  the code in Rattle
        tested on goldens          proved by the compiler
 ```
 
-- **The spec equals `br`**: a script captures what `br` printed for each of 1,093 cases. Each answer becomes an equation about
+- **The spec equals `br`**: a script captures what `br` printed for each of 1,218 cases. Each answer becomes an equation about
   the spec, which AnTT checks.
 - **The code equals the spec**: every function carries `ensures { result ≡ spec … }`, and `bazel build //...` exits with 0 only if
   every proof goes through. The core is `#![total]`, so it is also proved to end, without a panic.
@@ -114,8 +114,8 @@ proved. They are short so that a person can read every line, and the goldens tes
 
 | | `br` (beads_rust) | beads_rattle |
 |---|---|---|
-| Commands | All 101 | 8 that read, from `.beads/issues.jsonl`. `comments add` is next |
-| Storage | SQLite, exported to JSONL | The JSONL file alone |
+| Commands | All 101 | 8 that read, from `.beads/issues.jsonl`, and `comments add`, which writes it |
+| Storage | SQLite, exported to JSONL | The JSONL file. It reads `br`'s database only to see whether the file says all ([DISC-022](docs/DISCREPANCIES.md)) |
 | Correctness | Tests | The core is proved equal to its spec; the spec is tested against `br` |
 | Ends without a panic | Tested | Proved for the core (`#![total]`) |
 | Platforms | Linux, macOS, Windows | x86-64-v3 Linux, as Rattle is |
@@ -190,31 +190,36 @@ S6 the order. Each clause names its cases.
 | `comments`, `comments list` | `Relations.antt` | S5.6, S5.10 |
 | `dep cycles` | `Cycles.antt` | S4.10 |
 | `search` | `Search.antt` | S4.11 |
-| `comments add` (in progress) | `Write.antt` | S12 |
+| `comments add` | `Write.antt` | S12 |
 
 All of them read the file with `Json.antt`, `Fields.antt`, `Issues.antt`, `Dates.antt` and `Text.antt`.
 
 [docs/SURFACE.tsv](docs/SURFACE.tsv) lists every command and option of `br` 0.7.6, with how often agents used it in 30 days.
-The 8 commands and 21 options here (5 of them in part) answered 49.6% of 510,875 calls.
+The 9 commands and 29 options here (10 of them in part) answered 63.5% of 510,875 calls.
 
 ---
 
 ## How It Is Checked
 
 The gates, and what each said last, are in [docs/STATE.md](docs/STATE.md). The commands come from the skills porting-to-rattle and
-rattle-mega-skill. The table is for the eight commands that read, on the tree before the write code. That code,
-`beads_rattle/src/write.rt`, has open goals until its proofs are in, and `bazel build //...` fails on it until then.
+rattle-mega-skill. All nine commands, `comments add` among them:
 
 | Gate | Shows | Last |
 |---|---|---|
-| `check-spec.sh` | The spec type-checks with `antt` alone, and every golden holds as an equation | ADMITTED, 916 equations |
+| `check-spec.sh` | The spec type-checks with `antt` alone, and every golden holds as an equation | ADMITTED, 1076 equations |
 | `bazel build //...` | Every function meets its contract, ends, and doesn't panic | exit 0 |
-| `plant-bugs.sh` | Each wrong spec and each wrong program is caught | 181 of 181 specs, 69 of 69 programs |
-| `built-conform.sh` | The built program prints what `br` printed, case by case | 897 equal, 52 refused as agreed, 0 different |
-| `compare_random.py` | Both programs on 4,000 random files | 0 different |
-| Real trackers | Both programs on 246 private trackers, 9,097 questions | 0 wrong |
+| `plant-bugs.sh` | Each wrong spec, wrong program and wrong shell is caught | 209 of 209 specs, 96 of 96 programs, PENDING_SHELL shells |
+| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 1104 equal, 114 refused as agreed, 0 different |
+| `compare_random.py` | Both programs on random files, and on each field with each kind of value | 6,000 random files and 14,391 fields: 0 different |
+| Real trackers | Both programs on the files of 246 private trackers, `br` with a database that has just read the file | 9,097 questions: 8,782 equal, 315 refused by name, 0 different |
+| `store_check.py` | The reader of `br`'s database, on copies of the 147 real ones, against SQLite and `br` | 30 answered, all as `br`; 0 wrong |
 
-What the real trackers hold stays out of this repository. Only counts are recorded.
+What the real trackers hold stays out of this repository. Only counts are recorded. In place, `br` answers from its database,
+which can hold what the file doesn't: changes not yet written out, rows that its export drops, and the folder that each issue
+was made in, which it prints and keeps over the file's. So the port reads `dirty_issues`, `metadata` and `issues` from the
+database's file and its WAL, and refuses unless the database holds the file and nothing else: each row an issue of the file,
+with its line's folder ([DISC-022](docs/DISCREPANCIES.md)). Of the 134 real databases that reach that check, it answers in 30,
+where `br` with its database answers the same, and refuses in 104.
 
 ---
 
@@ -230,6 +235,9 @@ shell/                   files, clock and arguments: safety proved, meaning test
 tool/                    the program
 alone/types.antt         stand-ins for the core's types, so that the spec checks with antt alone
 legacy/                  how br is run for goldens: oracle.py, fixed_clock.c, and br's license
+legacy/databases/        databases that br made for the cases, and make.py, which has br make them
+legacy/yamldiff/         the shell's YAML reader against br's library, on made-up and real files
+store_check.py           the shell's reader of br's database against SQLite and br, on copies of real databases
 cases.py, cases.tsv      the cases
 goldens.json             what br printed for each case. Never edited by hand
 vectors.py               turns goldens into equations
@@ -256,6 +264,12 @@ The port refuses some files that `br` reads, and names the line. Each kind is in
 
 The port has no configuration. When one in `.beads/` could change the answer, it refuses with status 7 instead of guessing.
 
+### "br's database here may hold what .beads/issues.jsonl doesn't"
+
+`br` answers from its database. That can hold changes not yet written to the file, rows that the file lacks, and the folder
+that each issue was made in, which `br list` and `br show` print, also where the file's line says another. The port reads only
+the file, and refuses with status 7 where the two may differ (DISC-022). With `--no-db` both answer from the file alone, but for `show` (DISC-015).
+
 ### `bazel build` fails with goals
 
 A contract no longer follows from the code. The error names the function and the goal. Change the spec first, then the code,
@@ -269,8 +283,9 @@ Rattle builds only on x86-64-v3 Linux, and needs its compiler built at `3237c149
 
 ## Limitations
 
-- Only 8 of `br`'s 101 commands, and only `--json`. Nothing writes yet. `comments add` is the slice in progress
-- No database, and no `config.yaml`, `policy.yaml` or routes
+- Only 9 of `br`'s 101 commands: 8 that read, with `--json`, and `comments add`, which writes the file as `br` does
+- No database of its own, and no `policy.yaml` or routes. Where `br` would answer from its database, or read a setting of
+  `config.yaml`, the environment or the home folder that changes the answer, the port refuses (DISC-020, DISC-022)
 - The text and status of errors differ from `br`'s (DISC-001)
 - Only the core's meaning is proved. The shell's safety is proved and its meaning tested. Nothing about time or memory is proved
 - x86-64-v3 Linux only. Rattle is a research preview, pinned at `3237c149`

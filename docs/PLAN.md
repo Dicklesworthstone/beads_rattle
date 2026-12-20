@@ -144,7 +144,7 @@ Found after that, by `probe_canon.py`, `probe_writes2.py` and `list_left.py` on 
 | `last-touched` | The id and the actor (not the author), each with a newline |
 | The other lines | Kept, but each ends with `\n` alone (`\r` and missing ends are fixed), and blank lines are dropped. A new id makes the whole file sorted by id |
 | Modes | `issues.jsonl` and `last-touched` become 600. The history follows the umask |
-| `.br_history` | A backup of the file before each write, `issues.YYYYMMDD_HHMMSS_<ns>.jsonl` with `.meta.json` (SHA-256 of it). Skipped when it equals the latest backup or the latest is younger than a floor; at most 100 and 30 days, from `config.yaml`. The goldens need folders that already have a history |
+| `.br_history` | A backup of the file before each write, `issues.YYYYMMDD_HHMMSS_<ns>.jsonl` with `.meta.json` (SHA-256 of it). Skipped when it equals the latest backup or the latest is younger than a floor of 5 seconds; at most 100, none older than 30 days, and 1 GiB of those with a `.meta.json` that aren't protected. Only the floor (`BR_HISTORY_MIN_INTERVAL_SECS`) and the bytes (`BR_HISTORY_MAX_BYTES`) can be changed, by variables, and `sync.history_enabled: false` or `no-history` in the settings turns it off. The goldens need folders that already have a history |
 | Locks | `.write.lock`, `.br-jsonl-write-<h>.lock` and `.br-db-write-<h>.lock`, where `<h>` is the start of a SHA-256 of a tag and the canonical path, and `.sync.lock` with a database. They stay behind. The port has to take the same locks as `br`, or the two can't be run on one folder at the same time |
 
 The shell of the goldens will be one script for both: a fresh folder, an environment given by words `@NAME=VALUE`, and after a
@@ -155,9 +155,19 @@ To decide, by the owner:
 
 1. **`--no-auto-flush`** (with 12,423 of 71,033 `comments add` in 30 days). `br` then changes only its database, and the file later.
    The port has no database. Until it has a store of its own, it has to refuse that option.
-2. **The database.** The port won't write `beads.db`. `br` reads the newer file at its next run. A case that runs the port and
-   then `br` on one folder will show whether that holds in every mode.
+2. **The database.** The port won't write `beads.db`. `br` reads the newer file at its next run. Run on 20 December 2026 in a
+   new folder, the port's `comments add` and then `br`: it holds when the database has no unflushed change. When it has one
+   (`br --no-auto-flush update X` before), `br` skips the import and refuses its automatic exports until `br sync --merge`.
+   So the port's writes refuse there too, by the check of item 4.
 3. **SHA-256** for the backup's meta: a port with a spec, as any other function.
+4. **Reads where the database holds more than the file** (DISC-022). Found 20 December 2026: 13 of the 142 real databases that
+   could be read had unflushed changes, newer versions, or issues the file lacked, and `br` answers from them. Done the same
+   day, as the safe default: the shell reads `dirty_issues` and five keys of `metadata` from the SQLite file and its WAL
+   (`shell/src/store.rt`), and refuses unless they say that the database holds the file and nothing else, as
+   `auto_import_if_stale` decides. It agrees with a draft in Python on all 133 real databases that reach it, and 15 cases
+   bring databases that `br` made. It refuses 96 of those 133 real folders. The owner may still agree that the port answers
+   there as `br --no-db` does. Since then it also compares each row of `issues` with the file: the row has to be an issue
+   of the file, and for a read have the `source_repo_path` of its line, which `br` prints and its import doesn't compare.
 
 Order: the canonical form and the two ways of writing the file, then `comments add`, `update`, `close`, `create` (its ids), and
 `sync --flush-only`, `--status`, `--import-only`.

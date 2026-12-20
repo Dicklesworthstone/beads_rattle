@@ -120,9 +120,22 @@ python3 -I vectors.py && bash $SKILL/scripts/check-spec.sh --types alone/types.a
 bash $SKILL/scripts/plant-bugs.sh bugs.toml beads_rattle -- bash $SKILL/scripts/check-spec.sh --types TYPES .
 bazel build //...
 bash $SKILL/scripts/plant-bugs.sh code-bugs.toml . -- bash $RATTLE_SKILL/scripts/rattle-check.sh --build //beads_rattle
-bash $SKILL/scripts/built-conform.sh //tool:beads --no-stderr --refuses differences.tsv --answers 5 cases.tsv goldens.json \
-  -- --jsonl /dev/stdin --now 1790000000
+bash $SKILL/scripts/built-conform.sh //tool:beads --no-stderr --refuses differences.tsv --answers 5 --refusal 7 \
+  --state-after 1e cases.tsv goldens.json -- python3 -I legacy/oracle.py --port {}
+bash $SKILL/scripts/plant-bugs.sh --work PLACE shell-bugs.toml . -- bash $SKILL/scripts/built-conform.sh //tool:beads \
+  --no-stderr --refuses differences.tsv --answers 5 --refusal 7 --state-after 1e cases.tsv goldens.json \
+  -- python3 -I legacy/oracle.py --port {}
 ```
+
+The reader of `br`'s database (`shell/src/store.rt`, DISC-022) has one more check, `store_check.py`, on copies of what `br`
+reads of each real tracker, which prints counts: the port's decision against the same rule on what SQLite reads of the copy,
+and, where the port answers, `br` with its database against the port. No case needs the WAL, a row shorter than its table or a
+column after a constraint to decide, so a bug there shows only in that run. Run it after a change of `store.rt`:
+`CORPUS=LIST python3 -I store_check.py BR PORT WORK`, with WORK a new empty folder.
+
+The shell's YAML reader (`setup.rt`, `write.rt`) is checked against `br`'s own parser, `serde_norway` 0.9.42, in
+`legacy/yamldiff`: `assemble.sh` copies the reader's functions into a Rust program that runs both on random YAML and on the real
+`config.yaml` files, and prints counts. Each count of danger has to be 0. Run it after a change of those functions.
 
 ---
 
@@ -137,7 +150,9 @@ bash $SKILL/scripts/built-conform.sh //tool:beads --no-stderr --refuses differen
 - For subtle/complex changes: do them methodically yourself
 
 Generated files are the exception, and only their generators write them: `cases.tsv` (`cases.py`), `goldens.json`
-(`golden-capture.sh`), `beads_rattle/proofs/Vectors.antt` (`vectors.py`), `docs/SURFACE.tsv` (`surface.py`).
+(`golden-capture.sh`), `beads_rattle/proofs/Vectors.antt` (`vectors.py`), `docs/SURFACE.tsv` (`surface.py`),
+`legacy/databases/databases.json` (`legacy/databases/make.py`, which has `br` make them), `legacy/yamldiff/src/main.rs`
+(`legacy/yamldiff/assemble.sh`, ignored by git).
 
 ### No File Proliferation
 
