@@ -831,6 +831,53 @@ case("cycles_same_pair_twice", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2"
 case("cycles_of_refused", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2"), dep("a-1", "external:p:c")]),
                                 issue("a-2", dependencies=[dep("a-2", "a-1")])), CYCLES)
 
+# ---- S4.11, S5.11: `search`
+def search(name, text, *words):
+    case("search_" + name, text, ["search", *words, "--json"])
+
+
+FOUND = jsonl(
+    issue("a-1", title="A Needle here"), issue("a-2", description="some\nNEEDLE\ttext", priority=0), issue("a-needle1"),
+    issue("a-4", comments=[comment("a-4"), comment("a-4", id=2, text="a nEEdle", author="pin")]),
+    issue("a-5", status="closed", closed_at=T, title="needle closed"), issue("a-6", status="tombstone", title="needle gone"),
+    issue("a-7", is_template=True, title="needle template"), issue("a-8", status="deferred", title="needle later"),
+    issue("a-9", notes="pin", design="pin", acceptance_criteria="pin", labels=["pin"], assignee="pin", owner="pin", created_by="pin",
+          external_ref="pin", issue_type="pin", close_reason="pin", agent_context="pin", prerequisites="pin"),
+    issue("a-10", status="closed", closed_at=T, comments=[comment("a-10", id=5, text="needle")]),
+    issue("a-11", title="caf\u00c9 \u212aelvin 100% a_b x\\y \"q\""), issue("a-12", status="pinned", title="needle pinned", pinned=True),
+    issue("a-wisp-1", title="needle wisp"), issue("a-13", ephemeral=True, title="needle ephemeral"),
+    issue("a-14", title="two  spaces", priority=0, dependencies=[dep("a-14", "a-1")]), issue("a-15", status="review", title="needle review"),
+    issue("a-16", status="closed", closed_at=T, is_template=True, title="needle closed template"))
+for name, word in {
+    "word": "needle", "upper": "NEEDLE", "nothing": "nowhere", "white": " \tneedle\r\n", "wide_white": "\u3000needle\u00a0", "control": "\x1fneedle",
+    "empty": "", "blank": " \n", "two_lines": "some\nneedle", "percent": "100%", "underscore": "a_b", "like": "a%b", "backslash": "x\\y",
+    "quotes": '"q"', "two_spaces": "two  spaces", "one_space": "two spaces", "kelvin": "kelvin", "wide": "caf\u00e9", "id": "a-1", "id_upper": "A-1",
+    "other_fields": "pin", "one_letter": "e", "whole_title": "a needle here", "longer": "a needle here!", "end": "here", "command": "list",
+}.items():
+    search(name, FOUND, word)
+search("all", FOUND, "needle", "--all")
+search("all_short", FOUND, "-a", "needle")
+for limit in (0, 1, 6, 7, 8, 2**63 - 2, 2**63 - 1, 2**64 - 1, 2**64):
+    search(f"limit_{limit}", FOUND, "needle", "--limit", str(limit))
+search("limit_all", FOUND, "needle", "--all", "--limit", "8")
+search("limit_huge_all", FOUND, "needle", "--all", "--limit", str(2**63 - 1))
+search("fifty_one", jsonl(*(issue(f"a-{i}") for i in range(1, 52))), "a-")
+search("repeats", jsonl(issue("b-1", title="aaab"), issue("b-2", title="aab"), issue("b-3", title="ababac")), "aab")
+search("overlap", jsonl(issue("b-1", title="ababac"), issue("b-2", title="abac")), "abac")
+search("order", jsonl(issue("b-3", priority=1), issue("b-1"), issue("b-2", created_at="2026-01-02T00:00:00Z"), issue("b-4", priority=1)), "b")
+search("counts", LINKED, "a-")
+search("in_one_comment", jsonl(issue("b-1", comments=[comment("b-1", text="on"), comment("b-1", id=2, text="e")])), "one")
+search("between_fields", jsonl(issue("b-1", title="on", description="e")), "one")
+search("no_word", FOUND)
+search("two_words", FOUND, "needle", "here")
+search("like_an_option", FOUND, "-needle")
+search("no_db", FOUND, "needle", "--no-db")
+search("no_flush", FOUND, "needle", "--no-auto-flush", "--no-daemon")
+search("unknown", FOUND, "needle", "--frob")
+search("refused_file", FOUND + "{", "needle")
+search("empty_file", "", "needle")
+search("empty_and_refused", FOUND + "{", "")
+
 print("# name\targuments\tstandard input. Written by cases.py. Don't edit this file, edit that one.")
 for name, args, text in CASES:
     data = "hex:" + text.hex() if isinstance(text, bytes) else json.dumps(text)

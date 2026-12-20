@@ -17,6 +17,7 @@ from Prim.Native.Nat use ℕ
 from Rattle.beads_rattle.specs.Answer use blocked, ready
 from Rattle.beads_rattle.specs.Cycles use cycles
 from Rattle.beads_rattle.specs.Listing use list
+from Rattle.beads_rattle.specs.Search use search
 from Rattle.beads_rattle.specs.Show use comments, show
 from Rattle.beads_rattle.types use Order
 from RattleGenerated.Prelude use Err, Ok, Result
@@ -80,6 +81,10 @@ def call(words):
         return f"show {texts(words)}"
     if command == "list":
         return filtered(words)
+    if command == "search":
+        limit = words.pop(words.index("--limit") + 1) if "--limit" in words else "50"
+        asked = next(word for word in words if word not in ("--limit", "--all", "-a"))
+        return f"search {limit} {str('--all' in words or '-a' in words).lower()} {listed(asked.encode())}"
     if command == "comments":
         return f"comments {listed(words[-1].encode())}"
     if command == "dep":

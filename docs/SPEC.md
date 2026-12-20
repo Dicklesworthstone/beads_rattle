@@ -1,20 +1,21 @@
-# Spec of `ready`, `blocked`, `show`, `list`, `comments` and `dep cycles`, with `--json`
+# Spec of `ready`, `blocked`, `show`, `list`, `comments`, `dep cycles` and `search`, with `--json`
 
 <!-- Every clause comes from a run of the original or from its source, and names its cases behind "Cases:".
      spec_cases.py compares the names with cases.tsv. -->
 
-Original: br 0.7.6. Goldens: `goldens.json`, 891 cases. `ready` and `blocked` are asked with `--no-db`, and the others with a
-database that has just read the file. For `show` that makes a difference (DISC-015), and for the other three none is known. The definitions are in `beads_rattle/specs/`, under the same numbers.
+Original: br 0.7.6. Goldens: `goldens.json`, 949 cases. `ready` and `blocked` are asked with `--no-db`, and the others with a
+database that has just read the file. For `show` that makes a difference (DISC-015), and for the other four none is known. The definitions are in `beads_rattle/specs/`, under the same numbers.
 *Refused* means: nothing on standard output, and a status other than 0. `br` says no line number that can be relied on, so the
 goldens don't show which line.
 
 ## S1. The command line
 
-- **S1.1** `ready`, `blocked`, `show`, `list`, `comments` and `dep cycles`, each with `--json`. Another word or option is wrong use, with status 2, and so is
+- **S1.1** `ready`, `blocked`, `show`, `list`, `comments`, `dep cycles` and `search`, each with `--json`. Another word or option is wrong use, with status 2, and so is
   an option that is there twice. `--no-auto-flush` and `--no-daemon` change nothing. DISC-015: `show` refuses `--no-db`.
   Cases: cli_unknown, cli_blocked_sort, show_unknown, show_limit, show_status, show_no_flush, show_no_db, list_unknown, list_id, list_twice, list_limit_twice,
   comments_limit, comments_no_flush, comments_no_db, comments_no_db_first,
-  cycles_no_db, cycles_twice, cycles_unknown, cycles_word, cycles_limit, cycles_no_word
+  cycles_no_db, cycles_twice, cycles_unknown, cycles_word, cycles_limit, cycles_no_word, search_no_db, search_no_flush, search_unknown,
+  search_like_an_option
 - **S1.2** `--sort` is `hybrid`, which is the default, `priority` or `oldest`. Cases: cli_sort_bad, order_by_*
 - **S1.3** `--limit` is a `u64`, and 0 is no limit. Without it, `ready` has no limit, and `blocked` has 50.
   Cases: cli_limit, cli_limit_*, order_limit, order_ready_51, order_blocked_51, order_blocked_limit, order_blocked_limit_*
@@ -31,6 +32,10 @@ goldens don't show which line.
   comments_no_id, comments_list_no_id, comments_two_ids, comments_list_two_ids
 - **S1.7** `dep cycles` takes `--include-closed`, which also shows the cycles that are over, and `--blocking-only`, which changes nothing
   but the field that repeats it. Cases: cycles_both, cycles_blocking
+- **S1.8** `search` takes one text, `--all`, and `--limit`, which is 50 if it isn't given. White space around the text doesn't count. Then the text
+  may not be empty, or have bytes beyond ASCII (DISC-016), and the limit has to be below 2^63 - 1, since `br` asks its database for one more.
+  Cases: search_white, search_wide_white, search_empty, search_blank, search_wide, search_no_word, search_two_words, search_limit_*,
+  search_fifty_one, search_command, search_all_short, search_empty_and_refused
 
 ## S2. Input
 
@@ -221,6 +226,17 @@ character, at least as often, and only spaces and tabs behind it. Cases: show_ch
   cycles_by_*, cycles_crowd, cycles_crowd_over, cycles_every_arc, cycles_every_arc_over
 - **S4.10.4** A ring of issues that are all closed or tombstones is over. Any other is active. Cases: cycles_closed_*
 
+### S4.11 What is found
+
+- **S4.11.1** An issue is found if the text is in its title, its description, its id, or the text of one of its comments. A to Z and a to z are the same,
+  and no other letters are. No other field counts. Cases: search_word, search_upper, search_nothing, search_control, search_two_lines,
+  search_percent, search_underscore, search_like, search_backslash, search_quotes, search_two_spaces, search_one_space, search_kelvin, search_id,
+  search_id_upper, search_other_fields, search_one_letter, search_whole_title, search_longer, search_end, search_repeats, search_overlap,
+  search_in_one_comment, search_between_fields
+- **S4.11.2** Closed issues are shown only with `--all`. Tombstones and templates are never shown. Cases: search_all
+- **S4.11.3** Without `--all`, the number of closed issues in which the text is, too, is in the answer. With it that number is 0, whatever the limit hides.
+  Cases: search_word, search_limit_all, search_limit_huge_all
+
 ## S5. Output
 
 - **S5.1** One line of JSON without spaces, and an LF. `"`, `\`, and what is below 32 are escaped, in the short form if there is one,
@@ -251,6 +267,8 @@ character, at least as often, and only spaces and tabs behind it. Cases: show_ch
   Cases: cycles_quoted_status, cycles_none_over, cycles_closed_two, cycles_closed_two_over, cycles_refused_file
 - **S5.10** `comments` is an array of what `show` has under `comments`. It is empty if nobody has said anything.
   Cases: comments_none, comments_first, comments_refused_file, comments_empty_file
+- **S5.11** `search` is an object with the issues as in `list`, with their two counts, the number of S4.11.3, and the limit. Cases: search_counts,
+  search_refused_file, search_empty_file
 
 ## S6. Order
 
@@ -258,8 +276,8 @@ character, at least as often, and only spaces and tabs behind it. Cases: show_ch
   `created_at`. Ties go by id, in the order of bytes. Cases: order_hybrid, order_by_*
 - **S6.2** `blocked`: by priority, then more blockers first, then the newest first, then by id. Cases: order_blocked
 
-- **S6.3** `list`, and the relations of `show`: by priority, then the newest first, then by id. Relations to one issue stay as they are
-  in the file. Cases: list_order, list_order_*, show_relations_order, show_pair_*
+- **S6.3** `list`, `search`, and the relations of `show`: by priority, then the newest first, then by id. Relations to one issue stay as they are
+  in the file. Cases: list_order, list_order_*, search_order, show_relations_order, show_pair_*
 - **S6.4** Comments: by date, then by number. Cases: show_comments, comments_list
 - **S6.5** Cycles: by their smallest id, in the order of bytes. Cases: cycles_separate, cycles_separate_over
 

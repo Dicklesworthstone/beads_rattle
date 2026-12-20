@@ -50,6 +50,13 @@ def questions(path, rng):
     said = [row["id"] for row in rows if row.get("comments")]
     for id_ in rng.sample(said, min(len(said), SHOWN // 5)):
         yield ["comments", id_, "--json"]
+    for row in rng.sample(rows, min(len(rows), SHOWN // 5)):
+        # A word, or a part of one, or two words, from anywhere in the issue.
+        texts = [row["title"], row.get("description") or row["id"], row["id"]] + [one["text"] for one in row.get("comments") or []]
+        words = rng.choice(texts).split() or ["a"]
+        at = rng.randrange(len(words))
+        text = rng.choice([words[at], words[at].upper(), words[at][1:5], " ".join(words[at:at + 2])]).lstrip("-")
+        yield ["search", text or "a", "--json", *rng.choice([[], ["--all"], ["--limit", "0"], ["--all", "--limit", "3"]])]
 
 
 def first_difference(a, b):

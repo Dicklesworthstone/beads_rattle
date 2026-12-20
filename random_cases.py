@@ -93,7 +93,7 @@ def case(rng, _folder):
     data = ("\n".join(lines) + rng.choice(["\n", "", "\n\n", "\r\n"])).encode("utf-8", "surrogatepass")
     if odd and rng.random() < 0.4:
         data = spoil(rng, data)
-    command = rng.choice(["ready", "ready", "blocked", "show", "show", "show", "list", "list", "comments", "cycles", "cycles"])
+    command = rng.choice(["ready", "ready", "blocked", "show", "show", "show", "list", "list", "comments", "cycles", "cycles", "search", "search"])
     if command == "show":
         ids = [rng.choice(names) for _ in range(rng.choice([1, 1, 2, 5]))]
         ids = [name.upper() if rng.random() < 0.05 else name for name in ids] + ["c-1"] * (rng.random() < 0.03)
@@ -101,6 +101,17 @@ def case(rng, _folder):
     if command == "comments":
         told = [row["id"] for row in rows if "comments" in row] or names
         return ["comments", *rng.choice([[], ["list"]]), rng.choice(told), "--json"] + ["--no-db"] * (rng.random() < 0.3), data
+    if command == "search":
+        texts = [row["id"] for row in rows] + [row[key] for row in rows for key in ("title", "description") if row.get(key)]
+        texts += [one["text"] for row in rows for one in row.get("comments") or []]
+        text = rng.choice(texts)
+        at = rng.randrange(len(text))
+        word = rng.choice(["a-", "t", "x", " two words\n", "e", "line\nline", text[at:at + rng.randint(1, 9)]])
+        word = rng.choice([word, word.upper(), word + "!" * (rng.random() < 0.1)])
+        if word.startswith("-") or "\x00" in word:
+            word = "t"
+        return ["search", word, "--json", *["--all"] * (rng.random() < 0.4), *["--no-db"] * (rng.random() < 0.2),
+                *rng.choice([[], [], ["--limit", str(rng.randint(0, 6))]])], data
     if command == "cycles":
         flags = ["--include-closed"] * (rng.random() < 0.7) + ["--blocking-only"] * (rng.random() < 0.1) + ["--no-db"] * (rng.random() < 0.3)
         return ["dep", "cycles", "--json", *flags], data

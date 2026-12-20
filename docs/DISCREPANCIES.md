@@ -21,8 +21,9 @@ real trackers on the build machine.
 | DISC-013 | `list --status` with spaces around `all`, or a status or type with letters beyond ASCII | Takes it, in small letters by Unicode's tables | Refuses | No table of letters in the port | open |
 | DISC-014 | A comment with a number above 2^62 | Takes it, and fails if two issues have 2^63 - 1 | Refuses | Found late: before, the port answered where `br` fails | open |
 | DISC-015 | `show --no-db`, and any command but `ready` and `blocked` in a folder whose `config.yaml` speaks of `inherited_context`, whose `policy.yaml` has `statuses`, or with a `routes.jsonl` | Other fields, other statuses, other folders | Refuses | Three more files that change the answer | open |
+| DISC-016 | `search` for a text with bytes beyond ASCII | Finds it, with capital and small letters the same by Unicode's tables | Refuses | No table of letters in the port. Of some 5,400 lines with `br search` in three weeks of sessions, 4 have such a byte | open |
 
-Where one answers and the other refuses: the port refuses in DISC-002 to DISC-015. **No input is known where `br` refuses and the port
+Where one answers and the other refuses: the port refuses in DISC-002 to DISC-016. **No input is known where `br` refuses and the port
 answers.** That is no proof, since the proof is about the spec. Looked for by the goldens, 16,000 random files, the table of 4,797 files, and
 the real trackers. This page once said "never", and it was wrong: two comments with the number 2^63 - 1 in different issues leave `br` without
 a number to give, and its import fails. A case made by hand showed that, and DISC-014 came from it.
