@@ -348,7 +348,7 @@ read the file writes. The answer is standard output, the status, and the files a
     there or is null), `metadata` (`{}` if it is blank, else as it is) and `thread_id` (empty if none), sorted by target, then type, as
     bytes. Cases: add_dependencies, add_deps_*, add_export_link_*, add_random_*
   - **S12.8.2** Comments have the numbers of S5.6, with the new one, sorted by date, author, text and number. Cases:
-    add_comments_sorted, add_export_comments_*, add_export_wisp_comments
+    add_comments_sorted, add_comments_by_date_not_number, add_export_comments_*, add_export_wisp_comments
   Cases: add_full, add_dated, add_labels, add_unknown_fields, add_closed, add_closed_without_date, add_export_bypass_*,
   add_export_flags, add_random_*
 - **S12.9** Before the file changes, a copy of it goes to `.beads/.br_history/issues.YYYYMMDD_HHMMSS_NNNNNNNNN.jsonl`, named by now,
@@ -359,6 +359,7 @@ read the file writes. The answer is standard output, the status, and the files a
   begins a SHA-256 of the path. Cases: all add_*
 - **S12.11** With `--no-db` each issue that isn't a wisp is written as its export line, in the order of the ids, as bytes. The others
   keep their `updated_at` (S2.6.4). Refused if the file has a wisp: `br` won't write a file that lost issues. Cases: add_no_db,
-  add_deps_gone_no_db, add_deps_gone_tombstone, add_export_others_no_db, add_tomb_*_no_db, add_random_*
+  add_deps_gone_no_db, add_deps_gone_tombstone, add_export_others_no_db, add_export_others_updated_first_no_db, add_tomb_*_no_db,
+  add_random_*
 - **S12.12** With `--no-auto-flush` `br` writes its database and not the file. The port has none, and refuses (DISC-019).
   Cases: add_no_auto_flush

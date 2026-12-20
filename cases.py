@@ -1019,6 +1019,18 @@ add("created_later", jsonl(issue("a-1", created_at="2099-01-01T00:00:00Z", updat
 add("comments_sorted", jsonl(issue("a-1", comments=[comment("a-1", id=5, text="late", created_at="2026-01-05T00:00:00Z"),
                                                     comment("a-1", id=2, text="early", created_at="2026-01-01T00:00:00Z"),
                                                     comment("a-1", id=4, author="a", created_at="2026-01-05T00:00:00Z")])), "a-1", "hi", "--json")
+# Numbers that run against the dates. comments_sorted has them in one order by both, so it can't tell them apart.
+add("comments_by_date_not_number", jsonl(issue("a-1", comments=[comment("a-1", id=1, text="late", created_at="2026-01-05T00:00:00Z"),
+                                                                comment("a-1", id=2, text="early", created_at="2026-01-01T00:00:00Z")])),
+    "a-1", "hi", "--json")
+# Two copies of one dependency with one date: which stays? In deps_twice the later date is never tied.
+add("deps_tied", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", created_by="one", metadata='{"n":1}'),
+                                                  dep("a-1", "a-2", created_by="two", metadata='{"n":2}')]), issue("a-2")),
+    "a-1", "hi", "--json")
+# Another issue updated before it was created, with --no-db: S2.6.4 puts created_at in its place. Open, since
+# export_others_no_db closed it without closed_at, which S2.6.5 refuses.
+add("export_others_updated_first_no_db", jsonl(issue("a-2", created_at="2026-01-05T00:00:00Z", updated_at="2026-01-01T00:00:00Z"),
+                                               issue("a-1")), "a-1", "hi", "--json", "--no-db")
 add("history_same", bundle(**{"issues.jsonl": ONE, ".br_history__issues.20260920_000000_000000000.jsonl": ONE,
                               ".br_history__issues.20260920_000000_000000000.jsonl.meta.json":
                               '{"target":{"kind":"relative","path":"issues.jsonl"},"protected":false,"raw_sha256":"%s"}'
