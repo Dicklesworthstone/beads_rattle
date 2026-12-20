@@ -44,7 +44,7 @@ br 0.7.6  ==  the spec in AnTT  ==  the code in Rattle
        tested on goldens          proved by the compiler
 ```
 
-- **The spec equals `br`**: a script captures what `br` printed for each of 1,221 cases. Each answer becomes an equation about
+- **The spec equals `br`**: a script captures what `br` printed for each of 1,225 cases. Each answer becomes an equation about
   the spec, which AnTT checks.
 - **The code equals the spec**: every function carries `ensures { result ≡ spec … }`, and `bazel build //...` exits with 0 only if
   every proof goes through. The core is `#![total]`, so it is also proved to end, without a panic.
@@ -206,12 +206,12 @@ rattle-mega-skill. All nine commands, `comments add` among them:
 
 | Gate | Shows | Last |
 |---|---|---|
-| `check-spec.sh` | The spec type-checks with `antt` alone, and every golden holds as an equation | ADMITTED, 1076 equations |
+| `check-spec.sh` | The spec type-checks with `antt` alone, and every golden holds as an equation | ADMITTED, 1080 equations |
 | `bazel build //...` | Every function meets its contract, ends, and doesn't panic | exit 0 |
-| `plant-bugs.sh` | Each wrong spec, wrong program and wrong shell is caught | 209 of 209 specs, 96 of 96 programs, 132 of 132 shells |
-| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 1104 equal, 117 refused as agreed, 0 different |
+| `plant-bugs.sh` | Each wrong spec, wrong program and wrong shell is caught | 212 of 212 specs, 98 of 98 programs, 132 of 132 shells |
+| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 1108 equal, 117 refused as agreed, 0 different |
 | `compare_random.py` | Both programs on random files, and on each field with each kind of value | 6,000 random files and 14,391 fields: 0 different |
-| Real trackers | Both programs on the files of 246 private trackers, `br` with a database that has just read the file | 9,097 questions: 8,782 equal, 315 refused by name, 0 different |
+| Real trackers | Both programs on the files of 246 private trackers, `br` with a database that has just read the file | 9,097 questions: 0 different, 0 refused without a number |
 | `store_check.py` | The reader of `br`'s database, on copies of the 147 real ones, against SQLite and `br` | 30 answered, all as `br`; 0 wrong |
 
 What the real trackers hold stays out of this repository. Only counts are recorded. In place, `br` answers from its database,
@@ -308,7 +308,8 @@ whether either would notice a wrong program.
 
 ### Can it replace `br`?
 
-Not yet. It answers questions, but writes nothing, and `br`'s other commands are missing.
+Not yet. It answers eight of `br`'s questions and adds comments, and `br`'s other commands are missing. Its command line
+calls wrong use some spellings that `br` takes, such as `--status=open` (`docs/PARITY.md`, round 15), and that is fixed next.
 
 ### What if `br` changes?
 

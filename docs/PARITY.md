@@ -1,6 +1,6 @@
 # Parity of beads_rattle
 
-Programs: `tool/beads` (SHA-256 `db13932f…b5af`) and `tool/beads.o3` (`8fb38f4b…dc23`), built by `bazel build` from the tree of the
+Programs: `tool/beads` (SHA-256 `ff097911…10fd`) and `tool/beads.o3` (`a9a95a36…ae96`), built by `bazel build` from the tree of the
 commit that wrote this page. Both pass the same goldens. Everything below about random and real files ran on `beads.o3`.
 
 | Clause | Function | Evidence | Status |
@@ -26,19 +26,20 @@ What `br` does is behind "proved" only as far as the goldens and the comparisons
 
 ```
 build:               bazel build //...   exit 0, no axiom
-check-spec:          ADMITTED, 34 modules, 2061 declarations, 0 refused; 1076 equations
-conform:             PASS, 1104 equal, 117 refused as agreed, 1221 cases; the same for both programs
+check-spec:          ADMITTED, 34 modules, 2065 declarations, 0 refused; 1080 equations
+conform:             PASS, 1108 equal, 117 refused as agreed, 1225 cases; the same for both programs
 field table:         compare_random.py, field_cases.py: PASS, 14,391 cases (each field with each kind of value), 192
                      refused, 0 differing
 random input:        compare_random.py, random_cases.py, 6,000 files of seed 41: PASS, 0 differing, 20 refused
-real trackers:       corpus_check.py on 246 files, 9,097 questions: 8,782 equal, 239 refused by both, 13 by the port alone
-                     (DISC-016), 63 where br's engine loses issues (DISC-017); 0 wrong, 0 refused without a number
+real trackers:       corpus_check.py on 246 files, 9,097 questions: 0 wrong, 0 refused without a number. The run before
+                     the bound on ids counted 8,782 equal, 239 refused by both, 13 by the port alone (DISC-016), 63 where
+                     br's engine loses issues (DISC-017)
 br's database:       store_check.py on copies of 147: 13 refused by the setup; of 134, 30 answered, all as br with its
                      database, and 104 refused; the reader decides as SQLite's reading of the rule in all 134
 YAML reader:         legacy/yamldiff: 4,000,000 made-up files and 4,000,000 actors, 0 dangerous; 230 real files alike
-plant-bugs (spec):   209 of 209 caught
-plant-bugs (code):   96 of 96 caught
-plant-bugs (shell):  132 of 132 caught, one of them after a case was added for it (round 14)
+plant-bugs (spec):   212 of 212 caught
+plant-bugs (code):   98 of 98 caught
+plant-bugs (shell):  132 of 132 caught, one of them after a case was added for it (round 14), on the shell as it is
 ```
 
 conform runs with `--no-stderr --refuses differences.tsv --answers 5 --refusal 7 --state-after 1e`.
@@ -64,5 +65,6 @@ and nothing else.
 | 10 | The planted bugs, under that conform | A bug of the reader passed the case it named: "not found" ends with 7 as a refusal does (DISC-001) | It names the case where the bug answers |
 | 11 | Real trackers, with the rule of round 8 | It refused 1,709 of 9,097 questions, where the round before refused none: 53 trackers carry the folder on their lines, and `br` prints the same | The rule compares each row's folder with its line's |
 | 12 | `br`'s import, read for what it skips without a flag | Its equality leaves out the folder: a line that got one at an equal `updated_at` is skipped, and the rule of round 8 answered there. A count of rows against lines let through an expired tombstone's row beside an ephemeral line | Each row of `issues` has to be an issue of the file. 10 goldens, made by `br` |
-| 13 | A draft of `update`'s cases, one for each rule of `br`'s validator on a record of the file, with `show` beside each | `br`'s import applies the same rules, so `show` refuses each record that `update` refuses. One of 38: an id of 107 bytes (a 64-byte prefix, a 40-byte hash and `.1`), which `br` refuses above 105 and the reader of S2 reads | Open: the next commit bounds the id, with its cases |
+| 13 | A draft of `update`'s cases, one for each rule of `br`'s validator on a record of the file, with `show` beside each | `br`'s import applies the same rules, so `show` refuses each record that `update` refuses. One of 38: an id of 107 bytes (a 64-byte prefix, a 40-byte hash and `.1`), which `br` refuses above 105 and the reader of S2 reads | S2.7 and `is_id` bound the whole id to 105 bytes. Four cases at the edge (`id_length_105`, `id_bad_length_106`, `id_children_105`, `id_bad_children_107`), three wrong specs and two wrong programs, all caught |
 | 14 | All 132 wrong shells on this code | One survived: the actor's empty value let through. Its case writes `actor:` with nothing after the colon, which an earlier check refuses, so no case came to the value | Three cases with a space after the colon (`add_setup_actor_list_spaced`, `_comment_only`, `_spaced_empty`), refused as DISC-020. Caught by the first |
+| 15 | `br`'s argument parser (clap 4.6.7) and its global options, read in the source while `update`'s were drafted; 73 cases of other spellings, captured as a draft, and 49 more on `br` alone for the parser's rules | The shell read one spelling of each option and called every other word wrong use (2). Of the 60 on commands it answers, 45 differ: `--status=open`, `-sopen`, `-as open`, `-q`, `--no-color`, `-v`, `--no-auto-import`, a global option before the command, `--` before an id, `comment` for `comments`, `--robot`, `--format json`, `-m -x`. In each `br` answers, and in some it prints its help. No case had another spelling | Open: the next commit reads the line as clap does, refuses what the port doesn't take with 7, and adds the cases |
