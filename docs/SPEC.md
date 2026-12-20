@@ -95,8 +95,9 @@ field_odd_texts
 ### S2.7 Ids
 
 A prefix, `-`, a name, and perhaps numbers, each behind a dot. The last `-` ends the prefix. The prefix has 1 to 64 bytes of
-`a-z 0-9 _ - . : #`, the name has 1 to 40 of `a-z 0-9`, and each number fits in a `u32`. No two issues of a file have one id, also if
-one is a wisp. Cases: id_*
+`a-z 0-9 _ - . : #`, the name has 1 to 40 of `a-z 0-9`, and each number fits in a `u32`. The whole id has 105 bytes at most,
+which the numbers can pass (id_length_105, id_bad_length_106, id_children_105, id_bad_children_107). No two issues of a file have
+one id, also if one is a wisp. Cases: id_*
 
 ### S2.8 Limits
 

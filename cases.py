@@ -242,7 +242,10 @@ for name, text in {"dots": "a-1.2.30", "prefix_marks": "a_b-c.d:e#f-x9", "long_p
                    "bad_no_hyphen": "abc", "bad_upper": "A-1", "bad_hash_upper": "a-B", "bad_empty": "", "bad_no_hash": "a-",
                    "bad_no_prefix": "-a", "bad_prefix_65": "p" * 65 + "-1", "bad_hash_41": "a-" + "9" * 41, "bad_child_empty": "a-1.",
                    "bad_child_letter": "a-1.x", "bad_child_max": "a-1.4294967296", "bad_space": "a b-1", "bad_accent": "é-1",
-                   "bad_hash_mark": "a-1_2"}.items():
+                   "bad_hash_mark": "a-1_2",
+                   # 105 bytes in all at most, which a child path can pass when the prefix and the hash are within theirs.
+                   "length_105": "p" * 62 + "-" + "h" * 40 + ".1", "bad_length_106": "p" * 63 + "-" + "h" * 40 + ".1",
+                   "children_105": "a-1" + ".1" * 51, "bad_children_107": "a-1" + ".1" * 52}.items():
     case("id_" + name, jsonl(issue(text, title="x")))
 case("id_twice", jsonl(issue("a-1"), issue("a-2"), issue("a-1")))
 case("id_twice_wisp", jsonl(issue("a-wisp-1"), issue("a-wisp-1")))

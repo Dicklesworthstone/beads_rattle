@@ -3,7 +3,8 @@
 Kept while the port was made, with `porting-to-rattle` (P) and `rattle-mega-skill` (M) as installed on 19 December 2026. Each row
 has what happened, and what was changed in the skill. The changes are in the skills' repository: those of the first slice in
 commit `da1cbf26d`, the later ones in the commits after it, rows 65 to 69 in `f872a94bc`, rows 70 to 72 in `67018cbbd`,
-rows 73 to 77 in `68adbbeec`, and rows 78 to 82 in `9e4b261d2`.
+rows 73 to 77 in `68adbbeec`, rows 78 to 82 in `9e4b261d2`, rows 83 and 84 in `9b0da4ec5`, row 85 in `17bc102b2`, and row 86
+in `ac4622fb9`.
 
 | # | Skill, page | What happened | Change |
 |---|---|---|---|
@@ -101,6 +102,10 @@ With the skills as they were after the first round. The changes are in the commi
 | 80 | P, PARITY-GATE, DISCREPANCIES | The case for the hidden tombstone, `show a-2`, couldn't catch the hole: the port's "not found" ends with status 7 and prints nothing, as its refusal does (DISC-001). `list --status tombstone` made the same hole answer `[]`, where `br` listed a-2 | Where errors and refusals share a status, the case for a hole, too, has to be one where the hole makes the port answer |
 | 81 | M, LANGUAGE-CORE | The shell, which isn't total, put a length into bytes with `for shift in [24u32, 16, 8, 0] { len >> shift }`, and the build left `overflow_shr-len` open. The page says that a literal shift owes nothing, and a shift by an element of a literal array in a `for` isn't one | The page says so, and to divide by 256 in the loop instead |
 | 82 | P, golden-capture.sh, TRUTH-AND-GOLDENS | `goldens.json` named `br` by the path it was run from, `/home/…/.local/bin/br`, in its command, its identity and the identity before each repin. AGENTS.md forbids home folders in committed files, and this one is public | The tool names a program by its path relative to the port's folder, or else by its file's name, and compares programs by their hashes. The next `--add` rewrote the names |
+| 83 | P, SPEC-EXTRACTION | Read off the source, `update` refuses to start a blocked issue. A run says `--status inprogress` starts it: the check compares the raw text with `in_progress`, and the write takes the parsed alias. `+2` is a priority, and `-1` stops the argument parser with 2 | "What gets missed" gets the raw check beside the parsed action, and the page has the three runs |
+| 84 | P, TRUTH-AND-GOLDENS | While this slice's planted bugs ran, 148 draft cases of `update`, captured into a scratch `goldens.json`, overturned six readings of the source in four minutes. Nothing reached the port's files | The table of changes to goldens has the draft capture, outside the port's folder |
+| 85 | P, PLANTED-BUGS | `shell_setup_actor_empty_value` survived. Its case wrote `actor:` with nothing after the colon, and an earlier check refuses that before the value is looked at. Of three new cases, two decided nothing: `br` answers `unknown` there, as the bug does | The page says that the case for a later check has to get past the earlier ones, and differ on its answer |
+| 86 | P, SPEC-EXTRACTION | The reader had the id's prefix and hash bounds from runs, and missed `br`'s 105 bytes in all, which only a child path passes. A record for each rule of `br`'s validator, with `show` beside each, found it after two days of green gates | "What gets missed" gets the bound on the whole, and a case for each rule of the validator |
 
 What worked as written:
 

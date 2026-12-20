@@ -5,6 +5,15 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### The reader: an id has 105 bytes at most (2026-12-20)
+
+- `br`'s import refuses an id longer than 105 bytes. The reader bounded the prefix (64) and the name (40), and read an id that
+  numbers behind dots took past 105, so every command answered where `br` refuses the file. S2.7 and `is_id` have the bound now,
+  with four cases at its edge (`id_length_105`, `id_bad_length_106`, `id_children_105`, `id_bad_children_107`), three wrong specs
+  and two wrong programs. A draft of `update`'s cases found it: a record for each rule of `br`'s validator, with `show` beside each
+- Three cases for a planted shell bug that survived, `shell_setup_actor_empty_value`: its case wrote `actor:`, which an earlier
+  check refuses, so none reached the empty value (`add_setup_actor_list_spaced`, `_comment_only`, `_spaced_empty`, DISC-020)
+
 ### `comments add`, the first command that writes (2026-12-20)
 
 - The spec: the export line, the line put in its place, the number of the new comment, the author, and `--no-db` (S12 of
