@@ -411,7 +411,14 @@ spec in AnTT has none of them, and only the goldens test them.
   that the database lacks are lines that `br` didn't import, which S3 leaves out. For a read, the row must also have the
   `source_repo_path` of that issue's line, where NULL or empty is none: `br` prints its own, and never writes it to the file.
   Its import compares it with nothing: it skips a row that is otherwise equal, also where the line has another path, and
-  sets no flag. Else, and where it can't read the database or the file, it refuses, status 7 (DISC-022).
+  sets no flag. It compares neither the dates of an issue nor the numbers of comments (`sync_equals`), and a row
+  whose `updated_at` isn't older than the line's is skipped, so the database may hold its own of each. For a read and
+  a write, each row's `created_at` and `updated_at` must then be the line's as `to_rfc3339` writes them, with `+00:00`
+  (S3 makes `updated_at` the later of the two), and the table `comments` must hold the comments of the file with the
+  numbers that S5.6 gives them, each with its issue, author, text and date, where a date in SQLite's form
+  `YYYY-MM-DD HH:MM:SS`, which `br` writes for a comment that it makes, is that time in UTC. A write also takes the
+  next number from the table's counter in `sqlite_sequence` (AUTOINCREMENT): it must not be above the greatest number of
+  the file. Else, and where it can't read the database or the file, it refuses, status 7 (DISC-022).
   `--no-auto-import` and `--allow-stale` have `br` skip its import, and answer from the database as it is. Where the port
   answers, the database holds the file and the import would change nothing, so they change nothing there.
   Cases: db_*, add_db_*
@@ -434,15 +441,67 @@ spec in AnTT has none of them, and only the goldens test them.
   followed as `br` follows them: the first three are read or written through, and the last is no copy. A file that can't be read
   is refused. A write replaces `issues.jsonl` also if its mode forbids writing. Without a place for the history nothing is written.
   Cases: setup_*_link_*, add_setup_link_*, setup_*_mode_*, add_setup_mode_*, add_setup_history_file, db_*_link, db_list_link_wal, add_db_link
-- **S13.7** What `br` opens to write has to allow it. Else `br` fails, and the port refuses, status 7.
-  - **S13.7.1** A read without `--no-db` needs a folder `.beads` where it can make files, also beside a database. Where there is no
-    database, it needs the locks of S12.10 to make one, that of the file only if `issues.jsonl` is there. Beside one it needs
-    `-fsqlite-ns-gate`, `-fsqlite-ns-use` and `-shm` to write, and the database and `-wal` to read, and no lock. With `--no-db` it needs
-    none of all this. Cases: setup_list_lock_*, db_list_lock_*, setup_*_mode_folder_read, setup_*_mode_folder_read_*, db_list_mode_*
-  - **S13.7.2** A write needs its locks, the database and those three to write, and `-wal` to read; without `--no-db` also `-wal` and
-    `-wal-cert` to write. Where one of these can't be opened, `.write.lock` and the database's lock stay, and the file's isn't made; but
-    where `-shm` or `-wal` can't be read, without `--no-db`, there is no lock at all. Without `.sync.lock` `br` changes its database alone,
-    and the port refuses (DISC-020). Cases: add_setup_lock_write_*, add_setup_lock_db_*, add_setup_lock_file_*, add_setup_lock_sync_*,
-    add_db_mode_*
-  - **S13.7.3** A lock may not be a symbolic link, but for `.sync.lock`. Cases: setup_*_link_lock, add_setup_link_lock,
-    setup_list_lock_*_link, setup_list_lock_*_dead, add_setup_lock_*_link, add_setup_lock_*_dead
+- **S13.7** What `br` finds beside the file has to be what it left there, and has to let it do what it does. Else `br` fails, and the
+  port refuses, status 7, both with the same files left. A write that fails leaves nothing, or `.write.lock` and the database's
+  lock ("two locks"), or these and the file's ("three"). Where this says more than one, the first that fails decides. The
+  database is `beads.db`, and `-shm` stands for `beads.db-shm`, and so on.
+  - **S13.7.1** The folder. A read without `--no-db` needs a folder `.beads` where it can make files, also beside a database. With
+    `--no-db` a read needs none of what follows. Cases: setup_*_mode_folder_read, setup_*_mode_folder_read_*
+  - **S13.7.2** The locks of S12.10 are files that can be opened to write. None is a symbolic link, but for `.sync.lock`. A read beside
+    a database takes none, and one that makes a database takes the file's only if `issues.jsonl` is there. Without `.sync.lock` `br`
+    changes its database alone, and the port refuses (DISC-020). The engine has two more. `.br-db-openers-<path-hash>.lock` is like
+    the locks: a write needs it beside a database (two locks), and without `--no-db` also where it makes one (three).
+    `.br-db-openers-<path-hash>.transition.lock` is only for making one, where the file is there.
+    Cases: setup_list_lock_*, db_list_lock_*, setup_*_link_lock, add_setup_link_lock, add_setup_lock_*, setup_list_openers_*,
+    setup_list_transition_*, db_list_openers_*, db_list_transition_*, add_db_openers_*, add_db_transition_*
+  - **S13.7.3** The names of the database's files. The database has one name (no hard link), can be written by a write and read by a
+    read. `-fsqlite-ns-gate` and `-fsqlite-ns-use` are files of this user with one name that can be written, the second of at most 40
+    bytes. `-shm` is a file that can be written. `-journal` is absent, a link that leads nowhere, or empty, and can be read, and
+    written by a write without `--no-db`. `-wal` can be read. A write without `--no-db` also writes it and `-wal-cert`, and leaves no lock
+    at all where `-shm` or `-wal` is a link, a folder, a named pipe, has two names or can't be read; otherwise two locks. Where `br`
+    reads a named pipe, such as `beads.db`, `-journal`, the WAL with `--no-db`, `-wal-cert` or `-wal-cert-head`, it reads it as
+    empty, without waiting for a writer, and so does the port. A write without `--no-db` beside a named pipe at
+    `.fsqlite-migration-state` waits without end in `br`, and one at `-wal-cert` where the WAL's frames count ends with 0 in some
+    runs and with 7 in others. No golden holds either, and the port refuses both.
+    Cases: db_list_mode_*, add_db_mode_*, db_list_shm_*, add_db_shm_*, db_list_wal_*, add_db_wal_*, db_list_journal_*, add_db_journal_*,
+    db_list_fsqlite_ns_*, add_db_fsqlite_ns_*, db_list_main_*, add_db_main_*, db_list_fsqlite_migration_state_*,
+    add_db_fsqlite_migration_state_*
+  - **S13.7.4** The database's own file. With `--no-db` a write looks into it only for a merge, and one that doesn't begin with SQLite's 16
+    bytes needs nothing but that it can be opened. Else (two locks for a write): a header as the engine knows it (the size of a page
+    a power of two from 512, at least 480 bytes of it for data, the fractions 64, 32 and 32, a format to read of 2 at most, the format
+    of the schema 4 or 0, no table of pointers, the encoding 1 or 0, an engine of version 1 at most), and for a write both formats the
+    same and not 0; `user_version` 19 (`br` brings an older one up to date, where the port refuses, DISC-022); and pages whose kind and
+    cells are those of a tree, in each tree that the command needs: for a write all, and for `--no-db` the schema, `sqlite_sequence` and
+    `metadata`. `br` finds damage in the ten indexes that only the write itself changes when it has three locks. A write also needs the
+    list of free pages whole, and no root of a tree on it. A row `sync_merge_pending_v1` or `_v2` in `metadata` stops a write, also with
+    `--no-db`, and `br` reads there as before, where the port refuses. The row `runtime_schema_witness_v1` names version 19 and the
+    schema's cookie, unless the schema was changed: `br` then mends it, and the port refuses (DISC-022), but for a trigger or an index
+    of another's name, where both do.
+    Cases: db_*_page_*, add_db_page_*, db_list_head_*, add_db_head_*, db_list_merging*, add_db_merging*, db_list_unchecked, add_db_unchecked*,
+    db_list_indexed, add_db_indexed*, db_list_triggered, add_db_triggered*, db_list_freed*, add_db_freed*, db_list_text_*, add_db_text_*,
+    db_list_nothing_*, add_db_nothing_*
+  - **S13.7.5** The WAL and its index (two locks for a write). A WAL shorter than its header of 32 bytes is none. Its header has a magic
+    number, version 3007000, a size of a page and its own sum. The index, `-shm`, has at least 136 bytes and two equal copies of its
+    header, with version 3007000, its sum, the WAL's size of a page and salts, a last frame that the WAL has, and not one beyond it
+    in the database or at a reader; each frame up to the last has the salts and the running sum, and the last ends a commit. An index
+    of zeros, or none, is fine only beside a WAL that has its header alone, and none is not with `--no-db`. The frames up to the index's
+    last one are the ones that count. Without a WAL, a write also needs an index with no more frames in the database than it has.
+    Cases: db_list_clean_index_*, add_db_clean_index_*, db_list_clean_wal_*, add_db_clean_wal_*, db_list_settled_index_*,
+    add_db_settled_index_*, db_list_settled_wal_*, add_db_settled_wal_*
+  - **S13.7.6** The certificate of the WAL, for a write without `--no-db`. `-wal-cert` is absent, empty, or ends with a whole record: `FSQLCERT`,
+    version 4, its length, its CRC-32C and its length again. `-wal-cert-head` is absent or one such record. Where frames count, the
+    certificate alone is read (two locks). Else the head has to be one that can be read (two locks), and what they hold comes later
+    (three). The port writes through no link there (DISC-020).
+    Cases: db_list_*_cert_*, add_db_*_cert_*, db_list_wal_cert_*, add_db_wal_cert_*, db_list_*_head_*, add_db_*_head_*, db_list_*_loose,
+    add_db_*_loose*, db_list_*_use_long, add_db_*_use_long*
+  - **S13.7.7** No database, but files of one. A `-wal` of more than 32 bytes or a `-journal` with something in it, or either as anything
+    but a file (a link, a folder, a named pipe), stops both (two locks). With `issues.jsonl`, `br` moves the files of the database into
+    `.beads/.br_recovery`: each file there has to be one that can be read, links, folders and named pipes move as they are, and
+    `.br_recovery` is a folder that can be written, if it is there (three). Without `issues.jsonl` a read makes the database in place:
+    `-fsqlite-ns-gate` and `-fsqlite-ns-use` are no link, nothing there is a folder or a named pipe, `-wal-cert-head` is no link to
+    something, and `.br_recovery` and `.fsqlite-migration-state` don't matter, but for a named pipe at the second, which `br` reads and
+    waits on without end: no golden holds that, and the port refuses. A write with `--no-db` looks at none of this.
+    Cases: setup_list_recovery_*, setup_list_journal_*, setup_list_shm_*, setup_list_wal_*, setup_list_fsqlite_*, add_setup_recovery_*,
+    add_setup_journal_*, add_setup_shm_*, add_setup_wal_*, add_setup_fsqlite_*
+  - **S13.7.8** With `FSQLITE_TRUSTED_UNIX_DATABASE` or `FSQLITE_TRUSTED_UNIX_GID` alone the engine opens nothing (two locks beside a database or with
+    `--no-db`, else three). Cases: setup_*_shared_*, add_setup_shared_*, db_list_shared_*, add_db_shared_*

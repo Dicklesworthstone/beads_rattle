@@ -30,6 +30,20 @@ would change the cases that use it.
     tomb_hidden   tomb, then `br list` on its file with an ephemeral a-3: as many rows as lines, and the file's hash
     settled       clean, then `br comments add a-1 hi`: what each write of `br` leaves. The file is `br`'s own, the WAL has
                   its header alone, and the certificate has three records and a head
+    imported      `br list` on a-1 with a comment 1: `br`'s engine writes the number into the comment's record, where SQLite
+                  leaves it out, as it does for a comment that `br` makes
+    imported_two  the same with an a-2, whose comment has the number 2
+    renumbered    imported, then `br list` on the same a-1 with the number 7: `br` keeps its own a-1, as the
+                  file's isn't later, and sets no flag, as the two differ only in what `sync_equals` doesn't compare
+    dated         `br list` on a-1 a month later, then on the same a-1 as it was before: the same, by its `updated_at`
+    counted       clean, then `br comments add a-1 hi` and `ho`, then `br list` on that file with a-1 later and the first
+                  comment alone: `br` keeps the second, which only it has, and sets needs_flush
+    collided      counted, then `br list` on its file with an a-2: `br` doesn't import a file that changed while needs_flush
+                  is set
+    advanced      `br list` on a-1 with a comment 5, then on a-1 later with the same comment as 1: `br` takes the number,
+                  and its counter of comments stays at 5
+    reallocated   the same, with an a-2 whose comment has the number 1, too: `br` gives that one the next number of its
+                  counter, 6, where a new database gives it 2
 Then settled as SQLite leaves it after one change, which `br` makes only at its own moments, without a WAL:
     merging       a row `sync_merge_pending_v2` in `metadata`, as `br sync --merge` has it while it works
     merging_old   the same row by the name `sync_merge_pending_v1`, of an older `br`
@@ -37,6 +51,10 @@ Then settled as SQLite leaves it after one change, which `br` makes only at its 
     indexed       one index more than `br` makes, and that row, which is then out of date
     triggered     a trigger, and that row
     freed         some pages on the list of free ones, as most real databases have them, and nothing else
+    created       another `created_at` of a-1, which `br`'s import can't leave: it refuses a line of that id
+    sequence      a counter of comments at 5
+    said_date     the comment a second later
+    said_text     the comment with another text
 """
 import base64
 import gzip
@@ -57,12 +75,21 @@ CHANGES = {
     "indexed": ("create index more on issues(title)",),
     "triggered": ("create trigger more after insert on issues begin select 1; end",),
     "freed": ("insert into metadata values ('more', zeroblob(30000))", "delete from metadata where key = 'more'"),
+    "created": ("update issues set created_at = '2026-01-01T00:00:00+00:00'",),
+    "sequence": ("update sqlite_sequence set seq = 5 where name = 'comments'",),
+    "said_date": ("update comments set created_at = '2026-09-21 14:13:21'",),
+    "said_text": ("update comments set text = 'ho'",),
 }
+AFTER = "2026-10-01T00:00:00Z"  # after NOW
 
 
 def line(title, updated, **more):
     row = {"id": "a-1", "title": title, "created_at": T, "updated_at": updated, **more}
     return json.dumps(row, separators=(",", ":")) + "\n"
+
+
+def said(number, issue="a-1", text="hi"):
+    return {"id": number, "issue_id": issue, "author": "x", "text": text, "created_at": T}
 
 
 def main():
@@ -137,6 +164,43 @@ def main():
         clean(place)
         br_in(place, "comments", "add", "a-1", "hi")
 
+    def renumbered(place):
+        clean(place)
+        rewrite(place, line("A-1", T, comments=[said(7)]))
+        clean(place)
+
+    def dated(place):
+        clean(place)
+        rewrite(place, line("A-1", T))
+        clean(place)
+
+    def counted(place):
+        clean(place)
+        br_in(place, "comments", "add", "a-1", "hi")
+        br_in(place, "comments", "add", "a-1", "ho")
+        with open(os.path.join(place, ".beads", "issues.jsonl"), encoding="utf-8") as f:
+            item = json.loads(f.read())
+        item["comments"], item["updated_at"] = item["comments"][:1], AFTER
+        rewrite(place, json.dumps(item, separators=(",", ":")) + "\n")
+        clean(place)
+
+    def collided(place):
+        counted(place)
+        with open(os.path.join(place, ".beads", "issues.jsonl"), encoding="utf-8") as f:
+            text = f.read()
+        rewrite(place, text + line("A-2", T, id="a-2", comments=[said(1, issue="a-2", text="yo")]))
+        clean(place)
+
+    def advanced(place):
+        clean(place)
+        rewrite(place, line("A-1", LATER, comments=[said(1)]))
+        clean(place)
+
+    def reallocated(place):
+        clean(place)
+        rewrite(place, line("A-1", LATER, comments=[said(1)]) + line("A-2", T, id="a-2", comments=[said(1, "a-2", "yo")]))
+        clean(place)
+
     def changed(kind):
         def steps(place):
             settled(place)
@@ -161,6 +225,14 @@ def main():
              "tomb_hidden": (line("A-1", T) + line("T", T, id="a-2", status="tombstone", deleted_at=T), tomb_hidden,
                              RETAINED),
              "settled": (line("A-1", T), settled, ""),
+             "imported": (line("A-1", T, comments=[said(1)]), clean, ""),
+             "imported_two": (line("A-1", T, comments=[said(1)]) + line("A-2", T, id="a-2", comments=[said(2, "a-2", "yo")]),
+                              clean, ""),
+             "renumbered": (line("A-1", T, comments=[said(1)]), renumbered, ""),
+             "dated": (line("A-1", LATER), dated, ""), "counted": (line("A-1", T), counted, ""),
+             "collided": (line("A-1", T), collided, ""),
+             "advanced": (line("A-1", T, comments=[said(5)]), advanced, ""),
+             "reallocated": (line("A-1", T, comments=[said(5)]), reallocated, ""),
              **{kind: (line("A-1", T), changed(kind), "") for kind in CHANGES}}
     here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "databases.json")
     try:

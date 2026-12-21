@@ -22,7 +22,8 @@ Words before the command, for both:
                   puts other bytes at that place, or, with none, ends the file there. A path that begins
                   with `~/` is in a home folder of the call's own, instead of the shared one. `link:PATH` makes
                   a symbolic link to a path that counts from the link's folder, and stays in the case's. `hard:NAME` makes
-                  the path a second name of the file NAME of the bundle, in the same folder. `mode:444:` before
+                  the path a second name of the file NAME of the bundle, in the same folder. `fifo:` makes a named pipe
+                  that nothing writes to, which a program that reads it waits on. `mode:444:` before
                   a text gives the file that mode, and as the text of a path that ends with `/`, the folder
     @tty          standard output is a terminal, a new pseudo-terminal, which turns each `\n` into `\r\n`
     @stdin=TEXT   what the program reads from standard input, which is empty otherwise; `hex:` as above. Not with @tty
@@ -192,6 +193,9 @@ def files_in(place):
             if name.endswith("/"):
                 found.append([names.get(path[:-1], path[:-1]) + "/", mode, None])
                 continue
+            if stat.S_ISFIFO(os.lstat(full).st_mode):  # reading it would wait for a writer
+                found.append([names.get(path, path), mode, "fifo:"])
+                continue
             with open(full, "rb") as f:
                 data = f.read()
             try:
@@ -319,6 +323,9 @@ def main():
             if isinstance(data, str) and data.startswith("hard:"):
                 name = os.path.basename(data[5:])
                 hard.append((os.path.join(os.path.dirname(full), name), full))
+                continue
+            if data == "fifo:":
+                os.mkfifo(full)
                 continue
             if isinstance(data, str) and data.startswith("mode:"):
                 mode, _, data = data[5:].partition(":")

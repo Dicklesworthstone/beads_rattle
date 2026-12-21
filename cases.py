@@ -1577,7 +1577,7 @@ for lock, path in LOCKS.items():
 # The folder that br moves an old database to, the journal of SQLite, which br never makes, and what a database that is
 # gone may have left: each of them as something that br can't use. The links lead to names of the database, which the
 # oracle leaves out, since br writes through some of them.
-LEFT = tuple((kind, data.replace("link:", "link:beads.db-")) for kind, data in SHUT) + (("file", "x"), ("empty", ""))
+LEFT = tuple((kind, data.replace("link:", "link:beads.db-")) for kind, data in SHUT) + (("file", "x"), ("empty", ""), ("fifo", "fifo:"))
 
 
 def side(path):
@@ -1585,11 +1585,16 @@ def side(path):
     return path.removeprefix("beads.db").strip("-.").replace("-", "_") or "main"
 
 
+# Writes that no golden can hold, by what `br` does there. The port refuses each at once.
+NO_GOLDEN = {"db_settled_cert_read": "waits without end", "db_fsqlite_migration_state_fifo": "waits without end",
+             "db_wal_cert_fifo": "ends with 0 in some runs and with 7 in others"}
+
+
 def thrice(place, name, files, *words, file=ONE):
     """A read, a write and a write with --no-db beside the same files. One that is `...` isn't there."""
     text = bundle(**{path: data for path, data in ({"issues.jsonl": file} | files).items() if data is not ...})
     case(f"{place}_list_{name}", text, ["@bundle", *words, *LIST])
-    if name != "settled_cert_read":  # br waits there without end
+    if f"{place}_{name}" not in NO_GOLDEN:
         add(f"{place}_{name}", text, "a-1", "hi", "--json", before=["@bundle", *words])
     add(f"{place}_{name}_no_db", text, "a-1", "hi", "--json", "--no-db", before=["@bundle", *words])
 
@@ -1602,7 +1607,8 @@ for name, path in (("openers", LOCKS["openers"]), ("transition", LOCKS["transiti
         files = {"beads.db-other": "", "beads.db-full": "x", path + "/" * kind.startswith("folder"): data}
         if name not in ("openers", "transition"):  # above
             thrice("setup", f"{name}_{kind}", files)
-        case(f"setup_list_{name}_{kind}_no_file", bundle(**files), ["@bundle", *LIST])  # br makes an empty database in another way
+        if (name, kind) != ("fsqlite_migration_state", "fifo"):  # br reads it there, and waits without end
+            case(f"setup_list_{name}_{kind}_no_file", bundle(**files), ["@bundle", *LIST])  # br makes an empty database in another way
         if path in DATABASES["clean"]:
             continue  # below
         if name in ("openers", "transition") and kind in ("link", "read"):  # the read is above
@@ -1610,12 +1616,13 @@ for name, path in (("openers", LOCKS["openers"]), ("transition", LOCKS["transiti
                 add(f"db_{name}_{kind}{word}", stored("clean", ONE, **files), "a-1", "hi", "--json", *option, before=["@bundle"])
         else:
             thrice("db", f"{name}_{kind}", DATABASES["clean"] | files)
-# One file of the database is gone, a link to where it is now, a link to nowhere, a second name, a folder, broken or empty, or
-# it alone is left.
+# One file of the database is gone, a link to where it is now, a link to nowhere, a second name, a folder, broken or empty, a
+# named pipe, which a program that reads it waits on, or it alone is left.
 for path, data in DATABASES["clean"].items():
     for kind, files in (("gone", {path: ...}), ("moved", {path: "link:beads.db-moved", "beads.db-moved": data}), ("dead", {path: "link:beads.db-none"}),
                         ("hard", {path: "hard:beads.db-moved", "beads.db-moved": data}), ("folder", {path: ..., path + "/": "mode:755"}),
-                        ("broken", {path: "x"}), ("empty", {path: ""}), ("alone", {other: ... for other in DATABASES["clean"] if other != path})):
+                        ("broken", {path: "x"}), ("empty", {path: ""}), ("fifo", {path: "fifo:"}),
+                        ("alone", {other: ... for other in DATABASES["clean"] if other != path})):
         thrice("db", f"{side(path)}_{kind}", DATABASES["clean"] | files)
 # What the index of the WAL (-shm), the WAL and its certificate hold. The database `clean` has a change in its WAL, and
 # `settled` has none. br takes neither an index that doesn't fit the WAL nor, for a write, a broken certificate, and it reads
@@ -1711,9 +1718,13 @@ for kind in ("clean", "settled"):
         "loose": {path: mode + files[path] for path, mode in (("beads.db", "mode:600:"), ("beads.db-fsqlite-ns-gate", "mode:666:"),
                                                               ("beads.db-fsqlite-ns-use", "mode:644:"))}}
     if kind == "clean":
-        states |= {"wal_torn": {WAL: patched(wal, (size - 9, b""))}, "wal_page": {WAL: flipped(wal, size - 5)}, "wal_frame_salt": {WAL: flipped(wal, 41)}}
+        states |= {"wal_torn": {WAL: patched(wal, (size - 9, b""))}, "wal_page": {WAL: flipped(wal, size - 5)}, "wal_frame_salt": {WAL: flipped(wal, 41)},
+                   # the sum that the one frame stores, and nothing else, where the index holds the sum of the frames
+                   "wal_frame_sum": {WAL: flipped(wal, 48)}}
         for name in ("same", "index_gone", "cert_gone", "cert_empty", "cert_folder", "cert_none", "cert_read", "cert_link", "head_gone"):
             del states[name]  # above and below
+    else:  # named pipes beside `clean` are above, with the other files of a database
+        states |= {"cert_fifo": {CERT: "fifo:"}, "head_fifo": {HEAD: "fifo:"}, "wal_fifo": {WAL: "fifo:"}, "index_fifo": {SHM: "fifo:"}}
     for name, change in states.items():
         thrice("db", f"{kind}_{name}", files | change, file=DATABASES[kind].get("issues.jsonl", ONE))
 # The database's own file. br takes only a header that its engine knows, its own version of the schema, and whole pages where
@@ -1758,6 +1769,9 @@ for name, page in (("issues_updated", 9), ("issues_ready", 17), ("issues_active"
     add(f"db_page_{name}", text, "a-1", "hi", "--json", before=["@bundle"])
 thrice("db", "page_cells", SETTLED | {MAIN: patched(main, (4096 + 3, b"\1\0"))}, file=own)  # more cells than the page of `issues` holds
 thrice("db", "page_cell_start", SETTLED | {MAIN: patched(main, (4096 + 8, b"\0\1"))}, file=own)  # and its first cell elsewhere
+# The one cell of the schema's last leaf, page 79, placed in the page's own header, where the bytes behind it read as a
+# row with no values: where the cells begin (5, 6), the count of free bytes (7), and the cell's place (8, 9).
+thrice("db", "page_schema_cell", SETTLED | {MAIN: patched(main, (78 * 4096 + 5, b"\1\0\1\0\5"))}, file=own)
 # What `settled` becomes by one change, and the list of free pages: its first page is 80, which names 6 more.
 for kind in ("merging", "merging_old", "unchecked", "indexed", "triggered", "freed"):
     thrice("db", kind, {path: data for path, data in DATABASES[kind].items() if path != "issues.jsonl"}, file=DATABASES[kind]["issues.jsonl"])
@@ -1833,6 +1847,24 @@ case("db_show_tomb_hidden", stored("tomb_hidden", None), ["@bundle", "show", "a-
 case("db_list_tomb_hidden", stored("tomb_hidden", None), ["@bundle", *LIST, "--status", "tombstone"])
 # Fewer rows than lines: br imported no ephemeral issue, and the port leaves it out, too (S3).
 case("db_list_skipped", stored("skipped", None), ["@bundle", *LIST])
+# br's import keeps its own issue where the file's updated_at isn't later, and sets no flag where the two differ only in
+# what sync_equals doesn't compare: the dates of the issue, and the numbers of its comments. It numbers a comment whose
+# number is taken from the table's counter, as it numbers each new one, and a newer file can leave that counter behind
+# the greatest number. A comment that only the database has it keeps, and sets needs_flush. Then the same, changed by
+# SQLite. Where the database holds the file, both answer alike, as with the counter for a read; elsewhere the port
+# refuses (DISC-022).
+for kind in ("renumbered", "dated", "counted", "collided", "advanced", "reallocated", "created", "sequence", "said_date",
+             "said_text", "imported"):
+    case(f"db_list_{kind}", stored(kind, None), ["@bundle", *LIST])
+    case(f"db_show_{kind}", stored(kind, None), ["@bundle", "show", "a-1", "--json"])
+    case(f"db_comments_{kind}", stored(kind, None), ["@bundle", "comments", "a-1", "--json"])
+    add(f"db_{kind}", stored(kind, None), "a-1", "hi", "--json", before=["@bundle"])
+    add(f"db_{kind}_no_db", stored(kind, None), "a-1", "hi", "--json", "--no-db", before=["@bundle"])
+case("db_show_reallocated_two", stored("reallocated", None), ["@bundle", "show", "a-2", "--json"])
+case("db_comments_reallocated_two", stored("reallocated", None), ["@bundle", "comments", "a-2", "--json"])
+case("db_show_imported_two", stored("imported_two", None), ["@bundle", "show", "a-2", "--json"])
+case("db_comments_imported_two", stored("imported_two", None), ["@bundle", "comments", "a-2", "--json"])
+add("db_imported_two", stored("imported_two", None), "a-1", "hi", "--json", before=["@bundle"])
 # --no-auto-import and --allow-stale: br doesn't import the file, and answers from its database as it is (S1.9). Where the
 # port answers, that holds the file, and the import would change nothing. Elsewhere it refuses (DISC-022).
 for flag, word in (("--no-auto-import", "no_import"), ("--allow-stale", "stale")):

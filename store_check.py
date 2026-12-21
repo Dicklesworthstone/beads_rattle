@@ -21,9 +21,11 @@ home folder:
 It prints counts only, since the trackers are private. Exit status 1 if the reader or the rule is wrong anywhere.
 """
 import collections
+import datetime
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -36,6 +38,7 @@ SHUT = b"br can't open or make its database here"  # S13.7
 NOW = "1790000000"  # as in legacy/oracle.py
 SCHEMA, WITNESS = 19, "schema-19.contract-v19-typed-dependencies-exact-ddl-version-domain-cookie-fenced.cookie-"  # store.rt
 QUIET = {"needs_flush": "false", "jsonl_unimported_source": "false", "jsonl_row_receipt_version": "1"}
+DATE = re.compile(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.(\d{1,9}))?(Z|z|[+-]\d\d:\d\d)\Z")
 
 
 def database(folder):
@@ -98,7 +101,8 @@ def expected(folder):
             dirty = db.execute("select count(*) from dirty_issues").fetchone()[0]
             columns = [row[1] for row in db.execute("pragma table_info(issues)")]
             path = "source_repo_path" if "source_repo_path" in columns else "null"
-            rows = db.execute(f"select id, {path} from issues").fetchall()
+            rows = db.execute(f"select id, {path}, created_at, updated_at from issues").fetchall()
+            said = db.execute("select id, issue_id, author, text, created_at from comments").fetchall()
         finally:
             db.close()
     except sqlite3.Error:
@@ -122,7 +126,7 @@ def expected(folder):
     if meta.get("jsonl_content_hash") != file_hash(text):
         return "refuse_hash"
     # Each row has to be an issue of the file, and, as `list` reads, with its line's path.
-    keys = set()
+    keys, items = set(), []
     for line in text.split(b"\n"):
         if not line.strip(b" \t\n\x0c\r"):
             continue
@@ -134,7 +138,72 @@ def expected(folder):
             return "refuse_rows"
         path = item.get("source_repo_path")
         keys.add((item.get("id"), path if isinstance(path, str) and path else None))
-    return "answer" if all((row[0], row[1] or None) in keys for row in rows) else "refuse_rows"
+        items.append(item)
+    if not all((row[0], row[1] or None) in keys for row in rows):
+        return "refuse_rows"
+    # Its dates have to be the file's, as `br` writes them, and the comments those of the file, with the numbers of S5.6.
+    dates = {}
+    for item in items:
+        created = stored(item.get("created_at"))
+        updated = stored(item.get("updated_at"))
+        if created and updated and updated[1] < created[1]:
+            updated = created
+        dates[item.get("id")] = (created and created[0], updated and updated[0])
+    if any(dates.get(row[0]) != (row[2], row[3]) for row in rows):
+        return "refuse_dates"
+    said = [(number, issue, author, words, of_database(date)) for number, issue, author, words, date in said]
+    return "answer" if sorted(said, key=repr) == sorted(numbered(items), key=repr) else "refuse_comments"
+
+
+def of_database(date):
+    """A comment's date of the database as `to_rfc3339` writes it: one of SQLite's own form, as `br` writes for a comment
+    that it makes (CURRENT_TIMESTAMP) and reads as UTC, and any other as it is. Those of issues it writes in that form."""
+    if isinstance(date, str) and re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", date):
+        return f"{date[:10]}T{date[11:]}+00:00"
+    return date
+
+
+def stored(text):
+    """The text that `br` writes for a date of the file (`to_rfc3339`), and the instant, or None: as store.rt's push_stored,
+    from a reading of RFC 3339 of its own."""
+    if not isinstance(text, str):
+        return None
+    m = DATE.match(text)
+    if not m:
+        return None
+    year, month, day, hour, minute, second = (int(x) for x in m.groups()[:6])
+    nanos = int((m.group(7) or "").ljust(9, "0"))
+    zone = m.group(8)
+    offset = 0 if zone in ("Z", "z") else (1 if zone[0] == "+" else -1) * (int(zone[1:3]) * 60 + int(zone[4:6]))
+    try:
+        when = datetime.datetime(year, month, day, hour, minute, second) - datetime.timedelta(minutes=offset)
+    except (ValueError, OverflowError):
+        return None
+    digits = 0 if nanos == 0 else 3 if nanos % 1_000_000 == 0 else 6 if nanos % 1000 == 0 else 9
+    fraction = f".{nanos // 10 ** (9 - digits):0{digits}d}" if digits else ""
+    return when.strftime("%Y-%m-%dT%H:%M:%S") + fraction + "+00:00", (when, nanos)
+
+
+def numbered(items):
+    """The comments of the file as `br` imports them into a new database (S5.6): the file's numbers, in its order, but one
+    that an earlier comment took, or that isn't positive, is the greatest so far and 1. A comment whose number its issue
+    had before is left out."""
+    out, used, most = [], set(), 0
+    for item in items:
+        seen = set()
+        for comment in item.get("comments") or []:
+            if not isinstance(comment, dict):
+                continue
+            number = comment.get("id")
+            if repr(number) in seen:
+                continue
+            seen.add(repr(number))
+            given = number if type(number) is int and number > 0 and number not in used else most + 1
+            used.add(given)
+            most = max(most, given)
+            date = stored(comment.get("created_at"))
+            out.append((given, item.get("id"), comment.get("author"), comment.get("text"), date and date[0]))
+    return out
 
 
 def run(command, place, env):

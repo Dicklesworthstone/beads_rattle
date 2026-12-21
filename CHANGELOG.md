@@ -25,6 +25,26 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 - The oracle fills in the hash of the folder's path where a case names a lock with `<path-hash>`, so that a case can put anything
   in a lock's place. The goldens were captured again, and all 1,655 earlier ones stayed equal byte for byte
 - 197 more cases (`*_lock_*`, `*_mode_*`, `add_db_*_no_db`, `add_wisps_*`, `dep_twice_bad_*`), and 25 more planted bugs in the shell
+- That rule was written from the cases at hand, and they changed only modes and links. A table of every file that `br` opens, makes or
+  renames, for each way of asking, showed what they left out: the port answered, and with `comments add` wrote, beside a WAL, an
+  index, a certificate or a page of the database that stops `br`, and beside what a deleted database had left. S13.7 is written from
+  that table now, and the reader checks each part of the database that the command reads. Where `br` goes on beside such
+  damage, the port refuses (DISC-026)
+- 1,539 more cases for it (`setup_*`, `add_setup_*`, `db_*`, `add_db_*`), 3,388 in all. They name their databases by a checksum
+  (`stored:`) and change bytes in them. All 1,849 earlier goldens kept their output, errors, status and files
+- 128 more planted bugs in the shell, 350 in all
+- `store_check.py` writes, too, on copies of the real databases: `comments add` by `br` and by the port, with and without `--no-db`
+- **A database with the file's hash could still answer otherwise.** `br`'s import compares rows without their dates, path and
+  comment numbers, and keeps its own row where it isn't older, without a flag. Such a database printed its own dates and
+  comment numbers, and its counter numbered a new comment above the file's. Two of 27 real databases that a write takes had
+  renumbered comments. The reader compares the dates, the comments with their numbers, and for a write the counter (S13.3,
+  DISC-022), and reads both forms of date that `br` writes, and a comment's number where `br`'s engine writes it into the record
+- Named pipes beside the database: the oracle makes them (`fifo:`). The port had **waited without end** at three, where `br`
+  reads one as empty, refused at a journal beside a database where `br` answers, and answered at two where `br` fails. Its
+  reader opens without waiting now, and where `br` itself waits without end the port refuses (S13.7.3, S13.7.7). The goldens
+  were captured again, and all earlier ones stayed equal byte for byte
+- The last three survivors of the planted bugs each got the case that decides: a stored WAL frame's sum alone, a schema cell
+  placed in its page's header, and a named pipe at the journal of a database that is gone
 - A random write found a refusal that no page named: `metadata` that isn't JSON in a dependency that is there twice, where `br` drops
   one before it looks (DISC-010)
 
