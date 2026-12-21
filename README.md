@@ -222,14 +222,14 @@ rattle-mega-skill. All nine commands, `comments add` among them:
 | `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 3,195 equal, 415 refused as agreed, 0 different |
 | `compare_random.py` | Both programs on random files, and on each field with each kind of value | 6,000 random files and 14,391 fields: 0 different |
 | Real trackers | Both programs on the files of 246 private trackers, `br` with a database that has just read the file | 9,096 questions: 0 different, 0 refused without a number |
-| `store_check.py` | The reader of `br`'s database, on copies of the 147 real ones, against SQLite and `br` | 30 answered, all as `br`; 0 wrong |
+| `store_check.py` | The reader of `br`'s database, on copies of the 147 real ones, against SQLite and `br` | `list` answered on 21, `comments add` on 25, and on 87 with `--no-db`, all as `br`; 0 wrong |
 
 What the real trackers hold stays out of this repository. Only counts are recorded. In place, `br` answers from its database,
 which can hold what the file doesn't: changes not yet written out, rows that its export drops, and the folder that each issue
-was made in, which it prints and keeps over the file's. So the port reads `dirty_issues`, `metadata` and `issues` from the
-database's file and its WAL, and refuses unless the database holds the file and nothing else: each row an issue of the file,
-with its line's folder ([DISC-022](docs/DISCREPANCIES.md)). Of the 134 real databases that reach that check, it answers in 30,
-where `br` with its database answers the same, and refuses in 104.
+was made in, which it prints and keeps over the file's. So the port reads the database's file and its WAL, and refuses unless
+the schema is `br`'s own, nothing says that the file is behind, and each issue has its line's dates and folder and the file's
+comments with their numbers ([DISC-022](docs/DISCREPANCIES.md)). Of the 134 real databases that reach that check, `list`
+answers on 21, as `br` does with its database, and refuses on 113.
 
 ---
 

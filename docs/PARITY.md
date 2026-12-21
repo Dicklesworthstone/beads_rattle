@@ -26,20 +26,22 @@ What `br` does is behind "proved" only as far as the goldens and the comparisons
 
 ```
 build:               bazel build //...   exit 0, no axiom
-check-spec:          ADMITTED, 34 modules, 2066 declarations, 0 refused; 1081 equations
-conform:             PASS, 1325 equal, 174 refused as agreed, 1499 cases; the same for both programs
+check-spec:          ADMITTED, 34 modules, 2088 declarations, 0 refused; 1103 equations
+conform:             PASS, 3195 equal, 415 refused as agreed, 3610 cases; the same for both programs
 field table:         compare_random.py, field_cases.py: PASS, 14,391 cases (each field with each kind of value), 192
                      refused, 0 differing
 random input:        compare_random.py, random_cases.py, 6,000 files of seed 41: PASS, 0 differing, 20 refused
-real trackers:       corpus_check.py on 246 files, 9,096 questions: 0 wrong, 0 refused without a number. The run before
-                     the bound on ids counted 8,782 equal, 239 refused by both, 13 by the port alone (DISC-016), 63 where
-                     br's engine loses issues (DISC-017)
-br's database:       store_check.py on copies of 147: 13 refused by the setup; of 134, 30 answered, all as br with its
-                     database, and 104 refused; the reader decides as SQLite's reading of the rule in all 134
+real trackers:       corpus_check.py on 246 files, 11,233 questions: 0 wrong, 0 refused without a number. On the files alone
+                     9,258 equal, 253 refused by both, 14 by the port alone (DISC-016), 63 where br's engine loses issues
+                     (DISC-017); and 1,645 with the configuration beside 235 of them
+br's database:       store_check.py on copies of 147: 13 refused by the setup; of 134, `list` answered on 21, all as br with
+                     its database, and refused on 113; `comments add` answered on 25, and on 87 with --no-db, each with
+                     br's answer and files; the reader decides as SQLite's reading of the rule in all 134
 YAML reader:         legacy/yamldiff: 4,000,000 made-up files and 4,000,000 actors, 0 dangerous; 230 real files alike
 plant-bugs (spec):   212 of 212 caught
 plant-bugs (code):   98 of 98 caught
-plant-bugs (shell):  165 of 165 caught on the shell as it is, 33 of them about the command line
+plant-bugs (shell):  378 of 378 caught on the shell as it is, 34 of them about the command line. Three first ended as "other":
+                     since a read asks for every tree, another case than the one they name had caught them
 ```
 
 conform runs with `--no-stderr --refuses differences.tsv --answers 5 --refusal 7 --state-after 1e`.

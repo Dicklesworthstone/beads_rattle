@@ -20,9 +20,10 @@ Tested:     spec == original: 1,103 goldens as equations, checked by antt; the o
             program == original: conform PASS on both builds, 3,195 equal and 415 refused as agreed, of 3,610 cases.
             6,000 random files, 14,391 of each field with each kind of value, and 9,096 questions on 246 real trackers:
             no different answer
-            the shell's reader of br's database, on copies of 147 real ones: where it answers (30), br with its database
-            answers the same. Its YAML reader, against br's library on 4 million made-up files and 230 real ones: no key
-            taken that br doesn't give, none missed
+            the shell's reader of br's database, on copies of 147 real ones: where the port answers (21 for list, 25 for
+            comments add, 87 for that with --no-db), br with its database answers the same and leaves the same files. Its
+            YAML reader, against br's library on 4 million made-up files and 230 real ones: no key taken that br doesn't
+            give, none missed
 Planted:    212 wrong specs, 98 wrong programs and 378 wrong shells, all caught
 Different:  DISC-001: errors have other text, and the port ends with 7 for each error and each refusal. DISC-002 to
             DISC-016: forms of files and arguments that br reads and the port refuses. DISC-017: br search loses issues on
@@ -32,8 +33,8 @@ Different:  DISC-001: errors have other text, and the port ends with 7 for each 
             DISC-025: a policy, routes and a town, which the port refuses. DISC-026: a damaged database, or one with somebody
             else's index, where br goes on and the port refuses; and a value changed in a row of the database by anything
             but br, such as a title, which br prints and the port doesn't notice
-Not shown:  that the shell's reader of br's database decides right on databases unlike the 147 real ones and the 12 that
-            br made for the cases. That br follows the spec on files that nobody ran. The shell: 3,591 lines whose safety
+Not shown:  that the shell's reader of br's database decides right on databases unlike the 147 real ones and the 38 that
+            br made for the cases. That br follows the spec on files that nobody ran. The shell: 4,583 lines whose safety
             alone is proved, tested by the goldens and the planted bugs. Anything about time and memory but the commands
             below. That the number in "line N is refused" is the line that br means. That a refusal isn't an error: both
             end with 7, and only their text tells them apart
@@ -60,7 +61,10 @@ numbers, with spreads, are in `docs/perf/2026-12-19.json`.
 **What the comparison leaves out.** The database was filled before the clock ran. That took `br` 17.7 s on the first tracker, and it
 is only needed when the file has changed. `br --no-db` is slow because it fills a database in memory for each question, which says
 nothing about Rust or Rattle. The port reads the file anew each time, and has nothing that can be out of date. Since then the
-shell also reads `br`'s database, its setup and its configuration before it answers, and nobody has timed that.
+shell also reads `br`'s database, its setup and its configuration before it answers. On a tracker of 8,378 issues and 29 MB, with a
+database that holds the file, `list` and `ready` take 0.67 to 0.72 s, of which 0.115 s are the answer (`--no-db`), measured on
+2026-12-21 under load. So with its database `br` may well be faster there now. `comments add` takes 2.5 s with the database, as
+`br` does (2.2 to 2.65 s), and 14 to 15 s with `--no-db`, where `br` takes 19 to 20 s: `docs/STATE.md` says why.
 
 Peak memory for `ready` on the three: the port 122, 162 and 31 MiB, `br` with its database 132, 131 and 85, `br --no-db` 904, 1273 and
 315.
@@ -69,7 +73,7 @@ Peak memory for `ready` on the three: the port 122, 162 and 31 MiB, `br` with it
 
 | | |
 |---|---|
-| Lines | Original: 291,704 of Rust in 130 files at the tag, most of it about other things. Port: 6,220 of core in 20 files, 3,591 of shell in 5, 18 of program. Spec 3,022, proofs 4,687 without the 3,249 of generated equations |
+| Lines | Original: 291,704 of Rust in 130 files at the tag, most of it about other things. Port: 6,220 of core in 20 files, 4,583 of shell in 5, 18 of program. Spec 3,023, proofs 4,687 without the 3,330 of generated equations |
 | Functions, and goals by hand | 451 functions in the core. 102 answers by hand, the names that `beads_rattle/proofs/Lib.antt` exports |
 | Time of a gate | The spec with all equations 7.5 s. A build with its proofs and a conform of all 1499 cases 84 to 104 s, three at a time on the build host |
 | Days | Two, 2026-12-19 and 2026-12-20, by an agent |
