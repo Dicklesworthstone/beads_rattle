@@ -9,6 +9,7 @@ import json
 import pathlib
 
 HERE = pathlib.Path(__file__).parent
+DATABASES = json.loads((HERE / "legacy" / "databases" / "databases.json").read_text())
 NOW = 1790000000  # as in legacy/oracle.py
 LIMIT = 9000  # bytes of input for one equation
 OF_THE_SHELL = ("show_no_db", "comments_no_id", "add_no_auto_flush")  # it refuses these without asking the core
@@ -106,8 +107,9 @@ def bundled(value):
     """A file of a bundle, as legacy/oracle.py writes it."""
     if value.startswith("hex:"):
         return bytes.fromhex(value[4:])
-    if value.startswith("gz:"):
-        return gzip.decompress(base64.b64decode(value[3:], validate=True))
+    if value.startswith("stored:"):
+        kind, name = value[7:].partition("@")[0].split("/")
+        return gzip.decompress(base64.b64decode(DATABASES[kind][name].removeprefix("gz:"), validate=True))
     return value.encode()
 
 

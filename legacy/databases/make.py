@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Databases that `br` made, for the cases of DISC-022 in cases.py. Writes databases.json beside this file: for each kind,
-the files `.beads/beads.db*` that `br` left, each as `gz:` and the base64 of its gzip, as legacy/oracle.py takes a file of
-a bundle. The cases give each its own issues.jsonl, but for tomb*, skipped, path_* and settled: there it is here, with
-the metadata.json of tomb*.
+the files `.beads/beads.db*` that `br` left, each as `gz:` and the base64 of its gzip. A case names one of them by its kind
+and a checksum, `stored:KIND/NAME@SUM`, and legacy/oracle.py puts it into the folder. The cases give each kind its own
+issues.jsonl, but for tomb*, skipped, path_*, settled and what is made from settled: there it is here, with the
+metadata.json of tomb*.
 
     python3 -I legacy/databases/make.py BR CLOCK FOLDER
 
@@ -28,12 +29,20 @@ would change the cases that use it.
                   that is otherwise equal
     tomb_hidden   tomb, then `br list` on its file with an ephemeral a-3: as many rows as lines, and the file's hash
     settled       clean, then `br comments add a-1 hi`: what each write of `br` leaves. The file is `br`'s own, the WAL has
-                  its header alone, and the certificate two records and a head
+                  its header alone, and the certificate has three records and a head
+Then settled as SQLite leaves it after one change, which `br` makes only at its own moments, without a WAL:
+    merging       a row `sync_merge_pending_v2` in `metadata`, as `br sync --merge` has it while it works
+    merging_old   the same row by the name `sync_merge_pending_v1`, of an older `br`
+    unchecked     without the row of `metadata` by which `br` knows a schema that it has checked
+    indexed       one index more than `br` makes, and that row, which is then out of date
+    triggered     a trigger, and that row
+    freed         some pages on the list of free ones, as most real databases have them, and nothing else
 """
 import base64
 import gzip
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 
@@ -41,6 +50,14 @@ NOW = "1790000000"  # as in legacy/oracle.py
 EARLY = "1767500000"  # 2026-01-04, a day and a half after T
 T, LATER = "2026-01-02T03:04:05Z", "2026-02-02T03:04:05Z"
 RETAINED = '{"deletions_retention_days":30}\n'
+CHANGES = {
+    "merging": ("insert into metadata values ('sync_merge_pending_v2', '{}')",),
+    "merging_old": ("insert into metadata values ('sync_merge_pending_v1', '{}')",),
+    "unchecked": ("delete from metadata where key = 'runtime_schema_witness_v1'",),
+    "indexed": ("create index more on issues(title)",),
+    "triggered": ("create trigger more after insert on issues begin select 1; end",),
+    "freed": ("insert into metadata values ('more', zeroblob(30000))", "delete from metadata where key = 'more'"),
+}
 
 
 def line(title, updated, **more):
@@ -120,6 +137,17 @@ def main():
         clean(place)
         br_in(place, "comments", "add", "a-1", "hi")
 
+    def changed(kind):
+        def steps(place):
+            settled(place)
+            db = sqlite3.connect(os.path.join(place, ".beads", "beads.db"))
+            for order in CHANGES[kind]:
+                db.execute(order)
+            db.commit()
+            db.execute("pragma wal_checkpoint(truncate)")
+            db.close()
+        return steps
+
     # Each kind: the file to start from, the steps, and, if the cases take the file from here, the metadata.json, or "".
     kinds = {"clean": (line("A-1", T), clean, None), "dirty": (line("A-1", T), dirty, None),
              "newer": (line("DB", LATER), clean, None), "kept": (line("DB", LATER), kept, None),
@@ -132,7 +160,8 @@ def main():
              "path_added": (line("A-1", T), path_added, ""),
              "tomb_hidden": (line("A-1", T) + line("T", T, id="a-2", status="tombstone", deleted_at=T), tomb_hidden,
                              RETAINED),
-             "settled": (line("A-1", T), settled, "")}
+             "settled": (line("A-1", T), settled, ""),
+             **{kind: (line("A-1", T), changed(kind), "") for kind in CHANGES}}
     here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "databases.json")
     try:
         with open(here, encoding="utf-8") as f:

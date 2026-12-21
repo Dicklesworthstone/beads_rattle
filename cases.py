@@ -1549,6 +1549,7 @@ case("db_list_kept", stored("kept", FILE), ["@bundle", *LIST])
 case("db_list_other_file", stored("clean", OTHER), ["@bundle", *LIST])
 case("db_list_named", stored("dirty", ONE, name="other.db", **{"metadata.json": '{"database":"other.db"}'}),
      ["@bundle", *LIST])
+case("db_list_named_clean", stored("clean", ONE, name="other.db", **{"metadata.json": '{"database":"other.db"}'}), ["@bundle", *LIST])
 case("db_list_named_elsewhere", stored("dirty", ONE, **{"metadata.json": '{"database":"other.db"}'}), ["@bundle", *LIST])
 case("db_list_no_db", stored("dirty", ONE), ["@bundle", *LIST, "--no-db"])
 case("db_show_dirty", stored("dirty", ONE), ["@bundle", "show", "a-1", "--json"])
@@ -1631,15 +1632,42 @@ def flipped(data, *places):
     return patched(data, *((at, bytes([BYTES[data][at] ^ 1])) for at in places))
 
 
+def summed(data, order):
+    """SQLite's sum of the words of a WAL or its index, in the order of bytes that `struct` names."""
+    a = b = 0
+    for x, y in struct.iter_unpack(order + "II", data):
+        a = (a + x + b) & 0xFFFFFFFF
+        b = (b + y + a) & 0xFFFFFFFF
+    return a, b
+
+
 def index(data, at, new):
     """The index of a WAL with a field changed in both copies of its header, and their sums right."""
     one = bytearray(BYTES[data][:40])
     one[at:at + len(new)] = new
-    a = b = 0
-    for x, y in struct.iter_unpack("<II", one):
-        a = (a + x + b) & 0xFFFFFFFF
-        b = (b + y + a) & 0xFFFFFFFF
-    return patched(data, (0, (bytes(one) + struct.pack("<II", a, b)) * 2))
+    return patched(data, (0, (bytes(one) + struct.pack("<II", *summed(one, "<"))) * 2))
+
+
+def log(data, at, new):
+    """A WAL with a field changed in its header, and the header's sum right. The frames' sums go on from it, and are wrong then."""
+    head = bytearray(BYTES[data][:24])
+    head[at:at + len(new)] = new
+    return patched(data, (0, bytes(head) + struct.pack(">II", *summed(head, ">" if head[3] & 1 else "<"))))
+
+
+def certificate(data, at, new):
+    """The certificate of a WAL with a field changed in its last record, and the record's CRC-32C right."""
+    end = len(BYTES[data])
+    start = end - int.from_bytes(BYTES[data][-4:], "little")
+    one = bytearray(BYTES[data][start:])
+    one[at:at + len(new)] = new
+    crc = 0xFFFFFFFF
+    for byte in one[:-8]:
+        crc ^= byte
+        for _ in range(8):
+            crc = crc >> 1 ^ (0x82F63B78 if crc & 1 else 0)
+    one[-8:-4] = (crc ^ 0xFFFFFFFF).to_bytes(4, "little")
+    return patched(data, (start, bytes(one)))
 
 
 for kind in ("clean", "settled"):
@@ -1654,7 +1682,11 @@ for kind in ("clean", "settled"):
         "index_page_size": {SHM: index(shm, 14, b"\0\2")}, "index_more": {SHM: index(shm, 16, b"\5\0\0\0")},
         "index_none": {SHM: index(shm, 16, bytes(8))}, "index_pages": {SHM: index(shm, 20, b"\3\0\0\0")},
         "index_last_sum": {SHM: index(shm, 24, b"\1\2\3\4")}, "index_salt": {SHM: index(shm, 32, b"\1\2\3\4")}, "index_done": {SHM: done},
-        "index_reader": {SHM: patched(shm, (104, b"\7\0\0\0"))}, "index_gone": {SHM: ...},
+        "index_reader": {SHM: patched(shm, (104, b"\7\0\0\0"))}, "index_gone": {SHM: ...}, "index_second": {SHM: flipped(shm, 57)},
+        "index_fewer": {SHM: index(shm, 16, max(BYTES[shm][16] - 1, 0).to_bytes(4, "little"))},
+        "wal_right_version": {WAL: log(wal, 4, b"\0\x2d\xe2\x19")}, "wal_right_size": {WAL: log(wal, 8, b"\0\0\x20\0")},
+        "wal_right_size_100": {WAL: log(wal, 8, b"\0\0\0\x64")}, "wal_right_big": {WAL: log(wal, 3, b"\x83")}, "wal_right_magic": {WAL: log(wal, 3, b"\x84")},
+        "wal_right_salt": {WAL: log(wal, 16, b"\1\2\3\4")},
         "wal_header": {WAL: patched(wal, (32, b""))}, "wal_header_index_gone": {WAL: patched(wal, (32, b"")), SHM: ...},
         "wal_header_index_blank": {WAL: patched(wal, (32, b"")), SHM: patched(shm, (0, bytes(136)))},
         "wal_header_index_done": {WAL: patched(wal, (32, b"")), SHM: done}, "wal_header_cert_x": {WAL: patched(wal, (32, b"")), CERT: "x" * 400},
@@ -1666,6 +1698,8 @@ for kind in ("clean", "settled"):
         "wal_magic": {WAL: flipped(wal, 0)}, "wal_version": {WAL: flipped(wal, 7)},
         "cert_x": {CERT: "x" * 400}, "cert_gone": {CERT: ...}, "cert_empty": {CERT: ""}, "cert_flipped": {CERT: flipped(cert, records - 40)},
         "cert_first_flipped": {CERT: flipped(cert, 40)}, "cert_magic": {CERT: flipped(cert, records - 156)}, "cert_end": {CERT: flipped(cert, records - 1)},
+        "cert_right_version": {CERT: certificate(cert, 8, b"\5")}, "cert_right_magic": {CERT: certificate(cert, 0, b"X")},
+        "cert_right_size": {CERT: certificate(cert, 10, b"\x9d")}, "head_right_version": {HEAD: certificate(head, 8, b"\5")},
         "cert_torn": {CERT: patched(cert, (records - 9, b""))}, "cert_more": {CERT: patched(cert, (records, b"garbage behind it"))},
         "cert_folder": {CERT: ..., CERT + "/": "mode:755"}, "cert_none": {CERT: "mode:0:" + cert},
         "cert_read": {CERT: "mode:444:" + cert}, "cert_link": {CERT: "link:beads.db-moved", "beads.db-moved": cert},
@@ -1673,6 +1707,7 @@ for kind in ("clean", "settled"):
         "head_twice": {HEAD: patched(head, (len(BYTES[head]), BYTES[head]))}, "head_none": {HEAD: "mode:0:" + head},
         "head_read": {HEAD: "mode:444:" + head}, "head_folder": {HEAD: ..., HEAD + "/": "mode:755"},
         "head_link": {HEAD: "link:beads.db-moved", "beads.db-moved": head}, "use_long": {"beads.db-fsqlite-ns-use": "x" * 41},
+        "gate_long": {"beads.db-fsqlite-ns-gate": "x" * 41},
         "loose": {path: mode + files[path] for path, mode in (("beads.db", "mode:600:"), ("beads.db-fsqlite-ns-gate", "mode:666:"),
                                                               ("beads.db-fsqlite-ns-use", "mode:644:"))}}
     if kind == "clean":
@@ -1681,6 +1716,67 @@ for kind in ("clean", "settled"):
             del states[name]  # above and below
     for name, change in states.items():
         thrice("db", f"{kind}_{name}", files | change, file=DATABASES[kind].get("issues.jsonl", ONE))
+# The database's own file. br takes only a header that its engine knows, its own version of the schema, and whole pages where
+# the command reads them; a write needs them all. With --no-db it looks only for a merge that is half done, and it does
+# nothing with a file that isn't SQLite's.
+MAIN, SETTLED = "beads.db", dict(DATABASES["settled"])
+main, own = SETTLED[MAIN], SETTLED.pop("issues.jsonl")
+size = len(BYTES[main])
+heads = {
+    "page_size_1": (16, b"\0\1"), "page_size_2048": (16, b"\x08\0"), "page_size_256": (16, b"\1\0"), "page_size_4095": (16, b"\x0f\xff"),
+    "write_version_1": (18, b"\1"), "write_version_3": (18, b"\3"), "read_version_1": (19, b"\1"), "read_version_3": (19, b"\3"),
+    "versions_0": (18, b"\0\0"), "versions_1": (18, b"\1\1"), "versions_3": (18, b"\3\3"), "reserved": (20, b"\1"),
+    "fraction_most": (21, b"\x41"), "fraction_least": (22, b"\x21"), "fraction_leaf": (23, b"\x21"), "counter": (24, bytes([0, 0, 0, 99])),
+    "count_0": (28, bytes(4)), "count_1": (28, bytes([0, 0, 0, 1])), "count_90": (28, bytes([0, 0, 0, 90])), "free_page": (32, bytes([0, 0, 0, 7])),
+    "free_count": (36, bytes([0, 0, 0, 7])), "free_both": (32, bytes([0, 0, 0, 7, 0, 0, 0, 1])), "cookie": (40, bytes([0, 0, 3, 7])),
+    "format_0": (44, bytes(4)), "format_1": (44, bytes([0, 0, 0, 1])), "format_5": (44, bytes([0, 0, 0, 5])), "cache": (48, bytes([0, 0, 0, 1])),
+    "largest_root": (52, bytes([0, 0, 0, 5])), "encoding_0": (56, bytes(4)), "encoding_2": (56, bytes([0, 0, 0, 2])), "encoding_4": (56, bytes([0, 0, 0, 4])),
+    "schema_0": (60, bytes(4)), "schema_18": (60, bytes([0, 0, 0, 18])), "schema_20": (60, bytes([0, 0, 0, 20])), "vacuum": (64, bytes([0, 0, 0, 1])),
+    "application": (68, bytes([0, 0, 0, 7])), "engine_1": (72, bytes([0, 0, 0, 1])), "engine_2": (72, bytes([0, 0, 0, 2])), "identity": (76, b"\1" * 16),
+    "magic": (15, b"\1"), "cut_15": (15, b""), "cut_16": (16, b""), "cut_99": (99, b""), "cut_100": (100, b""), "cut_page": (4096, b""),
+    "cut_half": (size // 8192 * 4096, b""), "cut_in_page": (size - 9, b""), "more": (size, b"x" * 9), "more_page": (size, bytes(4096))}
+for name, change in heads.items():
+    thrice("db", f"head_{name}", SETTLED | {MAIN: patched(main, change)}, file=own)
+clean = DATABASES["clean"]
+for name in ("magic", "schema_0", "schema_20", "read_version_3", "count_1", "cookie"):  # here the WAL has a newer first page
+    thrice("db", f"head_{name}_under_wal", clean | {MAIN: patched(clean[MAIN], heads[name])})
+    thrice("db", f"head_{name}_wal_gone", clean | {MAIN: patched(clean[MAIN], heads[name]), WAL: ..., SHM: ...})
+# The first page of some tables and indexes of `settled`, by `select name, rootpage from sqlite_master`, and a leaf of that
+# table itself: its first byte says what kind of page it is.
+for name, page in (("issues", 2), ("issues_index", 3), ("issues_status", 4), ("dependencies", 20), ("dependencies_index", 21), ("dependencies_issue", 22),
+                   ("dependencies_on", 23), ("labels", 28), ("labels_index", 29), ("comments", 32), ("comments_issue", 33), ("sequence", 35), ("events", 36), ("config", 41),
+                   ("config_key", 42), ("metadata", 43), ("metadata_key", 44), ("dirty", 45), ("hashes", 48), ("blocked_cache", 50), ("occupancy", 70),
+                   ("schema", 79)):
+    broken = SETTLED | {MAIN: patched(main, ((page - 1) * 4096, b"\xff"))}
+    thrice("db", f"page_{name}", broken, file=own)
+    if name in ("issues", "issues_index", "dependencies", "dependencies_on", "labels_index", "comments", "config", "events"):
+        for what, words in (("show", ["show", "a-1"]), ("comments", ["comments", "a-1"]), ("search", ["search", "A"]), ("dep_cycles", ["dep", "cycles"])):
+            case(f"db_{what}_page_{name}", bundle(**{"issues.jsonl": own} | broken), ["@bundle", *words, "--json"])
+for name, page in (("issues_updated", 9), ("issues_ready", 17), ("issues_active", 19), ("comments_created", 34), ("events_issue", 37), ("events_type", 38),
+                   ("events_created", 39), ("events_actor", 40), ("dirty_index", 46), ("dirty_marked", 47)):  # br finds the damage as it writes
+    text = bundle(**{"issues.jsonl": own} | SETTLED | {MAIN: patched(main, ((page - 1) * 4096, b"\xff"))})
+    add(f"db_page_{name}", text, "a-1", "hi", "--json", before=["@bundle"])
+thrice("db", "page_cells", SETTLED | {MAIN: patched(main, (4096 + 3, b"\1\0"))}, file=own)  # more cells than the page of `issues` holds
+thrice("db", "page_cell_start", SETTLED | {MAIN: patched(main, (4096 + 8, b"\0\1"))}, file=own)  # and its first cell elsewhere
+# What `settled` becomes by one change, and the list of free pages: its first page is 80, which names 6 more.
+for kind in ("merging", "merging_old", "unchecked", "indexed", "triggered", "freed"):
+    thrice("db", kind, {path: data for path, data in DATABASES[kind].items() if path != "issues.jsonl"}, file=DATABASES[kind]["issues.jsonl"])
+FREED = {path: data for path, data in DATABASES["freed"].items() if path != "issues.jsonl"}
+for name, change in (("next", (79 * 4096, bytes([0, 0, 0, 80]))), ("next_far", (79 * 4096, bytes([0, 0, 9, 0]))), ("fewer", (79 * 4096 + 4, bytes([0, 0, 0, 5]))),
+                     ("many", (79 * 4096 + 4, bytes([0, 0, 9, 0]))), ("leaf_far", (79 * 4096 + 8, bytes([0, 0, 9, 0]))), ("leaf_0", (79 * 4096 + 8, bytes(4))),
+                     ("leaf_twice", (79 * 4096 + 8, bytes([0, 0, 0, 82]))), ("leaf_table", (79 * 4096 + 8, bytes([0, 0, 0, 2]))),
+                     ("leaf_index", (79 * 4096 + 8, bytes([0, 0, 0, 74]))), ("leaf_schema", (79 * 4096 + 8, bytes([0, 0, 0, 76]))),
+("leaf_x", (80 * 4096, b"x" * 4096)), ("count", (36, bytes([0, 0, 0, 6]))), ("first", (32, bytes([0, 0, 0, 81])))):
+    thrice("db", f"freed_{name}", FREED | {MAIN: patched(FREED[MAIN], change)}, file=DATABASES["freed"]["issues.jsonl"])
+# A file that isn't SQLite's, beside others that br can't use.
+for word, data in (("text", "x"), ("nothing", "")):
+    for name, more in {
+            "same": {}, "hard": {"beads.db-other": "hard:beads.db"}, "read": {MAIN: "mode:444:" + data}, "none": {MAIN: "mode:0:" + data},
+            "gate_folder": {"beads.db-fsqlite-ns-gate": ..., "beads.db-fsqlite-ns-gate/": "mode:755"}, "use_long": {"beads.db-fsqlite-ns-use": "x" * 41},
+            "index_folder": {SHM: ..., SHM + "/": "mode:755"}, "index_blank": {SHM: patched(clean[SHM], (0, bytes(136)))}, "journal": {"beads.db-journal": "x"},
+            "openers_folder": {LOCKS["openers"] + "/": "mode:755"}, "wal_none": {WAL: "mode:0:" + clean[WAL]}, "wal_flipped": {WAL: flipped(clean[WAL], 17)},
+            "wal_gone": {WAL: ..., SHM: ...}}.items():
+        thrice("db", f"{word}_{name}", clean | {MAIN: data} | more)
 # The two variables that share a database with other users: with one of them alone, br opens no database.
 for name, word in (("shared_database", "@FSQLITE_TRUSTED_UNIX_DATABASE=x"), ("shared_gid", "@FSQLITE_TRUSTED_UNIX_GID=1000")):
     thrice("setup", name, {}, word)
