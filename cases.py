@@ -1760,7 +1760,8 @@ for name, page in (("issues", 2), ("issues_index", 3), ("issues_status", 4), ("d
                    ("schema", 79)):
     broken = SETTLED | {MAIN: patched(main, ((page - 1) * 4096, b"\xff"))}
     thrice("db", f"page_{name}", broken, file=own)
-    if name in ("issues", "issues_index", "dependencies", "dependencies_on", "labels_index", "comments", "config", "events"):
+    if name in ("issues", "issues_index", "dependencies", "dependencies_on", "labels_index", "comments", "config", "events",
+                "issues_status", "dependencies_index", "labels", "comments_issue"):
         for what, words in (("show", ["show", "a-1"]), ("comments", ["comments", "a-1"]), ("search", ["search", "A"]), ("dep_cycles", ["dep", "cycles"])):
             case(f"db_{what}_page_{name}", bundle(**{"issues.jsonl": own} | broken), ["@bundle", *words, "--json"])
 for name, page in (("issues_updated", 9), ("issues_ready", 17), ("issues_active", 19), ("comments_created", 34), ("events_issue", 37), ("events_type", 38),
@@ -1772,6 +1773,24 @@ thrice("db", "page_cell_start", SETTLED | {MAIN: patched(main, (4096 + 8, b"\0\1
 # The one cell of the schema's last leaf, page 79, placed in the page's own header, where the bytes behind it read as a
 # row with no values: where the cells begin (5, 6), the count of free bytes (7), and the cell's place (8, 9).
 thrice("db", "page_schema_cell", SETTLED | {MAIN: patched(main, (78 * 4096 + 5, b"\1\0\1\0\5"))}, file=own)
+# A thirteenth cell of `metadata`'s leaf, page 43, at 33, inside the places of the cells, where its own place's last byte
+# begins it: 33 bytes, the rowid 13, and a row whose one value is a blob, in the free space behind. The reader of
+# `metadata` passes over a row without a key, so only the check of the page sees where it lies.
+thrice("db", "page_metadata_cell", SETTLED | {MAIN: patched(main, (42 * 4096 + 3, b"\0\x0d"), (42 * 4096 + 32, b"\0\x21"),
+                                                             (42 * 4096 + 34, bytes([13, 2, 0x4a]) + bytes(31)))}, file=own)
+# The schema, which br's engine reads before anything else, and br itself doesn't look at while its witness is right. Three
+# of its rows stand on page 76, each behind the size of its payload, its number, and the kinds of its five values: the type,
+# the name, the table, the first page and the text. That of `idx_labels_label` has its values from 1394 on, that of
+# `sqlite_autoindex_labels_1`, whose text is NULL, begins at 1468, and that of `labels` names its first page at 1540.
+LEAF = 75 * 4096
+for name, change in {
+        "type": (LEAF + 1398, b"y"), "name": (LEAF + 1414, b"m"), "table": (LEAF + 1420, b"t"), "text": (LEAF + 1466, b"m"),
+        "text_empty": (LEAF + 1475, b"\x0d"), "longer": (LEAF + 1468, b"\x2c"), "root_shared": (LEAF + 1421, b"\x1f"),
+        "root_0": (LEAF + 1421, b"\0"), "root_1": (LEAF + 1421, b"\1"), "root_far": (LEAF + 1421, b"\x7f"),
+        "root_in_schema": (LEAF + 1540, b"\x4b")}.items():
+    thrice("db", f"schema_{name}", SETTLED | {MAIN: patched(main, change)}, file=own)
+for kind in ("extended", "row_twice", "name_twice", "short"):
+    thrice("db", kind, {path: data for path, data in DATABASES[kind].items() if path != "issues.jsonl"}, file=DATABASES[kind]["issues.jsonl"])
 # What `settled` becomes by one change, and the list of free pages: its first page is 80, which names 6 more. Then each
 # flag that says the database holds what the file doesn't, where nothing else says so.
 for kind in ("merging", "merging_old", "unchecked", "indexed", "triggered", "freed", "dirty_same_second", "flush_needed", "unimported"):

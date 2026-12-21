@@ -60,6 +60,11 @@ Then settled as SQLite leaves it after one change, which `br` makes only at its 
     flush_needed  needs_flush `true`, which `br` sets where its import keeps a row of its own, and nothing else
     unimported    jsonl_unimported_source `true`, by which `br` refuses to export, and nothing else. `br` 0.7.6 writes
                   only `false` there
+And settled with another schema and the count of its changes as it was, so that `br` still believes that it has checked it:
+    extended      an index more, named as `br` names its own
+    row_twice     the row of one index twice
+    name_twice    one index with another's name and text, beside that one, and with its own first page
+    short         the row of a-1 without the last three columns, as before they were added, and the text of the table as it was
 """
 import base64
 import gzip
@@ -87,6 +92,20 @@ CHANGES = {
     "said_text": ("update comments set text = 'ho'",),
     "flush_needed": ("update metadata set value = 'true' where key = 'needs_flush'",),
     "unimported": ("update metadata set value = 'true' where key = 'jsonl_unimported_source'",),
+    "extended": ("create index idx_more on issues(title)", "pragma schema_version = COOKIE"),
+    "row_twice": ("pragma writable_schema = on",
+                  "insert into sqlite_master select * from sqlite_master where name = 'idx_labels_label'",
+                  "pragma schema_version = COOKIE"),
+    "name_twice": ("pragma writable_schema = on",
+                   "update sqlite_master set name = 'idx_labels_issue', sql = (select sql from sqlite_master "
+                   "where name = 'idx_labels_issue') where name = 'idx_labels_label'", "pragma schema_version = COOKIE"),
+    "short": ("create temp table kept as select sql from sqlite_master where name = 'issues'",
+              "alter table issues drop column source_repo_path", "alter table issues drop column agent_context",
+              "alter table issues drop column prerequisites", "alter table issues add column source_repo_path TEXT",
+              "alter table issues add column agent_context TEXT",
+              "alter table issues add column prerequisites TEXT NOT NULL DEFAULT ''", "pragma writable_schema = on",
+              "update sqlite_master set sql = (select sql from kept) where name = 'issues'",
+              "pragma schema_version = COOKIE"),
 }
 AFTER = "2026-10-01T00:00:00Z"  # after NOW
 
@@ -219,8 +238,9 @@ def main():
         def steps(place):
             settled(place)
             db = sqlite3.connect(os.path.join(place, ".beads", "beads.db"))
+            cookie = db.execute("pragma schema_version").fetchone()[0]
             for order in CHANGES[kind]:
-                db.execute(order)
+                db.execute(order.replace("COOKIE", str(cookie)))
             db.commit()
             db.execute("pragma wal_checkpoint(truncate)")
             db.close()

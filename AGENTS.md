@@ -129,8 +129,9 @@ bash $SKILL/scripts/plant-bugs.sh --work PLACE shell-bugs.toml . -- bash $SKILL/
 
 The reader of `br`'s database (`shell/src/store.rt`, DISC-022) has one more check, `store_check.py`, on copies of what `br`
 reads of each real tracker, which prints counts: the port's decision against the same rule on what SQLite reads of the copy,
-and, where the port answers, `br` with its database against the port. No case needs the WAL, a row shorter than its table or a
-column after a constraint to decide, so a bug there shows only in that run. Run it after a change of `store.rt`:
+and, where the port answers, `br` with its database against the port. The databases of the cases are new and small, so what only
+age and size bring, such as the texts that an older `br` gave its tables (`OWN_ROWS`), shows only in that run. Run it after a
+change of `store.rt`, and time `list` on the largest of its copies: the goldens don't notice a reader that takes 20 seconds.
 `CORPUS=LIST python3 -I store_check.py BR legacy/fixed_clock.so PORT WORK`, with WORK a new empty folder.
 
 The shell's YAML reader (`setup.rt`, `write.rt`) is checked against `br`'s own parser, `serde_norway` 0.9.42, in

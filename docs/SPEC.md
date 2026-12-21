@@ -473,15 +473,23 @@ spec in AnTT has none of them, and only the goldens test them.
     a power of two from 512, at least 480 bytes of it for data, the fractions 64, 32 and 32, a format to read of 2 at most, the format
     of the schema 4 or 0, no table of pointers, the encoding 1 or 0, an engine of version 1 at most), and for a write both formats the
     same and not 0; `user_version` 19 (`br` brings an older one up to date, where the port refuses, DISC-022); and pages whose kind and
-    cells are those of a tree, in each tree that the command needs: for a write all, and for `--no-db` the schema, `sqlite_sequence` and
-    `metadata`. `br` finds damage in the ten indexes that only the write itself changes when it has three locks. A write also needs the
+    cells are those of a tree, each page in one tree, and each cell a record with nothing behind its values, which stands behind the
+    places of the cells. This holds for all trees, but with `--no-db` for the schema, `sqlite_sequence` and `metadata` alone. `br` finds
+    damage in the ten indexes that only the write itself changes when it has three locks, and a read of `br` sees only the trees that
+    its search takes: beside another it answers, and beside a damaged index it may print less, with status 0 (DISC-026).
+    The schema has the 73 tables and indexes of `br`, each once, with a text that one of its versions wrote, and with a first page of
+    its own within the file. `br`'s engine reads the schema before anything else, also with `--no-db`, and fails where a letter is
+    another; where one of the 73 is gone, `br` fails once it needs that. Beside an index or a trigger of somebody else's it goes on
+    (DISC-026). A row of `issues` that ends before its last columns has their defaults.
+    A write also needs the
     list of free pages whole, and no root of a tree on it. A row `sync_merge_pending_v1` or `_v2` in `metadata` stops a write, also with
     `--no-db`, and `br` reads there as before, where the port refuses. The row `runtime_schema_witness_v1` names version 19 and the
     schema's cookie, unless the schema was changed: `br` then mends it, and the port refuses (DISC-022), but for a trigger or an index
     of another's name, where both do.
     Cases: db_*_page_*, add_db_page_*, db_list_head_*, add_db_head_*, db_list_merging*, add_db_merging*, db_list_unchecked, add_db_unchecked*,
     db_list_indexed, add_db_indexed*, db_list_triggered, add_db_triggered*, db_list_freed*, add_db_freed*, db_list_text_*, add_db_text_*,
-    db_list_nothing_*, add_db_nothing_*
+    db_list_nothing_*, add_db_nothing_*, db_list_schema_*, add_db_schema_*, db_list_extended, add_db_extended*, db_list_row_twice,
+    add_db_row_twice*, db_list_name_twice, add_db_name_twice*, db_list_short, add_db_short*
   - **S13.7.5** The WAL and its index (two locks for a write). A WAL shorter than its header of 32 bytes is none. Its header has a magic
     number, version 3007000, a size of a page and its own sum. The index, `-shm`, has at least 136 bytes and two equal copies of its
     header, with version 3007000, its sum, the WAL's size of a page and salts, a last frame that the WAL has, and not one beyond it

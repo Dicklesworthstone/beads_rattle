@@ -53,7 +53,25 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
   `needs_flush` and `jsonl_unimported_source`, which `br` sets only beside another difference, SQL sets them alone
 - `legacy/databases/make.py` stops where the clock's library is missing: the loader skips it with a warning, and `br` had run on
   the real clock
-- 158 more cases, 3,546 in all, and 25 more planted bugs in the shell, 375 in all
+- The page rule had the same blind spot. The reader walks `issues` and `comments` whole and stops at any row that isn't one,
+  so their place in the list of trees that a read needs whole decided nothing: both left it, and the planted bug of `comments`
+  went with its entry. `metadata` stays, as its reader passes over a row without a key; it got its case, a cell placed among
+  the places of the cells, where `br` fails
+- 161 more cases, 3,549 in all, and 25 more planted bugs in the shell, 375 in all
+- **The schema of the database was read as a parser of `CREATE TABLE` understood it, and `br`'s engine reads all of it.** With one
+  letter changed in any text or name there, `br` failed in 1,561 of 1,800 trials, and the port answered in each of them. The
+  parser is gone. The reader knows each row of the schema by a digest, in every text that `br`'s versions left on 90 real
+  databases (162 rows for 73 tables and indexes), and wants all of them, each once, with a first page of its own
+- A read had needed the trees that seven commands seemed to need. Beside a damaged index of the comments `br show` leaves them out,
+  with status 0. A read needs every tree whole now, each page in one tree alone, and each record of the size that it says
+- **`list` and `ready` had taken 19 to 30 seconds on a tracker of 29 MB** whose database holds the file: for each issue the reader
+  looked for its line from the top of the file, twice. It goes through the lines once, in 0.7 seconds. The answers had been
+  right all along, so no gate had noticed. `all_said`, a function of the core that had no contract, went with it
+- An index or a trigger of somebody else's in the database stops the port now, also with `--no-db`, where `br` goes on: 15 goldens
+  that the port had answered are agreed refusals since (DISC-026)
+- `store_check.py` asks SQLite whether a database is whole, compares its schema with that of a new one, and looks at 8 trackers at
+  a time
+- 61 more cases, 3,610 in all, 415 of them agreed refusals; 378 planted bugs in the shell
 - A random write found a refusal that no page named: `metadata` that isn't JSON in a dependency that is there twice, where `br` drops
   one before it looks (DISC-010)
 

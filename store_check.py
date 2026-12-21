@@ -10,7 +10,8 @@ are only read, and one whose files changed while they were copied is counted apa
 home folder:
 
 - the port's decision against the rule, with what real SQLite reads of the same copy as its input: where they differ, the
-  reader is wrong;
+  reader is wrong. The rule asks SQLite whether the database is whole, and compares its tables, columns and indexes with those
+  of a new one that BR makes, where the reader has a list of known texts;
 - where the port answers, `br list --json` with its database against the port: where they differ, or where `br` fails,
   the rule is wrong. A copy can catch the database in the middle of a write, so where `br` fails it runs again on a
   third copy of the same bytes;
@@ -18,9 +19,11 @@ home folder:
 - `comments add` to the first issue of the file, with the database and with `--no-db`, by each on a copy of its own: where the
   port answers, it has to say what `br` says and to leave the same issues.jsonl; and where both refuse, the same locks.
 
-It prints counts only, since the trackers are private. Exit status 1 if the reader or the rule is wrong anywhere.
+JOBS trackers at a time (8). It prints counts only, since the trackers are private. Exit status 1 if the reader or the rule is
+wrong anywhere.
 """
 import collections
+import concurrent.futures
 import datetime
 import hashlib
 import json
@@ -88,14 +91,41 @@ def file_hash(text):
     return hashlib.sha256(kept).hexdigest()
 
 
-def expected(folder):
-    """The rule of store.rt, on what SQLite reads: "answer", or why it refuses."""
+def schema(db):
+    """What a database has: each table, index, view and trigger with its table, and the columns of each table with their types.
+    Not the texts, which an older `br` wrote otherwise."""
+    objects = db.execute("select type, name, tbl_name from sqlite_master order by 1, 2, 3").fetchall()
+    return objects, [db.execute(f'pragma table_xinfo("{name}")').fetchall() for kind, name, _ in objects if kind == "table"]
+
+
+def new_schema(br, clock, env, place):
+    """That of a new database of this `br`, made at `place`."""
+    os.makedirs(os.path.join(place, ".beads"))
+    with open(os.path.join(place, ".beads", "issues.jsonl"), "w", encoding="utf-8") as f:
+        f.write('{"id":"a-1","title":"A","created_at":"2026-01-02T03:04:05Z","updated_at":"2026-01-02T03:04:05Z"}\n')
+    done = run([br, "list", "--json"], place, env | {"LD_PRELOAD": clock, "FIXED_CLOCK": NOW})
+    if done[0] != 0:
+        sys.exit(f"br can't make a database here: status {done[0]}")
+    db = sqlite3.connect(os.path.join(place, ".beads", "beads.db"))
+    try:
+        return schema(db)
+    finally:
+        db.close()
+
+
+def expected(folder, own):
+    """The rule of store.rt, on what SQLite reads: "answer", or why it refuses. `own` is the schema of a new database."""
     path = os.path.join(folder, database(folder))
     if not os.path.isfile(path):
         return "answer"
     try:
         db = sqlite3.connect(path, timeout=5)
         try:
+            if db.execute("pragma user_version").fetchone()[0] == SCHEMA:
+                if schema(db) != own:
+                    return "refuse_other_schema"
+                if db.execute("pragma quick_check(1)").fetchall() != [("ok",)]:
+                    return "refuse_damaged"
             version, cookie = (db.execute(f"pragma {name}").fetchone()[0] for name in ("user_version", "schema_version"))
             meta = dict(db.execute("select key, value from metadata"))
             dirty = db.execute("select count(*) from dirty_issues").fetchone()[0]
@@ -235,16 +265,20 @@ def left(place):
 
 def written(folder, place, br, port, env, clock):
     """`comments add` by both, each on a copy of its own: what to count, and whether the port is wrong."""
+    def add(task):
+        option, who, command = task
+        copy = copied(folder, os.path.join(place, who + "".join(option)))
+        more = {"LD_PRELOAD": clock, "FIXED_CLOCK": NOW} if who == "br" else {}
+        done = run([*command, "comments", "add", first_id(os.path.join(copy, ".beads", "issues.jsonl")), "one more", "--json", *option],
+                   copy, env | more)
+        return done, left(copy)
+
+    # Side by side, since `br` takes minutes for each on the largest trackers.
+    tasks = [(option, *who) for option in ([], ["--no-db"]) for who in (("br", [br]), ("port", [port, "--now", NOW]))]
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        ends = list(pool.map(add, tasks))
     found = []
-    for option in ([], ["--no-db"]):
-        ends = []
-        for who, command in (("br", [br]), ("port", [port, "--now", NOW])):
-            copy = copied(folder, os.path.join(place, who + "".join(option)))
-            more = {"LD_PRELOAD": clock, "FIXED_CLOCK": NOW} if who == "br" else {}
-            done = run([*command, "comments", "add", first_id(os.path.join(copy, ".beads", "issues.jsonl")), "one more", "--json", *option],
-                       copy, env | more)
-            ends.append((done, left(copy)))
-        (theirs, their_files), (mine, my_files) = ends
+    for option, ((theirs, their_files), (mine, my_files)) in zip(([], ["--no-db"]), (ends[:2], ends[2:])):
         what = "a write" + " with --no-db" * bool(option)
         if mine[0] == 0:
             wrong = theirs[0] != 0 or mine[1] != theirs[1] or my_files[0] != their_files[0]
@@ -268,32 +302,38 @@ def main():
     env = {"HOME": home, "PATH": "/usr/bin:/bin", "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
     with open(os.environ["CORPUS"], encoding="utf-8") as f:
         corpus = f.read().split()
-    counts, wrong = collections.Counter(), 0
-    for number, jsonl in enumerate(corpus):
+    # The largest first, so that no long one is left for the end.
+    corpus.sort(key=lambda path: os.path.getsize(path) if os.path.isfile(path) else 0, reverse=True)
+    own = new_schema(br, clock, env, os.path.join(work, "new"))
+
+    def looked(task):
+        """What to count for one tracker, and how often something is wrong there."""
+        number, jsonl = task
+        counts, wrong = collections.Counter(), 0
         folder = os.path.dirname(jsonl)
         if not os.path.isfile(os.path.join(folder, database(folder))):
-            continue
+            return counts, wrong
         counts["databases"] += 1
         before = digest(folder)
         places = {copy: copied(folder, os.path.join(work, str(number), copy)) for copy in "ab"}
         if digest(folder) != before:
             counts["changed meanwhile"] += 1
-            continue
+            return counts, wrong
         # Copy b has only readers, and SQLite last: on closing it may move the WAL into the database.
         mine = run([port, "list", "--json"], places["b"], env)
         alone = run([br, "--no-db", "list", "--json"], places["b"], env)
-        rule = expected(os.path.join(places["b"], ".beads"))
+        rule = expected(os.path.join(places["b"], ".beads"), own)
         theirs = run([br, "list", "--json"], places["a"], env)
         if mine[0] == 7 and SETUP in mine[2]:
             counts["port refuses the setup (DISC-020)"] += 1
-            continue
+            return counts, wrong
         if os.path.isfile(os.path.join(folder, "issues.jsonl")):
             for what, is_wrong in written(folder, os.path.join(work, str(number)), br, port, env, clock):
                 counts[what] += 1
                 wrong += is_wrong
         if mine[0] == 7 and SHUT in mine[2]:
             counts["port says that br can't open the database, and br " + ("fails" if theirs[0] else "ANSWERS")] += 1
-            continue
+            return counts, wrong
         decision = "answer" if mine[0] == 0 else "refuse" if mine[0] == 7 and AHEAD in mine[2] else f"status {mine[0]}"
         if decision == "answer" and rule != "answer":
             counts[f"READER WRONG: port answers, rule says {rule}"] += 1
@@ -302,7 +342,7 @@ def main():
             counts["reader refuses where the rule answers"] += 1
         elif decision not in ("answer", "refuse"):
             counts[f"port ends with {decision}"] += 1
-            continue
+            return counts, wrong
         if decision == "answer" and theirs[0] != 0:
             # A copy can catch the database in the middle of a write: br once more, on a new copy of the same bytes.
             again = copied(folder, os.path.join(work, str(number), "c"))
@@ -323,6 +363,13 @@ def main():
         else:
             same = theirs[1] == alone[1]
             counts[f"port refuses ({rule}), br answers " + ("as from the file" if same else "otherwise")] += 1
+        return counts, wrong
+
+    counts, wrong = collections.Counter(), 0
+    with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("JOBS", "8"))) as pool:
+        for some, bad in pool.map(looked, enumerate(corpus)):
+            counts += some
+            wrong += bad
     print(json.dumps(dict(sorted(counts.items())), indent=1))
     return 1 if wrong else 0
 

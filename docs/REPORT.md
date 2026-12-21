@@ -16,19 +16,22 @@ Scope:      9 of br's 101 commands and 60 of its 521 options (12 in part), which
 Proved:     for each of the nine, the core function that the program calls ≡ its definition in beads_rattle/specs, for
             all inputs. comments_add ends without a panic. The eight others do if the caller's lock limit is above 34, as a
             program's main has it. bazel build //... exit 0, Rattle 3237c149, axioms: none
-Tested:     spec == original: 1081 goldens as equations, checked by antt; the other 418 are about the shell
-            program == original: conform PASS on both builds, 1325 equal and 174 refused as agreed, of 1499 cases.
+Tested:     spec == original: 1,103 goldens as equations, checked by antt; the other 2,507 are about the shell
+            program == original: conform PASS on both builds, 3,195 equal and 415 refused as agreed, of 3,610 cases.
             6,000 random files, 14,391 of each field with each kind of value, and 9,096 questions on 246 real trackers:
             no different answer
             the shell's reader of br's database, on copies of 147 real ones: where it answers (30), br with its database
             answers the same. Its YAML reader, against br's library on 4 million made-up files and 230 real ones: no key
             taken that br doesn't give, none missed
-Planted:    212 wrong specs, 98 wrong programs and 165 wrong shells, all caught
+Planted:    212 wrong specs, 98 wrong programs and 378 wrong shells, all caught
 Different:  DISC-001: errors have other text, and the port ends with 7 for each error and each refusal. DISC-002 to
             DISC-016: forms of files and arguments that br reads and the port refuses. DISC-017: br search loses issues on
             large trackers, and the port doesn't. DISC-018: comments add doesn't write br's database. DISC-019 to DISC-022:
             options, setups and databases where br would answer otherwise than from the file, and the port refuses.
-            DISC-023, DISC-024: br's help and version, and its commands, options and formats that aren't ported
+            DISC-023, DISC-024: br's help and version, and its commands, options and formats that aren't ported.
+            DISC-025: a policy, routes and a town, which the port refuses. DISC-026: a damaged database, or one with somebody
+            else's index, where br goes on and the port refuses; and a value changed in a row of the database by anything
+            but br, such as a title, which br prints and the port doesn't notice
 Not shown:  that the shell's reader of br's database decides right on databases unlike the 147 real ones and the 12 that
             br made for the cases. That br follows the spec on files that nobody ran. The shell: 3,591 lines whose safety
             alone is proved, tested by the goldens and the planted bugs. Anything about time and memory but the commands

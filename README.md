@@ -44,11 +44,12 @@ br 0.7.6  ==  the spec in AnTT  ==  the code in Rattle
        tested on goldens          proved by the compiler
 ```
 
-- **The spec equals `br`**: a script captures what `br` printed for each of 1,499 cases. Each answer that the core decides
-  becomes an equation about the spec, 1,081 of them, which AnTT checks. The others, about the command line and the
-  folder, test the program itself.
-- **The code equals the spec**: every function carries `ensures { result ≡ spec … }`, and `bazel build //...` exits with 0 only if
-  every proof goes through. The core is `#![total]`, so it is also proved to end, without a panic.
+- **The spec equals `br`**: a script captures what `br` printed for each of 3,610 cases. Each answer that the core decides
+  becomes an equation about the spec, 1,103 of them, which AnTT checks. The others, about the command line, the folder and
+  `br`'s database, test the program itself.
+- **The code equals the spec**: every function carries `ensures { result ≡ spec … }`, but for one helper whose result is only a
+  hint, and `bazel build //...` exits with 0 only if every proof goes through. The core is `#![total]`, so it is also proved to
+  end, without a panic.
 - **The checks are checked**: wrong versions of the spec, the code and the shell are planted one at a time. Each has to be
   caught, and for the reason named.
 
@@ -215,10 +216,10 @@ rattle-mega-skill. All nine commands, `comments add` among them:
 
 | Gate | Shows | Last |
 |---|---|---|
-| `check-spec.sh` | The spec type-checks with `antt` alone, and each golden that the core decides holds as an equation | ADMITTED, 1081 equations |
+| `check-spec.sh` | The spec type-checks with `antt` alone, and each golden that the core decides holds as an equation | ADMITTED, 1,103 equations |
 | `bazel build //...` | Every function meets its contract, ends, and doesn't panic | exit 0 |
-| `plant-bugs.sh` | Each wrong spec, wrong program and wrong shell is caught | 212 of 212 specs, 98 of 98 programs, 165 of 165 shells |
-| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 1325 equal, 174 refused as agreed, 0 different |
+| `plant-bugs.sh` | Each wrong spec, wrong program and wrong shell is caught | 212 of 212 specs, 98 of 98 programs, 378 of 378 shells |
+| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 3,195 equal, 415 refused as agreed, 0 different |
 | `compare_random.py` | Both programs on random files, and on each field with each kind of value | 6,000 random files and 14,391 fields: 0 different |
 | Real trackers | Both programs on the files of 246 private trackers, `br` with a database that has just read the file | 9,096 questions: 0 different, 0 refused without a number |
 | `store_check.py` | The reader of `br`'s database, on copies of the 147 real ones, against SQLite and `br` | 30 answered, all as `br`; 0 wrong |
