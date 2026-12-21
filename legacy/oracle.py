@@ -8,7 +8,8 @@ BR is the pinned binary. CLOCK is legacy/fixed_clock.so, which makes `br` believ
 always NOW, below. Both are arguments, so that golden-capture.sh stores their hashes. PORT gets `--now NOW` instead.
 
 `ready` and `blocked` run `br` with --no-db. All others run as people run them, with a database: in a new folder for each
-call, so that the database holds what the file says and nothing older. The port always gets a new folder.
+call, so that the database holds what the file says and nothing older. The port always gets a new folder, and so does a
+call with @bundle or @in, whose files another call may not find.
 
 Words before the command, for both:
     @NAME=VALUE   an environment variable that `br` reads: as ENVIRONMENT, below, says. The value may not begin with `/`
@@ -18,20 +19,24 @@ Words before the command, for both:
                   such as .beads/config.yaml, or a .git that makes the folder a git worktree. A text that begins with
                   `hex:` is the file's bytes in hex, as after a write: so a file needn't be UTF-8. One that begins with
                   `gz:` is the base64 of the file's gzip, for a database that `br` made (legacy/databases). A path
-                  that begins with `~/` is in a home folder of the call's own, instead of the shared one
+                  that begins with `~/` is in a home folder of the call's own, instead of the shared one. `link:PATH` makes
+                  a symbolic link to a path that counts from the link's folder, and stays in the case's. `mode:444:` before
+                  a text gives the file that mode, and as the text of a path that ends with `/`, the folder
     @tty          standard output is a terminal, a new pseudo-terminal, which turns each `\n` into `\r\n`
+    @stdin=TEXT   what the program reads from standard input, which is empty otherwise; `hex:` as above. Not with @tty
+    @in=FOLDER    the program runs in this folder below the one with .beads. It is made if no file of the bundle did
 
 After a command that writes, a byte 0x1e and one line of JSON follow the answer: every file in the folder, as
-[path, mode, text], but those of the database (DATABASE, below, or the one that .beads/metadata.json names): the port has
-none (DISC-018). A lock's name with the hash of the folder's path in it shows `<path-hash>` there, so that all runs agree,
-and a name with a wrong hash stays.
+[path, mode, text], or [path, "link", where to], but those of the database (DATABASE, below, or the one that
+.beads/metadata.json names): the port has none (DISC-018). A lock's name with the hash of the folder's path in it shows
+`<path-hash>` there, so that all runs agree, and a name with a wrong hash stays.
 
 It adds no behavior, with one exception, which is DISC-001: when `br` refuses its input, this
 prints nothing but the files and exits with 7, whatever `br` printed and whichever status it chose. A panic of `br`, which
 aborts with signal 6, is such a refusal; another signal is an error of the oracle.
 A wrong command line stays status 2, also without its text. `br` has status 2 for a failing database, too, and then
-it prints an error as JSON. That is a refusal. Status 5 of `dep cycles` is an answer in each format: there are cycles. It
-is also the status of a file that is refused, and then `br` reports an error, as JSON or on standard error.
+it reports an error, as JSON or on standard error. That is a refusal. Status 5 of `dep cycles` is an answer in each
+format: there are cycles. It is also the status of a file that is refused, and then `br` reports an error, too.
 
 ORACLE_WS names the folder for all this. Calls of `ready` and `blocked` that share it wait for each other.
 """
@@ -44,6 +49,7 @@ import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -125,7 +131,24 @@ def is_database_file(place, path):
     return bool(DATABASE.fullmatch(inner)) or bool(other and inner.startswith(other))
 
 
+def modes_in(place):
+    """The mode of each file and folder. Then makes all of them readable, for files_in."""
+    modes = {}
+    for root, folders, files in os.walk(place):
+        for name in folders + files:
+            full = os.path.join(root, name)
+            found = os.lstat(full).st_mode
+            if stat.S_ISLNK(found):
+                continue
+            modes[full] = found & 0o7777
+            needed = 0o700 if stat.S_ISDIR(found) else 0o400
+            if found & needed != needed:
+                os.chmod(full, modes[full] | needed)
+    return modes
+
+
 def files_in(place):
+    modes = modes_in(place)
     names = {}
     for root, folders, _ in os.walk(place):
         if ".beads" in folders:
@@ -140,7 +163,10 @@ def files_in(place):
             path = os.path.relpath(full, place) + ("/" if name.endswith("/") else "")
             if is_database_file(place, path):
                 continue
-            mode = "%o" % (os.lstat(full).st_mode & 0o7777)
+            if os.path.islink(full):
+                found.append([path.rstrip("/"), "link", os.readlink(full)])
+                continue
+            mode = "%o" % modes[full]
             if name.endswith("/"):
                 found.append([path, mode, None])
                 continue
@@ -180,12 +206,13 @@ def terminal(command, place, env):
 
 
 def reports_error(run):
-    """Whether `br` reports an error: a JSON object with `error` on standard output, or `Error:` on standard error."""
+    """Whether `br` reports an error: a JSON object with `error` on standard output, or a line `Error:` on standard error."""
     try:
         answer = json.loads(run.stdout)
     except ValueError:
         answer = None
-    return isinstance(answer, dict) and "error" in answer or run.stderr.startswith(b"Error:")
+    return isinstance(answer, dict) and "error" in answer or any(
+        line.startswith(b"Error:") for line in run.stderr.splitlines())
 
 
 def main():
@@ -203,6 +230,8 @@ def main():
     env = {"HOME": os.path.join(ws, "home"), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "TZ": "UTC"}
     bundle = None
     tty = False
+    given = None
+    inside = "."
     for word in words:
         name, _, value = word[1:].partition("=")
         if ENVIRONMENT.fullmatch(name) and "=" in word:
@@ -215,11 +244,18 @@ def main():
             bundle = json.loads(sys.stdin.buffer.read())
         elif word == "@tty":
             tty = True
+        elif name == "stdin" and "=" in word:
+            given = bytes.fromhex(value[4:]) if value.startswith("hex:") else value.encode("utf-8")
+        elif name == "in" and value and not value.startswith("/") and ".." not in value.split("/"):
+            inside = value
         else:
             sys.exit(f"oracle: unknown word {word}")
+    if tty and given is not None:
+        sys.exit("oracle: @stdin doesn't go with @tty")
     if clock:
         env.update({"LD_PRELOAD": clock, "FIXED_CLOCK": NOW})
-    fresh = clock is None or (bool(args) and args[0] not in WITHOUT_DATABASE)
+    no_db = clock is not None and not (args and args[0] not in WITHOUT_DATABASE)
+    fresh = not no_db or bundle is not None or inside != "."
     os.umask(0o022)
     if bundle is None:
         bundle = {".beads/issues.jsonl": sys.stdin.buffer.read(), ".beads/config.yaml": b"issue_prefix: zz\n"}
@@ -227,12 +263,25 @@ def main():
     with tempfile.TemporaryDirectory(dir=ws) if fresh else only_one(ws) as place, \
             tempfile.TemporaryDirectory(dir=ws) if homed else contextlib.nullcontext(env["HOME"]) as home:
         env["HOME"] = home
-        os.makedirs(os.path.join(place, ".beads"), exist_ok=True)
+        if ".beads" not in bundle:
+            os.makedirs(os.path.join(place, ".beads"), exist_ok=True)
+        modes = []
         for path, data in bundle.items():
             if path.startswith("/") or ".." in path.split("/") or not path.strip("/~"):
                 sys.exit(f"oracle: {path} isn't in the folder or in ~/")
             full = os.path.join(home, path[2:]) if path.startswith("~/") else os.path.join(place, path)
             os.makedirs(os.path.dirname(full), exist_ok=True)
+            if isinstance(data, str) and data.startswith("link:"):
+                target = os.path.normpath(os.path.join(os.path.dirname(full), data[5:]))
+                if data[5:6] == "/" or not target.startswith(place + "/"):
+                    sys.exit(f"oracle: the link {path} may not leave the folder")
+                os.symlink(data[5:], full)
+                continue
+            if isinstance(data, str) and data.startswith("mode:"):
+                mode, _, data = data[5:].partition(":")
+                modes.append((full, int(mode, 8)))
+                if path.endswith("/"):
+                    continue
             if isinstance(data, str):
                 if data.startswith("hex:"):
                     data = bytes.fromhex(data[4:])
@@ -242,10 +291,14 @@ def main():
                     data = data.encode("utf-8")
             with open(full, "wb") as f:
                 f.write(data)
-        command = [program, *([] if fresh else ["--no-db"]), *args] if clock else [program, "--now", NOW, *args]
-        run = terminal(command, place, env) if tty else subprocess.run(
-            command, cwd=place, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            check=False)
+        command = [program, *(["--no-db"] if no_db else []), *args] if clock else [program, "--now", NOW, *args]
+        start = os.path.join(place, inside)
+        os.makedirs(start, exist_ok=True)
+        for full, mode in modes:
+            os.chmod(full, mode)
+        run = terminal(command, start, env) if tty else subprocess.run(
+            command, cwd=start, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+            **({"stdin": subprocess.DEVNULL} if given is None else {"input": given}))
         after = b"\x1e" + json.dumps(files_in(place), ensure_ascii=False).encode() + b"\n" if writes(args) else b""
     if run.returncode < 0 and not (clock and run.returncode == -signal.SIGABRT):
         sys.exit(f"oracle: {os.path.basename(program)} died of signal {-run.returncode}")
@@ -262,7 +315,7 @@ def main():
     if run.returncode:
         sys.stdout.buffer.write(after)
         sys.stdout.flush()
-        sys.exit(2 if run.returncode == 2 and not run.stdout else 7)
+        sys.exit(2 if run.returncode == 2 and not run.stdout and not reports_error(run) else 7)
     sys.stdout.buffer.write(run.stdout + after)
 
 
