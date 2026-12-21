@@ -1166,6 +1166,13 @@ add("deps_gone_tombstone", jsonl(issue("a-1", dependencies=[dep("a-1", "gone-1")
 # Fields of the export line that the cases above leave open (S12.8).
 add("export_bypass_false", jsonl(issue("a-1", bypassed_policy=False, bypass_reason="", policy_gates_fired=[])), "a-1", "hi", "--json")
 add("export_bypass_reason_only", jsonl(issue("a-1", bypass_reason="r", policy_gates_fired=["z", "a", "z"])), "a-1", "hi", "--json")
+for name, more in {"nothing": {}, "null": {"bypass_reason": None, "policy_gates_fired": None}, "empty": {"bypass_reason": "", "policy_gates_fired": []},
+                   "no_reason": {"bypass_reason": "", "policy_gates_fired": ["g"]}, "no_gates": {"bypass_reason": "r", "policy_gates_fired": []},
+                   "empty_gate": {"bypass_reason": " ", "policy_gates_fired": [""]}}.items():
+    text = jsonl(issue("a-1", bypassed_policy=True, **more))
+    add(f"export_bypass_{name}", text, "a-1", "hi", "--json")
+    add(f"export_bypass_{name}_no_db", text, "a-1", "hi", "--json", "--no-db")
+    case(f"show_bypass_{name}", text, ["show", "a-1", "--json"])
 add("export_bypass_gates", jsonl(issue("a-1", bypassed_policy=True, policy_gates_fired=["z", "a", "z", ""])), "a-1", "hi", "--json")
 add("export_comments_same_twice", jsonl(issue("a-1", comments=[comment("a-1", id=2), comment("a-1", id=2)])), "a-1", "hi", "--json")
 add("export_link_fields", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", metadata=' {"a": 1, "b":[ ]} ', created_by="", thread_id=""),
@@ -1312,6 +1319,41 @@ case("setup_show_no_db", configured("no-db: true\n"), ["@bundle", "show", "a-1",
 case("setup_list_no_db", configured("no-db: true\n"), ["@bundle", *LIST])
 case("setup_list_ignored", configured(IGNORED), ["@bundle", *LIST])
 case("setup_list_not_yaml", configured("a: b: c\n"), ["@bundle", *LIST])
+# The prefix of new ids: br keeps the letters, digits and signs that it may have, 64 of them, takes the signs at its end off,
+# and fails for every command if nothing is left. Then what isn't such a key, and what says nothing.
+for name, text in (("empty", 'issue_prefix: ""\n'), ("blank", 'issue_prefix: "  "\n'), ("signs", "issue_prefix: '!!!'\n"), ("ends", "issue_prefix: '-_.'\n"),
+                   ("dash", "issue-prefix: ''\n"), ("short", "prefix: ''\n"), ("capital", "Issue_Prefix: ''\n"), ("list", "issue_prefix: []\n"),
+                   ("list_of_one", "issue_prefix: [zz]\n"), ("block", "issue_prefix: |\n  zz\n"), ("null", "issue_prefix: ~\n"),
+                   ("nothing", "issue_prefix:\n"), ("number", "issue_prefix: 7\n"), ("accent", "issue_prefix: \u00e9\n"), ("accent_more", "issue_prefix: \u00e9z\n"),
+                   ("long", f"issue_prefix: {'a' * 70}\n"), ("long_ends", f"issue_prefix: '{'-' * 64}a'\n"), ("long_enough", f"issue_prefix: '{'-' * 63}!a'\n"), ("dotted", "issue.prefix: ''\n"),
+                   ("inside", "issue:\n  prefix: ''\n"), ("items", "issue_prefix:\n  - '--'\n"), ("items_good", "issue_prefix:\n- zz\n"),
+                   ("map", "issue_prefix:\n  a: b\n"), ("block_signs", "issue_prefix: |1\n --\n"), ("upper", "issue_prefix: Q\n"),
+                   ("long_signs", f"issue_prefix: '{'_.:#' * 16}a'\n"), ("quoted_key", "\"issue_prefix\": ''\n"), ("crlf", "issue_prefix: ''\r\n")):
+    text = bundle(**{"issues.jsonl": ONE, "config.yaml": text})
+    case(f"setup_list_prefix_{name}", text, ["@bundle", *LIST])
+    add(f"setup_prefix_{name}", text, "a-1", "hi", "--json", before=["@bundle"])
+    add(f"setup_prefix_{name}_no_db", text, "a-1", "hi", "--json", "--no-db", before=["@bundle"])
+for name, path in (("home", ".config/beads/config.yaml"), ("home_bd", ".config/bd/config.yaml"), ("home_legacy", ".beads/config.yaml")):
+    text = configured("", home={path: "issue-prefix: ''\n"})
+    case(f"setup_list_prefix_{name}", text, ["@bundle", *LIST])
+    add(f"setup_prefix_{name}", text, "a-1", "hi", "--json", before=["@bundle"])
+# Without a prefix in the file: where two keys name one, br takes either, by chance, and so it fails in some runs with BD_PREFIX.
+NO_PREFIX = bundle(**{"issues.jsonl": ONE, "config.yaml": ""})
+for name, word in (("bd", "@BD_ISSUE_PREFIX="), ("bd_signs", "@BD_ISSUE_PREFIX=--"), ("bd_short", "@BD_PREFIX= "), ("bd_good", "@BD_ISSUE_PREFIX=q"),
+                   ("br", "@BR_ISSUE_PREFIX="), ("beads", "@BEADS_ISSUE_PREFIX=")):
+    case(f"setup_list_prefix_env_{name}", NO_PREFIX, ["@bundle", word, *LIST])
+    add(f"setup_prefix_env_{name}", NO_PREFIX, "a-1", "hi", "--json", before=["@bundle", word])
+# A whole number that needs more than 64 bits and no more than 128: br's YAML has no place for it, and it fails on the file. One
+# above that is a fraction.
+for name, text in (("64", "x: 18446744073709551615\n"), ("65", "x: 18446744073709551616\n"), ("65_plus", "x: +18446744073709551616\n"),
+                   ("65_quoted", "x: '18446744073709551616'\n"), ("65_zeros", "x: 0018446744073709551616\n"), ("65_dot", "x: 18446744073709551616.0\n"),
+                   ("65_item", "x:\n  - 18446744073709551616\n"), ("65_flow", "x: [1, 18446744073709551616]\n"), ("65_key", "18446744073709551616: x\n"),
+                   ("65_inner_key", "x:\n  18446744073709551616: y\n"), ("65_hex", "x: 0x10000000000000000\n"),
+                   ("65_octal", "x: 0o2000000000000000000000\n"), ("65_binary", f"x: 0b1{'0' * 64}\n"),
+                   ("128", "x: 340282366920938463463374607431768211455\n"), ("129", "x: 340282366920938463463374607431768211456\n"),
+                   ("64_hex", "x: 0xffffffffffffffff\n"), ("128_hex", f"x: 0x{'f' * 32}\n"), ("129_hex", f"x: 0x1{'0' * 32}\n")):
+    case(f"setup_list_number_{name}", configured(text), ["@bundle", *LIST])
+    add(f"setup_number_{name}", configured(text), "a-1", "hi", "--json", before=["@bundle"])
 case("setup_list_metadata_other", configured("", **{"beads.jsonl": OTHER,
      "metadata.json": '{"database":"beads.db","jsonl_export":"beads.jsonl"}'}), ["@bundle", *LIST])
 case("setup_list_metadata_plain", configured("", **{"metadata.json": '{"database":"beads.db","jsonl_export":"issues.jsonl"}'}),
@@ -1783,11 +1825,12 @@ thrice("db", "page_metadata_cell", SETTLED | {MAIN: patched(main, (42 * 4096 + 3
 # the name, the table, the first page and the text. That of `idx_labels_label` has its values from 1394 on, that of
 # `sqlite_autoindex_labels_1`, whose text is NULL, begins at 1468, and that of `labels` names its first page at 1540.
 LEAF = 75 * 4096
-for name, change in {
+IN_SCHEMA = {
         "type": (LEAF + 1398, b"y"), "name": (LEAF + 1414, b"m"), "table": (LEAF + 1420, b"t"), "text": (LEAF + 1466, b"m"),
         "text_empty": (LEAF + 1475, b"\x0d"), "longer": (LEAF + 1468, b"\x2c"), "root_shared": (LEAF + 1421, b"\x1f"),
         "root_0": (LEAF + 1421, b"\0"), "root_1": (LEAF + 1421, b"\1"), "root_far": (LEAF + 1421, b"\x7f"),
-        "root_in_schema": (LEAF + 1540, b"\x4b")}.items():
+        "root_in_schema": (LEAF + 1540, b"\x4b")}
+for name, change in IN_SCHEMA.items():
     thrice("db", f"schema_{name}", SETTLED | {MAIN: patched(main, change)}, file=own)
 for kind in ("extended", "row_twice", "name_twice", "short"):
     thrice("db", kind, {path: data for path, data in DATABASES[kind].items() if path != "issues.jsonl"}, file=DATABASES[kind]["issues.jsonl"])
@@ -1885,6 +1928,54 @@ case("db_comments_reallocated_two", stored("reallocated", None), ["@bundle", "co
 case("db_show_imported_two", stored("imported_two", None), ["@bundle", "show", "a-2", "--json"])
 case("db_comments_imported_two", stored("imported_two", None), ["@bundle", "comments", "a-2", "--json"])
 add("db_imported_two", stored("imported_two", None), "a-1", "hi", "--json", before=["@bundle"])
+# A tracker with every field that br stores, and its database with one of the values changed by SQLite, as somebody's script
+# changes it: br prints what its database has, or writes that to the file (S13.3). An option before the command has the oracle
+# run `ready` and `blocked` with the database here, too, and those two read a table of their own.
+for kind in (kind for kind in DATABASES if kind.startswith("rich")):
+    # A prefix in the file's configuration would stand for the one in the database.
+    text = stored(kind, None, **({"config.yaml": ""} if kind == "rich_prefix" else {}))
+    case(f"db_list_{kind}", text, ["@bundle", *LIST, "--all"])
+    case(f"db_show_{kind}", text, ["@bundle", "show", "a-2", "a-5", "a-7", "--json"])
+    case(f"db_ready_{kind}", text, ["@bundle", "--json", "ready"])
+    case(f"db_blocked_{kind}", text, ["@bundle", "--json", "blocked"])
+    add(f"db_{kind}", text, "a-2", "hi", "--json", before=["@bundle"])
+    add(f"db_{kind}_closed", text, "a-5", "hi", "--json", before=["@bundle"])
+    if kind in ("rich", "rich_prefix"):
+        add(f"db_{kind}_no_db", text, "a-2", "hi", "--json", "--no-db", before=["@bundle"])
+        case(f"db_comments_{kind}", text, ["@bundle", "comments", "a-3", "--json"])
+# The same database with a few bytes changed, as a disk or an engine may leave it: each page is one of its kind with records in
+# its cells, but an index doesn't have what its table has, the numbers of the rows don't grow, or a page's cells don't begin where it
+# says. br prints labels and links from an index alone, finds rows by one, and looks at some of it as it writes. The pages are
+# those of `select name, rootpage from sqlite_master`, and the places those of their cells.
+for name, page, at, new in (
+        ("label", 29, 4085, b"q"), ("link", 21, 4070, b"x"), ("row", 29, 4086, b"\3"), ("fewer", 29, 3, b"\0\2"), ("turned", 29, 8, b"\x0f\xed\x0f\xf7"),
+        ("key", 44, 4038, b"q"), ("ready", 17, 3, b"\0\4"), ("active", 19, 3, b"\0\4"), ("number", 20, 3990, b"\x09"), ("begin_beyond", 2, 5, b"\x42"),
+        ("begin_early", 2, 5, b"\0\x10"), ("begin_late", 2, 5, b"\x0a\0"), ("begin_empty", 45, 5, b"\x7f"), ("rows_turned", 2, 8, b"\x0e\x44\x0e\xf2"),
+        ("side_low", 1, 4095, b"\x0c"), ("side_high", 1, 4095, b"\x0e")):
+    text = stored("rich", None, **{MAIN: patched(DATABASES["rich"][MAIN], ((page - 1) * 4096 + at, new))})
+    case(f"db_list_odd_{name}", text, ["@bundle", *LIST, "--all"])
+    case(f"db_show_odd_{name}", text, ["@bundle", "show", "a-1", "a-2", "a-7", "--json"])
+    case(f"db_ready_odd_{name}", text, ["@bundle", "--json", "ready"])
+    add(f"db_odd_{name}", text, "a-2", "hi", "--json", before=["@bundle"])
+    add(f"db_odd_{name}_no_db", text, "a-2", "hi", "--json", "--no-db", before=["@bundle"])
+# A file that says more than br's import keeps, and in another order, beside the database that the import made.
+text = stored("loose", None)
+case("db_list_loose", text, ["@bundle", *LIST, "--all"])
+case("db_show_loose", text, ["@bundle", "show", "a-1", "a-2", "--json"])
+case("db_ready_loose", text, ["@bundle", "--json", "ready"])
+for name, id_ in (("", "a-1"), ("_first", "a-2")):
+    add(f"db_loose{name}", text, id_, "hi", "--json", before=["@bundle"])
+add("db_paired", stored("paired", None), "a-2", "hi", "--json", before=["@bundle"])
+# And one of 130 issues, whose table and some indexes have a page above their leaves: whole, and with a number there that sends
+# a search for issue 20 or 21 to the wrong side, two leaves in each other's place, or another date in the index by date.
+for name, *change in (("",), ("_low", 2, 4095, b"\x13"), ("_high", 2, 4095, b"\x15"), ("_key", 14, 4070, b"3"),
+                      ("_leaves", 2, 4086, b"\0\0\0\3\x2b\0\0\0\4")):
+    more = {MAIN: patched(DATABASES["wide"][MAIN], ((page - 1) * 4096 + at, new)) for page, at, new in ([change] if change else [])}
+    text = stored("wide", None, **more)
+    case(f"db_list_wide{name}", text, ["@bundle", *LIST, "--limit", "1"])
+    case(f"db_show_wide{name}", text, ["@bundle", "show", "a-20", "a-21", "--json"])
+    if name in ("", "_low"):
+        add(f"db_wide{name}", text, "a-20", "hi", "--json", before=["@bundle"])
 # --no-auto-import and --allow-stale: br doesn't import the file, and answers from its database as it is (S1.9). Where the
 # port answers, that holds the file, and the import would change nothing. Elsewhere it refuses (DISC-022).
 for flag, word in (("--no-auto-import", "no_import"), ("--allow-stale", "stale")):
@@ -1898,6 +1989,81 @@ for flag, word in (("--no-auto-import", "no_import"), ("--allow-stale", "stale")
     add(f"db_clean_{word}", stored("clean", ONE), "a-1", "hi", "--json", flag, before=["@bundle"])
     add(f"db_other_file_{word}", stored("clean", OTHER), "a-1", "hi", "--json", flag, before=["@bundle"])
 case("db_list_no_import_first", stored("clean", ONE), ["@bundle", "--no-auto-import", *LIST])
+# Without the row by which br knows that it has the hash of each line, it imports the file again before a write, and a missing
+# or another hash says nothing. With one of the flags it doesn't, and the hash of a changed line has to be there.
+for kind in ("rich", "rich_unsealed", "rich_older", "rich_hashes"):
+    for flag, word in (("--no-auto-import", "no_import"), ("--allow-stale", "stale")):
+        add(f"db_{kind}_{word}", stored(kind, None), "a-2", "hi", "--json", flag, before=["@bundle"])
+for kind, id_ in (("wide_older", "a-20"), ("loose_older", "a-1")):
+    case(f"db_list_{kind}", stored(kind, None), ["@bundle", *LIST, "--limit", "1"])
+    add(f"db_{kind}", stored(kind, None), id_, "hi", "--json", before=["@bundle"])
+case("db_show_below", stored("below", None), ["@bundle", "show", "a-1", "a-2", "a-3", "--json"])
+for kind in ("closed", "bypassed", "below"):
+    case(f"db_list_{kind}", stored(kind, None), ["@bundle", *LIST, "--all"])
+    for id_ in ("a-1", "a-2"):
+        add(f"db_{kind}_{id_[2:]}", stored(kind, None), id_, "hi", "--json", before=["@bundle"])
+for kind, id_ in (("policed", "a-1"), ("policed_past", "a-1"), ("bypassed_empty", "a-1"), ("bypassed_empty", "a-2"),
+                  ("bypassed_nothing", "a-1"), ("bypassed_nothing", "a-2")):
+    add(f"db_{kind}_{id_[2:]}", stored(kind, None), id_, "hi", "--json", before=["@bundle"])
+for name in ("plain", "nobody", "nobody_first", "ephemeral", "passing", "tomb"):
+    add(f"db_older_{name}", stored(f"older_{name}", None), "a-1", "hi", "--json", before=["@bundle"])
+add("db_older_tomb_itself", stored("older_tomb", None), "a-2", "hi", "--json", before=["@bundle"])
+case("db_list_older_nobody", stored("older_nobody", None), ["@bundle", *LIST])
+# A refusal beside a database that is there: br takes the file's lock only once it has something to write there.
+for kind in sorted(DATABASES):
+    add(f"db_{kind}_missing", stored(kind, None if "issues.jsonl" in DATABASES[kind] else ONE), "a-404", "hi", "--json", before=["@bundle"])
+for kind in ("clean", "settled", "older_plain"):
+    text = None if "issues.jsonl" in DATABASES[kind] else ONE
+    for name, words in (("blank", ["a-1", " "]), ("author", ["a-1", "hi", "--author", "x" * 201]), ("missing_no_db", ["a-404", "hi", "--no-db"]),
+                        ("missing_no_import", ["a-404", "hi", "--no-auto-import"]), ("missing_stale", ["a-404", "hi", "--allow-stale"]),
+                        ("missing_no_flush", ["a-404", "hi", "--no-auto-flush"])):
+        add(f"db_{kind}_{name}", stored(kind, text), *words, "--json", before=["@bundle"])
+    add(f"db_{kind}_no_prefix", stored(kind, text, **{"config.yaml": "issue_prefix: ''\n"}), "a-1", "hi", "--json", before=["@bundle"])
+    for name, id_, file in (("broken", "a-1", "{\n"), ("other_missing", "a-404", OTHER), ("no_file", "a-1", None), ("no_file_missing", "a-404", None)):
+        files = {"issues.jsonl": file or ""} | {path: data for path, data in DATABASES[kind].items() if path != "issues.jsonl"}
+        if file is None:
+            del files["issues.jsonl"]
+        add(f"db_{kind}_{name}", bundle(**files), id_, "hi", "--json", before=["@bundle"])
+# A database of another version of the schema. br brings an older one up to date first: from 13 on with its rows, and below that
+# it makes a new one from the file if that has all of its issues, and else it reads the file.
+def aged(kind, version):
+    """The files of a kind with another version in the database's header, whose WAL has nothing."""
+    return DATABASES[kind] | {MAIN: patched(DATABASES[kind][MAIN], (60, struct.pack(">I", version)))}
+
+
+for kind in [f"version_{version}{end}" for version in (0, 12, 18, 20) for end in ("", "_dirty")]:
+    text = stored(kind, None)
+    for name, words in (("list", LIST), ("ready", ["--json", "ready"]), ("blocked", ["--json", "blocked"]), ("show", ["show", "a-1", "--json"]),
+                        ("search", ["search", "DB", "--json"]), ("comments", ["comments", "a-1", "--json"]), ("cycles", ["dep", "cycles", "--json"])):
+        case(f"db_{name}_{kind}", text, ["@bundle", *words])
+    for name, words in (("no_import", ["--no-auto-import"]), ("fixed", ["--no-auto-import", "--no-auto-flush"]), ("no_db", ["--no-db"])):
+        case(f"db_list_{kind}_{name}", text, ["@bundle", *LIST, *words])
+    add(f"db_{kind}", text, "a-1", "hi", "--json", before=["@bundle"])
+    add(f"db_{kind}_no_db", text, "a-1", "hi", "--json", "--no-db", before=["@bundle"])
+for kind in ("version_0_viewed", "version_0_indexed", "version_12_in_wal", "version_18_in_wal"):
+    case(f"db_list_{kind}", stored(kind, None), ["@bundle", *LIST])
+    add(f"db_{kind}", stored(kind, None), "a-1", "hi", "--json", before=["@bundle"])
+    add(f"db_{kind}_no_db", stored(kind, None), "a-1", "hi", "--json", "--no-db", before=["@bundle"])
+for kind in ("rich", "rich_title", "rich_label", "rich_waits", "rich_prefix", "rich_policy", "merging", "short"):
+    for version in (12, 13):
+        text = bundle(**aged(kind, version))
+        case(f"db_list_{kind}_aged_{version}", text, ["@bundle", *LIST, "--all"])
+        case(f"db_ready_{kind}_aged_{version}", text, ["@bundle", "--json", "ready"])
+        case(f"db_blocked_{kind}_aged_{version}", text, ["@bundle", "--json", "blocked"])
+for name, change in {"broken": {"issues.jsonl": "{\n"}, "no_file": {"issues.jsonl": ...}, "other": {"issues.jsonl": OTHER},
+                     "damaged": {MAIN: patched(aged("settled", 12)[MAIN], (4096, bytes(4096)))},
+                     "schema_letter": {MAIN: patched(aged("settled", 12)[MAIN], (BYTES[main].index(b"CREATE INDEX idx_labels_label") + 9, b"X"))},
+                     "schema_damaged": {MAIN: patched(aged("settled", 12)[MAIN], (100, bytes(200)))},
+                     "cut": {MAIN: patched(aged("settled", 12)[MAIN], (4096 * 3, b""))}}.items():
+    thrice("db", f"aged_{name}", aged("settled", 12) | change, file=own)
+for name, change in IN_SCHEMA.items():
+    thrice("db", f"aged_schema_{name}", SETTLED | {MAIN: patched(aged("settled", 12)[MAIN], change)}, file=own)
+for kind in ("extended", "row_twice", "name_twice"):
+    thrice("db", f"aged_{kind}", aged(kind, 12), file=own)
+for name, version in (("empty", 12), ("empty_0", 0), ("empty_19", 19)):  # one page, a leaf without a row: no table at all
+    page = b"\x0d\0\0\0\0\x10\0\0" + bytes(4096 - 108)
+    thrice("db", f"aged_{name}", SETTLED | {MAIN: patched(main, (28, struct.pack(">3I", 1, 0, 0)), (52, bytes(4)),
+                                                          (60, struct.pack(">I", version)), (100, page), (4096, b""))}, file=own)
 
 
 
