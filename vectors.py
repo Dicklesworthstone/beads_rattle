@@ -151,7 +151,8 @@ def added(arguments, text):
         return None  # the shell can't read it
     message, words = option(words, "-m", "--message")
     try:
-        message = message if path is None else "" if path == "-" else files[path].decode()  # `-`: stdin, empty here
+        if path is not None:
+            message = (bundled(env.get("stdin", "")) if path == "-" else files[path]).decode()  # `-`: standard input
         config = files.get(".beads/config.yaml", b"").decode()
     except UnicodeDecodeError:
         return None
