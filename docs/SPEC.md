@@ -426,3 +426,9 @@ spec in AnTT has none of them, and only the goldens test them.
   Cases: setup_ready_policy_*, setup_list_policy_*, setup_blocked_policy_group, setup_list_status_policy, setup_show_policy_*,
   add_setup_policy_*, setup_show_routes_*, setup_comments_routes_*, setup_list_routes_*, add_setup_routes_*, setup_show_town,
   setup_show_town_*, setup_list_town_above_broken, add_setup_town_above_broken
+- **S13.6** A symbolic link at `.beads`, `issues.jsonl`, `.write.lock` or the database is refused, status 7 (DISC-020, DISC-022), and for
+  a write also one at `.br_history`. A write refuses for `.beads` and the database before any lock, and for `issues.jsonl` holding
+  `.write.lock` and the database's lock. Links at `config.yaml`, `last-touched`, a file of `-f` or a copy in the history are
+  followed as `br` follows them: the first three are read or written through, and the last is no copy. A file that can't be read
+  is refused. A write replaces `issues.jsonl` also if its mode forbids writing. Without a place for the history nothing is written.
+  Cases: setup_*_link_*, add_setup_link_*, setup_*_mode_*, add_setup_mode_*, add_setup_history_file, db_*_link, db_list_link_wal, add_db_link

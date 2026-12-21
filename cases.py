@@ -1500,7 +1500,7 @@ def stored(kind, text, name="beads.db", **more):
     """A folder with the database of `kind`, its files named after `name`, and `text` as issues.jsonl, or, with None, the
     file and the metadata.json that br left with it."""
     files = {path.replace("beads.db", name, 1): data for path, data in DATABASES[kind].items()}
-    return bundle(**({} if text is None else {"issues.jsonl": text}), **files, **more)
+    return bundle(**(({} if text is None else {"issues.jsonl": text}) | files | more))
 
 
 FILE = jsonl(issue("a-1", title="FILE"))
@@ -1520,6 +1520,12 @@ add("db_clean", stored("clean", ONE), "a-1", "hi", "--json", before=["@bundle"])
 add("db_dirty", stored("dirty", ONE), "a-1", "hi", "--json", before=["@bundle"])
 add("db_kept", stored("kept", FILE), "a-1", "hi", "--json", before=["@bundle"])
 add("db_newer", stored("newer", FILE), "a-1", "hi", "--json", before=["@bundle"])
+DATABASE_LINK = stored("clean", ONE, name="real.db", **{"beads.db": "link:real.db"})
+case("db_list_link", DATABASE_LINK, ["@bundle", *LIST])
+case("db_ready_link", DATABASE_LINK, ["@bundle", "ready", "--json"])
+case("db_list_link_wal", stored("clean", ONE, **{"real-wal": DATABASES["clean"]["beads.db-wal"], "beads.db-wal": "link:real-wal"}),
+     ["@bundle", *LIST])
+add("db_link", DATABASE_LINK, "a-1", "hi", "--json", before=["@bundle"])
 # A source_repo_path, which br prints, and its export leaves out: a write goes on. A row that the file lacks, a tombstone
 # that expired: br shows it.
 case("db_list_path", stored("path", ONE), ["@bundle", *LIST])
