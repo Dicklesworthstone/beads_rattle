@@ -6,8 +6,12 @@
 The list that it wrote is what counts. What `br` answers is in goldens.json, and no answer is here.
 Names begin with the section of docs/SPEC.md that they are about.
 """
+import base64
+import gzip
+import hashlib
 import json
 import pathlib
+import struct
 
 NOW = 1790000000  # 2026-09-21T14:13:20Z, as in legacy/oracle.py
 T = "2026-01-02T03:04:05Z"
@@ -1522,7 +1526,12 @@ add("tty_term_dumb", ONE, "a-1", "hi", before=["@tty", "@TERM=DUMB"])
 # br's database, as br made it (legacy/databases/make.py). Where it may hold what the file doesn't, br answers from it,
 # and the port refuses (DISC-022): a row of dirty_issues, another hash, needs_flush, a path, a row more. Where it holds
 # the file, both answer alike. With --no-db br doesn't open it. `ready` and `blocked` aren't here: the oracle runs them with --no-db.
-DATABASES = json.loads((pathlib.Path(__file__).parent / "legacy" / "databases" / "databases.json").read_text())
+DATABASES, BYTES = {}, {}  # each file of each kind by its name in the oracle, and the bytes behind that name
+for kind, files in json.loads((pathlib.Path(__file__).parent / "legacy" / "databases" / "databases.json").read_text()).items():
+    for name, data in files.items():
+        data = gzip.decompress(base64.b64decode(data.removeprefix("gz:")))
+        DATABASES.setdefault(kind, {})[name] = f"stored:{kind}/{name}@{hashlib.sha256(data).hexdigest()[:8]}"
+        BYTES[DATABASES[kind][name]] = data
 
 
 def stored(kind, text, name="beads.db", **more):
@@ -1564,41 +1573,120 @@ for lock, path in LOCKS.items():
     for kind, data in (("link", "link:other"), ("read", "mode:444:")):
         case(f"db_list_lock_{lock}_{kind}", stored("clean", ONE, **{"other": "", path: data}), ["@bundle", *LIST])
     case(f"setup_list_lock_{lock}_no_file", bundle(**{"other": "", path: "link:other"}), ["@bundle", *LIST])
-# The folder that br moves an old database to, and what else can stand beside a database: the head of the certificate, which
-# is there after a write, and the journal of SQLite, which br never makes. The links lead to names of the database, which the
+# The folder that br moves an old database to, the journal of SQLite, which br never makes, and what a database that is
+# gone may have left: each of them as something that br can't use. The links lead to names of the database, which the
 # oracle leaves out, since br writes through some of them.
 LEFT = tuple((kind, data.replace("link:", "link:beads.db-")) for kind, data in SHUT) + (("file", "x"), ("empty", ""))
+
+
+def side(path):
+    """A file of the database in the names of the cases."""
+    return path.removeprefix("beads.db").strip("-.").replace("-", "_") or "main"
+
+
+def thrice(place, name, files, *words, file=ONE):
+    """A read, a write and a write with --no-db beside the same files. One that is `...` isn't there."""
+    text = bundle(**{path: data for path, data in ({"issues.jsonl": file} | files).items() if data is not ...})
+    case(f"{place}_list_{name}", text, ["@bundle", *words, *LIST])
+    if name != "settled_cert_read":  # br waits there without end
+        add(f"{place}_{name}", text, "a-1", "hi", "--json", before=["@bundle", *words])
+    add(f"{place}_{name}_no_db", text, "a-1", "hi", "--json", "--no-db", before=["@bundle", *words])
+
+
 for name, path in (("openers", LOCKS["openers"]), ("transition", LOCKS["transition"]), ("recovery", ".br_recovery"),
-                   ("head", "beads.db-wal-cert-head"), ("journal", "beads.db-journal"), ("wal", "beads.db-wal")):
-    more = {"recovery": (("folder_read", "mode:555"), ("folder_none", "mode:0")), "journal": (("link_file", "link:beads.db-full"),)}
-    for kind, data in LEFT + more.get(name, ()):
+                   ("journal", "beads.db-journal"), *((side(path), path) for path in DATABASES["dirty"] if path != "beads.db")):
+    more = {"recovery": (("folder_read", "mode:555"), ("folder_none", "mode:0")), "journal": (("link_file", "link:beads.db-full"),),
+            "wal": (("long", "x" * 33), ("header", "x" * 32))}
+    for kind, data in (*LEFT, ("hard", "hard:beads.db-other"), *more.get(name, ())):
         files = {"beads.db-other": "", "beads.db-full": "x", path + "/" * kind.startswith("folder"): data}
-        for place, text in (("setup", configured("", **files)), ("db", stored("clean", ONE, **files))):
-            if (place, name) in (("setup", "openers"), ("setup", "transition"), ("db", "wal")):
-                continue  # above and below
-            if place == "setup" or name not in ("openers", "transition") or kind not in ("link", "read"):
-                case(f"{place}_list_{name}_{kind}", text, ["@bundle", *LIST])
+        if name not in ("openers", "transition"):  # above
+            thrice("setup", f"{name}_{kind}", files)
+        case(f"setup_list_{name}_{kind}_no_file", bundle(**files), ["@bundle", *LIST])  # br makes an empty database in another way
+        if path in DATABASES["clean"]:
+            continue  # below
+        if name in ("openers", "transition") and kind in ("link", "read"):  # the read is above
             for word, option in (("", []), ("_no_db", ["--no-db"])):
-                add(f"{place}_{name}_{kind}{word}", text, "a-1", "hi", "--json", *option, before=["@bundle"])
-        if name not in ("openers", "transition") and kind in ("link", "none", "file"):
-            case(f"setup_list_{name}_{kind}_no_file", bundle(**files), ["@bundle", *LIST])
-# One file of the database is gone, a link to where it is now, a link to nowhere, broken or empty, or it alone is left.
+                add(f"db_{name}_{kind}{word}", stored("clean", ONE, **files), "a-1", "hi", "--json", *option, before=["@bundle"])
+        else:
+            thrice("db", f"{name}_{kind}", DATABASES["clean"] | files)
+# One file of the database is gone, a link to where it is now, a link to nowhere, a second name, a folder, broken or empty, or
+# it alone is left.
 for path, data in DATABASES["clean"].items():
-    name = path.removeprefix("beads.db").strip("-.").replace("-", "_") or "main"
     for kind, files in (("gone", {path: ...}), ("moved", {path: "link:beads.db-moved", "beads.db-moved": data}), ("dead", {path: "link:beads.db-none"}),
+                        ("hard", {path: "hard:beads.db-moved", "beads.db-moved": data}), ("folder", {path: ..., path + "/": "mode:755"}),
                         ("broken", {path: "x"}), ("empty", {path: ""}), ("alone", {other: ... for other in DATABASES["clean"] if other != path})):
-        if name == "main" and kind in ("moved", "broken", "empty") or (name, kind) == ("wal", "moved"):
-            continue  # db_*_link, db_list_not_sqlite, db_list_empty, db_list_link_wal
-        text = bundle(**{at: it for at, it in ({"issues.jsonl": ONE} | DATABASES["clean"] | files).items() if it is not ...})
-        case(f"db_list_{name}_{kind}", text, ["@bundle", *LIST])
-        for word, option in (("", []), ("_no_db", ["--no-db"])):
-            add(f"db_{name}_{kind}{word}", text, "a-1", "hi", "--json", *option, before=["@bundle"])
-# Without a WAL, or with an empty one, the shared memory may be missing.
-for name, wal in (("no_wal", ...), ("empty_wal", "")):
-    text = bundle(**{at: it for at, it in ({"issues.jsonl": ONE} | DATABASES["clean"] | {"beads.db-shm": ..., "beads.db-wal": wal}).items()
-                     if it is not ...})
-    case(f"db_list_shm_gone_{name}", text, ["@bundle", *LIST])
-    add(f"db_shm_gone_{name}", text, "a-1", "hi", "--json", before=["@bundle"])
+        thrice("db", f"{side(path)}_{kind}", DATABASES["clean"] | files)
+# What the index of the WAL (-shm), the WAL and its certificate hold. The database `clean` has a change in its WAL, and
+# `settled` has none. br takes neither an index that doesn't fit the WAL nor, for a write, a broken certificate, and it reads
+# the certificate's head only where the WAL has no change.
+SHM, WAL, CERT, HEAD = "beads.db-shm", "beads.db-wal", "beads.db-wal-cert", "beads.db-wal-cert-head"
+
+
+def patched(data, *changes):
+    """A file of a database with other bytes at some places. None there is the end of the file."""
+    return data + "".join(f"|{at}={new.hex()}" for at, new in changes)
+
+
+def flipped(data, *places):
+    return patched(data, *((at, bytes([BYTES[data][at] ^ 1])) for at in places))
+
+
+def index(data, at, new):
+    """The index of a WAL with a field changed in both copies of its header, and their sums right."""
+    one = bytearray(BYTES[data][:40])
+    one[at:at + len(new)] = new
+    a = b = 0
+    for x, y in struct.iter_unpack("<II", one):
+        a = (a + x + b) & 0xFFFFFFFF
+        b = (b + y + a) & 0xFFFFFFFF
+    return patched(data, (0, (bytes(one) + struct.pack("<II", a, b)) * 2))
+
+
+for kind in ("clean", "settled"):
+    files = {path: data for path, data in DATABASES[kind].items() if path != "issues.jsonl"}
+    shm, wal, cert, head = files[SHM], files[WAL], files[CERT], DATABASES["settled"][HEAD]
+    size, records = len(BYTES[wal]), len(BYTES[cert])
+    done = patched(shm, (96, b"\t\0\0\0"))  # more frames are in the database than the WAL has
+    states = {
+        "same": {}, "index_blank": {SHM: patched(shm, (0, bytes(136)))}, "index_short": {SHM: patched(shm, (32767, b""))},
+        "index_tiny": {SHM: patched(shm, (40, b""))}, "index_copies": {SHM: flipped(shm, 9)}, "index_sum": {SHM: flipped(shm, 41, 89)},
+        "index_version": {SHM: index(shm, 0, b"\x19\xe2\x2d\0")}, "index_unmade": {SHM: index(shm, 12, b"\0")},
+        "index_page_size": {SHM: index(shm, 14, b"\0\2")}, "index_more": {SHM: index(shm, 16, b"\5\0\0\0")},
+        "index_none": {SHM: index(shm, 16, bytes(8))}, "index_pages": {SHM: index(shm, 20, b"\3\0\0\0")},
+        "index_last_sum": {SHM: index(shm, 24, b"\1\2\3\4")}, "index_salt": {SHM: index(shm, 32, b"\1\2\3\4")}, "index_done": {SHM: done},
+        "index_reader": {SHM: patched(shm, (104, b"\7\0\0\0"))}, "index_gone": {SHM: ...},
+        "wal_header": {WAL: patched(wal, (32, b""))}, "wal_header_index_gone": {WAL: patched(wal, (32, b"")), SHM: ...},
+        "wal_header_index_blank": {WAL: patched(wal, (32, b"")), SHM: patched(shm, (0, bytes(136)))},
+        "wal_header_index_done": {WAL: patched(wal, (32, b"")), SHM: done}, "wal_header_cert_x": {WAL: patched(wal, (32, b"")), CERT: "x" * 400},
+        "wal_more": {WAL: patched(wal, (size, b"x" * 40))}, "wal_more_index_gone": {WAL: patched(wal, (size, b"x" * 40)), SHM: ...},
+        "wal_short": {WAL: patched(wal, (31, b""))}, "wal_short_index_gone": {WAL: patched(wal, (31, b"")), SHM: ...},
+        "wal_short_index_done": {WAL: patched(wal, (31, b"")), SHM: done}, "wal_empty_index_gone": {WAL: "", SHM: ...},
+        "wal_empty_index_done": {WAL: "", SHM: done}, "wal_empty_index_x": {WAL: "", SHM: "x"}, "wal_gone_index_gone": {WAL: ..., SHM: ...},
+        "wal_gone_index_done": {WAL: ..., SHM: done}, "wal_gone_cert_x": {WAL: ..., CERT: "x" * 400}, "wal_salt": {WAL: flipped(wal, 17)},
+        "wal_magic": {WAL: flipped(wal, 0)}, "wal_version": {WAL: flipped(wal, 7)},
+        "cert_x": {CERT: "x" * 400}, "cert_gone": {CERT: ...}, "cert_empty": {CERT: ""}, "cert_flipped": {CERT: flipped(cert, records - 40)},
+        "cert_first_flipped": {CERT: flipped(cert, 40)}, "cert_magic": {CERT: flipped(cert, records - 156)}, "cert_end": {CERT: flipped(cert, records - 1)},
+        "cert_torn": {CERT: patched(cert, (records - 9, b""))}, "cert_more": {CERT: patched(cert, (records, b"garbage behind it"))},
+        "cert_folder": {CERT: ..., CERT + "/": "mode:755"}, "cert_none": {CERT: "mode:0:" + cert},
+        "cert_read": {CERT: "mode:444:" + cert}, "cert_link": {CERT: "link:beads.db-moved", "beads.db-moved": cert},
+        "head_x": {HEAD: "x"}, "head_gone": {HEAD: ...}, "head_empty": {HEAD: ""}, "head_flipped": {HEAD: flipped(head, 40)},
+        "head_twice": {HEAD: patched(head, (len(BYTES[head]), BYTES[head]))}, "head_none": {HEAD: "mode:0:" + head},
+        "head_read": {HEAD: "mode:444:" + head}, "head_folder": {HEAD: ..., HEAD + "/": "mode:755"},
+        "head_link": {HEAD: "link:beads.db-moved", "beads.db-moved": head}, "use_long": {"beads.db-fsqlite-ns-use": "x" * 41},
+        "loose": {path: mode + files[path] for path, mode in (("beads.db", "mode:600:"), ("beads.db-fsqlite-ns-gate", "mode:666:"),
+                                                              ("beads.db-fsqlite-ns-use", "mode:644:"))}}
+    if kind == "clean":
+        states |= {"wal_torn": {WAL: patched(wal, (size - 9, b""))}, "wal_page": {WAL: flipped(wal, size - 5)}, "wal_frame_salt": {WAL: flipped(wal, 41)}}
+        for name in ("same", "index_gone", "cert_gone", "cert_empty", "cert_folder", "cert_none", "cert_read", "cert_link", "head_gone"):
+            del states[name]  # above and below
+    for name, change in states.items():
+        thrice("db", f"{kind}_{name}", files | change, file=DATABASES[kind].get("issues.jsonl", ONE))
+# The two variables that share a database with other users: with one of them alone, br opens no database.
+for name, word in (("shared_database", "@FSQLITE_TRUSTED_UNIX_DATABASE=x"), ("shared_gid", "@FSQLITE_TRUSTED_UNIX_GID=1000")):
+    thrice("setup", name, {}, word)
+    thrice("db", name, DATABASES["clean"], word)
+    case(f"setup_list_{name}_no_db", configured(""), ["@bundle", word, *LIST, "--no-db"])
+    case(f"setup_ready_{name}", configured(""), ["@bundle", word, "ready", "--json"])
 # What a write leaves beside the file, where something else stands
 for kind, data in SHUT[2:]:
     add(f"setup_touched_{kind}", configured("", **{"last-touched" + "/" * (kind == "folder"): data}), "a-1", "hi", "--json", before=["@bundle"])
@@ -1612,8 +1700,7 @@ for name, text in (("", configured("", root={".beads/": "mode:555"})), ("_db", s
                           ("ready", ["ready", "--json"]), ("comments", ["comments", "a-1", "--json"]), ("search", ["search", "a", "--json"])):
         case(f"setup_{command}_mode_folder_read{name}", text, ["@bundle", *args])
 # A file of the database, or all of them, that br can't write, or can't read
-for name, paths in [(path.removeprefix("beads.db").strip("-.").replace("-", "_") or "main", [path]) for path in DATABASES["clean"]] + [
-        ("all", list(DATABASES["clean"]))]:
+for name, paths in [(side(path), [path]) for path in DATABASES["clean"]] + [("all", list(DATABASES["clean"]))]:
     for kind, mode in (("read", "mode:444:"), ("none", "mode:0:")):
         text = stored("clean", ONE, **{path: mode + DATABASES["clean"][path] for path in paths})
         case(f"db_list_mode_{name}_{kind}", text, ["@bundle", *LIST])
