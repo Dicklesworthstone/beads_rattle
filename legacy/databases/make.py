@@ -65,6 +65,59 @@ And settled with another schema and the count of its changes as it was, so that 
     row_twice     the row of one index twice
     name_twice    one index with another's name and text, beside that one, and with its own first page
     short         the row of a-1 without the last three columns, as before they were added, and the text of the table as it was
+And a tracker with every field that the database has, and every kind of link (RICH), as `br` leaves it after a write and
+after `ready`, which fills its table of who waits:
+    rich          nothing else
+    rich_title    another title of a-2
+    rich_label    one label more
+    rich_link     another type of a link
+    rich_turned   the links in the other order: `br` takes two parents, or two links to one target, by the order of the rows
+    rich_turned_pair  only the two links of a-7 to a-1 in the other order
+    rich_turned_parents  only its two parents
+    rich_elsewhere  rows in the tables that these commands don't read, about gates and capacities, and an event without an actor
+    rich_config   a row more in `config`, which `br` doesn't look for
+    rich_policy   another reason in the row of `close_metadata`, which `br` writes to the file and prints nowhere
+    rich_waits    another reason in the table of who waits, `blocked_issues_cache`, which `ready` and `blocked` read
+    rich_waits_more   a row more in it, for an issue that waits for nothing
+    rich_waits_done   the same for a closed issue, which `br` looks at for none
+    rich_waits_stale  rich_waits, and the row of `metadata` by which `br` knows that the table is out of date
+    rich_hashes   another hash of the line of a-2 in `jsonl_row_hashes`: `br` doesn't export a line that it takes for changed
+    rich_hashes_gone  no such row
+    rich_unsealed  rich_hashes without `jsonl_row_receipt_version`: `br` imports the file again, and writes both anew
+    rich_older    neither of these two rows nor `jsonl_unimported_source`, as a `br` before them leaves a database
+    rich_prefix   a prefix of new ids in `config` that `br` can't use
+And one large enough that its tables and some of its indexes have pages above their leaves, and a value goes on in other pages:
+    wide          `br list` on 130 issues
+    wide_older    the same without the three rows that rich_older lacks
+And one whose file says more than an import keeps, and says it in another order:
+    loose         `br list` on white space around a line, a later issue first, a link twice and one to nobody, a label twice, an
+                  ephemeral issue, two more kinds of links that block, and a comment 256 before a comment 3
+    loose_older   the same without the three rows
+    paired        `br list` on a link three times, by another author each time, the last two of one date: it keeps the first of those
+And some for the table of closings, `close_metadata`:
+    closed        `br close a-1` without a policy, which leaves no row there, beside a template that isn't pinned
+    policed       the same under a policy that it meets: a row that passed by none, without gates
+    policed_past  the same under a policy that it passes by, with a reason
+    bypassed      `br list` on an issue whose closing passed by a policy, without a reason and without gates
+    bypassed_empty  the same with a list of gates that has none
+    bypassed_nothing  one with an empty reason and no list, and one with neither
+And one for numbers:
+    below         `br list` on counts below 0, of one byte to four in SQLite's record
+And with another version of the schema, by its number alone (`user_version`):
+    version_0     clean and dirty (_dirty), as `br` before it numbered its schemas
+    version_12    the last from which `br` 0.7.6 has no migration
+    version_18    the one before its own
+    version_20    a later one
+    version_0_viewed   a view more, as old databases have it
+    version_0_indexed  an index more that no `br` made
+    version_12_in_wal, version_18_in_wal  the number in the WAL alone, and 19 in the header, where `br` looks first
+And two issues in a database without the three rows of rich_older, where the import before a write finds the second as it is stored, or doesn't:
+    older_plain   a link twice, of which it keeps one
+    older_nobody  a link to nobody: the write exports each issue anew
+    older_nobody_first  the same with a link to a-1 after it
+    older_ephemeral  an ephemeral issue, which it leaves out: that alone doesn't matter
+    older_passing  the same, and a third that links to it: the write exports nothing, and ends with 0
+    older_tomb    a tombstone, which doesn't matter either
 """
 import base64
 import gzip
@@ -107,6 +160,53 @@ CHANGES = {
               "update sqlite_master set sql = (select sql from kept) where name = 'issues'",
               "pragma schema_version = COOKIE"),
 }
+WAITS = "update blocked_issues_cache set blocked_by = '[\"a-3:open\"]' where issue_id = 'a-2'"
+OLDER = "delete from metadata where key in ('jsonl_row_hashes', 'jsonl_row_receipt_version', 'jsonl_unimported_source')"
+CHANGES_OF_RICH = {
+    "rich_title": ("update issues set title = 'DB' where id = 'a-2'",),
+    "rich_label": ("insert into labels values ('a-2', 'n')",),
+    "rich_link": ("update dependencies set type = 'related' where issue_id = 'a-2' and type = 'blocks'",),
+    "rich_turned": ("create temp table turned as select * from dependencies order by rowid desc", "delete from dependencies",
+                    "insert into dependencies select * from turned"),
+    "rich_turned_pair": ("create temp table turned as select * from dependencies where issue_id = 'a-7' and depends_on_id = 'a-1' order by rowid desc",
+                         "delete from dependencies where issue_id = 'a-7' and depends_on_id = 'a-1'", "insert into dependencies select * from turned"),
+    "rich_turned_parents": ("create temp table turned as select * from dependencies where issue_id = 'a-7' and type = 'parent-child' order by rowid desc",
+                            "delete from dependencies where issue_id = 'a-7' and type = 'parent-child'", "insert into dependencies select * from turned"),
+    "rich_elsewhere": (
+        "insert into gate_results (issue_id, gate, provider) values ('a-1', 'x', 'p'), ('a-1', 'x' || char(1), 'o'), ('a-1', 'w', 'q')",
+        "insert into gate_result_history (id, issue_id, from_status, to_status, status_revision, gate, provider) values "
+        "(256, 'a-1', 'open', 'closed', 1, 'x', 'p'), (3, 'a-1', 'open', 'closed', 1, 'x', 'p'), (4, 'a-1', 'closed', 'open', 2, 'x', 'p')",
+        "insert into capacity_exemptions (issue_id, capacity_kind, capacity_name, provider, reason, granted_by) values "
+        "('a-1', 'k', 'n', 'p', 'r', 'x'), ('a-1', 'j', 'o', 'p', 'r', 'x')",
+        "insert into capacity_exemption_history (id, issue_id, capacity_kind, capacity_name, action, provider, actor) values "
+        "(256, 'a-1', 'k', 'n', 'c', 'p', 'x'), (3, 'a-1', 'k', 'n', 'c', 'p', 'x')",
+        "insert or replace into capacity_occupancy (issue_id, actor, harness, session) values ('a-1', 'z', 'h', null), ('a-2', 'x', null, 's')",
+        "insert or replace into child_counters values ('a-4', 1), ('a-3', 2)",
+        "insert into events (issue_id, event_type, actor) values ('a-1', 'x', '')"),
+    "rich_config": ("insert into config values ('x', '--')",),
+    "rich_policy": ("update close_metadata set bypass_reason = 'DB'",),
+    "rich_waits": (WAITS,),
+    "rich_waits_more": ("insert into blocked_issues_cache select 'a-4', blocked_by, blocked_at from blocked_issues_cache where issue_id = 'a-2'",),
+    "rich_waits_done": ("insert into blocked_issues_cache select 'a-5', blocked_by, blocked_at from blocked_issues_cache where issue_id = 'a-2'",),
+    "rich_waits_stale": (WAITS, "update metadata set value = 'stale' where key = 'blocked_cache_state'"),
+    "rich_hashes": ("update metadata set value = json_set(value, '$.\"a-2\"', 'x') where key = 'jsonl_row_hashes'",),
+    "rich_hashes_gone": ("delete from metadata where key = 'jsonl_row_hashes'",),
+    "rich_unsealed": ("update metadata set value = json_set(value, '$.\"a-2\"', 'x') where key = 'jsonl_row_hashes'",
+                      "delete from metadata where key = 'jsonl_row_receipt_version'"),
+    "rich_older": (OLDER,),
+    "rich_prefix": ("insert or replace into config values ('issue_prefix', '--')",),
+}
+VIEW = """CREATE VIEW blocked_issues AS
+\t\tSELECT
+\t\t    i.*,
+\t\t    COUNT(d.depends_on_id) as blocked_by_count
+\t\tFROM issues i
+\t\tJOIN dependencies d ON i.id = d.issue_id
+\t\tJOIN issues blocker ON d.depends_on_id = blocker.id
+\t\tWHERE i.status IN ('open', 'in_progress', 'blocked', 'deferred')
+\t\t  AND d.type = 'blocks'
+\t\t  AND blocker.status IN ('open', 'in_progress', 'blocked', 'deferred')
+\t\tGROUP BY i.id"""
 AFTER = "2026-10-01T00:00:00Z"  # after NOW
 
 
@@ -117,6 +217,33 @@ def line(title, updated, **more):
 
 def said(number, issue="a-1", text="hi"):
     return {"id": number, "issue_id": issue, "author": "x", "text": text, "created_at": T}
+
+
+def link(issue, target, kind, **more):
+    return {"issue_id": issue, "depends_on_id": target, "type": kind, "created_at": T, "created_by": "x", **more}
+
+
+RICH = "".join((
+    line("A-1", T, status="open", priority=1, issue_type="bug", description="d", design="e", acceptance_criteria="c", prerequisites="p",
+         notes="n", assignee="x", owner="o", estimated_minutes=5, created_by="y", due_at=LATER, defer_until="2026-01-03T04:05:06.7+01:00",
+         external_ref="r-1", source_system="s", source_repo="r", source_repo_path="/w", agent_context="g", sender="z",
+         compaction_level=1, compacted_at=LATER, compacted_at_commit="k", original_size=7, labels=["m", "l"]),
+    line("A-2", T, id="a-2", dependencies=[link("a-2", "a-1", "blocks", metadata='{"q":1}', thread_id="t"), link("a-2", "a-3", "related")]),
+    line("A-3", T, id="a-3", issue_type="epic"),
+    line("A-4", T, id="a-4", dependencies=[link("a-4", "a-3", "parent-child")], labels=["l"]),
+    line("A-5", LATER, id="a-5", status="closed", closed_at=LATER, close_reason="done", closed_by_session="u", bypassed_policy=True,
+         bypass_reason="why", policy_gates_fired=["g", "h"]),
+    line("A-6", LATER, id="a-6", status="tombstone", deleted_at="2026-09-20T03:04:05Z", deleted_by="x", delete_reason="w", original_type="task"),
+    line("A-7", T, id="a-7", dependencies=[link("a-7", "a-1", "blocks"), link("a-7", "a-1", "related"), link("a-7", "a-3", "parent-child"),
+                                           link("a-7", "a-4", "parent-child")]),
+    line("A-8", T, id="a-8", pinned=True, is_template=True)))
+WIDE = "".join(line("A", T, id=f"a-{i}") for i in range(1, 131))
+LOOSE = "".join((
+    "  " + line("A-2", T, id="a-2", pinned=True, assignee="x\1", dependencies=[
+        link("a-2", "a-1", "blocks"), link("a-2", "a-1", "blocks", created_at=LATER), link("a-2", "a-404", "blocks")]).rstrip("\n") + " \n",
+    line("A-1", T, assignee="x", labels=["l", "k", "l"], comments=[said(256), said(3, text="ho")]),
+    line("E", T, id="a-3", ephemeral=True),
+    line("A-10", T, id="a-10", dependencies=[link("a-10", "a-1", "conditional-blocks"), link("a-10", "a-2", "waits-for")])))
 
 
 def main():
@@ -234,16 +361,53 @@ def main():
         rewrite(place, line("A-1", LATER, comments=[said(1)]) + line("A-2", T, id="a-2", comments=[said(1, "a-2", "yo")]))
         clean(place)
 
-    def changed(kind):
+    def closed(place):
+        clean(place)
+        br_in(place, "close", "a-1")
+
+    def policed(*args):
         def steps(place):
-            settled(place)
+            clean(place)
+            with open(os.path.join(place, ".beads", "policy.yaml"), "w", encoding="utf-8") as f:
+                f.write("close_policy:\n  require_close_reason: {enabled: true, min_length: 5}\n")
+            br_in(place, "close", "a-1", "--reason", *args)
+        return steps
+
+    def rich(place):
+        clean(place)
+        br_in(place, "comments", "add", "a-3", "hi")
+        br_in(place, "ready", "--json")
+
+    def changed(start, orders):
+        def steps(place):
+            start(place)
             db = sqlite3.connect(os.path.join(place, ".beads", "beads.db"))
             cookie = db.execute("pragma schema_version").fetchone()[0]
-            for order in CHANGES[kind]:
-                db.execute(order.replace("COOKIE", str(cookie)))
+            for order in orders:
+                if db.execute(order.replace("COOKIE", str(cookie))).rowcount == 0:
+                    sys.exit(f"make.py: {order} changed nothing")
             db.commit()
             db.execute("pragma wal_checkpoint(truncate)")
             db.close()
+        return steps
+
+    def in_wal(start, order):
+        """The order done by SQLite and left in the WAL, which the last connection would empty as it closes."""
+        def steps(place):
+            start(place)
+            paths = [os.path.join(place, ".beads", "beads.db" + end) for end in ("", "-wal", "-shm")]
+            db = sqlite3.connect(paths[0])
+            db.execute("pragma wal_checkpoint(truncate)")
+            db.execute(order)
+            db.commit()
+            files = []
+            for path in paths:
+                with open(path, "rb") as f:
+                    files.append(f.read())
+            db.close()
+            for path, data in zip(paths, files):
+                with open(path, "wb") as f:
+                    f.write(data)
         return steps
 
     # Each kind: the file to start from, the steps, and, if the cases take the file from here, the metadata.json, or "".
@@ -268,7 +432,37 @@ def main():
              "advanced": (line("A-1", T, comments=[said(5)]), advanced, ""),
              "reallocated": (line("A-1", T, comments=[said(5)]), reallocated, ""),
              "dirty_same_second": (line("A-1", T), dirty_same_second, ""),
-             **{kind: (line("A-1", T), changed(kind), "") for kind in CHANGES}}
+             **{kind: (line("A-1", T), changed(settled, orders), "") for kind, orders in CHANGES.items()},
+             "rich": (RICH, rich, ""),
+             **{kind: (RICH, changed(rich, orders), "") for kind, orders in CHANGES_OF_RICH.items()},
+             "wide": (WIDE, clean, ""), "loose": (LOOSE, clean, ""),
+             "paired": (line("A-1", T) + line("A-2", T, id="a-2", dependencies=[
+                 link("a-2", "a-1", "blocks"), link("a-2", "a-1", "blocks", created_at=LATER, created_by="y"),
+                 link("a-2", "a-1", "blocks", created_at=LATER, created_by="z")]), clean, ""),
+             "closed": (line("A-1", T) + line("A-2", T, id="a-2", is_template=True), closed, ""),
+             "below": (line("A-1", T, original_size=-1, compaction_level=-129) + line("A-2", T, id="a-2", original_size=-32768, compaction_level=-32769)
+                       + line("A-3", T, id="a-3", original_size=-(1 << 31), compaction_level=-(1 << 31) + 1), clean, ""),
+             "policed": (line("A-1", T), policed("done now"), ""),
+             "policed_past": (line("A-1", T), policed("x", "--bypass-policy", "--bypass-reason", "why"), ""),
+             "bypassed": (line("A-1", T) + line("A-2", LATER, id="a-2", status="closed", closed_at=LATER, bypassed_policy=True), clean, ""),
+             "bypassed_empty": (line("A-1", T) + line("A-2", LATER, id="a-2", status="closed", closed_at=LATER, bypassed_policy=True,
+                                                      policy_gates_fired=[]), clean, ""),
+             "bypassed_nothing": (line("A-1", T) + line("A-2", LATER, id="a-2", status="closed", closed_at=LATER, bypassed_policy=True,
+                                                        bypass_reason="")
+                                  + line("A-3", LATER, id="a-3", status="closed", closed_at=LATER, bypassed_policy=True), clean, ""),
+             **{f"version_{number}{end}": (line("A-1", T), changed(start, (f"pragma user_version = {number}",)), "")
+                for number in (0, 12, 18, 20) for end, start in (("", clean), ("_dirty", dirty))},
+             "version_0_viewed": (line("A-1", T), changed(clean, (VIEW, "pragma user_version = 0")), ""),
+             "version_0_indexed": (line("A-1", T), changed(clean, ("create index more on issues(title)", "pragma user_version = 0")), ""),
+             **{f"version_{number}_in_wal": (line("A-1", T), in_wal(clean, f"pragma user_version = {number}"), "") for number in (12, 18)},
+             "wide_older": (WIDE, changed(clean, (OLDER,)), ""), "loose_older": (LOOSE, changed(clean, (OLDER,)), ""),
+             **{f"older_{name}": (line("A-1", T) + row, changed(clean, (OLDER,)), "") for name, row in {
+                 "plain": line("A-2", T, id="a-2", dependencies=[link("a-2", "a-1", "blocks"), link("a-2", "a-1", "blocks", created_at=LATER)]),
+                 "nobody": line("A-2", T, id="a-2", dependencies=[link("a-2", "a-404", "blocks")]),
+                 "nobody_first": line("A-2", T, id="a-2", dependencies=[link("a-2", "a-404", "blocks"), link("a-2", "a-1", "blocks")]),
+                 "ephemeral": line("E", T, id="a-2", ephemeral=True),
+                 "passing": line("E", T, id="a-2", ephemeral=True) + line("A-3", T, id="a-3", dependencies=[link("a-3", "a-2", "blocks")]),
+                 "tomb": line("T", T, id="a-2", status="tombstone", deleted_at=T)}.items()}}
     here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "databases.json")
     try:
         with open(here, encoding="utf-8") as f:
