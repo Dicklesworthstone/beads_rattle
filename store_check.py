@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """The shell's reader of `br`'s database (shell/src/store.rt, DISC-022), on copies of the real trackers.
 
-    CORPUS=LIST python3 -I store_check.py BR PORT WORK
+    CORPUS=LIST python3 -I store_check.py BR CLOCK PORT WORK
 
-CORPUS names a file that lists the trackers' issues.jsonl, one on a line, as for corpus_check.py. For each tracker with a
-database, what `br` reads of it (the database with the files of its engine, issues.jsonl, config.yaml and metadata.json)
-is copied twice into WORK, a new empty folder, where the copies stay. The trackers are only read, and one whose files
-changed while they were copied is counted apart. Then, on the copies, with an empty home folder:
+BR and CLOCK as for legacy/oracle.py. CORPUS names a file that lists the trackers' issues.jsonl, one on a line, as for
+corpus_check.py. For each tracker with a database, what `br` reads of it (the database with the files of its engine,
+issues.jsonl, config.yaml and metadata.json) is copied into WORK, a new empty folder, where the copies stay. The trackers
+are only read, and one whose files changed while they were copied is counted apart. Then, on the copies, with an empty
+home folder:
 
 - the port's decision against the rule, with what real SQLite reads of the same copy as its input: where they differ, the
   reader is wrong;
 - where the port answers, `br list --json` with its database against the port: where they differ, or where `br` fails,
   the rule is wrong. A copy can catch the database in the middle of a write, so where `br` fails it runs again on a
   third copy of the same bytes;
-- where the port refuses, `br` with its database against `br --no-db`: what the safe default costs.
+- where the port refuses, `br` with its database against `br --no-db`: what the safe default costs;
+- `comments add` to the first issue of the file, with the database and with `--no-db`, by each on a copy of its own: where the
+  port answers, it has to say what `br` says and to leave the same issues.jsonl; and where both refuse, the same locks.
 
 It prints counts only, since the trackers are private. Exit status 1 if the reader or the rule is wrong anywhere.
 """
@@ -29,6 +32,9 @@ import tempfile
 
 AHEAD = b"database here may hold"  # the port's refusal of DISC-022
 SETUP = b"would read something here that the port doesn't"  # of DISC-020
+SHUT = b"br can't open or make its database here"  # S13.7
+NOW = "1790000000"  # as in legacy/oracle.py
+SCHEMA, WITNESS = 19, "schema-19.contract-v19-typed-dependencies-exact-ddl-version-domain-cookie-fenced.cookie-"  # store.rt
 QUIET = {"needs_flush": "false", "jsonl_unimported_source": "false", "jsonl_row_receipt_version": "1"}
 
 
@@ -87,6 +93,7 @@ def expected(folder):
     try:
         db = sqlite3.connect(path, timeout=5)
         try:
+            version, cookie = (db.execute(f"pragma {name}").fetchone()[0] for name in ("user_version", "schema_version"))
             meta = dict(db.execute("select key, value from metadata"))
             dirty = db.execute("select count(*) from dirty_issues").fetchone()[0]
             columns = [row[1] for row in db.execute("pragma table_info(issues)")]
@@ -99,6 +106,8 @@ def expected(folder):
     # br reads a path that is NULL or empty as none, and the port refuses one that isn't text.
     if any(not isinstance(row[0], str) or not (row[1] is None or isinstance(row[1], str)) for row in rows):
         return "refuse_unreadable"
+    if version != SCHEMA or meta.get("runtime_schema_witness_v1") != f"{WITNESS}{cookie}":
+        return "refuse_schema"
     if dirty:
         return "refuse_dirty"
     if any(key.startswith("sync_merge_pending") for key in meta):
@@ -137,10 +146,53 @@ def run(command, place, env):
     return done.returncode, done.stdout, done.stderr
 
 
+def first_id(jsonl):
+    with open(jsonl, "rb") as f:
+        for line in f:
+            try:
+                return json.loads(line)["id"]
+            except (ValueError, KeyError, TypeError):
+                pass
+    return "none"
+
+
+def left(place):
+    """issues.jsonl after a write, and which locks are there: the database's and the file's by the folder's path."""
+    with open(os.path.join(place, ".beads", "issues.jsonl"), "rb") as f:
+        text = f.read()
+    return text, sorted(name.rpartition("-")[0] or name for name in os.listdir(os.path.join(place, ".beads"))
+                        if name == ".write.lock" or name.startswith((".br-db-write-", ".br-jsonl-write-")))
+
+
+def written(folder, place, br, port, env, clock):
+    """`comments add` by both, each on a copy of its own: what to count, and whether the port is wrong."""
+    found = []
+    for option in ([], ["--no-db"]):
+        ends = []
+        for who, command in (("br", [br]), ("port", [port, "--now", NOW])):
+            copy = copied(folder, os.path.join(place, who + "".join(option)))
+            more = {"LD_PRELOAD": clock, "FIXED_CLOCK": NOW} if who == "br" else {}
+            done = run([*command, "comments", "add", first_id(os.path.join(copy, ".beads", "issues.jsonl")), "one more", "--json", *option],
+                       copy, env | more)
+            ends.append((done, left(copy)))
+        (theirs, their_files), (mine, my_files) = ends
+        what = "a write" + " with --no-db" * bool(option)
+        if mine[0] == 0:
+            wrong = theirs[0] != 0 or mine[1] != theirs[1] or my_files[0] != their_files[0]
+            found.append((f"{what}: port answers, " + (f"WRONG: br ends with {theirs[0]}" if theirs[0] else "WRONG: br differs" if wrong else "as br does"),
+                          wrong))
+        elif theirs[0] == 0:
+            found.append((f"{what}: port refuses, br answers", False))
+        else:
+            same = my_files == their_files
+            found.append((f"{what}: both refuse, " + ("with the same files" if same else "with other locks"), False))
+    return found
+
+
 def main():
-    if len(sys.argv) != 4 or "CORPUS" not in os.environ:
+    if len(sys.argv) != 5 or "CORPUS" not in os.environ:
         sys.exit(__doc__)
-    br, port, work = sys.argv[1], os.path.abspath(sys.argv[2]), sys.argv[3]
+    br, clock, port, work = sys.argv[1], os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3]), sys.argv[4]
     if not os.path.isdir(work) or os.listdir(work):
         sys.exit("WORK has to be an empty folder")
     home = tempfile.mkdtemp(prefix="home-", dir=work)
@@ -165,6 +217,13 @@ def main():
         theirs = run([br, "list", "--json"], places["a"], env)
         if mine[0] == 7 and SETUP in mine[2]:
             counts["port refuses the setup (DISC-020)"] += 1
+            continue
+        if os.path.isfile(os.path.join(folder, "issues.jsonl")):
+            for what, is_wrong in written(folder, os.path.join(work, str(number)), br, port, env, clock):
+                counts[what] += 1
+                wrong += is_wrong
+        if mine[0] == 7 and SHUT in mine[2]:
+            counts["port says that br can't open the database, and br " + ("fails" if theirs[0] else "ANSWERS")] += 1
             continue
         decision = "answer" if mine[0] == 0 else "refuse" if mine[0] == 7 and AHEAD in mine[2] else f"status {mine[0]}"
         if decision == "answer" and rule != "answer":

@@ -131,7 +131,7 @@ The reader of `br`'s database (`shell/src/store.rt`, DISC-022) has one more chec
 reads of each real tracker, which prints counts: the port's decision against the same rule on what SQLite reads of the copy,
 and, where the port answers, `br` with its database against the port. No case needs the WAL, a row shorter than its table or a
 column after a constraint to decide, so a bug there shows only in that run. Run it after a change of `store.rt`:
-`CORPUS=LIST python3 -I store_check.py BR PORT WORK`, with WORK a new empty folder.
+`CORPUS=LIST python3 -I store_check.py BR legacy/fixed_clock.so PORT WORK`, with WORK a new empty folder.
 
 The shell's YAML reader (`setup.rt`, `write.rt`) is checked against `br`'s own parser, `serde_norway` 0.9.42, in
 `legacy/yamldiff`: `assemble.sh` copies the reader's functions into a Rust program that runs both on random YAML and on the real
