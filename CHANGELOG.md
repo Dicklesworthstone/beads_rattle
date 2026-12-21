@@ -41,10 +41,19 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
   DISC-022), and reads both forms of date that `br` writes, and a comment's number where `br`'s engine writes it into the record
 - Named pipes beside the database: the oracle makes them (`fifo:`). The port had **waited without end** at three, where `br`
   reads one as empty, refused at a journal beside a database where `br` answers, and answered at two where `br` fails. Its
-  reader opens without waiting now, and where `br` itself waits without end the port refuses (S13.7.3, S13.7.7). The goldens
-  were captured again, and all earlier ones stayed equal byte for byte
+  reader opens without waiting now, and where `br` itself waits without end the port refuses (S13.7.3, S13.7.7). Beside a
+  certificate that is a named pipe, where the WAL has changes, `br` ends with 0 in some runs and with 7 in others: no golden
+  holds that, and the port refuses there too. The goldens were captured again, and all 3,454 earlier ones stayed equal byte
+  for byte
 - The last three survivors of the planted bugs each got the case that decides: a stored WAL frame's sum alone, a schema cell
   placed in its page's header, and a named pipe at the journal of a database that is gone
+- Once the reader compared dates, the cases of three flags were refused for that reason too, and planted bugs that ignored the
+  flags survived. Each flag now has a database where it alone decides. **A change that `br` makes in the second of an issue's
+  dates leaves the dates as they were**: then only the row of `dirty_issues` tells of it, and `br` prints its own title. For
+  `needs_flush` and `jsonl_unimported_source`, which `br` sets only beside another difference, SQL sets them alone
+- `legacy/databases/make.py` stops where the clock's library is missing: the loader skips it with a warning, and `br` had run on
+  the real clock
+- 158 more cases, 3,546 in all, and 25 more planted bugs in the shell, 375 in all
 - A random write found a refusal that no page named: `metadata` that isn't JSON in a dependency that is there twice, where `br` drops
   one before it looks (DISC-010)
 

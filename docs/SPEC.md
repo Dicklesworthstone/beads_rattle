@@ -406,7 +406,9 @@ spec in AnTT has none of them, and only the goldens test them.
   `--no-db` the port answers only if there is none, or if it has no row in `dirty_issues`, `needs_flush` and
   `jsonl_unimported_source` are absent or `false`, `jsonl_row_receipt_version` is absent or `1`, there is no `sync_merge_pending_v1`
   or `_v2`, and `jsonl_content_hash` is the file's: SHA-256 of each line that isn't blank, without the ASCII white space around it
-  (not `\x0b`), and `\n` after it. Each row of `issues` must be an issue that the port reads from the file, by its id: `br` writes
+  (not `\x0b`), and `\n` after it. Each of these decides alone: a change that `br` makes in the second of an issue's dates
+  leaves the dates as they were, and then only the row in `dirty_issues` tells of it, where `br` answers with its own row.
+  Each row of `issues` must be an issue that the port reads from the file, by its id: `br` writes
   no tombstone that has expired, and keeps its row, also where a line that it didn't import stands for it in a count. Lines
   that the database lacks are lines that `br` didn't import, which S3 leaves out. For a read, the row must also have the
   `source_repo_path` of that issue's line, where NULL or empty is none: `br` prints its own, and never writes it to the file.
