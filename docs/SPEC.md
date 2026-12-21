@@ -414,11 +414,12 @@ spec in AnTT has none of them, and only the goldens test them.
   `--no-auto-import` and `--allow-stale` have `br` skip its import, and answer from the database as it is. Where the port
   answers, the database holds the file and the import would change nothing, so they change nothing there.
   Cases: db_*, add_db_*
-- **S13.4** The folder is the next one from here upwards that has a folder `.beads`. DISC-020: `br` also takes a `_beads` there. If there
-  is none, it is refused. The path of `-f` counts from where the program began. A tracker without `issues.jsonl` has no issues. A
-  write there is refused, and leaves `.write.lock` and the lock for the database.
-  Cases: setup_ready_below, setup_show_below, setup_list_below, setup_list_below_*, add_setup_below, add_setup_below_file,
-  add_setup_below_file_above, setup_list_no_file, setup_ready_no_file, setup_show_no_file, add_setup_no_file
+- **S13.4** The folder is the next one from here upwards that has a folder `.beads`. A file of that name is none, and neither is a link
+  that leads nowhere. DISC-020: `br` also takes a `_beads` there. If there is none, it is refused. The path of `-f` counts from where
+  the program began. A tracker without `issues.jsonl` has no issues. A write there is refused, and leaves `.write.lock` and the lock
+  for the database.
+  Cases: setup_ready_below, setup_show_below, setup_list_below, setup_*_below_*, add_setup_below, add_setup_below_*,
+  setup_list_no_file, setup_ready_no_file, setup_show_no_file, add_setup_no_file
 - **S13.5** The rules of the project. `.beads/policy.yaml` is read by every command, and `.beads/routes.jsonl` by those that take an id,
   as are the routes of a town: a folder with `mayor/town.json`, this one or one above. Blank lines and comments are no rules, and
   a folder in the place of `routes.jsonl` or `town.json` isn't there. Anything else is refused, status 7 (DISC-025), after a write has

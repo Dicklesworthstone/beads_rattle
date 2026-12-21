@@ -38,7 +38,9 @@ A wrong command line stays status 2, also without its text. `br` has status 2 fo
 it reports an error, as JSON or on standard error. That is a refusal. Status 5 of `dep cycles` is an answer in each
 format: there are cycles. It is also the status of a file that is refused, and then `br` reports an error, too.
 
-ORACLE_WS names the folder for all this. Calls of `ready` and `blocked` that share it wait for each other.
+ORACLE_WS names the folder for all this. Calls of `ready` and `blocked` share its folder `shared`, and wait for each other.
+Both programs look for `.beads` upwards from where they run, so a tracker above the call's folder could answer for a case that
+has none. The oracle refuses to run where there is one.
 """
 import base64
 import contextlib
@@ -66,9 +68,23 @@ LOCKS = {"jsonl": (b"beads-rust-jsonl-write-authority-v1\0", ".beads/issues.json
 
 @contextlib.contextmanager
 def only_one(ws):
+    place = os.path.join(ws, "shared")
+    os.makedirs(place, exist_ok=True)
     with open(os.path.join(ws, "lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        yield ws
+        yield place
+
+
+def tracker_above(ws):
+    """A tracker in the workspace or in a folder above it, as `br` looks for one (discover_beads_dir), or None."""
+    here = os.path.realpath(ws)
+    while True:
+        for name in (".beads", "_beads"):
+            if os.path.isdir(os.path.join(here, name)):
+                return os.path.join(here, name)
+        if os.path.dirname(here) == here:
+            return None
+        here = os.path.dirname(here)
 
 
 def command_words(args):
@@ -227,6 +243,9 @@ def main():
     here = os.path.dirname(os.path.abspath(__file__))
     ws = os.path.abspath(os.environ.get("ORACLE_WS") or os.path.join(here, "..", ".oracle"))
     os.makedirs(os.path.join(ws, "home"), exist_ok=True)
+    above = tracker_above(ws)
+    if above:
+        sys.exit(f"oracle: {above} would answer for a case without a tracker. Set ORACLE_WS to a folder below none.")
     env = {"HOME": os.path.join(ws, "home"), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "TZ": "UTC"}
     bundle = None
     tty = False

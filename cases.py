@@ -1430,6 +1430,11 @@ for name, text in (("folder", FOLDER_LINK), ("tracker", TRACKER_LINK), ("file", 
     case(f"setup_ready_link_{name}", text, ["@bundle", "ready", "--json"])
     case(f"setup_show_link_{name}", text, ["@bundle", "show", "a-1", "--json"])
     add(f"setup_link_{name}", text, "a-1", "hi", "--json", before=["@bundle"])
+# A dead link at .beads isn't a folder: br looks on above it.
+BELOW_DEAD = configured("", root={"sub/.beads": "link:none"})
+for name, args in (("ready", ["ready", "--json"]), ("show", ["show", "a-1", "--json"]), ("list", LIST)):
+    case(f"setup_{name}_below_link_dead", BELOW_DEAD, ["@bundle", "@in=sub", *args])
+add("setup_below_link_dead", BELOW_DEAD, "a-1", "hi", "--json", before=["@bundle", "@in=sub"])
 add("setup_link_note", configured("", root={"note.txt": "from a file\n", "n": "link:note.txt"}), "a-1", "-f", "n", "--json", before=["@bundle"])
 # What can't be read or written
 for name, text in (("file_none", bundle(**{"issues.jsonl": "mode:0:" + ONE})),
