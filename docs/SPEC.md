@@ -348,8 +348,8 @@ read the file writes. The answer is standard output, the status, and the files a
   `br` also takes the end of one (DISC-012). Cases: add_missing, add_tombstone, add_comments_renumbered, add_empty_file,
   add_refused_file, add_upper_id, add_partial_id, add_export_comments_same_twice, add_random_*
 - **S12.2** The text: the file of `--file`, or `-m`/`--message`, or the words, joined by one space, in that order. Refused if it is
-  blank, holds a NUL, or the file can't be read or isn't UTF-8. `-f -` reads standard input, which is empty here. Cases: add_words,
-  add_message*, add_file*, add_no_text, add_empty, add_blank, add_wide_blank, add_escapes, add_text_like_option
+  blank, holds a NUL, or the file can't be read or isn't UTF-8. `-f -` reads standard input. Cases: add_words,
+  add_message*, add_file*, add_stdin_*, add_no_text, add_empty, add_blank, add_wide_blank, add_escapes, add_text_like_option
 - **S12.3** The author: `--author` unless it is blank, then the actor of S12.4 if it comes from `--actor`, `BD_ACTOR` or the config,
   then the first of `BD_ACTOR`, `BEADS_ACTOR`, `USER`, `LOGNAME`, `USERNAME` that isn't blank, then `unknown`. Refused if longer than
   200 bytes. Cases: add_author*, add_actor, add_env_*, add_config_actor
@@ -414,3 +414,15 @@ spec in AnTT has none of them, and only the goldens test them.
   `--no-auto-import` and `--allow-stale` have `br` skip its import, and answer from the database as it is. Where the port
   answers, the database holds the file and the import would change nothing, so they change nothing there.
   Cases: db_*, add_db_*
+- **S13.4** The folder is the next one from here upwards that has a folder `.beads`. DISC-020: `br` also takes a `_beads` there. If there
+  is none, it is refused. The path of `-f` counts from where the program began. A tracker without `issues.jsonl` has no issues. A
+  write there is refused, and leaves `.write.lock` and the lock for the database.
+  Cases: setup_ready_below, setup_show_below, setup_list_below, setup_list_below_*, add_setup_below, add_setup_below_file,
+  add_setup_below_file_above, setup_list_no_file, setup_ready_no_file, setup_show_no_file, add_setup_no_file
+- **S13.5** The rules of the project. `.beads/policy.yaml` is read by every command, and `.beads/routes.jsonl` by those that take an id,
+  as are the routes of a town: a folder with `mayor/town.json`, this one or one above. Blank lines and comments are no rules, and
+  a folder in the place of `routes.jsonl` or `town.json` isn't there. Anything else is refused, status 7 (DISC-025), after a write has
+  taken its locks. `br` itself refuses a policy or a route that it can't read, or that isn't UTF-8, there too.
+  Cases: setup_ready_policy_*, setup_list_policy_*, setup_blocked_policy_group, setup_list_status_policy, setup_show_policy_*,
+  add_setup_policy_*, setup_show_routes_*, setup_comments_routes_*, setup_list_routes_*, add_setup_routes_*, setup_show_town,
+  setup_show_town_*, setup_list_town_above_broken, add_setup_town_above_broken

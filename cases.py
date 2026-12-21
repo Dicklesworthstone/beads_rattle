@@ -1350,6 +1350,106 @@ case("setup_ready_env_not_utf8", ONE, ["@USER=hex:ff", "ready", "--json"])
 case("setup_list_env_bd_not_utf8", ONE, ["@BD_NOTE=hex:c328", *LIST])
 add("setup_env_not_utf8", ONE, "a-1", "hi", "--json", before=["@BR_X=hex:80"])
 case("setup_list_startup_cache", ONE, ["@BR_STARTUP_CACHE=1", *LIST])
+# .beads/policy.yaml, which each command loads as it opens its database: one that br can't read, or that breaks a rule, stops
+# it, and `workflow.status_groups.ready` says which statuses are ready.
+REWORK = jsonl(issue("a-1"), issue("a-2", status="rework"), issue("a-3", dependencies=[dep("a-3", "a-2")]))
+CLOSING = "close_policy:\n  require_close_reason:\n    enabled: true\n    min_length: 10\nallow_bypass: false\n"
+for name, policy in (
+        ("group", "workflow:\n  status_groups:\n    ready: [open, rework]\n"),
+        ("group_open", "workflow:\n  status_groups:\n    ready: [open]\n"),
+        ("group_unknown", "workflow:\n  strict: true\n  statuses: [open, closed]\n  status_groups:\n    ready: [open, rework]\n"),
+        ("closing", CLOSING), ("empty", ""), ("comment", "# none yet\n"), ("unknown", "x: 1\n"), ("broken", "a: b: c\n"),
+        ("type", "close_policy: 5\n"), ("not_utf8", "hex:78ff"), ("workflow_type", "workflow: [open]\n")):
+    case(f"setup_ready_policy_{name}", bundle(**{"issues.jsonl": REWORK, "policy.yaml": policy}), ["@bundle", "ready", "--json"])
+    case(f"setup_list_policy_{name}", bundle(**{"issues.jsonl": REWORK, "policy.yaml": policy}), ["@bundle", *LIST])
+case("setup_blocked_policy_group", bundle(**{"issues.jsonl": REWORK, "policy.yaml": "workflow:\n  status_groups:\n    ready: [open, rework]\n"}),
+     ["@bundle", "blocked", "--json"])
+case("setup_list_policy_folder", configured("", **{"policy.yaml__x": ""}), ["@bundle", *LIST])
+case("setup_list_status_policy", bundle(**{"issues.jsonl": ONE, "policy.yaml": "workflow:\n  statuses: [open, rework]\n"}),
+     ["@bundle", *LIST, "--status", "rework"])
+for name, policy in (("closing", CLOSING), ("broken", "a: b: c\n")):
+    case(f"setup_show_policy_{name}", configured("", **{"policy.yaml": policy}), ["@bundle", "show", "a-1", "--json"])
+    add(f"setup_policy_{name}", configured("", **{"policy.yaml": policy}), "a-1", "hi", "--json", before=["@bundle"])
+# .beads/routes.jsonl, for the commands that take an id: each line is a route, blank or a comment.
+for name, routes in (("broken", "{}\n"), ("word", "x\n"), ("comment", "# prefix\n\n  # more\n"), ("comment_broken", "# one\n{}\n"),
+                     ("comment_crlf", "\r\n# one\r\n"), ("empty", ""), ("not_utf8", "hex:23ff0a"),
+                     ("here", '{"prefix":"a-","path":"."}\n'), ("other", '{"prefix":"b-","path":"elsewhere"}\n')):
+    case(f"setup_show_routes_{name}", configured("", **{"routes.jsonl": routes}), ["@bundle", "show", "a-1", "--json"])
+case("setup_show_routes_folder", configured("", **{"routes.jsonl__x": ""}), ["@bundle", "show", "a-1", "--json"])
+for name, routes in (("broken", "{}\n"), ("comment", "# prefix\n")):
+    case(f"setup_comments_routes_{name}", configured("", **{"routes.jsonl": routes}), ["@bundle", "comments", "a-1", "--json"])
+    case(f"setup_list_routes_{name}", configured("", **{"routes.jsonl": routes}), ["@bundle", *LIST])
+    add(f"setup_routes_{name}", configured("", **{"routes.jsonl": routes}), "a-1", "hi", "--json", before=["@bundle"])
+# A town: mayor/town.json here or in a folder above, whose .beads/routes.jsonl counts too.
+BELOW = {"t/.beads/issues.jsonl": ONE, "t/.beads/config.yaml": "issue_prefix: zz\n"}
+case("setup_show_town", configured("", root={"mayor/town.json": "{}"}), ["@bundle", "show", "a-1", "--json"])
+case("setup_show_town_folder", configured("", root={"mayor/town.json/x": ""}), ["@bundle", "show", "a-1", "--json"])
+case("setup_show_town_above", bundle(root={"mayor/town.json": "{}", **BELOW}), ["@bundle", "@in=t", "show", "a-1", "--json"])
+case("setup_show_town_above_broken", bundle(root={"mayor/town.json": "{}", **BELOW}, **{"routes.jsonl": "{\n"}),
+     ["@bundle", "@in=t", "show", "a-1", "--json"])
+case("setup_list_town_above_broken", bundle(root={"mayor/town.json": "{}", **BELOW}, **{"routes.jsonl": "{\n"}),
+     ["@bundle", "@in=t", *LIST])
+add("setup_town_above_broken", bundle(root={"mayor/town.json": "{}", **BELOW}, **{"routes.jsonl": "{\n"}), "a-1", "hi", "--json",
+    before=["@bundle", "@in=t"])
+# In a folder below the one with .beads, which br looks for upwards. What isn't a folder doesn't count, and _beads does.
+for name, args in (("ready", ["ready", "--json"]), ("show", ["show", "a-1", "--json"]), ("list", LIST)):
+    case(f"setup_{name}_below", configured(""), ["@bundle", "@in=sub/deep", *args])
+add("setup_below", configured(""), "a-1", "hi", "--json", before=["@bundle", "@in=sub/deep"])
+add("setup_below_file", configured("", root={"sub/note.txt": "from below\n"}), "a-1", "-f", "note.txt", "--json", before=["@bundle", "@in=sub"])
+add("setup_below_file_above", configured("", root={"note.txt": "from above\n"}), "a-1", "-f", "note.txt", "--json", before=["@bundle", "@in=sub"])
+case("setup_list_below_other", configured("", root=BELOW | {"t/.beads/issues.jsonl": OTHER}), ["@bundle", "@in=t/sub", *LIST])
+case("setup_list_below_beads_file", configured("", root={"sub/.beads": "x"}), ["@bundle", "@in=sub", *LIST])
+case("setup_list_below_underscore", configured("", root={"sub/_beads/issues.jsonl": OTHER, "sub/_beads/config.yaml": "issue_prefix: zz\n"}),
+     ["@bundle", "@in=sub", *LIST])
+case("setup_list_below_git_file", configured("", root={"sub/.git": "gitdir: ../modules/x\n"}), ["@bundle", "@in=sub", *LIST])
+case("setup_list_below_worktree", configured("", root=MAIN), ["@bundle", "@in=sub", *LIST])
+case("setup_list_below_policy", configured("", **{"policy.yaml": "a: b: c\n"}), ["@bundle", "@in=sub", *LIST])
+# A tracker without its file
+case("setup_list_no_file", bundle(), ["@bundle", *LIST])
+case("setup_ready_no_file", bundle(), ["@bundle", "ready", "--json"])
+case("setup_show_no_file", bundle(), ["@bundle", "show", "a-1", "--json"])
+add("setup_no_file", bundle(), "a-1", "hi", "--json", before=["@bundle"])
+# Symbolic links. br follows one at .beads if it leads to a folder of that name, refuses one at issues.jsonl that leads out of
+# the folder and one at its lock, and keeps the change in its database alone where .br_history is one.
+ELSEWHERE = {"real/issues.jsonl": ONE, "real/config.yaml": "issue_prefix: zz\n"}
+FOLDER_LINK = json.dumps(ELSEWHERE | {".beads": "link:real"})
+TRACKER_LINK = json.dumps({"t/.beads/issues.jsonl": ONE, "t/.beads/config.yaml": "issue_prefix: zz\n", ".beads": "link:t/.beads"})
+FILE_LINK = bundle(root=ELSEWHERE, **{"issues.jsonl": "link:../real/issues.jsonl"})
+for name, text in (("folder", FOLDER_LINK), ("tracker", TRACKER_LINK), ("file", FILE_LINK),
+                   ("file_inside", bundle(**{"data.jsonl": ONE, "issues.jsonl": "link:data.jsonl"})),
+                   ("file_dead", bundle(**{"issues.jsonl": "link:none.jsonl"})),
+                   ("folder_dead", json.dumps({".beads": "link:none"})),
+                   ("lock", configured("", **{"other": "", ".write.lock": "link:other"})),
+                   ("history", configured("", **{"other__x": "", ".br_history": "link:other"})),
+                   ("touched", configured("", **{"other": "old", "last-touched": "link:other"})),
+                   ("config", bundle(**{"issues.jsonl": ONE, "other.yaml": "actor: zed\n", "config.yaml": "link:other.yaml"})),
+                   ("copy", bundle(**{"issues.jsonl": ONE, "old.jsonl": "old\n",
+                                      ".br_history__issues.20260920_000000_000000000.jsonl": "link:../old.jsonl"})),
+                   ("policy_dead", configured("", **{"policy.yaml": "link:none"}))):
+    case(f"setup_list_link_{name}", text, ["@bundle", *LIST])
+    case(f"setup_ready_link_{name}", text, ["@bundle", "ready", "--json"])
+    case(f"setup_show_link_{name}", text, ["@bundle", "show", "a-1", "--json"])
+    add(f"setup_link_{name}", text, "a-1", "hi", "--json", before=["@bundle"])
+add("setup_link_note", configured("", root={"note.txt": "from a file\n", "n": "link:note.txt"}), "a-1", "-f", "n", "--json", before=["@bundle"])
+# What can't be read or written
+for name, text in (("file_none", bundle(**{"issues.jsonl": "mode:0:" + ONE})),
+                   ("file_read", bundle(**{"issues.jsonl": "mode:444:" + ONE})),
+                   ("file_all", bundle(**{"issues.jsonl": "mode:666:" + ONE})),
+                   ("config_none", bundle(**{"issues.jsonl": ONE, "config.yaml": "mode:0:issue_prefix: zz\n"})),
+                   ("metadata_none", configured("", **{"metadata.json": "mode:0:{}"})),
+                   ("policy_none", configured("", **{"policy.yaml": "mode:0:"})),
+                   ("routes_none", configured("", **{"routes.jsonl": "mode:0:"})),
+                   ("folder_none", configured("", root={".beads/": "mode:0"}))):
+    case(f"setup_list_mode_{name}", text, ["@bundle", *LIST])
+    case(f"setup_show_mode_{name}", text, ["@bundle", "show", "a-1", "--json"])
+    add(f"setup_mode_{name}", text, "a-1", "hi", "--json", before=["@bundle"])
+add("setup_mode_folder_read", configured("", root={".beads/": "mode:555"}), "a-1", "hi", "--json", before=["@bundle"])
+add("setup_mode_history_read", configured("", **{".br_history__": "mode:555"}), "a-1", "hi", "--json", before=["@bundle"])
+add("setup_mode_note_none", configured("", root={"note.txt": "mode:0:text\n"}), "a-1", "-f", "note.txt", "--json", before=["@bundle"])
+add("setup_history_file", configured("", **{".br_history": "x"}), "a-1", "hi", "--json", before=["@bundle"])
+# What the program reads from standard input, for `-f -`
+for name, text in (("text", "from stdin\n\n"), ("blank", " \n"), ("nul", "hex:610062"), ("not_utf8", "hex:61ff")):
+    add("stdin_" + name, ONE, "a-1", "-f", "-", "--json", before=["@stdin=" + text])
 for name, config, more in (
         ("no_db", "no-db: true\n", []),
         ("auto_flush_off", "sync:\n  auto_flush: false\n", []),

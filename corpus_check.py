@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""All but `ready` and `blocked`, of real trackers, against `br` with a database that has just read the file.
+"""The commands that read, on real trackers, against `br` with a database that has just read the file: on the file alone, and
+again with the files that stand beside it in .beads/ and change what `br` does.
 
     CORPUS=LIST python3 -I corpus_check.py BR PORT [JOBS]
 
@@ -24,12 +25,16 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 SHOWN = 40  # issues of each file
+# What br reads in .beads/ besides the issues and its database, by a trace of the files that it opens.
+BESIDE = ("config.yaml", "metadata.json", "policy.yaml", "routes.jsonl")
 
 
 def questions(path, rng):
     """Lists that people ask for, and then issues: some at random, and some of each kind that is worth a look."""
     rows = [json.loads(line) for line in path.read_bytes().split(b"\n") if line.strip()]
     labels = sorted({label for row in rows for label in row.get("labels") or []})
+    yield ["ready", "--json"]
+    yield ["blocked", "--json"]
     yield ["list", "--json"]
     yield ["list", "--json", "--all"]
     yield ["list", "--json", "--all", "--limit", "20"]
@@ -62,6 +67,19 @@ def questions(path, rng):
         at = rng.randrange(len(words))
         text = rng.choice([words[at], words[at].upper(), words[at][1:5], " ".join(words[at:at + 2])]).lstrip("-")
         yield ["search", text or "a", "--json", *rng.choice([[], ["--all"], ["--limit", "0"], ["--all", "--limit", "3"]])]
+
+
+def few_questions(path, rng):
+    """One of each command, for a folder with the files beside the issues."""
+    ids = [json.loads(line)["id"] for line in path.read_bytes().split(b"\n") if line.strip()]
+    yield ["ready", "--json"]
+    yield ["blocked", "--json"]
+    yield ["list", "--json"]
+    yield ["dep", "cycles", "--json"]
+    if ids:
+        yield ["show", rng.choice(ids), "--json"]
+        yield ["comments", rng.choice(ids), "--json"]
+    yield ["search", "a", "--json"]
 
 
 def first_difference(a, b):
@@ -122,27 +140,45 @@ def by_br_query(place, words, br, env, ours):
 
 
 def check(job):
+    """The questions on the file alone, which test the core on every tracker, and a few with the files beside it."""
     number, path, br, port = job
-    found, rng = Counter(), random.Random(number)
+    found = asked(number, path, br, port, questions(path, random.Random(number)), ())
+    beside = [name for name in BESIDE if (path.parent / name).is_file()]
+    if beside:
+        found["files beside the issues: trackers"] += 1
+        found += asked(number, path, br, port, few_questions(path, random.Random(number)), beside)
+    return found
+
+
+def asked(number, path, br, port, words_of_each, beside):
+    found = Counter()
     with tempfile.TemporaryDirectory() as folder:
         place = pathlib.Path(folder)
         (place / ".beads").mkdir()
         shutil.copyfile(path, place / ".beads/issues.jsonl")
+        for name in beside:
+            shutil.copyfile(path.parent / name, place / ".beads" / name)
         env = {"HOME": folder, "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "TZ": "UTC"}
-        for words in questions(path, rng):
+        for words in words_of_each:
             theirs = subprocess.run([br, *words], cwd=place, env=env, capture_output=True, check=False)
             ours = subprocess.run([port, *words], cwd=place, env=env, capture_output=True, check=False)
-            name = words[0]
+            name = words[0] + (", beside" if beside else "")
             answered = theirs.returncode == 0 or (theirs.returncode == 5 and theirs.stdout.startswith(b'{"cycles":'))
-            if not answered:
+            if answered and ours.returncode == 7 and ours.stderr.startswith(b"error: br follows rules here") and (
+                    "policy.yaml" in beside or "routes.jsonl" in beside):
+                found[name + ": only the port refuses, the project's rules (DISC-025)"] += 1
+            elif answered and ours.returncode == 7 and ours.stderr.startswith(b"error: br would read something here") and (
+                    "config.yaml" in beside or "metadata.json" in beside):
+                found[name + ": only the port refuses, the folder's setup (DISC-015, DISC-020)"] += 1
+            elif not answered:
                 found[name + ": both refuse" if ours.returncode == 7 else name + ": ONLY BR REFUSES"] += 1
-            elif ours.returncode == 7 and name == "search" and not words[1].isascii():
+            elif ours.returncode == 7 and words[0] == "search" and not words[1].isascii():
                 found["search: only the port refuses, a text beyond ASCII (DISC-016)"] += 1
             elif ours.returncode == 7:
                 found[name + ": ONLY THE PORT REFUSES, without a number"] += 1
             elif ours.returncode == theirs.returncode and ours.stdout == theirs.stdout:
                 found[name + ": equal"] += 1
-            elif name == "search" and ours.returncode == 0 and by_br_query(place, words, br, env, ours.stdout):
+            elif words[0] == "search" and ours.returncode == 0 and by_br_query(place, words, br, env, ours.stdout):
                 found["search: br's engine misses what its own query finds by SQLite (DISC-017)"] += 1
             else:
                 found[name + ": DIFFERS"] += 1
