@@ -1772,8 +1772,9 @@ thrice("db", "page_cell_start", SETTLED | {MAIN: patched(main, (4096 + 8, b"\0\1
 # The one cell of the schema's last leaf, page 79, placed in the page's own header, where the bytes behind it read as a
 # row with no values: where the cells begin (5, 6), the count of free bytes (7), and the cell's place (8, 9).
 thrice("db", "page_schema_cell", SETTLED | {MAIN: patched(main, (78 * 4096 + 5, b"\1\0\1\0\5"))}, file=own)
-# What `settled` becomes by one change, and the list of free pages: its first page is 80, which names 6 more.
-for kind in ("merging", "merging_old", "unchecked", "indexed", "triggered", "freed"):
+# What `settled` becomes by one change, and the list of free pages: its first page is 80, which names 6 more. Then each
+# flag that says the database holds what the file doesn't, where nothing else says so.
+for kind in ("merging", "merging_old", "unchecked", "indexed", "triggered", "freed", "dirty_same_second", "flush_needed", "unimported"):
     thrice("db", kind, {path: data for path, data in DATABASES[kind].items() if path != "issues.jsonl"}, file=DATABASES[kind]["issues.jsonl"])
 FREED = {path: data for path, data in DATABASES["freed"].items() if path != "issues.jsonl"}
 for name, change in (("next", (79 * 4096, bytes([0, 0, 0, 80]))), ("next_far", (79 * 4096, bytes([0, 0, 9, 0]))), ("fewer", (79 * 4096 + 4, bytes([0, 0, 0, 5]))),

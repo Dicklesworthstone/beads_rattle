@@ -13,6 +13,8 @@ would change the cases that use it.
 
     clean   `br list` on the one-issue tracker of cases.py: the database imported the file, and holds its hash
     dirty   clean, then `br --no-auto-flush update a-1 --title DB`: a row of dirty_issues, and the file as it was
+    dirty_same_second  the same at T, the second of the file's dates, as a script that changes an issue twice in one
+            second has it: the dirty row alone says that the database holds what the file doesn't
     newer   `br list` on a tracker whose a-1 is DB, a month later than in the file that the cases give it, FILE
     kept    newer, then `br list` with FILE: `br` imported it, kept its own newer a-1, and set needs_flush
     path    `br list` on a-1 with a source_repo_path, then on the one-issue file without it: `br` keeps its own path,
@@ -55,6 +57,9 @@ Then settled as SQLite leaves it after one change, which `br` makes only at its 
     sequence      a counter of comments at 5
     said_date     the comment a second later
     said_text     the comment with another text
+    flush_needed  needs_flush `true`, which `br` sets where its import keeps a row of its own, and nothing else
+    unimported    jsonl_unimported_source `true`, by which `br` refuses to export, and nothing else. `br` 0.7.6 writes
+                  only `false` there
 """
 import base64
 import gzip
@@ -66,6 +71,7 @@ import sys
 
 NOW = "1790000000"  # as in legacy/oracle.py
 EARLY = "1767500000"  # 2026-01-04, a day and a half after T
+AT_T = "1767323045"  # T
 T, LATER = "2026-01-02T03:04:05Z", "2026-02-02T03:04:05Z"
 RETAINED = '{"deletions_retention_days":30}\n'
 CHANGES = {
@@ -79,6 +85,8 @@ CHANGES = {
     "sequence": ("update sqlite_sequence set seq = 5 where name = 'comments'",),
     "said_date": ("update comments set created_at = '2026-09-21 14:13:21'",),
     "said_text": ("update comments set text = 'ho'",),
+    "flush_needed": ("update metadata set value = 'true' where key = 'needs_flush'",),
+    "unimported": ("update metadata set value = 'true' where key = 'jsonl_unimported_source'",),
 }
 AFTER = "2026-10-01T00:00:00Z"  # after NOW
 
@@ -94,6 +102,8 @@ def said(number, issue="a-1", text="hi"):
 
 def main():
     br, clock, folder = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3])
+    if not os.path.isfile(clock):  # the loader skips a library it can't find, and `br` would run on the real clock
+        sys.exit(f"make.py: no {clock}; build it from legacy/fixed_clock.c")
     os.makedirs(os.path.join(folder, "home"))
     env = {"HOME": os.path.join(folder, "home"), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "TZ": "UTC",
            "TMPDIR": folder, "LD_PRELOAD": clock, "FIXED_CLOCK": NOW}
@@ -129,6 +139,10 @@ def main():
     def dirty(place):
         clean(place)
         br_in(place, "--no-auto-flush", "update", "a-1", "--title", "DB")
+
+    def dirty_same_second(place):
+        clean(place)
+        br_in(place, "--no-auto-flush", "update", "a-1", "--title", "DB", now=AT_T)
 
     def kept(place):
         clean(place)
@@ -233,6 +247,7 @@ def main():
              "collided": (line("A-1", T), collided, ""),
              "advanced": (line("A-1", T, comments=[said(5)]), advanced, ""),
              "reallocated": (line("A-1", T, comments=[said(5)]), reallocated, ""),
+             "dirty_same_second": (line("A-1", T), dirty_same_second, ""),
              **{kind: (line("A-1", T), changed(kind), "") for kind in CHANGES}}
     here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "databases.json")
     try:
