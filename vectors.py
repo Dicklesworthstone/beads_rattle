@@ -15,6 +15,11 @@ OF_THE_SHELL = ("show_no_db", "comments_no_id", "add_no_auto_flush")  # it refus
 # S13, the folder around the file: the configuration, the terminal, `br`'s database. The spec has no clause about them, and the
 # goldens test them on the program alone.
 OF_THE_FOLDER = ("setup_", "add_setup_", "add_format_", "add_tty", "db_", "add_db_")
+# S1.1 and S1.9, the forms of the command line: the shell reads them (shell/src/line.rt), and the spec has no clause about
+# them. What they ask of the core, other cases ask in the plain form; the goldens test the reading on the program alone.
+OF_THE_LINE = ("cli_ready_", "cli_blocked_", "cli_show_", "cli_list_", "cli_search_", "cli_comment", "cli_dep_",
+               "cli_before_", "cli_help", "cli_version", "cli_add_", "cli_json_", "cli_quiet_", "cli_upper_",
+               "cli_nothing", "cli_lone_", "cli_command_")
 PENDING = ()  # captured, and the spec has no function for them yet: conform.sh --pending
 SHOWN_NOW = b"2026-09-21T14:13:20Z"  # NOW, as br prints it
 ACTORS = ("BD_ACTOR", "BEADS_ACTOR", "USER", "LOGNAME", "USERNAME")
@@ -219,7 +224,7 @@ def main():
         if PENDING and name.startswith(PENDING):
             pending += 1
             continue
-        if name.startswith(OF_THE_FOLDER):
+        if name.startswith(OF_THE_FOLDER) or name.startswith(OF_THE_LINE):
             left.append(name)
             continue
         if [word for word in case["arguments"] if not word.startswith("@")][:2] == ["comments", "add"]:

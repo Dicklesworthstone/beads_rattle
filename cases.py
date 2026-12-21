@@ -65,7 +65,7 @@ case("cli_sort_bad", ONE, READY + ["--sort", "newest"])
 case("cli_unknown", ONE, READY + ["--frob"])
 case("cli_blocked_sort", ONE, BLOCKED + ["--sort", "oldest"])
 
-# ---- S1.1, S1.7: the line as clap 4.6.7 reads it. Each form of an option once on each command that has it: `=`, a value
+# ---- S1.1, S1.9: the line as clap 4.6.7 reads it. Each form of an option once on each command that has it: `=`, a value
 # glued to a short name, short names in a cluster, a global option before the command and after it, `--`, aliases, help,
 # and the options that the port doesn't take. One file, in which each command has something to say.
 LINE = jsonl(issue("a-1", issue_type="bug", labels=["x"], comments=[comment("a-1")], dependencies=[dep("a-1", "a-2")]),
@@ -76,6 +76,7 @@ for name, args in (
         ("ready_limit_eq", ["ready", "--limit=1", "--json"]), ("ready_limit_plus", ["ready", "--limit", "+1", "--json"]),
         ("ready_limit_minus", ["ready", "--limit", "-1", "--json"]), ("ready_limit_eq_minus", ["ready", "--limit=-1", "--json"]),
         ("ready_limit_word", ["ready", "--limit=abc", "--json"]), ("ready_limit_zeros", ["ready", "--limit", "0001", "--json"]),
+        ("ready_limit_zeros_long", ["ready", "--limit", "0" * 20 + "1", "--json"]),
         ("ready_limit_big", ["ready", "--limit", "99999999999999999999", "--json"]),
         ("ready_limit_empty", ["ready", "--limit=", "--json"]), ("ready_limit_missing", ["ready", "--json", "--limit"]),
         ("ready_sort_eq", ["ready", "--sort=oldest", "--json"]), ("ready_sort_bad", ["ready", "--sort=bogus", "--json"]),
@@ -140,6 +141,7 @@ for name, args in (
         ("search_text", ["search", "a"]), ("search_quiet", ["search", "a", "-q", "--json"]),
         ("search_long", ["search", "a", "--long", "--json"]), ("search_wrap", ["search", "a", "--wrap", "--json"]),
         ("search_stats", ["search", "a", "--stats", "--json"]), ("before_search", ["--json", "search", "a"]),
+        ("search_pretty", ["search", "a", "--pretty", "--json"]), ("search_tree", ["search", "a", "--tree", "--json"]),
         # comments, and comments list
         ("comment_alias", ["comment", "a-1", "--json"]), ("comment_alias_list", ["comment", "list", "a-1", "--json"]),
         ("comments_wrap", ["comments", "a-1", "--wrap", "--json"]), ("comments_list_wrap", ["comments", "list", "a-1", "--wrap", "--json"]),
@@ -176,13 +178,29 @@ for name, args in (
         ("before_command_option", ["--status", "open", "list", "--json"]),
         # Help and version, and the words that are no command
         ("help", ["--help"]), ("help_short", ["-h"]), ("help_word", ["help"]), ("help_word_list", ["help", "list"]),
-        ("help_word_bogus", ["help", "bogus"]), ("list_help", ["list", "--help"]), ("list_help_short", ["list", "-h"]),
+        ("help_word_bogus", ["help", "bogus"]), ("help_word_two", ["help", "comments", "add"]),
+        ("help_word_two_bogus", ["help", "comments", "bogus"]), ("help_word_option", ["help", "list", "--json"]),
+        ("help_word_after_other", ["help", "stale"]), ("help_word_under_other", ["help", "stale", "x"]),
+        ("list_help", ["list", "--help"]), ("list_help_short", ["list", "-h"]),
         ("list_help_then_bad", ["list", "--help", "--bogus"]), ("list_bad_then_help", ["list", "--bogus", "--help"]),
         ("list_help_eq", ["list", "--help=x"]), ("version", ["--version"]), ("version_short", ["-V"]),
         ("list_version_short", ["list", "-V"]), ("list_version", ["list", "--version"]),
         ("upper_command", ["LIST", "--json"]), ("nothing", ["--json"]), ("lone_dash", ["-", "--json"]),
-        ("command_unported", ["stale", "--json"]), ("command_alias_unported", ["coord", "--json"])):
+        ("command_unported", ["stale", "--json"]), ("command_alias_unported", ["completion", "bash"]),
+        # -q in text or CSV: br finds its answer, and prints nothing. In TOON it prints
+        ("search_quiet_text", ["search", "a", "-q"]), ("comments_quiet_text", ["comments", "a-1", "-q"]),
+        ("comments_list_quiet_text", ["comments", "list", "a-1", "-q"]), ("dep_cycles_quiet_text", ["dep", "cycles", "-q"]),
+        ("ready_quiet_format_text", ["ready", "-q", "--format", "text"]), ("ready_quiet_toon", ["ready", "-q", "--format", "toon"]),
+        ("list_quiet_csv", ["list", "-q", "--format", "csv"]), ("search_quiet_csv", ["search", "a", "-q", "--format", "csv"]),
+        ("show_quiet_text_missing", ["show", "a-9", "-q"]), ("comments_quiet_text_missing", ["comments", "a-9", "-q"]),
+        ("list_quiet_text_empty_status", ["list", "-q", "--status="]), ("before_quiet_text", ["-q", "ready"]),
+        ("dep_cycles_text_open", ["dep", "cycles", "--blocking-only"])):
     case("cli_" + name, LINE, args)
+for name, text, args in (
+        ("ready_brief_description", jsonl(issue("a-1", description="d")), ["ready", "--brief", "--json"]),
+        ("dep_cycles_text_none", ONE, ["dep", "cycles"]),
+        ("dep_cycles_quiet_text_none", ONE, ["dep", "cycles", "-q"])):
+    case("cli_" + name, text, args)
 
 # ---- S1.1, S12: comments add, which also writes. A global option before the command and in it: the later one counts.
 for name, args in (
@@ -1420,6 +1438,19 @@ case("db_show_tomb_hidden", stored("tomb_hidden", None), ["@bundle", "show", "a-
 case("db_list_tomb_hidden", stored("tomb_hidden", None), ["@bundle", *LIST, "--status", "tombstone"])
 # Fewer rows than lines: br imported no ephemeral issue, and the port leaves it out, too (S3).
 case("db_list_skipped", stored("skipped", None), ["@bundle", *LIST])
+# --no-auto-import and --allow-stale: br doesn't import the file, and answers from its database as it is (S1.9). Where the
+# port answers, that holds the file, and the import would change nothing. Elsewhere it refuses (DISC-022).
+for flag, word in (("--no-auto-import", "no_import"), ("--allow-stale", "stale")):
+    case(f"db_list_clean_{word}", stored("clean", ONE), ["@bundle", *LIST, flag])
+    case(f"db_list_other_file_{word}", stored("clean", OTHER), ["@bundle", *LIST, flag])
+    case(f"db_list_dirty_{word}", stored("dirty", ONE), ["@bundle", *LIST, flag])
+    case(f"db_list_newer_{word}", stored("newer", FILE), ["@bundle", *LIST, flag])
+    case(f"db_list_empty_{word}", bundle(**{"issues.jsonl": ONE, "beads.db": ""}), ["@bundle", *LIST, flag])
+    case(f"db_show_path_{word}", stored("path", ONE), ["@bundle", "show", "a-1", "--json", flag])
+    case(f"db_search_other_file_{word}", stored("clean", OTHER), ["@bundle", "search", "a", "--json", flag])
+    add(f"db_clean_{word}", stored("clean", ONE), "a-1", "hi", "--json", flag, before=["@bundle"])
+    add(f"db_other_file_{word}", stored("clean", OTHER), "a-1", "hi", "--json", flag, before=["@bundle"])
+case("db_list_no_import_first", stored("clean", ONE), ["@bundle", "--no-auto-import", *LIST])
 
 
 

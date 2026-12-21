@@ -44,7 +44,7 @@ br 0.7.6  ==  the spec in AnTT  ==  the code in Rattle
        tested on goldens          proved by the compiler
 ```
 
-- **The spec equals `br`**: a script captures what `br` printed for each of 1,225 cases. Each answer becomes an equation about
+- **The spec equals `br`**: a script captures what `br` printed for each of 1,496 cases. Each answer becomes an equation about
   the spec, which AnTT checks.
 - **The code equals the spec**: every function carries `ensures { result ≡ spec … }`, and `bazel build //...` exits with 0 only if
   every proof goes through. The core is `#![total]`, so it is also proved to end, without a panic.
@@ -154,7 +154,9 @@ takes seconds.
 
 ### 2. Ask
 
-Run it in a repository that `br` manages, or give `--jsonl FILE`. Every command takes `--json`, which is the only format.
+Run it in a repository that `br` manages, or give `--jsonl FILE`. It reads the command line as `br` does, and prints JSON:
+`--json`, `--robot` or `--format json`. With `-q` and no JSON it prints nothing, as `br` does. What it doesn't take it refuses
+with status 7, and wrong use is 2, as in `br`.
 
 ### 3. Compare
 
@@ -176,7 +178,13 @@ beads_rattle [--jsonl FILE] list --json [--limit N] [-a|--all] [-s|--status STAT
 beads_rattle [--jsonl FILE] comments [list] --json ID
 beads_rattle [--jsonl FILE] dep cycles --json [--include-closed] [--blocking-only]
 beads_rattle [--jsonl FILE] search --json [--limit N] [-a|--all] TEXT
-All take --no-auto-flush and --no-daemon, and all but show take --no-db. They change nothing.
+beads_rattle [--now SECONDS] comments add [--json] [--author NAME] [-m TEXT | -f FILE] ID [TEXT]...
+All take br's global options before the command or after it: --no-auto-flush, --no-auto-import, --allow-stale,
+--no-daemon, --actor, --lock-timeout, -q, -v and --no-color, and all but show take --no-db. Options are read as clap
+reads them: --limit=5, -sopen, -as open, -- before the words. `comment` is `comments`, and --robot or --format json is
+--json. --wrap, --no-wrap, --stats, --long, --pretty, --tree and --detailed change nothing beside JSON. br's other
+options, its other commands, its help and its other formats are refused with status 7 (docs/DISCREPANCIES.md, DISC-023
+and DISC-024).
 ```
 
 [docs/SPEC.md](docs/SPEC.md) has the decisions, by topic: S1 the command line, S2 the input, S4 what is computed, S5 the output,
@@ -195,7 +203,7 @@ S6 the order. Each clause names its cases.
 All of them read the file with `Json.antt`, `Fields.antt`, `Issues.antt`, `Dates.antt` and `Text.antt`.
 
 [docs/SURFACE.tsv](docs/SURFACE.tsv) lists every command and option of `br` 0.7.6, with how often agents used it in 30 days.
-The 9 commands and 29 options here (10 of them in part) answered 63.5% of 510,875 calls.
+The 9 commands and 60 options here (12 of them in part) answered 63.5% of 510,875 calls.
 
 ---
 
@@ -209,7 +217,7 @@ rattle-mega-skill. All nine commands, `comments add` among them:
 | `check-spec.sh` | The spec type-checks with `antt` alone, and every golden holds as an equation | ADMITTED, 1080 equations |
 | `bazel build //...` | Every function meets its contract, ends, and doesn't panic | exit 0 |
 | `plant-bugs.sh` | Each wrong spec, wrong program and wrong shell is caught | 212 of 212 specs, 98 of 98 programs, 132 of 132 shells |
-| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 1108 equal, 117 refused as agreed, 0 different |
+| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 1322 equal, 174 refused as agreed, 0 different |
 | `compare_random.py` | Both programs on random files, and on each field with each kind of value | 6,000 random files and 14,391 fields: 0 different |
 | Real trackers | Both programs on the files of 246 private trackers, `br` with a database that has just read the file | 9,097 questions: 0 different, 0 refused without a number |
 | `store_check.py` | The reader of `br`'s database, on copies of the 147 real ones, against SQLite and `br` | 30 answered, all as `br`; 0 wrong |
@@ -308,8 +316,9 @@ whether either would notice a wrong program.
 
 ### Can it replace `br`?
 
-Not yet. It answers eight of `br`'s questions and adds comments, and `br`'s other commands are missing. Its command line
-calls wrong use some spellings that `br` takes, such as `--status=open` (`docs/PARITY.md`, round 15), and that is fixed next.
+Not yet. It answers eight of `br`'s questions and adds comments, and `br`'s other commands are missing. On those it has, it
+reads the command line as `br` does (`--status=open`, `-sopen`, `-q`, global options anywhere), and refuses with 7 what it
+doesn't take (`docs/PARITY.md`, rounds 15 and 16).
 
 ### What if `br` changes?
 

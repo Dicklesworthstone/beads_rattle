@@ -241,7 +241,8 @@ def main():
         sys.stdout.buffer.write(run.stdout + after)
         sys.stdout.flush()
         sys.exit(run.returncode)
-    if run.returncode == 5 and run.stdout.startswith(b'{"cycles":'):
+    # `dep cycles` ends with 5 when it found a cycle, in each format: in JSON, in text, and with -q, which prints nothing.
+    if run.returncode == 5 and command_words(args) == ("dep", "cycles"):
         sys.stdout.buffer.write(run.stdout)
         sys.stdout.flush()
         sys.exit(5)

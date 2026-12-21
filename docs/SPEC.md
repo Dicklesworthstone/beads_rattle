@@ -10,12 +10,19 @@ goldens don't show which line.
 
 ## S1. The command line
 
-- **S1.1** `ready`, `blocked`, `show`, `list`, `comments`, `dep cycles` and `search`, each with `--json`. Another word or option is wrong use, with status 2, and so is
-  an option that is there twice. `--no-auto-flush` and `--no-daemon` change nothing. DISC-015: `show` refuses `--no-db`.
-  Cases: cli_unknown, cli_blocked_sort, show_unknown, show_limit, show_status, show_no_flush, show_no_db, list_unknown, list_id, list_twice, list_limit_twice,
-  comments_limit, comments_no_flush, comments_no_db, comments_no_db_first,
-  cycles_no_db, cycles_twice, cycles_unknown, cycles_word, cycles_limit, cycles_no_word, search_no_db, search_no_flush, search_unknown,
-  search_like_an_option
+- **S1.1** The line is read as clap 4.6.7 reads `br`'s arguments (`src/cli/mod.rs` at the tag), in `shell/src/line.rt`. The port
+  answers `ready`, `blocked`, `show`, `list`, `search`, `comments` (also as `comment`), `comments list`, `comments add` and
+  `dep cycles`. An option is `--name value` or `--name=value`, and one with a short name also `-n value`, `-nvalue` or `-n=value`.
+  Short names go together, and the last of them may take a value (`-as open`). The twelve global options come before the command
+  or after it, and in `comments add` the later `--actor` counts. After `--` each word is a word. A value doesn't begin with `-`,
+  but for `-` alone and the text of `-m`. Wrong use, status 2, is each thing that clap refuses: a word that is no command and has
+  no place; an option of another command, or a long name cut short; a value that is missing, or that the option's parser refuses
+  (a number below 0 or above 2^64 - 1, a sort or a format outside its list, a priority above 255); an option twice in one place,
+  but `-v` and the lists; `--json=…`; and options that exclude each other. `--help` decides where clap meets it first (DISC-023).
+  `--no-auto-flush` and `--no-daemon` change nothing. DISC-015: `show` refuses `--no-db`.
+  Cases: cli_*, show_unknown, show_limit, show_status, show_no_flush, show_no_db, list_unknown, list_id, list_twice,
+  list_limit_twice, comments_limit, comments_no_flush, comments_no_db, comments_no_db_first, cycles_no_db, cycles_twice,
+  cycles_unknown, cycles_word, cycles_limit, cycles_no_word, search_no_db, search_no_flush, search_unknown, search_like_an_option
 - **S1.2** `--sort` is `hybrid`, which is the default, `priority` or `oldest`. Cases: cli_sort_bad, order_by_*
 - **S1.3** `--limit` is a `u64`, and 0 is no limit. Without it, `ready` has no limit, and `blocked` has 50.
   Cases: cli_limit, cli_limit_*, order_limit, order_ready_51, order_blocked_51, order_blocked_limit, order_blocked_limit_*
@@ -36,6 +43,21 @@ goldens don't show which line.
   may not be empty, or have bytes beyond ASCII (DISC-016), and the limit has to be below 2^63 - 1, since `br` asks its database for one more.
   Cases: search_white, search_wide_white, search_empty, search_blank, search_wide, search_no_word, search_two_words, search_limit_*,
   search_fifty_one, search_command, search_all_short, search_empty_and_refused
+- **S1.9** What the port prints in place of `br`'s other forms. `--robot`, and `--format json`, are `--json`, and `--json` and
+  `--robot` win over another `--format`. With JSON, `-q`, `-v`, `--no-color`, `--wrap`, `--no-wrap`, `--stats`, `--long`,
+  `--pretty`, `--tree` and `--detailed` change nothing: they are about text or TOON. On a read, `--actor` and `--lock-timeout`
+  change nothing. With `-q` and text or CSV, `br` finds its answer and prints nothing: the same status, and an empty output.
+  `dep cycles` ends with 5 for a cycle there too. DISC-023: help and version. DISC-024: the commands and options that the port
+  doesn't take, and every output but JSON. Cases: cli_ready_robot, cli_ready_robot_json, cli_ready_robot_format,
+  cli_ready_robot_format_text, cli_ready_format, cli_ready_format_eq, cli_ready_format_text_json, cli_blocked_robot,
+  cli_blocked_format, cli_show_format, cli_list_format, cli_search_format, cli_ready_quiet, cli_ready_quiet_text,
+  cli_ready_quiet_format_text, cli_blocked_quiet_text, cli_show_quiet_text, cli_list_quiet_text, cli_list_quiet_csv,
+  cli_search_quiet_text, cli_search_quiet_csv, cli_comments_quiet_text, cli_comments_list_quiet_text, cli_dep_cycles_quiet_text,
+  cli_dep_cycles_quiet_text_none, cli_show_quiet_text_missing, cli_comments_quiet_text_missing, cli_list_quiet_text_empty_status,
+  cli_ready_wrap, cli_ready_stats, cli_blocked_detailed, cli_blocked_wrap, cli_blocked_stats, cli_show_wrap, cli_show_no_wrap,
+  cli_show_stats, cli_list_long, cli_list_pretty, cli_list_tree, cli_list_wrap, cli_list_stats, cli_search_long,
+  cli_search_pretty, cli_search_tree, cli_search_wrap, cli_search_stats, cli_comments_wrap, cli_comments_list_wrap, cli_list_verbose, cli_list_no_color,
+  cli_list_actor, cli_list_lock_timeout, cli_help, cli_version, cli_ready_text, cli_ready_brief_description
 
 ## S2. Input
 
@@ -388,4 +410,6 @@ spec in AnTT has none of them, and only the goldens test them.
   `source_repo_path` of that issue's line, where NULL or empty is none: `br` prints its own, and never writes it to the file.
   Its import compares it with nothing: it skips a row that is otherwise equal, also where the line has another path, and
   sets no flag. Else, and where it can't read the database or the file, it refuses, status 7 (DISC-022).
+  `--no-auto-import` and `--allow-stale` have `br` skip its import, and answer from the database as it is. Where the port
+  answers, the database holds the file and the import would change nothing, so they change nothing there.
   Cases: db_*, add_db_*

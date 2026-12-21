@@ -1,9 +1,9 @@
 # State of the port of beads_rattle
 
-Phase: 6 of the fifth slice (`comments add`, the first write). The four slices before it are at phase 6 too.
+Phase: 6 of the sixth slice (the command line as `br` reads it). The five slices before it are at phase 6 too.
 Date: 2026-12-20. Ported: `ready`, `blocked`, `show`, `list`, `comments`, `comments list`, `dep cycles`, `search`, with `--json`,
-and `comments add`. `docs/SURFACE.tsv` has what is left of `br`: 79 of 101 commands (13 more are groups of others), and 492 of
-521 options, with 10 more in part.
+and `comments add`, with `br`'s command line as clap reads it. `docs/SURFACE.tsv` has what is left of `br`: 79 of 101 commands
+(13 more are groups of others), and 461 of 521 options, with 12 more in part.
 
 Last gates, on the tree of the commit that wrote this page. The build host ran them; the commands are those of the skill
 porting-to-rattle, as AGENTS.md has them:
@@ -32,16 +32,14 @@ only in a case where it makes the port answer (`shell_store_rows_unread`, `db_li
 
 store_check and yamldiff ran on the code before this commit, which changes neither `store.rt` nor the YAML reader.
 
-Fixed in this commit: an id longer than 105 bytes, which `br`'s import refuses (`MAX_ID_LENGTH`, 64 + 1 + 40), and the reader
-of S2 read when numbers behind dots took it there (PARITY, round 13).
+Fixed in this commit (PARITY, rounds 15 and 16): the command line. `shell/src/line.rt` reads it as clap 4.6.7 does with
+`br`'s arguments, and has all of `br`'s options for each ported command, also those that the port refuses (7, DISC-024).
+The shell had read one spelling of each option and called every other wrong use (2). 271 new cases, and two repins of the
+oracle, which now finds the command as clap does and takes status 5 as `dep cycles`' answer in each format. All 1,225
+earlier goldens stayed equal byte for byte. An automatic sweep committed part of this work early, as cf8f470: its cases.tsv
+has 228 cases that its goldens.json lacks, so no gate holds on that tree. They hold on this one.
 
-Open, and fixed next (PARITY, round 15): the command line. The shell reads one spelling of each option and calls every other
-word wrong use (2). `br` reads its line with clap 4.6.7, and answers `--status=open`, `-sopen`, `-as open`, `-q`,
-`--no-color`, `-v`, a global option before the command, `--` before an id, `comment`, `--robot` and `--format json`. A draft
-of 73 cases, outside the port's folder, differs on 45 of the 60 on ported commands. The next commit has
-`shell/src/line.rt`, a reader with all of `br`'s options for each ported command, also those it refuses (7, DISC-024).
-
-Next: the command line, above. Then `update` (62,117 calls in 30 days; by use `--status`, `--append-notes`, `--assignee`, `--description-file`, `--claim`,
+Next: `update` (62,117 calls in 30 days; by use `--status`, `--append-notes`, `--assignee`, `--description-file`, `--claim`,
 `--transition-comment`), read at the tag (`git show v0.7.6:src/cli/commands/update.rs`). What decides there, read so far:
 - Every named field is written again, even with its old value; an unchanged priority is the exception. updated_at and the hash
   then change.
@@ -55,5 +53,5 @@ Next: the command line, above. Then `update` (62,117 calls in 30 days; by use `-
 
 Then `sync`, `create`, `close` and `dep add`.
 
-Waiting for an answer: the owner's agreement to DISC-001 to DISC-022 (DISC-018 and DISC-019 are proposals), the two oddities in
+Waiting for an answer: the owner's agreement to DISC-001 to DISC-024 (DISC-018 and DISC-019 are proposals), the two oddities in
 `docs/DISCREPANCIES.md`, and the bug in `br search` (DISC-017), which is in the owner's SQL engine.

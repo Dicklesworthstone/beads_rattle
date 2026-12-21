@@ -1,24 +1,23 @@
 # Report: a part of `br` in Rattle
 
-**Hold**, for two reasons. Nobody has agreed yet to the differences in `docs/DISCREPANCIES.md`, where the port refuses what `br`
-answers. And the command line is open (`docs/PARITY.md`, round 15): the shell calls wrong use (status 2) many spellings that `br`
-answers, such as `--status=open`, `-q` and a global option before the command, and no case had one. All gates pass, since none
-of them has those spellings.
+**Hold**: nobody has agreed yet to the differences in `docs/DISCREPANCIES.md`, where the port refuses what `br` answers. The
+command line, open in the last report, is read as `br` reads it now (`docs/PARITY.md`, rounds 15 and 16).
 
 ## Is it correct
 
 ```
 Port of:    br 0.7.6, SHA-256 73cbef7f…4b9
-Scope:      9 of br's 101 commands and 29 of its 521 options (10 in part), which answered 63.5% of 510,875 calls by agents
+Scope:      9 of br's 101 commands and 60 of its 521 options (12 in part), which answered 63.5% of 510,875 calls by agents
             in 30 days (docs/SURFACE.tsv): ready, blocked, show, list, comments, comments list, dep cycles and search with
-            --json, and comments add, the first that writes. In a folder whose .beads holds issues.jsonl, or on a file
-            that --jsonl names. Not ported: the other commands and options, every format but JSON, and br's database,
-            which the port reads only to see whether the file says all of it
+            --json, and comments add, the first that writes, on br's command line as clap reads it. In a folder whose
+            .beads holds issues.jsonl, or on a file that --jsonl names. Not ported: the other commands and options, every
+            format but JSON (with -q, text and CSV print nothing, as in br), and br's database, which the port reads only
+            to see whether the file says all of it
 Proved:     for each of the nine, the core function that the program calls ≡ its definition in beads_rattle/specs, for
             all inputs. comments_add ends without a panic. The eight others do if the caller's lock limit is above 34, as a
             program's main has it. bazel build //... exit 0, Rattle 3237c149, axioms: none
 Tested:     spec == original: 1080 goldens as equations, checked by antt
-            program == original: conform PASS on both builds, 1108 equal and 117 refused as agreed, of 1225 cases.
+            program == original: conform PASS on both builds, 1322 equal and 174 refused as agreed, of 1496 cases.
             6,000 random files, 14,391 of each field with each kind of value, and 9,097 questions on 246 real trackers:
             no different answer
             the shell's reader of br's database, on copies of 147 real ones: where it answers (30), br with its database
@@ -28,9 +27,10 @@ Planted:    212 wrong specs, 98 wrong programs and 132 wrong shells, all caught
 Different:  DISC-001: errors have other text, and the port ends with 7 for each error and each refusal. DISC-002 to
             DISC-016: forms of files and arguments that br reads and the port refuses. DISC-017: br search loses issues on
             large trackers, and the port doesn't. DISC-018: comments add doesn't write br's database. DISC-019 to DISC-022:
-            options, setups and databases where br would answer otherwise than from the file, and the port refuses
+            options, setups and databases where br would answer otherwise than from the file, and the port refuses.
+            DISC-023, DISC-024: br's help and version, and its commands, options and formats that aren't ported
 Not shown:  that the shell's reader of br's database decides right on databases unlike the 147 real ones and the 12 that
-            br made for the cases. That br follows the spec on files that nobody ran. The shell: 2,969 lines whose safety
+            br made for the cases. That br follows the spec on files that nobody ran. The shell: 3,591 lines whose safety
             alone is proved, tested by the goldens and the planted bugs. Anything about time and memory but the commands
             below. That the number in "line N is refused" is the line that br means. That a refusal isn't an error: both
             end with 7, and only their text tells them apart
@@ -66,9 +66,9 @@ Peak memory for `ready` on the three: the port 122, 162 and 31 MiB, `br` with it
 
 | | |
 |---|---|
-| Lines | Original: 291,704 of Rust in 130 files at the tag, most of it about other things. Port: 6,220 of core in 20 files, 2,969 of shell in 4, 18 of program. Spec 3,022, proofs 4,687 without the 3,249 of generated equations |
+| Lines | Original: 291,704 of Rust in 130 files at the tag, most of it about other things. Port: 6,220 of core in 20 files, 3,591 of shell in 5, 18 of program. Spec 3,022, proofs 4,687 without the 3,249 of generated equations |
 | Functions, and goals by hand | 451 functions in the core. 102 answers by hand, the names that `beads_rattle/proofs/Lib.antt` exports |
-| Time of a gate | The spec with all equations 7.5 s. A build with its proofs and a conform of all 1225 cases 69 to 88 s |
+| Time of a gate | The spec with all equations 7.5 s. A build with its proofs and a conform of all 1496 cases 84 to 88 s, three at a time on the build host |
 | Days | Two, 2026-12-19 and 2026-12-20, by an agent |
 
 ## Evidence

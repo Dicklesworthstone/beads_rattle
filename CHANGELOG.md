@@ -5,6 +5,24 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### The command line as `br` reads it (2026-12-20)
+
+- `shell/src/line.rt` reads the line as clap 4.6.7 does with `br`'s arguments: `--x=v`, `-sv`, `-s=v`, clusters such as
+  `-as open`, the global options before the command or after it, `--`, the aliases `comment` and `rm`, `help` and its words,
+  options given twice, values that begin with `-`, and each option's parser. The shell had read one spelling of each option
+  and called every other wrong use: of 60 draft cases on commands it answered, 45 differed (S1.1)
+- What changes nothing beside JSON is taken: `--wrap`, `--no-wrap`, `--stats`, `--long`, `--pretty`, `--tree`, `--detailed`,
+  `-v`, `--no-color`, and `--actor` and `--lock-timeout` on a read. `--robot` and `--format json` are `--json`, and win over
+  `--format text`. With `-q` and text or CSV the port finds the answer and prints nothing, as `br` does (S1.9)
+- `--no-auto-import` and `--allow-stale` are taken: where the port answers, `br`'s database holds the file (S13.3)
+- `br`'s help, its version, its other formats, and its commands and options that aren't ported are refused with 7 (DISC-023,
+  DISC-024)
+- The oracle finds the command as clap does, past global options and through aliases, so `comment add` and
+  `--json comments add` show what they wrote. It takes status 5 as the answer of `dep cycles` in each format, also in text and
+  with `-q`. Two repins: all 1,225 earlier goldens equal byte for byte. The second changed the 3 cases of `dep cycles` in
+  text, and one whose words were changed from `coord --json` to `completion bash`
+- 271 cases of the line (`cli_*`, `add_` forms, `db_*_no_import`, `db_*_stale`), 33 planted bugs in the shell for it
+
 ### The reader: an id has 105 bytes at most (2026-12-20)
 
 - `br`'s import refuses an id longer than 105 bytes. The reader bounded the prefix (64) and the name (40), and read an id that

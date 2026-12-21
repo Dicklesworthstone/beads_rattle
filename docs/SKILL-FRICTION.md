@@ -3,8 +3,8 @@
 Kept while the port was made, with `porting-to-rattle` (P) and `rattle-mega-skill` (M) as installed on 19 December 2026. Each row
 has what happened, and what was changed in the skill. The changes are in the skills' repository: those of the first slice in
 commit `da1cbf26d`, the later ones in the commits after it, rows 65 to 69 in `f872a94bc`, rows 70 to 72 in `67018cbbd`,
-rows 73 to 77 in `68adbbeec`, rows 78 to 82 in `9e4b261d2`, rows 83 and 84 in `9b0da4ec5`, row 85 in `17bc102b2`, and row 86
-in `ac4622fb9`.
+rows 73 to 77 in `68adbbeec`, rows 78 to 82 in `9e4b261d2`, rows 83 and 84 in `9b0da4ec5`, row 85 in `17bc102b2`, row 86
+in `ac4622fb9`, row 87 in `ad2e13852`, and row 88 in `593d5770b`.
 
 | # | Skill, page | What happened | Change |
 |---|---|---|---|
@@ -106,6 +106,8 @@ With the skills as they were after the first round. The changes are in the commi
 | 84 | P, TRUTH-AND-GOLDENS | While this slice's planted bugs ran, 148 draft cases of `update`, captured into a scratch `goldens.json`, overturned six readings of the source in four minutes. Nothing reached the port's files | The table of changes to goldens has the draft capture, outside the port's folder |
 | 85 | P, PLANTED-BUGS | `shell_setup_actor_empty_value` survived. Its case wrote `actor:` with nothing after the colon, and an earlier check refuses that before the value is looked at. Of three new cases, two decided nothing: `br` answers `unknown` there, as the bug does | The page says that the case for a later check has to get past the earlier ones, and differ on its answer |
 | 86 | P, SPEC-EXTRACTION | The reader had the id's prefix and hash bounds from runs, and missed `br`'s 105 bytes in all, which only a child path passes. A record for each rule of `br`'s validator, with `show` beside each, found it after two days of green gates | "What gets missed" gets the bound on the whole, and a case for each rule of the validator |
+| 87 | P, HAZARDS, SPEC-EXTRACTION | The shell read one spelling of each option and called every other word wrong use. Nothing in the skills said that the original's parser is part of what is ported. 60 draft cases of other spellings, on ported commands, differed on 45, after two days of green gates | HAZARDS gets "The command line": the parser and its settings, every option of each ported command, refusal and not wrong use, one case per form, and a table of four parsers. SPEC-EXTRACTION's "What gets missed" gets the row |
+| 88 | P, HAZARDS | The oracle found a write by the first words, so `comment add` and `--json comments add` wrote unseen. It took status 5 as `dep cycles`' answer only with JSON on stdout, so the text form and `-q`, which prints nothing, became errors, and the port's right answer differed. Two repins, each with all 1,225 earlier goldens equal byte for byte | The wrapper's table gets "Which call writes" and "A status that is an answer". "The command line" gets six findings of the 244 cases: options for text alone, `-q` without JSON, the order of the format rules, `help WORD`, wrong use in a command not ported, and cases that have no equation |
 
 What worked as written:
 
