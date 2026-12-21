@@ -199,7 +199,10 @@ for name, args in (
 for name, text, args in (
         ("ready_brief_description", jsonl(issue("a-1", description="d")), ["ready", "--brief", "--json"]),
         ("dep_cycles_text_none", ONE, ["dep", "cycles"]),
-        ("dep_cycles_quiet_text_none", ONE, ["dep", "cycles", "-q"])):
+        ("dep_cycles_quiet_text_none", ONE, ["dep", "cycles", "-q"]),
+        # Refused with status 5 too, as a found cycle ends: br says so on standard error.
+        ("dep_cycles_self_text", jsonl(issue("a-1", dependencies=[dep("a-1", "a-1")])), ["dep", "cycles"]),
+        ("dep_cycles_self_quiet", jsonl(issue("a-1", dependencies=[dep("a-1", "a-1")])), ["dep", "cycles", "-q"])):
     case("cli_" + name, text, args)
 
 # ---- S1.1, S12: comments add, which also writes. A global option before the command and in it: the later one counts.
@@ -988,6 +991,8 @@ case("cycles_word", RING, CYCLES + ["a-1"])
 case("cycles_limit", RING, CYCLES + ["--limit", "1"])
 case("cycles_no_word", RING, ["dep", "--json"])
 case("cycles_refused_file", RING + "{", CYCLES)
+# br refuses this file with status 5, its status for errors of dependencies, and reports an error, not a cycle.
+case("cycles_self", jsonl(issue("a-1", dependencies=[dep("a-1", "a-1")])), CYCLES)
 for kind in ("related", "waits-for", "conditional_blocks", "Blocks", "discovered-from", "odd"):
     name = kind.lower().replace("-", "_")
     case("cycles_kind_" + name, jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", kind)]), issue("a-2", dependencies=[dep("a-2", "a-1", kind)])), CYCLES)

@@ -9,18 +9,20 @@ Last gates, on the tree of the commit that wrote this page. The build host ran t
 porting-to-rattle, as AGENTS.md has them:
 
 ```
-spec_cases:          1225 cases, 1225 named by a clause
-check-spec:          ADMITTED, 34 modules, 2065 declarations, 0 refused; 1080 equations (vectors.py, goldens 1f8730d7…)
-plant-bugs (spec):   212 CAUGHT in two runs, the second after the build host restarted: 27, then {"verdict": "PASS",
-                     "planted": 185, "CAUGHT": 185, "SURVIVED": 0, "OTHER": 0, "TIMEOUT": 0, "passes_after": true}
+spec_cases:          1499 cases, 1499 named by a clause
+check-spec:          ADMITTED, 34 modules, 2066 declarations, 0 refused; 1081 equations (vectors.py, goldens 2f2a46cc…);
+                     418 cases left to the program, about the line and the folder
+plant-bugs (spec):   212 of 212 CAUGHT on the spec of 1fef1a2, which this commit doesn't change
 build:               bazel build //...  exit 0
-plant-bugs (code):   98 CAUGHT in two runs: 15, then {"verdict": "PASS", "planted": 83, "CAUGHT": 83, "SURVIVED": 0}
-plant-bugs (shell):  132 of 132 CAUGHT on the shell of 2176dea, which this commit doesn't change
-conform (beads):     {"verdict": "PASS", "passed": 1108, "refused_as_agreed": 117, "failed": 0, "unclear": 0, "pending": 0, "cases": 1225}
+plant-bugs (code):   98 of 98 CAUGHT on the core of 1fef1a2, which this commit doesn't change
+plant-bugs (shell):  165 of 165 CAUGHT, in three jobs side by side: 55, 55 and 54 with "SURVIVED": 0, "TIMEOUT": 0 and
+                     "passes_after": true, and one that didn't build (`shell_line_attached_dropped`), corrected and caught
+conform (beads):     {"verdict": "PASS", "passed": 1325, "refused_as_agreed": 174, "failed": 0, "unclear": 0, "pending": 0, "cases": 1499}
 conform (beads.o3):  the same
-random:              {"verdict": "PASS", "cases": 6000, "seed": 41, "differing": [], "refused": 20}
-field table:         {"verdict": "PASS", "cases": 14391, "seed": 1, "differing": [], "refused": 192}
-real trackers:       {"files": 246, "questions": 9097, "wrong": 0, "refused_without_a_number": 0}
+random:              {"verdict": "PASS", "cases": 6000, "seed": 41, "statuses": {"7": 2326, "0": 3477, "5": 197}, "differing": [], "refused": 20}
+field table:         {"verdict": "PASS", "cases": 14391, "seed": 1, "statuses": {"7": 8807, "0": 5584}, "differing": [], "refused": 192}
+real trackers:       {"files": 246, "questions": 9096, "wrong": 0, "refused_without_a_number": 0}; 14 of the files are
+                     in use, and changed since the last run
 store_check:         147 copies of real databases: 30 answered, all as br with its database; 104 refused; 13 refused by the
                      setup; 0 wrong
 yamldiff:            4,000,000 made-up files and 4,000,000 actors: 0 dangerous; 230 real files alike
@@ -30,14 +32,17 @@ conform runs with `--no-stderr --refuses differences.tsv --answers 5 --refusal 7
 refusal and every error of `br` that the oracle reports (DISC-001), so a planted bug that turns a refusal into an error shows
 only in a case where it makes the port answer (`shell_store_rows_unread`, `db_list_tomb_hidden`).
 
-store_check and yamldiff ran on the code before this commit, which changes neither `store.rt` nor the YAML reader.
+store_check and yamldiff ran on the code before this commit, which changes neither `store.rt` nor the YAML reader. The real
+trackers ran before the last change of the oracle, which they don't use: they run `br` itself. The shell plants ran before
+the three cases of round 17 were added, on the same shell.
 
-Fixed in this commit (PARITY, rounds 15 and 16): the command line. `shell/src/line.rt` reads it as clap 4.6.7 does with
+Fixed in this commit (PARITY, rounds 15 to 17): the command line. `shell/src/line.rt` reads it as clap 4.6.7 does with
 `br`'s arguments, and has all of `br`'s options for each ported command, also those that the port refuses (7, DISC-024).
-The shell had read one spelling of each option and called every other wrong use (2). 271 new cases, and two repins of the
-oracle, which now finds the command as clap does and takes status 5 as `dep cycles`' answer in each format. All 1,225
-earlier goldens stayed equal byte for byte. An automatic sweep committed part of this work early, as cf8f470: its cases.tsv
-has 228 cases that its goldens.json lacks, so no gate holds on that tree. They hold on this one.
+The shell had read one spelling of each option and called every other wrong use (2). 274 new cases, and three repins of the
+oracle: it finds the command as clap does, and takes status 5 of `dep cycles` as an answer in each format, unless `br`
+reports an error (PARITY, round 17). All 1,225 earlier goldens stayed equal byte for byte. An automatic sweep committed parts
+of this work before its gates had run, as cf8f470 (228 of its cases have no golden there), e527dee and 2b4d0d7. The gates
+above are those of this commit, and no other.
 
 Next: `update` (62,117 calls in 30 days; by use `--status`, `--append-notes`, `--assignee`, `--description-file`, `--claim`,
 `--transition-comment`), read at the tag (`git show v0.7.6:src/cli/commands/update.rs`). What decides there, read so far:

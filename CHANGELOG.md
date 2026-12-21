@@ -18,10 +18,11 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 - `br`'s help, its version, its other formats, and its commands and options that aren't ported are refused with 7 (DISC-023,
   DISC-024)
 - The oracle finds the command as clap does, past global options and through aliases, so `comment add` and
-  `--json comments add` show what they wrote. It takes status 5 as the answer of `dep cycles` in each format, also in text and
-  with `-q`. Two repins: all 1,225 earlier goldens equal byte for byte. The second changed the 3 cases of `dep cycles` in
-  text, and one whose words were changed from `coord --json` to `completion bash`
-- 271 cases of the line (`cli_*`, `add_` forms, `db_*_no_import`, `db_*_stale`), 33 planted bugs in the shell for it
+  `--json comments add` show what they wrote. It takes status 5 of `dep cycles` as an answer in each format, also in text and
+  with `-q`, unless `br` reports an error: it ends with 5 too where a file has an issue that depends on itself. Three
+  repins, and all 1,225 earlier goldens stayed equal byte for byte
+- 274 cases of the line (`cli_*`, `add_` forms, `db_*_no_import`, `db_*_stale`, `cycles_self`), 33 planted bugs in the
+  shell for it
 
 ### The reader: an id has 105 bytes at most (2026-12-20)
 

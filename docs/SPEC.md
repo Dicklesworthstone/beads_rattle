@@ -47,7 +47,8 @@ goldens don't show which line.
   `--robot` win over another `--format`. With JSON, `-q`, `-v`, `--no-color`, `--wrap`, `--no-wrap`, `--stats`, `--long`,
   `--pretty`, `--tree` and `--detailed` change nothing: they are about text or TOON. On a read, `--actor` and `--lock-timeout`
   change nothing. With `-q` and text or CSV, `br` finds its answer and prints nothing: the same status, and an empty output.
-  `dep cycles` ends with 5 for a cycle there too. DISC-023: help and version. DISC-024: the commands and options that the port
+  `dep cycles` ends with 5 for a cycle there too. A file that `br` refuses with 5, as where an issue depends on itself, is
+  refused (7) in each format. DISC-023: help and version. DISC-024: the commands and options that the port
   doesn't take, and every output but JSON. Cases: cli_ready_robot, cli_ready_robot_json, cli_ready_robot_format,
   cli_ready_robot_format_text, cli_ready_format, cli_ready_format_eq, cli_ready_format_text_json, cli_blocked_robot,
   cli_blocked_format, cli_show_format, cli_list_format, cli_search_format, cli_ready_quiet, cli_ready_quiet_text,
@@ -149,7 +150,7 @@ In lower case. Without one it is `task`. 50 characters at most. DISC-005: only A
 
 `issue_id`, `depends_on_id`, `type` and `created_at` have to be there. `issue_id` is the issue's, and `depends_on_id` isn't.
 `metadata` is blank or JSON. DISC-010: in it, a number with an exponent or of more than 300 bytes is refused. DISC-007: so is a target
-that begins with `external:`. Cases: dep_*
+that begins with `external:`. Cases: dep_*, cycles_self
 
 ### S2.13 Comments
 

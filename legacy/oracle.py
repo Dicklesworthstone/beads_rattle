@@ -30,8 +30,8 @@ It adds no behavior, with one exception, which is DISC-001: when `br` refuses it
 prints nothing but the files and exits with 7, whatever `br` printed and whichever status it chose. A panic of `br`, which
 aborts with signal 6, is such a refusal; another signal is an error of the oracle.
 A wrong command line stays status 2, also without its text. `br` has status 2 for a failing database, too, and then
-it prints an error as JSON. That is a refusal. Status 5 of `dep cycles` is an answer, if it prints the cycles: there are
-some. It is also the status of a file that is refused, and then it prints an error.
+it prints an error as JSON. That is a refusal. Status 5 of `dep cycles` is an answer in each format: there are cycles. It
+is also the status of a file that is refused, and then `br` reports an error, as JSON or on standard error.
 
 ORACLE_WS names the folder for all this. Calls of `ready` and `blocked` that share it wait for each other.
 """
@@ -161,19 +161,31 @@ def terminal(command, place, env):
     import termios
     master, slave = os.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-    process = subprocess.Popen(command, cwd=place, env=env, stdin=subprocess.DEVNULL, stdout=slave, stderr=subprocess.DEVNULL)
-    os.close(slave)
-    chunks = []
-    while True:
-        try:
-            data = os.read(master, 65536)
-        except OSError:  # EIO: nobody holds the terminal any longer
-            break
-        if not data:
-            break
-        chunks.append(data)
-    os.close(master)
-    return subprocess.CompletedProcess(command, process.wait(), b"".join(chunks), None)
+    with tempfile.TemporaryFile() as errors:
+        process = subprocess.Popen(command, cwd=place, env=env, stdin=subprocess.DEVNULL, stdout=slave, stderr=errors)
+        os.close(slave)
+        chunks = []
+        while True:
+            try:
+                data = os.read(master, 65536)
+            except OSError:  # EIO: nobody holds the terminal any longer
+                break
+            if not data:
+                break
+            chunks.append(data)
+        os.close(master)
+        status = process.wait()
+        errors.seek(0)
+        return subprocess.CompletedProcess(command, status, b"".join(chunks), errors.read())
+
+
+def reports_error(run):
+    """Whether `br` reports an error: a JSON object with `error` on standard output, or `Error:` on standard error."""
+    try:
+        answer = json.loads(run.stdout)
+    except ValueError:
+        answer = None
+    return isinstance(answer, dict) and "error" in answer or run.stderr.startswith(b"Error:")
 
 
 def main():
@@ -232,7 +244,7 @@ def main():
                 f.write(data)
         command = [program, *([] if fresh else ["--no-db"]), *args] if clock else [program, "--now", NOW, *args]
         run = terminal(command, place, env) if tty else subprocess.run(
-            command, cwd=place, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            command, cwd=place, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             check=False)
         after = b"\x1e" + json.dumps(files_in(place), ensure_ascii=False).encode() + b"\n" if writes(args) else b""
     if run.returncode < 0 and not (clock and run.returncode == -signal.SIGABRT):
@@ -241,8 +253,9 @@ def main():
         sys.stdout.buffer.write(run.stdout + after)
         sys.stdout.flush()
         sys.exit(run.returncode)
-    # `dep cycles` ends with 5 when it found a cycle, in each format: in JSON, in text, and with -q, which prints nothing.
-    if run.returncode == 5 and command_words(args) == ("dep", "cycles"):
+    # `dep cycles` ends with 5 when it found a cycle, in each format: in JSON, in text, and with -q, which prints nothing. A
+    # file that `br` refuses can end with 5 too, such as one with an issue that depends on itself, and then it says so.
+    if run.returncode == 5 and command_words(args) == ("dep", "cycles") and not reports_error(run):
         sys.stdout.buffer.write(run.stdout)
         sys.stdout.flush()
         sys.exit(5)
