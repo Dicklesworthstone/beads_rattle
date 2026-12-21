@@ -19,6 +19,14 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
   cases: one there had answered three of the new ones. The goldens were captured again in three orders, and all 1,499 earlier
   ones stayed equal byte for byte
 - 156 cases of the folder (`setup_*`, `add_setup_*`, `db_*_link`), and 32 planted bugs in the shell for them
+- One of all 197 planted bugs in the shell survived, and what it led to was larger: `br` fails where it can't write in `.beads/`, or
+  can't open a lock or a file of its database, **also for a read**. There the port had answered, or written. It asks now for each
+  file what `br` opens, and how (S13.7). `ready` and `blocked` fail there too, as `br` does without `--no-db`
+- The oracle fills in the hash of the folder's path where a case names a lock with `<path-hash>`, so that a case can put anything
+  in a lock's place. The goldens were captured again, and all 1,655 earlier ones stayed equal byte for byte
+- 197 more cases (`*_lock_*`, `*_mode_*`, `add_db_*_no_db`, `add_wisps_*`, `dep_twice_bad_*`), and 25 more planted bugs in the shell
+- A random write found a refusal that no page named: `metadata` that isn't JSON in a dependency that is there twice, where `br` drops
+  one before it looks (DISC-010)
 
 ### The command line as `br` reads it (2026-12-20)
 

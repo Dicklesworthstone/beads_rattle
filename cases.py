@@ -511,6 +511,11 @@ for name, text in {"words": "null", "lf": "{\n}", "nothing": "{}", "pair": r'"\u
                    "bad_control": '"a\tb"', "bad_lone": r'"\ud800"', "huge_number": "1e999", "huge_number_inside": '{"a":[1e400]}',
                    "exponent": "1e5", "nul": r'"\u0000"', "twice": '{"a":1,"a":2}', "blank_wide": "\u3000", "bom": "\ufeff{}"}.items():
     case("dep_metadata_" + name, jsonl(issue("a-1", dependencies=[dep("a-1", "c-1", metadata=text)])))
+# br drops the older of two before it checks metadata, and on a tie the second
+for name, rows in {"older": [("{", T), ("{}", "2026-01-03T00:00:00Z")], "newer": [("{}", T), ("{", "2026-01-03T00:00:00Z")],
+                   "tied": [("{}", T), ("{", T)]}.items():
+    case("dep_twice_bad_" + name, jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", metadata=text, created_at=at) for text, at in rows]),
+                                        issue("a-2")))
 for name, text in {"odd": "NOT AN ID", "external_only": "external", "external": "external:x:y", "external_upper": "External:x:y"}.items():
     case("dep_target_" + name, jsonl(issue("a-1", dependencies=[dep("a-1", text)])))
 case("dep_target_external_related", jsonl(issue("a-1", dependencies=[dep("a-1", "external:x:y", "related")])))
@@ -1145,6 +1150,13 @@ GONE = jsonl(issue("a-1", dependencies=[dep("a-1", "gone-1"), dep("a-1", "a-2", 
              issue("a-2", status="tombstone"), issue("a-3", ephemeral=True), issue("a-4-wisp-x"))
 add("deps_gone", GONE, "a-1", "hi", "--json")
 add("deps_gone_no_db", GONE, "a-1", "hi", "--json", "--no-db")  # refused: the export would lose the wisps
+# A comment on a wisp, or on nothing, in a file with wisps: also with --no-db br doesn't get to its export, and makes no copy
+WISPS = jsonl(issue("a-1"), issue("a-2", ephemeral=True), issue("a-wisp-3"), issue("a-4", status="tombstone"), issue("a-5", issue_type="epic"))
+for name, words in (("ephemeral", ["a-2", "hi"]), ("ephemeral_upper", ["A-2", "hi"]), ("id", ["a-wisp-3", "hi"]), ("missing", ["a-9", "hi"]),
+                    ("tombstone", ["a-4", "hi"]), ("blank", ["a-1", " "]), ("ephemeral_blank", ["a-2", " "]),
+                    ("ephemeral_author", ["a-2", "hi", "--author", "x" * 201])):
+    add(f"wisps_{name}", WISPS, *words, "--json")
+    add(f"wisps_{name}_no_db", WISPS, *words, "--json", "--no-db")
 add("deps_gone_tombstone", jsonl(issue("a-1", dependencies=[dep("a-1", "gone-1"), dep("a-1", "a-2", "related")]),
                                  issue("a-2", status="tombstone")), "a-1", "hi", "--json", "--no-db")
 # Fields of the export line that the cases above leave open (S12.8).
@@ -1430,6 +1442,18 @@ for name, text in (("folder", FOLDER_LINK), ("tracker", TRACKER_LINK), ("file", 
     case(f"setup_ready_link_{name}", text, ["@bundle", "ready", "--json"])
     case(f"setup_show_link_{name}", text, ["@bundle", "show", "a-1", "--json"])
     add(f"setup_link_{name}", text, "a-1", "hi", "--json", before=["@bundle"])
+# Each of the locks as a link, as a dead one, as a folder, and as a file that can't be opened for writing or at all. The oracle
+# knows the hash in a lock's name. br takes them for a write, and to make its database. It takes `openers` wherever it opens
+# its database, and `transition` where it writes its WAL back.
+LOCKS = {"write": ".write.lock", "db": ".br-db-write-<path-hash>.lock", "file": ".br-jsonl-write-<path-hash>.lock", "sync": ".sync.lock",
+         "openers": ".br-db-openers-<path-hash>.lock", "transition": ".br-db-openers-<path-hash>.transition.lock"}
+SHUT = (("link", "link:other"), ("dead", "link:none"), ("folder", "mode:755"), ("read", "mode:444:"), ("none", "mode:0:"))
+for lock, path in LOCKS.items():
+    for kind, data in SHUT:
+        text = configured("", **{"other": "", path + "/" * (kind == "folder"): data})
+        for name, option in (("", []), ("_no_db", ["--no-db"])):
+            case(f"setup_list_lock_{lock}_{kind}{name}", text, ["@bundle", *LIST, *option])
+            add(f"setup_lock_{lock}_{kind}{name}", text, "a-1", "hi", "--json", *option, before=["@bundle"])
 # A dead link at .beads isn't a folder: br looks on above it.
 BELOW_DEAD = configured("", root={"sub/.beads": "link:none"})
 for name, args in (("ready", ["ready", "--json"]), ("show", ["show", "a-1", "--json"]), ("list", LIST)):
@@ -1525,12 +1549,84 @@ add("db_clean", stored("clean", ONE), "a-1", "hi", "--json", before=["@bundle"])
 add("db_dirty", stored("dirty", ONE), "a-1", "hi", "--json", before=["@bundle"])
 add("db_kept", stored("kept", FILE), "a-1", "hi", "--json", before=["@bundle"])
 add("db_newer", stored("newer", FILE), "a-1", "hi", "--json", before=["@bundle"])
+for name, text in (("clean", stored("clean", ONE)), ("dirty", stored("dirty", ONE)), ("kept", stored("kept", FILE)), ("newer", stored("newer", FILE)),
+                   ("other_file", stored("clean", OTHER)), ("not_sqlite", bundle(**{"issues.jsonl": ONE, "beads.db": "not a database\n"})),
+                   ("empty", bundle(**{"issues.jsonl": ONE, "beads.db": ""}))):
+    add(f"db_{name}_no_db", text, "a-1", "hi", "--json", "--no-db", before=["@bundle"])
 DATABASE_LINK = stored("clean", ONE, name="real.db", **{"beads.db": "link:real.db"})
 case("db_list_link", DATABASE_LINK, ["@bundle", *LIST])
 case("db_ready_link", DATABASE_LINK, ["@bundle", "ready", "--json"])
 case("db_list_link_wal", stored("clean", ONE, **{"real-wal": DATABASES["clean"]["beads.db-wal"], "beads.db-wal": "link:real-wal"}),
      ["@bundle", *LIST])
 add("db_link", DATABASE_LINK, "a-1", "hi", "--json", before=["@bundle"])
+# Locks that can't be opened, beside a database that holds the file
+for lock, path in LOCKS.items():
+    for kind, data in (("link", "link:other"), ("read", "mode:444:")):
+        case(f"db_list_lock_{lock}_{kind}", stored("clean", ONE, **{"other": "", path: data}), ["@bundle", *LIST])
+    case(f"setup_list_lock_{lock}_no_file", bundle(**{"other": "", path: "link:other"}), ["@bundle", *LIST])
+# The folder that br moves an old database to, and what else can stand beside a database: the head of the certificate, which
+# is there after a write, and the journal of SQLite, which br never makes. The links lead to names of the database, which the
+# oracle leaves out, since br writes through some of them.
+LEFT = tuple((kind, data.replace("link:", "link:beads.db-")) for kind, data in SHUT) + (("file", "x"), ("empty", ""))
+for name, path in (("openers", LOCKS["openers"]), ("transition", LOCKS["transition"]), ("recovery", ".br_recovery"),
+                   ("head", "beads.db-wal-cert-head"), ("journal", "beads.db-journal"), ("wal", "beads.db-wal")):
+    more = {"recovery": (("folder_read", "mode:555"), ("folder_none", "mode:0")), "journal": (("link_file", "link:beads.db-full"),)}
+    for kind, data in LEFT + more.get(name, ()):
+        files = {"beads.db-other": "", "beads.db-full": "x", path + "/" * kind.startswith("folder"): data}
+        for place, text in (("setup", configured("", **files)), ("db", stored("clean", ONE, **files))):
+            if (place, name) in (("setup", "openers"), ("setup", "transition"), ("db", "wal")):
+                continue  # above and below
+            if place == "setup" or name not in ("openers", "transition") or kind not in ("link", "read"):
+                case(f"{place}_list_{name}_{kind}", text, ["@bundle", *LIST])
+            for word, option in (("", []), ("_no_db", ["--no-db"])):
+                add(f"{place}_{name}_{kind}{word}", text, "a-1", "hi", "--json", *option, before=["@bundle"])
+        if name not in ("openers", "transition") and kind in ("link", "none", "file"):
+            case(f"setup_list_{name}_{kind}_no_file", bundle(**files), ["@bundle", *LIST])
+# One file of the database is gone, a link to where it is now, a link to nowhere, broken or empty, or it alone is left.
+for path, data in DATABASES["clean"].items():
+    name = path.removeprefix("beads.db").strip("-.").replace("-", "_") or "main"
+    for kind, files in (("gone", {path: ...}), ("moved", {path: "link:beads.db-moved", "beads.db-moved": data}), ("dead", {path: "link:beads.db-none"}),
+                        ("broken", {path: "x"}), ("empty", {path: ""}), ("alone", {other: ... for other in DATABASES["clean"] if other != path})):
+        if name == "main" and kind in ("moved", "broken", "empty") or (name, kind) == ("wal", "moved"):
+            continue  # db_*_link, db_list_not_sqlite, db_list_empty, db_list_link_wal
+        text = bundle(**{at: it for at, it in ({"issues.jsonl": ONE} | DATABASES["clean"] | files).items() if it is not ...})
+        case(f"db_list_{name}_{kind}", text, ["@bundle", *LIST])
+        for word, option in (("", []), ("_no_db", ["--no-db"])):
+            add(f"db_{name}_{kind}{word}", text, "a-1", "hi", "--json", *option, before=["@bundle"])
+# Without a WAL, or with an empty one, the shared memory may be missing.
+for name, wal in (("no_wal", ...), ("empty_wal", "")):
+    text = bundle(**{at: it for at, it in ({"issues.jsonl": ONE} | DATABASES["clean"] | {"beads.db-shm": ..., "beads.db-wal": wal}).items()
+                     if it is not ...})
+    case(f"db_list_shm_gone_{name}", text, ["@bundle", *LIST])
+    add(f"db_shm_gone_{name}", text, "a-1", "hi", "--json", before=["@bundle"])
+# What a write leaves beside the file, where something else stands
+for kind, data in SHUT[2:]:
+    add(f"setup_touched_{kind}", configured("", **{"last-touched" + "/" * (kind == "folder"): data}), "a-1", "hi", "--json", before=["@bundle"])
+case("setup_list_file_folder", bundle(**{"issues.jsonl/": "mode:755"}), ["@bundle", *LIST])
+add("setup_file_folder", bundle(**{"issues.jsonl/": "mode:755"}), "a-1", "hi", "--json", before=["@bundle"])
+# A folder that can't be written: br can make neither its locks nor its database there.
+for name, text in (("", configured("", root={".beads/": "mode:555"})), ("_db", stored("clean", ONE, root={".beads/": "mode:555"})),
+                   ("_locks", configured("", root={".beads/": "mode:555"}, **{path: "" for path in LOCKS.values()})),
+                   ("_no_file", bundle(root={".beads/": "mode:555"}))):
+    for command, args in (("list", LIST), ("list_no_db", [*LIST, "--no-db"]), ("show", ["show", "a-1", "--json"]),
+                          ("ready", ["ready", "--json"]), ("comments", ["comments", "a-1", "--json"]), ("search", ["search", "a", "--json"])):
+        case(f"setup_{command}_mode_folder_read{name}", text, ["@bundle", *args])
+# A file of the database, or all of them, that br can't write, or can't read
+for name, paths in [(path.removeprefix("beads.db").strip("-.").replace("-", "_") or "main", [path]) for path in DATABASES["clean"]] + [
+        ("all", list(DATABASES["clean"]))]:
+    for kind, mode in (("read", "mode:444:"), ("none", "mode:0:")):
+        text = stored("clean", ONE, **{path: mode + DATABASES["clean"][path] for path in paths})
+        case(f"db_list_mode_{name}_{kind}", text, ["@bundle", *LIST])
+        if (name, kind) != ("wal_cert", "read"):  # br waits there without end
+            add(f"db_mode_{name}_{kind}", text, "a-1", "hi", "--json", before=["@bundle"])
+        add(f"db_mode_{name}_{kind}_no_db", text, "a-1", "hi", "--json", "--no-db", before=["@bundle"])
+        if name == "all":
+            case(f"db_list_mode_{name}_{kind}_no_db", text, ["@bundle", *LIST, "--no-db"])
+# Settings of the home folder that can't be read
+for name, path in (("home", ".config/beads/config.yaml"), ("home_folder", ".config/beads/"), ("home_legacy", ".beads/config.yaml")):
+    text = configured("", home={path: "mode:0" + ":default_type: bug\n" * (path[-1] != "/")})
+    case(f"setup_list_mode_{name}_none", text, ["@bundle", *LIST])
+    add(f"setup_mode_{name}_none", text, "a-1", "hi", "--json", before=["@bundle"])
 # A source_repo_path, which br prints, and its export leaves out: a write goes on. A row that the file lacks, a tombstone
 # that expired: br shows it.
 case("db_list_path", stored("path", ONE), ["@bundle", *LIST])

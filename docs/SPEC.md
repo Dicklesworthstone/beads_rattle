@@ -149,7 +149,8 @@ In lower case. Without one it is `task`. 50 characters at most. DISC-005: only A
 ### S2.12 Dependencies
 
 `issue_id`, `depends_on_id`, `type` and `created_at` have to be there. `issue_id` is the issue's, and `depends_on_id` isn't.
-`metadata` is blank or JSON. DISC-010: in it, a number with an exponent or of more than 300 bytes is refused. DISC-007: so is a target
+`metadata` is blank or JSON, also in the one of two that S3.2 drops, where `br` doesn't look (DISC-010). DISC-010: in it, a number with
+an exponent or of more than 300 bytes is refused. DISC-007: so is a target
 that begins with `external:`. Cases: dep_*, cycles_self
 
 ### S2.13 Comments
@@ -346,7 +347,7 @@ read the file writes. The answer is standard output, the status, and the files a
 - **S12.1** The file is read as for the commands that read, and a write refuses more: an id that isn't in the file or is a wisp's,
   and a tombstone. Two equal comments of an issue with one number are written once (S3.3). The id is whole, in any case (S1.4);
   `br` also takes the end of one (DISC-012). Cases: add_missing, add_tombstone, add_comments_renumbered, add_empty_file,
-  add_refused_file, add_upper_id, add_partial_id, add_export_comments_same_twice, add_random_*
+  add_refused_file, add_upper_id, add_partial_id, add_export_comments_same_twice, add_wisps_*, add_random_*
 - **S12.2** The text: the file of `--file`, or `-m`/`--message`, or the words, joined by one space, in that order. Refused if it is
   blank, holds a NUL, or the file can't be read or isn't UTF-8. `-f -` reads standard input. Cases: add_words,
   add_message*, add_file*, add_stdin_*, add_no_text, add_empty, add_blank, add_wide_blank, add_escapes, add_text_like_option
@@ -383,9 +384,9 @@ read the file writes. The answer is standard output, the status, and the files a
   mode of the umask. The locks `.write.lock`, `.br-db-write-H.lock` and `.br-jsonl-write-H.lock` stay, also after a refusal, where H
   begins a SHA-256 of the path. Cases: all add_*
 - **S12.11** With `--no-db` each issue that isn't a wisp is written as its export line, in the order of the ids, as bytes. The others
-  keep their `updated_at` (S2.6.4). Refused if the file has a wisp: `br` won't write a file that lost issues. Cases: add_no_db,
-  add_deps_gone_no_db, add_deps_gone_tombstone, add_export_others_no_db, add_export_others_updated_first_no_db, add_tomb_*_no_db,
-  add_random_*
+  keep their `updated_at` (S2.6.4). Refused if the file has a wisp: `br` won't write a file that lost issues. What a database
+  beside the file holds doesn't matter. Cases: add_no_db, add_deps_gone_no_db, add_deps_gone_tombstone, add_export_others_no_db,
+  add_export_others_updated_first_no_db, add_tomb_*_no_db, add_db_*_no_db, add_random_*
 - **S12.12** With `--no-auto-flush` `br` writes its database and not the file. The port has none, and refuses (DISC-019).
   Cases: add_no_auto_flush
 
@@ -427,9 +428,21 @@ spec in AnTT has none of them, and only the goldens test them.
   Cases: setup_ready_policy_*, setup_list_policy_*, setup_blocked_policy_group, setup_list_status_policy, setup_show_policy_*,
   add_setup_policy_*, setup_show_routes_*, setup_comments_routes_*, setup_list_routes_*, add_setup_routes_*, setup_show_town,
   setup_show_town_*, setup_list_town_above_broken, add_setup_town_above_broken
-- **S13.6** A symbolic link at `.beads`, `issues.jsonl`, `.write.lock` or the database is refused, status 7 (DISC-020, DISC-022), and for
-  a write also one at `.br_history`. A write refuses for `.beads` and the database before any lock, and for `issues.jsonl` holding
+- **S13.6** A symbolic link at `.beads`, `issues.jsonl` or the database is refused, status 7 (DISC-020, DISC-022), and for
+  a write also one at `.br_history`. For one at a lock see S13.7. A write refuses for `.beads` and the database before any lock, and for `issues.jsonl` holding
   `.write.lock` and the database's lock. Links at `config.yaml`, `last-touched`, a file of `-f` or a copy in the history are
   followed as `br` follows them: the first three are read or written through, and the last is no copy. A file that can't be read
   is refused. A write replaces `issues.jsonl` also if its mode forbids writing. Without a place for the history nothing is written.
   Cases: setup_*_link_*, add_setup_link_*, setup_*_mode_*, add_setup_mode_*, add_setup_history_file, db_*_link, db_list_link_wal, add_db_link
+- **S13.7** What `br` opens to write has to allow it. Else `br` fails, and the port refuses, status 7.
+  - **S13.7.1** A read without `--no-db` needs a folder `.beads` where it can make files, also beside a database. Where there is no
+    database, it needs the locks of S12.10 to make one, that of the file only if `issues.jsonl` is there. Beside one it needs
+    `-fsqlite-ns-gate`, `-fsqlite-ns-use` and `-shm` to write, and the database and `-wal` to read, and no lock. With `--no-db` it needs
+    none of all this. Cases: setup_list_lock_*, db_list_lock_*, setup_*_mode_folder_read, setup_*_mode_folder_read_*, db_list_mode_*
+  - **S13.7.2** A write needs its locks, the database and those three to write, and `-wal` to read; without `--no-db` also `-wal` and
+    `-wal-cert` to write. Where one of these can't be opened, `.write.lock` and the database's lock stay, and the file's isn't made; but
+    where `-shm` or `-wal` can't be read, without `--no-db`, there is no lock at all. Without `.sync.lock` `br` changes its database alone,
+    and the port refuses (DISC-020). Cases: add_setup_lock_write_*, add_setup_lock_db_*, add_setup_lock_file_*, add_setup_lock_sync_*,
+    add_db_mode_*
+  - **S13.7.3** A lock may not be a symbolic link, but for `.sync.lock`. Cases: setup_*_link_lock, add_setup_link_lock,
+    setup_list_lock_*_link, setup_list_lock_*_dead, add_setup_lock_*_link, add_setup_lock_*_dead

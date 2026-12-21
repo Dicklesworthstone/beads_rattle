@@ -20,7 +20,8 @@ Words before the command, for both:
                   `hex:` is the file's bytes in hex, as after a write: so a file needn't be UTF-8. One that begins with
                   `gz:` is the base64 of the file's gzip, for a database that `br` made (legacy/databases). A path
                   that begins with `~/` is in a home folder of the call's own, instead of the shared one. `link:PATH` makes
-                  a symbolic link to a path that counts from the link's folder, and stays in the case's. `mode:444:` before
+                  a symbolic link to a path that counts from the link's folder, and stays in the case's. `hard:NAME` makes
+                  the path a second name of the file NAME of the bundle, in the same folder. `mode:444:` before
                   a text gives the file that mode, and as the text of a path that ends with `/`, the folder
     @tty          standard output is a terminal, a new pseudo-terminal, which turns each `\n` into `\r\n`
     @stdin=TEXT   what the program reads from standard input, which is empty otherwise; `hex:` as above. Not with @tty
@@ -29,7 +30,8 @@ Words before the command, for both:
 After a command that writes, a byte 0x1e and one line of JSON follow the answer: every file in the folder, as
 [path, mode, text], or [path, "link", where to], but those of the database (DATABASE, below, or the one that
 .beads/metadata.json names): the port has none (DISC-018). A lock's name with the hash of the folder's path in it shows
-`<path-hash>` there, so that all runs agree, and a name with a wrong hash stays.
+`<path-hash>` there, so that all runs agree, and a name with a wrong hash stays. A path of a @bundle may have it too, and
+then it becomes this folder's hash.
 
 It adds no behavior, with one exception, which is DISC-001: when `br` refuses its input, this
 prints nothing but the files and exits with 7, whatever `br` printed and whichever status it chose. A panic of `br`, which
@@ -63,7 +65,9 @@ WRITES = (("comments", "add"), ("update",), ("close",), ("reopen",), ("create",)
 ENVIRONMENT = re.compile(r"USER|LOGNAME|USERNAME|NO_COLOR|TERM|TOON_DEFAULT_FORMAT|(BD|BEADS|BR)_[A-Za-z0-9_.-]*")
 DATABASE = re.compile(r"\.beads/(beads\.db.*|\.br_recovery(/.*)?|\.br-db-openers-[0-9a-f]{24}(\.transition)?\.lock|\.sync\.lock)")
 LOCKS = {"jsonl": (b"beads-rust-jsonl-write-authority-v1\0", ".beads/issues.jsonl", ".br-jsonl-write-%s.lock"),
-         "db": (b"beads-rust-database-write-authority-v1\0", ".beads/beads.db", ".br-db-write-%s.lock")}
+         "db": (b"beads-rust-database-write-authority-v1\0", ".beads/beads.db", ".br-db-write-%s.lock"),
+         "openers": (b"beads-rust-database-openers-v1\0", ".beads/beads.db", ".br-db-openers-%s.lock"),
+         "transition": (b"beads-rust-database-openers-v1\0", ".beads/beads.db", ".br-db-openers-%s.transition.lock")}
 
 
 @contextlib.contextmanager
@@ -129,7 +133,7 @@ def lock_names(place):
     locks = list(LOCKS.values())
     other = named_database(place)
     if other:
-        locks.append((LOCKS["db"][0], other, LOCKS["db"][2]))
+        locks += [(tag, other, form) for tag, path, form in LOCKS.values() if path == ".beads/beads.db"]
     for tag, path, form in locks:
         digest = hashlib.sha256(tag + os.path.join(real, path).encode()).hexdigest()[:24]
         names[".beads/" + form % digest] = ".beads/" + form % "<path-hash>"
@@ -180,11 +184,11 @@ def files_in(place):
             if is_database_file(place, path):
                 continue
             if os.path.islink(full):
-                found.append([path.rstrip("/"), "link", os.readlink(full)])
+                found.append([names.get(path.rstrip("/"), path.rstrip("/")), "link", os.readlink(full)])
                 continue
             mode = "%o" % modes[full]
             if name.endswith("/"):
-                found.append([path, mode, None])
+                found.append([names.get(path[:-1], path[:-1]) + "/", mode, None])
                 continue
             with open(full, "rb") as f:
                 data = f.read()
@@ -284,8 +288,10 @@ def main():
         env["HOME"] = home
         if ".beads" not in bundle:
             os.makedirs(os.path.join(place, ".beads"), exist_ok=True)
-        modes = []
+        modes, hard = [], []
+        locks = {shown: mine for mine, shown in lock_names(place).items()}
         for path, data in bundle.items():
+            path = locks.get(path.rstrip("/"), path.rstrip("/")) + "/" * path.endswith("/")
             if path.startswith("/") or ".." in path.split("/") or not path.strip("/~"):
                 sys.exit(f"oracle: {path} isn't in the folder or in ~/")
             full = os.path.join(home, path[2:]) if path.startswith("~/") else os.path.join(place, path)
@@ -295,6 +301,10 @@ def main():
                 if data[5:6] == "/" or not target.startswith(place + "/"):
                     sys.exit(f"oracle: the link {path} may not leave the folder")
                 os.symlink(data[5:], full)
+                continue
+            if isinstance(data, str) and data.startswith("hard:"):
+                name = os.path.basename(data[5:])
+                hard.append((os.path.join(os.path.dirname(full), name), full))
                 continue
             if isinstance(data, str) and data.startswith("mode:"):
                 mode, _, data = data[5:].partition(":")
@@ -310,6 +320,8 @@ def main():
                     data = data.encode("utf-8")
             with open(full, "wb") as f:
                 f.write(data)
+        for source, full in hard:
+            os.link(source, full)
         command = [program, *(["--no-db"] if no_db else []), *args] if clock else [program, "--now", NOW, *args]
         start = os.path.join(place, inside)
         os.makedirs(start, exist_ok=True)
