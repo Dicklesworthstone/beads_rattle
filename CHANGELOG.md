@@ -5,6 +5,21 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### What stands beside the file (2026-12-20)
+
+- A trace of every file that `br` opens, command by command, showed four that the port had never read: `.beads/policy.yaml`,
+  `.beads/routes.jsonl`, `mayor/town.json` in the folders above, and `.beads` itself there. With a policy that names more ready
+  statuses, **`ready` had left issues out without a word**. The port refuses such rules now (S13.5, DISC-025). To follow a policy is
+  a slice to come
+- `.beads` is found in the folders above, as `br` finds it, and a tracker without `issues.jsonl` has no issues (S13.4)
+- Symbolic links: `br` refuses one at `.beads`, `issues.jsonl`, `.write.lock` and the database. The port had followed each,
+  and **`comments add` wrote where they led**. It refuses them, with the locks that `br` leaves (S13.6, DISC-020, DISC-022)
+- `corpus_check.py` takes the files beside the issues along, and asks `ready` and `blocked` too
+- The oracle makes links and sets modes, gives a case that brings files a folder of its own, and stops if a tracker is above its
+  cases: one there had answered three of the new ones. The goldens were captured again in three orders, and all 1,499 earlier
+  ones stayed equal byte for byte
+- 156 cases of the folder (`setup_*`, `add_setup_*`, `db_*_link`), and 32 planted bugs in the shell for them
+
 ### The command line as `br` reads it (2026-12-20)
 
 - `shell/src/line.rt` reads the line as clap 4.6.7 does with `br`'s arguments: `--x=v`, `-sv`, `-s=v`, clusters such as
