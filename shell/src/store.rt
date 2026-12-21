@@ -6,19 +6,30 @@
 //! store_check.py checks the decision against SQLite on the real trackers, and against `br` on copies of them.
 
 use crate::setup::is_link;
+use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+// ---- Where `br` fails to open its database, or to make it (S13.7)
 
 /// `O_TMPFILE` of Linux on x86-64, with the `O_DIRECTORY` that is a part of it.
 const NO_NAME: i32 = 0o20200000;
 
-/// Whether this process can't make files in `.beads/`: then `br` can open no database there, also for a read (S13.6). Asks
-/// for a file without a name, which leaves nothing behind. A file system that has none of those counts as open.
+/// What `br`'s engine keeps beside a database: the ends of the names.
+const BESIDE: [&str; 8] =
+    ["-wal", "-shm", "-journal", "-wal-cert", "-wal-cert-head", "-fsqlite-ns-gate", "-fsqlite-ns-use", ".fsqlite-migration-state"];
+
+/// The bytes of the WAL's header, and the least that its index has.
+const HEADER: usize = 32;
+const INDEX: usize = 32768;
+
+/// Whether this process can't make files in a folder: then `br` can open no database in `.beads/`, also for a read. Asks for
+/// a file without a name, which leaves nothing behind. A file system that has none of those counts as open.
 #[unconfined]
 #[partial]
-pub fn is_folder_shut() -> bool {
-    match OpenOptions::new().write(true).custom_flags(NO_NAME).open(".beads") {
+pub fn is_folder_shut(path: &str) -> bool {
+    match OpenOptions::new().write(true).custom_flags(NO_NAME).open(path) {
         Ok(_) => false,
         Err(error) => error.kind() == ErrorKind::PermissionDenied || error.kind() == ErrorKind::ReadOnlyFilesystem,
     }
@@ -34,14 +45,43 @@ pub fn is_open(path: &str) -> bool {
     }
 }
 
-/// Whether a file of the database `name` can't be opened as `br`'s engine opens it: three of the files beside it to write
-/// them, also for a read, and those with the ends in `more`.
+/// Whether something else than a file is there: a link, a folder or a special file.
 #[unconfined]
 #[partial]
-pub fn is_shut(name: &str, more: &[&str]) -> bool {
-    for ends in [&["-fsqlite-ns-gate", "-fsqlite-ns-use", "-shm"], more] {
-        for end in ends {
-            if !is_open(format!(".beads/{name}{end}").as_str()) {
+pub fn is_no_file(path: &str) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(info) => !info.file_type().is_file(),
+        Err(_) => false,
+    }
+}
+
+/// Whether something is there under a name of `.beads/`, also a link to nowhere.
+#[unconfined]
+#[partial]
+pub fn is_there(name: &str) -> bool {
+    fs::symlink_metadata(format!(".beads/{name}").as_str()).is_ok()
+}
+
+/// Whether a variable is set that shares a database with other users. `br`'s engine then opens no other one, also not the
+/// temporary one of `--no-db`.
+#[unconfined]
+#[partial]
+pub fn is_shared() -> bool {
+    env::var_os("FSQLITE_TRUSTED_UNIX_DATABASE").is_some() || env::var_os("FSQLITE_TRUSTED_UNIX_GID").is_some()
+}
+
+/// Whether the WAL of the database `name`, or beside a database its index too, is no file of its own that can be read: a
+/// link, a folder, a file with a second name. Without `--no-db`, `br` fails on that before it takes a lock, and leaves none.
+#[unconfined]
+#[partial]
+pub fn is_hidden(name: &str) -> bool {
+    for end in ["-wal", "-shm"] {
+        let path = format!(".beads/{name}{end}");
+        if end == "-shm" && !is_there(name) {
+            continue;
+        }
+        if let Ok(info) = fs::symlink_metadata(path.as_str()) {
+            if !info.file_type().is_file() || info.nlink() != 1 || File::open(path.as_str()).is_err() {
                 return true;
             }
         }
@@ -49,20 +89,307 @@ pub fn is_shut(name: &str, more: &[&str]) -> bool {
     false
 }
 
-/// Whether one of the files that `br` reads for each write is there and can't be read. Without `--no-db` it does so before
-/// it takes a lock, and leaves none.
+/// Whether `br`'s engine fails to open the database `name`, which is there, for any command: it takes no second name of the
+/// database, and of the two files that guard it neither a link nor one of another user. The second of the two has one
+/// record of 40 bytes, unless the database was moved while it was open. `writes` is true for a command that writes.
 #[unconfined]
 #[partial]
-pub fn is_hidden(name: &str) -> bool {
-    for end in ["-shm", "-wal"] {
-        if let Err(error) = File::open(format!(".beads/{name}{end}").as_str()) {
-            if error.kind() != ErrorKind::NotFound {
+pub fn is_shut(name: &str, writes: bool) -> bool {
+    let main = format!(".beads/{name}");
+    let (Ok(info), Ok(me)) = (fs::symlink_metadata(main.as_str()), fs::metadata("/proc/self")) else {
+        return true;
+    };
+    if info.nlink() != 1 || (writes && !is_open(main.as_str())) {
+        return true;
+    }
+    for end in ["-fsqlite-ns-gate", "-fsqlite-ns-use"] {
+        let path = format!("{main}{end}");
+        if let Ok(info) = fs::symlink_metadata(path.as_str()) {
+            if !info.file_type().is_file() || info.nlink() != 1 || info.uid() != me.uid() || !is_open(path.as_str()) {
+                return true;
+            }
+            if end == "-fsqlite-ns-use" && 40 < info.len() {
+                return true;
+            }
+        }
+    }
+    let index = format!("{main}-shm");
+    if is_no_file(index.as_str()) || !is_open(index.as_str()) {
+        return true;
+    }
+    // The journal of another mode of SQLite: an empty one says nothing, and neither does a link to nowhere.
+    let journal = format!("{main}-journal");
+    match fs::metadata(journal.as_str()) {
+        Ok(info) => !info.is_file() || info.len() != 0 || File::open(journal.as_str()).is_err(),
+        Err(error) => error.kind() != ErrorKind::NotFound,
+    }
+}
+
+/// What a database that can be opened leaves to check for a write without `--no-db`.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Opened {
+    /// `br` fails, holding two locks.
+    Shut,
+    /// The WAL holds changes, and `br` has read its certificate.
+    Changed,
+    /// It holds none, and `br` reads the certificate only as it writes.
+    Settled,
+}
+
+/// Whether the engine can go on from the WAL beside the database `name` in a write: its index has to fit, and without
+/// `no_db` its certificate has to end with a whole record. A certificate that can't be opened makes `br` wait without end.
+#[unconfined]
+#[partial]
+pub fn opened(name: &str, no_db: bool) -> Opened {
+    let main = format!(".beads/{name}");
+    let (wal, certificate) = (format!("{main}-wal"), format!("{main}-wal-cert"));
+    let (Some(index), Some(text)) = (contents(format!("{main}-shm").as_str()), contents(wal.as_str())) else {
+        return Opened::Shut;
+    };
+    let text = text.unwrap_or(Vec::new());
+    let index = index.as_deref();
+    let Some(frames) = frames(index, &text, no_db) else {
+        return Opened::Shut;
+    };
+    let settled = frames.places.is_empty();
+    if no_db {
+        return Opened::Settled;
+    }
+    let is_folder = match fs::metadata(certificate.as_str()) {
+        Ok(info) => info.is_dir(),
+        Err(_) => false,
+    };
+    // An empty journal, also at the end of a link, or none there (`is_shut`)
+    let is_journal_shut = match OpenOptions::new().read(true).write(true).open(format!("{main}-journal").as_str()) {
+        Ok(_) => false,
+        Err(error) => error.kind() != ErrorKind::NotFound,
+    };
+    if !is_open(wal.as_str()) || is_journal_shut || (!is_folder && !is_open(certificate.as_str())) {
+        return Opened::Shut;
+    }
+    if settled {
+        let is_head_shut = match File::open(format!("{main}-wal-cert-head").as_str()) {
+            Ok(_) => false,
+            Err(error) => error.kind() != ErrorKind::NotFound,
+        };
+        if is_head_shut || (text.is_empty() && is_done_beyond(index)) {
+            return Opened::Shut;
+        }
+        return Opened::Settled;
+    }
+    if is_certified(certificate.as_str()) { Opened::Changed } else { Opened::Shut }
+}
+
+/// Whether the certificate beside the database `name`, or its head, stops the engine as it writes: `br` finds that holding
+/// all of its locks. The port writes through no link.
+#[unconfined]
+#[partial]
+pub fn is_uncertified(name: &str) -> bool {
+    let head = format!(".beads/{name}-wal-cert-head");
+    if is_link(head.as_str()) || !is_certified(format!(".beads/{name}-wal-cert").as_str()) {
+        return true;
+    }
+    match contents(head.as_str()) {
+        Some(Some(text)) => record_size(&text) != Some(text.len()),
+        Some(None) => false,
+        None => true,
+    }
+}
+
+/// Whether a certificate is absent, empty or ends with a whole record.
+#[unconfined]
+#[partial]
+fn is_certified(path: &str) -> bool {
+    if is_link(path) {
+        return false;
+    }
+    match contents(path) {
+        Some(Some(text)) => text.is_empty() || record_size(&text).is_some(),
+        Some(None) => true,
+        None => false,
+    }
+}
+
+/// Whether a database that is gone has left what `br` doesn't put aside: changes in its WAL, or a journal.
+#[unconfined]
+#[partial]
+pub fn is_orphaned(name: &str) -> bool {
+    for (end, most) in [("-wal", 32u64), ("-journal", 0u64)] {
+        if let Ok(info) = fs::symlink_metadata(format!(".beads/{name}{end}").as_str()) {
+            if !info.file_type().is_file() || most < info.len() {
                 return true;
             }
         }
     }
     false
 }
+
+/// Whether `br` can't make the database `name` where there is none: it reads each file that an earlier one left, and moves
+/// them to `.br_recovery`, a folder that it makes, or needs to write.
+#[unconfined]
+#[partial]
+pub fn is_unmakeable(name: &str, has_file: bool) -> bool {
+    for end in BESIDE {
+        let path = format!(".beads/{name}{end}");
+        if let Ok(info) = fs::symlink_metadata(path.as_str()) {
+            if info.file_type().is_file() && File::open(path.as_str()).is_err() {
+                return true;
+            }
+        }
+    }
+    if !has_file {
+        return false;
+    }
+    match fs::symlink_metadata(".beads/.br_recovery") {
+        Ok(info) => !info.is_dir() || is_folder_shut(".beads/.br_recovery"),
+        Err(_) => false,
+    }
+}
+
+/// The bytes of a file, or none if nothing is there, also at the end of a link. `None` if it can't be read.
+#[unconfined]
+#[partial]
+fn contents(path: &str) -> Option<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(text) => Some(Some(text)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    }
+}
+
+/// CRC-32C, as the engine takes it of a record.
+fn crc(data: &[u8]) -> u32 {
+    let mut sum = 0xffffffffu32;
+    for &one in data {
+        sum ^= u32::from(one);
+        for _ in 0..8 {
+            sum = if sum & 1 == 1 { (sum >> 1) ^ 0x82f63b78 } else { sum >> 1 };
+        }
+    }
+    sum ^ 0xffffffff
+}
+
+/// The size of the certificate's record at the end of `text`, which says it twice: after the magic number and the version,
+/// and in its last four bytes, behind its sum. `None` if there is no such record of the version that `br` writes.
+fn record_size(text: &[u8]) -> Option<usize> {
+    let size = word(text, less(text.len(), 4)?, false)? as usize;
+    let one = text.get(less(text.len(), size)?..)?;
+    let end = less(size, 8)?;
+    if one.get(..10)? != b"FSQLCERT\x04\x00".as_slice() || word(one, 10, false)? as usize != size {
+        return None;
+    }
+    if word(one, end, false)? != crc(one.get(..end)?) { None } else { Some(size) }
+}
+
+/// Whether the index says that more of the WAL is in the database than the WAL has.
+fn is_done_beyond(index: Option<&[u8]>) -> bool {
+    let Some(index) = index else {
+        return false;
+    };
+    match (word(index, 16, false), word(index, 96, false)) {
+        (Some(last), Some(done)) => last < done,
+        _ => false,
+    }
+}
+
+/// The first of the two copies of the index's header, which each write of the WAL changes.
+fn header_of(index: Option<&[u8]>) -> Option<&[u8]> {
+    index?.get(..48)
+}
+
+/// The frames of the WAL that count: the page of each and the place of its bytes, in order; and, if there are any, how many
+/// pages the database has after them, and the size of one.
+#[derive(Drop)]
+struct Frames {
+    places: Vec<(usize, usize)>,
+    count: usize,
+    size: usize,
+}
+
+/// The frames up to the one that the index (`-shm`) names as the last, as a reader of SQLite takes them. A later one
+/// belongs to a write that isn't done. `None` where `br` fails, since the index doesn't fit the WAL: it would have to be
+/// made again, which `br` refuses beside a WAL with changes (src/franken_sync/wal_index.rs). Then also where `br` goes on
+/// without the WAL: the port refuses more there (DISC-022). A WAL that is shorter than its header counts as none.
+fn frames(index: Option<&[u8]>, wal: &[u8], no_db: bool) -> Option<Frames> {
+    let mut places: Vec<(usize, usize)> = Vec::new();
+    if wal.len() < HEADER {
+        return Some(Frames { places, count: 0, size: 0 });
+    }
+    let (magic, size) = (four(wal, 0)?, four(wal, 8)? as usize);
+    let big = magic == 0x377f0683;
+    if (magic != 0x377f0682 && !big) || four(wal, 4)? != 3007000 || size < 512 || size > 65536 || size & size.wrapping_sub(1) != 0 {
+        return None;
+    }
+    let mut sum = (four(wal, 24)?, four(wal, 28)?);
+    if checksum(wal.get(..24)?, big, (0, 0))? != sum {
+        return None;
+    }
+    let Some(index) = index else {
+        return if wal.len() == HEADER && !no_db { Some(Frames { places, count: 0, size }) } else { None };
+    };
+    // The index has its header twice, in the order of the machine.
+    let one = index.get(..48)?;
+    if index.len() < INDEX || one != index.get(48..96)? {
+        return None;
+    }
+    let mut is_blank = true;
+    for &byte in one {
+        is_blank = is_blank && byte == 0;
+    }
+    if is_blank {
+        return if wal.len() == HEADER { Some(Frames { places, count: 0, size }) } else { None };
+    }
+    let last = word(one, 16, false)?;
+    if word(one, 0, false)? != 3007000
+        || checksum(one.get(..40)?, false, (0, 0))? != (word(one, 40, false)?, word(one, 44, false)?)
+        || last < word(index, 96, false)?
+    {
+        return None;
+    }
+    if last == 0 {
+        return Some(Frames { places, count: 0, size });
+    }
+    // The marks of five readers: a frame each, or none.
+    for i in 0..5usize {
+        let mark = word(index, i.wrapping_mul(4).wrapping_add(100), false)?;
+        if mark != u32::MAX && last < mark {
+            return None;
+        }
+    }
+    if wal.len() == HEADER {
+        return Some(Frames { places, count: 0, size });
+    }
+    let in_index = match two(&[byte(one, 15), byte(one, 14)], 0)? {
+        1 => 65536,
+        other => other,
+    };
+    if byte(one, 12) != 1 || in_index != size || one.get(32..40)? != wal.get(16..24)? {
+        return None;
+    }
+    let mut at = HEADER;
+    let mut after = 0usize;
+    for _ in 0..last {
+        let number = four(wal, at)? as usize;
+        after = four(wal, at.saturating_add(4))? as usize;
+        if number == 0 || wal.get(at.saturating_add(8)..at.saturating_add(16))? != wal.get(16..24)? {
+            return None;
+        }
+        sum = checksum(wal.get(at..at.saturating_add(8))?, big, sum)?;
+        let data = at.saturating_add(24);
+        sum = checksum(wal.get(data..data.saturating_add(size))?, big, sum)?;
+        if (four(wal, at.saturating_add(16))?, four(wal, at.saturating_add(20))?) != sum {
+            return None;
+        }
+        places.push((number, data));
+        at = data.saturating_add(size);
+    }
+    if after == 0 || word(one, 20, false)? as usize != after || (word(one, 24, false)?, word(one, 28, false)?) != sum {
+        return None;
+    }
+    Some(Frames { places, count: after, size })
+}
+
+// ---- What the database says about the file (DISC-022)
 
 /// Pages visited in one tree at most, so that a loop in a damaged file ends.
 const LIMIT: usize = 1 << 20;
@@ -192,8 +519,8 @@ fn checksum(data: &[u8], big: bool, first: (u32, u32)) -> Option<(u32, u32)> {
     Some((s0, s1))
 }
 
-/// The pages as a reader sees them: those of the file, with the frames of each committed transaction of the WAL in
-/// their place, and as many as the last commit says. The size of a page, and the bytes of it that hold data.
+/// The pages as a reader sees them: those of the file, with the frames of the WAL that count in their place, and as many as
+/// the last of those says. The size of a page, and the bytes of it that hold data.
 #[derive(Drop)]
 struct Pages {
     image: Vec<u8>,
@@ -202,7 +529,7 @@ struct Pages {
     count: usize,
 }
 
-fn pages(main: &[u8], wal: &[u8]) -> Option<Pages> {
+fn pages(main: &[u8], wal: &[u8], frames: &Frames) -> Option<Pages> {
     if main.len() < 100 || main.get(..16)? != b"SQLite format 3\0".as_slice() {
         return None;
     }
@@ -222,46 +549,11 @@ fn pages(main: &[u8], wal: &[u8]) -> Option<Pages> {
         return None;
     }
     let in_file = main.len() / size;
-    let mut count = in_file;
-    // The page and the place of its bytes in the WAL, of every frame of a committed transaction, in order.
-    let mut committed: Vec<(usize, usize)> = Vec::new();
-    if wal.len() >= 32 {
-        let magic = four(wal, 0)?;
-        if (magic != 0x377f0682 && magic != 0x377f0683) || four(wal, 8)? as usize != size {
-            return None;
-        }
-        let big = magic == 0x377f0683;
-        let (salt1, salt2) = (four(wal, 16)?, four(wal, 20)?);
-        let mut sum = (four(wal, 24)?, four(wal, 28)?);
-        if checksum(wal.get(..24)?, big, (0, 0))? != sum {
-            return None;
-        }
-        let mut pending: Vec<(usize, usize)> = Vec::new();
-        let mut at = 32usize;
-        let frame = size.saturating_add(24);
-        while at.saturating_add(frame) <= wal.len() {
-            let number = four(wal, at)? as usize;
-            let after = four(wal, at.saturating_add(4))? as usize;
-            if four(wal, at.saturating_add(8))? != salt1 || four(wal, at.saturating_add(12))? != salt2 || number == 0 {
-                break;
-            }
-            sum = checksum(wal.get(at..at.saturating_add(8))?, big, sum)?;
-            let data = at.saturating_add(24);
-            sum = checksum(wal.get(data..data.saturating_add(size))?, big, sum)?;
-            if (four(wal, at.saturating_add(16))?, four(wal, at.saturating_add(20))?) != sum {
-                break;
-            }
-            pending.push((number, data));
-            if after != 0 {
-                for &one in pending.iter() {
-                    committed.push(one);
-                }
-                pending.clear();
-                count = after;
-            }
-            at = at.saturating_add(frame);
-        }
+    let committed = &frames.places;
+    if frames.size != 0 && frames.size != size {
+        return None;
     }
+    let count = if committed.is_empty() { in_file } else { frames.count };
     // A commit can't make the database larger than the pages that it has.
     let mut highest = in_file;
     for &(number, _) in committed.iter() {
@@ -494,9 +786,10 @@ fn text_of(values: &[Value], i: usize) -> Option<&[u8]> {
     }
 }
 
-/// The facts, from the bytes of the database and of its WAL (empty if there is none).
-pub fn state_of(main: &[u8], wal: &[u8]) -> Option<State> {
-    let pages = pages(main, wal)?;
+/// The facts, from the bytes of the database, of its WAL (empty if there is none), and of the WAL's index.
+fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>) -> Option<State> {
+    let frames = frames(index, wal, false)?;
+    let pages = pages(main, wal, &frames)?;
     // The schema: type, name, tbl_name, rootpage, sql.
     let (mut dirty_root, mut metadata_root, mut issues_root) = (0usize, 0usize, 0usize);
     let mut issues_sql: Vec<u8> = Vec::new();
@@ -782,28 +1075,30 @@ fn lacks_a_row(file: &[u8], rows: &[Vec<u8>], paths: bool) -> bool {
 /// Whether `br`'s database may hold what the file doesn't, or `br` would import the file into it first: then the port
 /// doesn't know what `br` answers. False if there is no database. `name` is the database's file in `.beads/`. Paths
 /// matter only to a command that `reads`: `br` prints them, and its export leaves them out. A link is not followed, since the
-/// names of the files beside the database could come from either end.
+/// names of the files beside the database could come from either end. The index is read first, since it says which frames
+/// of the WAL count, and again at the end: if its header is another one then, a writer was at work, and the three don't
+/// belong together. Then the port refuses.
 #[unconfined]
 #[partial]
 pub fn is_ahead_of(name: &str, file: &[u8], reads: bool) -> bool {
     let path = format!(".beads/{name}");
+    if !is_there(name) {
+        return false;
+    }
     if is_link(path.as_str()) || is_link(format!("{path}-wal").as_str()) {
         return true;
     }
-    let main = match fs::read(path.as_str()) {
-        Ok(main) => main,
-        Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
+    let side = format!("{path}-shm");
+    let (Some(index), Some(wal), Some(Some(main)), Some(again)) =
+        (contents(side.as_str()), contents(format!("{path}-wal").as_str()), contents(path.as_str()), contents(side.as_str()))
+    else {
+        return true;
     };
-    let wal = match fs::read(format!("{path}-wal").as_str()) {
-        Ok(wal) => wal,
-        Err(error) => {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                return true;
-            }
-            Vec::new()
-        }
-    };
-    match state_of(&main, &wal) {
+    let (index, again) = (index.as_deref(), again.as_deref());
+    if header_of(index) != header_of(again) {
+        return true;
+    }
+    match state_of(&main, &wal.unwrap_or(Vec::new()), index) {
         Some(state) => {
             state.dirty
                 || state.pending

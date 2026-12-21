@@ -18,8 +18,9 @@ Words before the command, for both:
     @bundle       standard input is a JSON object of files in the folder (path to text), instead of issues.jsonl alone,
                   such as .beads/config.yaml, or a .git that makes the folder a git worktree. A text that begins with
                   `hex:` is the file's bytes in hex, as after a write: so a file needn't be UTF-8. One that begins with
-                  `gz:` is the base64 of the file's gzip, for a database that `br` made (legacy/databases). A path
-                  that begins with `~/` is in a home folder of the call's own, instead of the shared one. `link:PATH` makes
+                  `stored:` is a file of a database that `br` made (`stored`, below), and `|AT=HEX` behind it
+                  puts other bytes at that place, or, with none, ends the file there. A path that begins
+                  with `~/` is in a home folder of the call's own, instead of the shared one. `link:PATH` makes
                   a symbolic link to a path that counts from the link's folder, and stays in the case's. `hard:NAME` makes
                   the path a second name of the file NAME of the bundle, in the same folder. `mode:444:` before
                   a text gives the file that mode, and as the text of a path that ends with `/`, the folder
@@ -62,7 +63,8 @@ NOW = "1790000000"  # 2026-09-21T14:13:20Z
 WITHOUT_DATABASE = ("ready", "blocked")
 WRITES = (("comments", "add"), ("update",), ("close",), ("reopen",), ("create",), ("q",), ("dep", "add"), ("dep", "remove"),
           ("label", "add"), ("label", "remove"), ("sync",), ("delete",), ("defer",), ("undefer",))
-ENVIRONMENT = re.compile(r"USER|LOGNAME|USERNAME|NO_COLOR|TERM|TOON_DEFAULT_FORMAT|(BD|BEADS|BR)_[A-Za-z0-9_.-]*")
+ENVIRONMENT = re.compile(r"USER|LOGNAME|USERNAME|NO_COLOR|TERM|TOON_DEFAULT_FORMAT|FSQLITE_TRUSTED_UNIX_(DATABASE|GID)|"
+                         r"(BD|BEADS|BR)_[A-Za-z0-9_.-]*")
 DATABASE = re.compile(r"\.beads/(beads\.db.*|\.br_recovery(/.*)?|\.br-db-openers-[0-9a-f]{24}(\.transition)?\.lock|\.sync\.lock)")
 LOCKS = {"jsonl": (b"beads-rust-jsonl-write-authority-v1\0", ".beads/issues.jsonl", ".br-jsonl-write-%s.lock"),
          "db": (b"beads-rust-database-write-authority-v1\0", ".beads/beads.db", ".br-db-write-%s.lock"),
@@ -200,6 +202,18 @@ def files_in(place):
     return sorted(found)
 
 
+def stored(name):
+    """The file `KIND/NAME@SUM` of databases/databases.json. SUM begins the SHA-256 of its bytes in hex, so that a case, and
+    with it its golden, is another one as soon as the file is."""
+    name, _, expected = name.partition("@")
+    kind, _, file = name.partition("/")
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "databases", "databases.json"), encoding="utf-8") as f:
+        data = gzip.decompress(base64.b64decode(json.load(f)[kind][file].removeprefix("gz:"), validate=True))
+    if len(expected) < 8 or not hashlib.sha256(data).hexdigest().startswith(expected):
+        sys.exit(f"oracle: the database file {name} isn't the one of the case")
+    return data
+
+
 def terminal(command, place, env):
     """Runs the command with a new pseudo-terminal of 24 rows and 80 columns as standard output: what it printed there,
     and its status."""
@@ -314,8 +328,12 @@ def main():
             if isinstance(data, str):
                 if data.startswith("hex:"):
                     data = bytes.fromhex(data[4:])
-                elif data.startswith("gz:"):
-                    data = gzip.decompress(base64.b64decode(data[3:], validate=True))
+                elif data.startswith("stored:"):
+                    name, *changes = data[7:].split("|")
+                    data = bytearray(stored(name))
+                    for change in changes:
+                        at, _, new = change.partition("=")
+                        data[int(at):int(at) + len(new) // 2 if new else None] = bytes.fromhex(new)
                 else:
                     data = data.encode("utf-8")
             with open(full, "wb") as f:

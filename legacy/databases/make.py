@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Databases that `br` made, for the cases of DISC-022 in cases.py. Writes databases.json beside this file: for each kind,
 the files `.beads/beads.db*` that `br` left, each as `gz:` and the base64 of its gzip, as legacy/oracle.py takes a file of
-a bundle. The cases give each its own issues.jsonl, but for tomb*, skipped and path_*: there it is here, with the
-metadata.json of tomb*.
+a bundle. The cases give each its own issues.jsonl, but for tomb*, skipped, path_* and settled: there it is here, with
+the metadata.json of tomb*.
 
     python3 -I legacy/databases/make.py BR CLOCK FOLDER
 
@@ -27,6 +27,8 @@ would change the cases that use it.
     path_added    clean, then `br list` on a-1 with a source_repo_path: the import may fill the empty path, or skip a row
                   that is otherwise equal
     tomb_hidden   tomb, then `br list` on its file with an ephemeral a-3: as many rows as lines, and the file's hash
+    settled       clean, then `br comments add a-1 hi`: what each write of `br` leaves. The file is `br`'s own, the WAL has
+                  its header alone, and the certificate two records and a head
 """
 import base64
 import gzip
@@ -114,6 +116,10 @@ def main():
             f.write(line("E", T, id="a-3", ephemeral=True))
         clean(place)
 
+    def settled(place):
+        clean(place)
+        br_in(place, "comments", "add", "a-1", "hi")
+
     # Each kind: the file to start from, the steps, and, if the cases take the file from here, the metadata.json, or "".
     kinds = {"clean": (line("A-1", T), clean, None), "dirty": (line("A-1", T), dirty, None),
              "newer": (line("DB", LATER), clean, None), "kept": (line("DB", LATER), kept, None),
@@ -125,7 +131,8 @@ def main():
              "path_empty": (line("A-1", T, source_repo_path=""), clean, ""),
              "path_added": (line("A-1", T), path_added, ""),
              "tomb_hidden": (line("A-1", T) + line("T", T, id="a-2", status="tombstone", deleted_at=T), tomb_hidden,
-                             RETAINED)}
+                             RETAINED),
+             "settled": (line("A-1", T), settled, "")}
     here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "databases.json")
     try:
         with open(here, encoding="utf-8") as f:
