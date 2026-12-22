@@ -425,7 +425,8 @@ spec in AnTT has none of them, and only the goldens test them.
     file's: SHA-256 of each line that isn't blank, without the ASCII white space around it (not `\x0b`), and `\n` after it. Each of
     these decides alone: a change that `br` makes in the second of an issue's dates leaves the dates as they were, and then only the
     row in `dirty_issues` tells of it, where `br` answers with its own row. Only `true` is a flag that is set: `TRUE` and `1` are none.
-    Cases: db_*_flags_odd_*, add_db_flags_odd_*, db_*_receipt_2_*, add_db_receipt_2_*, db_*_flush_needed*, db_*_unimported*
+    The hash alone decides where the same lines stand in another order: `br` imports them again, finds its rows as they are, and writes.
+    Cases: db_*_paired_*, add_db_paired_*, db_*_flags_odd_*, add_db_flags_odd_*, db_*_receipt_2_*, add_db_receipt_2_*, db_*_flush_needed*, db_*_unimported*
   - **S13.3.2** Each row of `issues`, printed as an export prints it, is the line of an issue that the port reads from the file (S3,
     S12.8), and each such issue has its row: every column but `content_hash`, which `br` reads for none of these commands. `br`
     prints the row, and a row that somebody changed with a script has no flag. Neither has one that `br` kept: its import skips

@@ -1839,6 +1839,9 @@ for kind in ("extended", "row_twice", "name_twice", "short"):
 # flag that says the database holds what the file doesn't, where nothing else says so.
 for kind in ("merging", "merging_old", "unchecked", "indexed", "triggered", "freed", "dirty_same_second", "flush_needed", "unimported"):
     thrice("db", kind, {path: data for path, data in DATABASES[kind].items() if path != "issues.jsonl"}, file=DATABASES[kind]["issues.jsonl"])
+# A merge half done stops a write before the damage of page 40, which it finds when it has the third lock.
+MERGING = DATABASES["merging"]
+add("db_merging_page_events_actor", bundle(**MERGING | {MAIN: patched(MERGING[MAIN], (39 * 4096, b"\xff"))}), "a-1", "hi", "--json", before=["@bundle"])
 FREED = {path: data for path, data in DATABASES["freed"].items() if path != "issues.jsonl"}
 for name, change in (("next", (79 * 4096, bytes([0, 0, 0, 80]))), ("next_far", (79 * 4096, bytes([0, 0, 9, 0]))), ("fewer", (79 * 4096 + 4, bytes([0, 0, 0, 5]))),
                      ("many", (79 * 4096 + 4, bytes([0, 0, 9, 0]))), ("leaf_far", (79 * 4096 + 8, bytes([0, 0, 9, 0]))), ("leaf_0", (79 * 4096 + 8, bytes(4))),
@@ -1967,6 +1970,12 @@ case("db_ready_loose", text, ["@bundle", "--json", "ready"])
 for name, id_ in (("", "a-1"), ("_first", "a-2")):
     add(f"db_loose{name}", text, id_, "hi", "--json", before=["@bundle"])
 add("db_paired", stored("paired", None), "a-2", "hi", "--json", before=["@bundle"])
+# The same lines in another order, or with a blank more: `br` imports them again, and finds every row as it is.
+PAIRED = BYTES[DATABASES["paired"]["issues.jsonl"]].decode()
+for name, text in (("reordered", "".join(reversed(PAIRED.splitlines(True)))), ("respaced", PAIRED.replace(",", ", ", 1))):
+    add(f"db_paired_{name}", stored("paired", text), "a-2", "hi", "--json", before=["@bundle"])
+    case(f"db_list_paired_{name}", stored("paired", text), ["@bundle", *LIST])
+    case(f"db_show_paired_{name}", stored("paired", text), ["@bundle", "show", "a-1", "a-2", "--json"])
 # And one of 130 issues, whose table and some indexes have a page above their leaves: whole, and with a number there that sends
 # a search for issue 20 or 21 to the wrong side, two leaves in each other's place, or another date in the index by date.
 for name, *change in (("",), ("_low", 2, 4095, b"\x13"), ("_high", 2, 4095, b"\x15"), ("_key", 14, 4070, b"3"),
