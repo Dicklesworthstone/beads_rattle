@@ -73,6 +73,19 @@ def names(folder):
     return [db, *(db + end for end in engine), "issues.jsonl", "config.yaml", "metadata.json"]
 
 
+def guards(folder):
+    """The modes of the two files that guard the database, of those that are there."""
+    main = os.path.join(folder, database(folder))
+    return {main + end: os.stat(main + end).st_mode & 0o777 for end in ("-fsqlite-ns-gate", "-fsqlite-ns-use") if os.path.isfile(main + end)}
+
+
+def is_loose(folder):
+    """Whether one of them lets others do what the database itself doesn't: then a read of `br` imports nothing (S13.3.8). In a
+    copy all have one group."""
+    main = os.path.join(folder, database(folder))
+    return any(mode & 0o77 & ~os.stat(main).st_mode for mode in guards(folder).values())
+
+
 def digest(folder):
     h = hashlib.sha256()
     for name in names(folder):
@@ -236,7 +249,8 @@ def expected(folder, own, imported, merged):
                 if db.execute("pragma integrity_check(1)").fetchall() != [("ok",)]:
                     return all_of("refuse_damaged")
             if version < MIGRATED:
-                return all_of("refuse_schema") | {"read": "answer", "waits": "answer"}
+                read = "refuse_loose" if is_loose(folder) else "answer"  # br can't make the new database there
+                return all_of("refuse_schema") | {"read": read, "waits": read}
             meta = dict(db.execute("select key, value from metadata"))
             if version != SCHEMA or meta.get("runtime_schema_witness_v1") != f"{WITNESS}{cookie}":
                 return all_of("refuse_schema")
@@ -258,10 +272,11 @@ def expected(folder, own, imported, merged):
             text = f.read()
     except OSError:
         text = None
-    # A read of `br` imports the file first, unless it is as the database last saw it, or the database has something newer.
+    # A read of `br` imports the file first, unless it is as the database last saw it, or the database has something newer, or
+    # its guards are open to others.
     is_newer = is_dirty or meta.get("needs_flush") == "true"
     is_same = text is not None and meta.get("jsonl_content_hash") == file_hash(text) and meta.get("jsonl_unimported_source") != "true"
-    if text is None or is_newer or is_same and meta.get("jsonl_row_receipt_version") == "1":
+    if text is None or is_newer or is_loose(folder) or is_same and meta.get("jsonl_row_receipt_version") == "1":
         read = reads("answer", "answer" if meta.get("blocked_cache_state") == "stale" else "unsure")
     else:
         read = reads(met(path, text, merged()))
@@ -366,8 +381,10 @@ def written(folder, place, br, port, env, clock):
         elif theirs[0] == 0:
             found.append((f"{what}: port refuses, br answers", False))
         else:
-            same = my_files == their_files
-            found.append((f"{what}: both refuse, " + ("with the same files" if same else "with other locks"), False))
+            only = [sorted(set(some[1]) - set(other[1])) for some, other in ((their_files, my_files), (my_files, their_files))]
+            found.append((f"{what}: both refuse, " + (
+                "with the same files" if my_files == their_files else "WRONG: with another file" if my_files[0] != their_files[0]
+                else f"with other locks: br alone has {only[0]}, the port {only[1]}"), my_files[0] != their_files[0]))
     return found
 
 
@@ -409,6 +426,12 @@ def main():
     def compared(place, words, mine, before, folder):
         """What `br` says of the port's answer to one question, and whether the port is wrong."""
         name = " ".join(word for word in words if word in ("dep", "cycles", "search", "show", "comments", "list", "ready", "blocked"))
+        def reopened():
+            """Each command has `br` close guards that were open to others, and the next one import. The port's copy has them as they were."""
+            for path, mode in guards(os.path.join(os.path.dirname(place), "ours", ".beads")).items():
+                os.chmod(os.path.join(place, ".beads", os.path.basename(path)), mode)
+
+        reopened()
         theirs = run([br, *words, "--json"], place, env)
         if theirs[0] is None:
             return f"{name}: UNCLEAR: br was stopped", True
@@ -428,6 +451,8 @@ def main():
             # Below that version `br` answered from the file, and so its query has to be asked of what it makes of the file.
             if version < MIGRATED and imported(place, place + "-imported"):
                 place += "-imported"
+            else:
+                reopened()
             if corpus_check.by_br_query(pathlib.Path(place), [*words, "--json"], br, env, mine[1]):
                 return f"{name}: port answers, as br's own query does by SQLite (DISC-017)", False
         return f"{name}: RULE WRONG: port answers, br differs", True

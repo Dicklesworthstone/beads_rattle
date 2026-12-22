@@ -1612,10 +1612,24 @@ case("db_ready_link", DATABASE_LINK, ["@bundle", "ready", "--json"])
 case("db_list_link_wal", stored("clean", ONE, **{"real-wal": DATABASES["clean"]["beads.db-wal"], "beads.db-wal": "link:real-wal"}),
      ["@bundle", *LIST])
 add("db_link", DATABASE_LINK, "a-1", "hi", "--json", before=["@bundle"])
-# Locks that can't be opened, beside a database that holds the file
+PAST = "2026-10-01T00:00:00Z"  # after each date of a database
+
+
+def newer(file):
+    """The file with another title and a later date in its first line, so that a read has `br` write to its database first. None
+    if that line is no issue."""
+    first, _, rest = (BYTES[file].decode() if file in BYTES else file).partition("\n")
+    try:
+        return jsonl(json.loads(first) | {"title": "NEW", "updated_at": PAST}) + rest
+    except (TypeError, ValueError):
+        return None
+
+
+# Locks that can't be opened, beside a database that holds the file, and beside one that `br` has to write to
 for lock, path in LOCKS.items():
     for kind, data in (("link", "link:other"), ("read", "mode:444:")):
         case(f"db_list_lock_{lock}_{kind}", stored("clean", ONE, **{"other": "", path: data}), ["@bundle", *LIST])
+        case(f"db_list_lock_{lock}_{kind}_later", stored("clean", newer(ONE), **{"other": "", path: data}), ["@bundle", *LIST])
     case(f"setup_list_lock_{lock}_no_file", bundle(**{"other": "", path: "link:other"}), ["@bundle", *LIST])
 # The folder that br moves an old database to, the journal of SQLite, which br never makes, and what a database that is
 # gone may have left: each of them as something that br can't use. The links lead to names of the database, which the
@@ -1628,17 +1642,22 @@ def side(path):
     return path.removeprefix("beads.db").strip("-.").replace("-", "_") or "main"
 
 
-# Writes that no golden can hold, by what `br` does there. The port refuses each at once.
+# Writes that no golden can hold, by what `br` does there, also to import a file. The port refuses each at once.
 NO_GOLDEN = {"db_settled_cert_read": "waits without end", "db_fsqlite_migration_state_fifo": "waits without end",
              "db_wal_cert_fifo": "ends with 0 in some runs and with 7 in others"}
 
 
 def thrice(place, name, files, *words, file=ONE):
-    """A read, a write and a write with --no-db beside the same files. One that is `...` isn't there."""
-    text = bundle(**{path: data for path, data in ({"issues.jsonl": file} | files).items() if data is not ...})
+    """A read, a write and a write with --no-db beside the same files. One that is `...` isn't there. Beside a database also a
+    read that imports a newer file into it first."""
+    files = {path: data for path, data in ({"issues.jsonl": file} | files).items() if data is not ...}
+    text = bundle(**files)
     case(f"{place}_list_{name}", text, ["@bundle", *words, *LIST])
     if f"{place}_{name}" not in NO_GOLDEN:
         add(f"{place}_{name}", text, "a-1", "hi", "--json", before=["@bundle", *words])
+        later = newer(files.get("issues.jsonl", ""))
+        if place == "db" and later:
+            case(f"db_list_{name}_later", bundle(**files | {"issues.jsonl": later}), ["@bundle", *words, *LIST])
     add(f"{place}_{name}_no_db", text, "a-1", "hi", "--json", "--no-db", before=["@bundle", *words])
 
 
@@ -1879,10 +1898,11 @@ for name, text in (("", configured("", root={".beads/": "mode:555"})), ("_db", s
 # A file of the database, or all of them, that br can't write, or can't read
 for name, paths in [(side(path), [path]) for path in DATABASES["clean"]] + [("all", list(DATABASES["clean"]))]:
     for kind, mode in (("read", "mode:444:"), ("none", "mode:0:")):
-        text = stored("clean", ONE, **{path: mode + DATABASES["clean"][path] for path in paths})
+        text, later = (stored("clean", file, **{path: mode + DATABASES["clean"][path] for path in paths}) for file in (ONE, newer(ONE)))
         case(f"db_list_mode_{name}_{kind}", text, ["@bundle", *LIST])
         if (name, kind) != ("wal_cert", "read"):  # br waits there without end
             add(f"db_mode_{name}_{kind}", text, "a-1", "hi", "--json", before=["@bundle"])
+            case(f"db_list_mode_{name}_{kind}_later", later, ["@bundle", *LIST])
         add(f"db_mode_{name}_{kind}_no_db", text, "a-1", "hi", "--json", "--no-db", before=["@bundle"])
         if name == "all":
             case(f"db_list_mode_{name}_{kind}_no_db", text, ["@bundle", *LIST, "--no-db"])
@@ -2088,7 +2108,6 @@ for name, version in (("empty", 12), ("empty_0", 0), ("empty_19", 19)):  # one p
 # Beside `lived`, a file that says more or less than the database: `br` imports it before a read, and answers from its rows. Each
 # name is for what the import does with one kind of line.
 ROWS = {row["id"]: row for row in map(json.loads, BYTES[DATABASES["lived"]["issues.jsonl"]].decode().splitlines())}
-PAST = "2026-10-01T00:00:00Z"  # after each date of `lived`
 
 
 def lived(*more, **changes):
@@ -2250,6 +2269,33 @@ for kind in ("version_0", "version_12", "version_0_dirty"):
     for name, beside in (("no_file", alone), ("empty", stored(kind, "")), ("other", stored(kind, jsonl(issue("a-2"))))):
         case(f"db_list_{kind}_{name}", beside, ["@bundle", *LIST, "--all"])
         case(f"db_ready_{kind}_{name}", beside, ["@bundle", "--json", "ready"])
+# The two files that guard a database, open to more people than the database itself: then `br` can't look for a merge, and so it
+# imports nothing before a read. The numbers are the modes of the database, of the first and of the second.
+GUARDS = (MAIN, "beads.db-fsqlite-ns-gate", "beads.db-fsqlite-ns-use")
+
+
+def guarded(kind, modes):
+    return {path: f"mode:{mode}:" + DATABASES[kind][path] for path, mode in zip(GUARDS, modes.split("_"))}
+
+
+for modes in ("600_600_600", "600_640_600", "600_604_600", "600_600_610", "600_600_601", "640_640_640", "640_644_600", "640_600_660", "604_640_600", "604_604_604",
+              "644_644_644", "644_664_600", "644_600_654", "664_664_664", "664_600_666", "666_666_666", "666_600_677"):
+    case(f"db_list_lived_later_guards_{modes}", stored("lived", BESIDE["later"], **guarded("lived", modes)), ["@bundle", *LIST, "--all"])
+LOOSE = guarded("lived", "600_600_644")
+for name, words in (("show", ["show", *ROWS, "--json"]), ("ready", ["--json", "ready"]), ("blocked", ["--json", "blocked"]),
+                    ("comments", ["comments", "a-1", "--json"]), ("search", ["search", "NEW", "--json"]), ("cycles", ["dep", "cycles", "--json"])):
+    case(f"db_{name}_lived_later_loose", stored("lived", BESIDE["later"], **LOOSE), ["@bundle", *words])
+for name in ("new", "less", "broken", "line_twice"):
+    case(f"db_list_lived_{name}_loose", stored("lived", BESIDE[name], **LOOSE), ["@bundle", *LIST, "--all"])
+for word, flag in (("no_import", "--no-auto-import"), ("stale", "--allow-stale"), ("no_db", "--no-db")):
+    case(f"db_list_lived_later_loose_{word}", stored("lived", BESIDE["later"], **LOOSE), ["@bundle", *LIST, "--all", flag])
+add("db_lived_later_loose", stored("lived", BESIDE["later"], **LOOSE), "a-1", "hi", "--json", before=["@bundle"])
+# A database below schema version 13 `br` replaces before a read, and it needs the locks of a write for that, and the right to.
+for kind, files in (("version_0", DATABASES["version_0"]), ("rich_aged_12", aged("rich", 12))):
+    for name, more in {**{f"lock_{lock}_{how}": {"other": "", LOCKS[lock]: data} for lock in LOCKS for how, data in (("link", "link:other"), ("read", "mode:444:"))},
+                       "read": {MAIN: "mode:444:" + files[MAIN]}, "loose": {path: mode + files[path] for path, mode in zip(GUARDS, ("mode:600:", "mode:600:", "mode:644:"))},
+                       "open": {path: "mode:644:" + files[path] for path in GUARDS}}.items():
+        case(f"db_list_{kind}_{name}", bundle(**files | more), ["@bundle", *LIST, "--all"])
 # An import keeps the path of a row also if it is empty, and gives one to a row that has none.
 for kind, old in (("path_empty", ""), ("path_in_file", "/w"), ("clean", None)):
     for name, new in (("other", {"source_repo_path": "/v"}), ("none", {})):

@@ -107,6 +107,11 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 - **A wrong answer is mended**: `br` prints the comments that it made itself before all others of their day, also before earlier ones, as
   its database has the dates of the two in different forms. The port had sorted them by time. The shell gives the core the numbers of
   those comments now, and the order is in the spec (S6.4)
+- **Two more wrong answers beside a changed file.** One real tracker showed the first: the two files that guard the database were open to
+  the group there, and the database wasn't. `br` imports nothing before a read then, and answers from the rows as they are (S13.3.8).
+  The second came from asking each odd state of the folder again beside a file that has changed: an import is a write to the
+  database, and `br` fails where a lock, a mode, the WAL, its certificate or a page stops that. In 31 states the port had answered, as the
+  read alone would (S13.3.10.1). Before, all cases of such states had a file that was equal to the database. 525 more cases, 5,573 in all
 - `merge_check.py` has `br` make and use a database, changes the file at random, and asks both programs
 
 ### The command line as `br` reads it (2026-12-20)

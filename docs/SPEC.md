@@ -461,7 +461,14 @@ spec in AnTT has none of them, and only the goldens test them.
   - **S13.3.8** `--no-auto-import` and `--allow-stale` have `br` skip its import, and answer from the database as it is. Where that holds
     the file they change nothing, but for one thing: a write with one of them needs the right map of S13.3.6 also without the receipt,
     since nothing stores it anew.
-    Cases: db_*_no_import, db_*_stale, add_db_*_no_import, add_db_*_stale
+    A read of `br` does the same without a flag where one of `-fsqlite-ns-gate` and `-fsqlite-ns-use` lets others do what the
+    database itself doesn't: a class, the group or the others, has a right there that it doesn't have on `beads.db`, as with 644
+    beside 600. If the group isn't the database's, the right has to be both of the database's group and of its others. `br` can't look
+    then whether a merge is half done, says so on standard error (`sync_merge_pending_unknown`), and answers from the database as it
+    is, also where the file says more. Then it closes the two files, so that the next read imports. A write closes them first, and
+    imports as ever. The port writes nothing in a read, and so its next one answers as this one.
+    Cases: db_*_no_import, db_*_stale, add_db_*_no_import, add_db_*_stale, db_list_lived_later_guards_*, db_*_lived_later_loose,
+    db_list_lived_*_loose, db_list_lived_later_loose_*, add_db_lived_later_loose
   - **S13.3.9** A database whose schema is older (`user_version` below 19, in its header and in the WAL). `br` brings it up to date
     before the command (`heal_stale_schema`). From version 13 on it changes the tables with the rows that are there. Below 13 it makes
     a new database from the file, if the file has every issue of the old one as it is there or newer, and else it leaves the old one,
@@ -477,15 +484,21 @@ spec in AnTT has none of them, and only the goldens test them.
     `CREATE INDEX name ON table(column, …)`, with a name of small letters, digits and `_` that is no word of SQL, and a number may
     stand for a column. For anything else in the schema the port refuses.
     Without a file `br` keeps a database below 13 that has issues, and a read without it finds none.
-    Cases: db_*_version_*, add_db_version_*, db_*_aged_*, add_db_aged_*, db_*_head_schema_*, add_db_head_schema_*
+    To put a new database in the place of one below 13, `br` needs the folder's lock and the database's, as a write does, a database
+    that it can write, and guards that aren't open to others as in S13.3.8. Without one of these a read fails, status 7.
+    Cases: db_*_version_*, db_list_rich_aged_12_*, add_db_version_*, db_*_aged_*, add_db_aged_*, db_*_head_schema_*, add_db_head_schema_*
   - **S13.3.10** A read beside a database that doesn't hold the file (`auto_import_if_stale`, `import_from_jsonl`). `merge_check.py`
     compares all of this with `br` on random pairs of a database and a file.
     - **S13.3.10.1** When. `br` imports the file first if its hash isn't the stored one, if `jsonl_unimported_source` is `true`, or if
       `jsonl_row_receipt_version` isn't `1` or is absent. It doesn't without a file, with a flag of S13.3.8, or where the database has
       changes of its own: a row in `dirty_issues`, or `needs_flush` `true`. Then it answers from the rows as they are, and what the file
       says doesn't matter, nor whether it can be read. The table of S13.3.5 counts then, and an import makes it anew.
-      Cases: db_*_lived_own, db_*_lived_no_file, db_*_lived_*_no_import, db_*_lived_*_stale, db_*_lived_dirty_*, db_comments_said_text_*,
-      db_list_*_as_is, db_comments_*_as_is, add_db_*_as_is, db_list_flags_odd_more, db_list_receipt_2_more, db_list_flush_needed_more,
+      An import is a write to the database, and needs what S13.7 asks for one: the folder's lock, the database's, and `.sync.lock`,
+      which may be a link here, too; a database that can be written; its WAL, the index, the certificate and the head; and the trees
+      and the list of free pages. The file's lock it doesn't need. Without one of these the read fails, status 7, though it would
+      answer beside the same files if there were nothing to import.
+      Cases: db_list_*_later, db_*_lived_own, db_*_lived_no_file, db_*_lived_*_no_import, db_*_lived_*_stale, db_*_lived_dirty_*,
+      db_comments_said_text_*, db_list_*_as_is, db_comments_*_as_is, add_db_*_as_is, db_list_flags_odd_more, db_list_receipt_2_more, db_list_flush_needed_more,
       db_list_unimported_more, db_*_lived_sequence_low_own
     - **S13.3.10.2** Which issues. Those of the file as S3 keeps them. One without a row is stored. One with a row replaces that if its
       `updated_at` is later, and the row is no tombstone; else the row stays, as does one that the file lacks. A replaced row keeps its
@@ -540,10 +553,11 @@ spec in AnTT has none of them, and only the goldens test them.
   - **S13.7.1** The folder. A read without `--no-db` needs a folder `.beads` where it can make files, also beside a database. With
     `--no-db` a read needs none of what follows. Cases: setup_*_mode_folder_read, setup_*_mode_folder_read_*
   - **S13.7.2** The locks of S12.10 are files that can be opened to write. None is a symbolic link, but for `.sync.lock`. A read beside
-    a database takes none, and one that makes a database takes the file's only if `issues.jsonl` is there. Without `.sync.lock` `br`
-    changes its database alone, and the port refuses (DISC-020). The engine has two more. `.br-db-openers-<path-hash>.lock` is like
-    the locks: a write needs it beside a database (two locks), and without `--no-db` also where it makes one (three).
-    `.br-db-openers-<path-hash>.transition.lock` is only for making one, where the file is there.
+    a database takes none, unless it imports the file (S13.3.10.1) or replaces the database (S13.3.9), and one that makes a database
+    takes the file's only if `issues.jsonl` is there. Without `.sync.lock` a write of `br` changes its database alone, and the port
+    refuses (DISC-020). The engine has two more. `.br-db-openers-<path-hash>.lock` is like the locks: a write needs it beside a
+    database (two locks), and without `--no-db` also where it makes one (three). A read that replaces the database does without it,
+    where the port refuses (DISC-022). `.br-db-openers-<path-hash>.transition.lock` is only for making one, where the file is there.
     Cases: setup_list_lock_*, db_list_lock_*, setup_*_link_lock, add_setup_link_lock, add_setup_lock_*, setup_list_openers_*,
     setup_list_transition_*, db_list_openers_*, db_list_transition_*, add_db_openers_*, add_db_transition_*
   - **S13.7.3** The names of the database's files. The database has one name (no hard link), can be written by a write and read by a
