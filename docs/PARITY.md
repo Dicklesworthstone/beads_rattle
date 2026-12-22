@@ -1,6 +1,6 @@
 # Parity of beads_rattle
 
-Programs: `tool/beads` (SHA-256 `c024ede8…7167`) and `tool/beads.o3` (`3d265d81…5804`), built by `bazel build` from the tree of the
+Programs: `tool/beads` (SHA-256 `83ec50f1…c1e3`) and `tool/beads.o3` (`453b95c1…8928`), built by `bazel build` from the tree of the
 commit that wrote this page. Both pass the same goldens. Everything below about random and real files ran on `beads.o3`.
 
 | Clause | Function | Evidence | Status |
@@ -16,9 +16,9 @@ commit that wrote this page. Both pass the same goldens. Everything below about 
 | S7 numbers | all | No overflow, since the core is `#![total]` | proved |
 | S8 effects | `shell` | Read line by line. The goldens of a write hold every file that it left | tested |
 | S9 which error wins | the core | The number of the line is in the contract. `br` gives no number, so nothing compares it | proved, and not compared |
-| S12 `comments add` | `write::comments_add`; `shell/src/write.rt` for the locks, the history, the file and `last-touched` | `ensures result ≡ twin.comments_add …` for the answer and the new file. 1,912 goldens of `comments add`, each with the files it left | proved (core), tested (shell) |
+| S12 `comments add` | `write::comments_add`; `shell/src/write.rt` for the locks, the history, the file and `last-touched` | `ensures result ≡ twin.comments_add …` for the answer and the new file. 1,948 goldens of `comments add`, each with the files it left | proved (core), tested (shell) |
 | S13 the folder around the file | `shell/src/setup.rt`, `shell/src/store.rt` | Goldens `setup_*`, `add_setup_*`, `db_*`, `add_db_*`, among them links, unreadable files and the folders above. `legacy/yamldiff`, `store_check.py`, `corpus_check.py` | tested |
-| DISC-002 … DISC-026 | | 626 goldens that the port refuses, by name in `differences.tsv`, with status 7 | excluded |
+| DISC-002 … DISC-026 | | 666 goldens that the port refuses, by name in `differences.tsv`, with status 7 | excluded |
 
 What `br` does is behind "proved" only as far as the goldens and the comparisons below say it. The proofs speak of the spec.
 
@@ -26,23 +26,28 @@ What `br` does is behind "proved" only as far as the goldens and the comparisons
 
 ```
 build:               bazel build //...   exit 0, no axiom
-check-spec:          ADMITTED, 34 modules, 2106 declarations, 0 refused; 1121 equations
-conform:             PASS, 3882 equal, 626 refused as agreed, 4508 cases; the same for both programs
+check-spec:          ADMITTED, 34 modules, 2110 declarations, 0 refused; 1125 equations
+conform:             PASS, 4912 equal, 666 refused as agreed, 5578 cases; the same for both programs
 field table:         compare_random.py, field_cases.py: PASS, 20,664 reads (each field with each kind of value), 225 refused, 0
                      differing; 13,776 writes, 150 refused, 0 differing
-random input:        compare_random.py, random_cases.py: 6,000 reads of seed 84, 0 differing, 25 refused; 6,000 writes of seed
-                     83, 10 refused, 1 differing: both refuse, and br has left a copy in its history (DISC-004)
-real trackers:       before round 27: corpus_check.py on 246 files, 11,233 questions: 0 wrong, 0 refused without a number. On the
-                     files alone 9,258 equal, 253 refused by both, 14 by the port alone (DISC-016), 63 where br's engine loses
-                     issues (DISC-017); and 1,645 with the configuration beside 235 of them
-br's database:       store_check.py on copies of 147: 13 refused by the setup; of 134, `list` answered on 48, all as br with
-                     its database, and refused on 86; `comments add` answered on 25, and on 87 with --no-db, each with
-                     br's answer and files; the reader decides as SQLite's reading of the rule in all 134
+random input:        compare_random.py, random_cases.py: 6,000 reads of seed 86, 0 differing, 25 refused; 6,000 writes of seed
+                     85, 0 differing, 12 refused. Of 6,000 writes of seed 83, in round 27, 1 differed: both refuse, and br has
+                     left a copy in its history (DISC-004)
+real trackers:       corpus_check.py on 246 files, 11,233 questions: 0 wrong, 0 refused without a number. On the files alone
+                     9,258 equal, 253 refused by both, 13 by the port alone (DISC-016), 64 where br's engine loses issues
+                     (DISC-017). With the configuration beside 235 of them 1,645 more: 1,511 equal, 33 refused by both, 101
+                     by the port alone (DISC-015, DISC-020, DISC-025)
+br's database:       store_check.py on copies of 147: 13 refused by the setup; of 134, `list` answered on 118, all as br with
+                     its database, and refused on 16, where br fails on 10; `show` answered on 83, `comments add` on 25, and
+                     on 87 with --no-db, each with br's answer and files; the reader decides as SQLite's reading of the
+                     rule in 124 of 134, and refuses the 10 others, where br fails
+merge of a file:     merge_check.py, seeds 2 to 7: 3,000 pairs of a database and a changed file, 0 differing
 YAML reader:         legacy/yamldiff: 2,000,000 made-up files, 2,000,000 with an actor and as many with a prefix, 0 dangerous
-plant-bugs (spec):   216 of 216 caught
-plant-bugs (code):   99 of 99 caught
-plant-bugs (shell):  538 of 538 caught, not in one run: 378 on the code before round 27, the others on that round's as they
-                     were written. Six first survived or ended as "other": each names a case now that catches it
+plant-bugs (spec):   221 of 221 caught
+plant-bugs (code):   101 of 101 caught
+plant-bugs (shell):  624 of 624 caught, in eleven parts. One survived first: it has a case of its own since, and was caught when
+                     it was planted again. In three parts the last check of the unchanged copy failed once, on a busy host,
+                     and passed each of the fifteen times that it was repeated. What failed there isn't known
 ```
 
 conform runs with `--no-stderr --refuses differences.tsv --answers 5 --refusal 7 --state-after 1e`.
@@ -83,3 +88,4 @@ its own database, after an import if the file has changed. Since round 28 the po
 | 25 | All 372 wrong shells on the shell of round 24 | 367 caught. Once the reader compared dates and comments, it refused the cases of older bugs for that reason too. The dirty flag had no case where it alone decides, nor `needs_flush`, and `jsonl_unimported_source` had no bug at all. The reader walks `comments` and the counter's table whole, and stops at any row that isn't its own: where only the list of trees that a read needs whole had refused, it refuses too. Asking the same of the list's other entries: `issues` had been so since round 23, and `metadata` wasn't, as its reader passes over a row without a key | A database for each flag where it alone decides: a change in the second of the issue's dates, after which `br` prints its own title and only the dirty row tells of it, and the two flags set alone by SQL. `issues` and `comments` left the list, and the bug of `comments` went with its entry (PLANTED-BUGS: equal programs). `metadata` got a case, a cell placed among the places of the cells, where `br` fails. 12 new cases, 7 more agreed refusals; 4 bugs more and 1 fewer |
 | 26 | The database's schema, on a tracker with every kind of field: each table, index and column gone in turn, and one letter of a text or a name changed at random, with the witness kept, for ten commands. Then each tree's first page broken in three ways for the same ten, and each first page named elsewhere. And `list`, timed on the largest real tracker | `br`'s engine reads the whole schema before anything else. With a letter changed `br` failed in 1,561 of 1,800 trials, and the port answered in each; with something gone it answered in 283 of 1,930 where `br` fails. With a damaged index `show` leaves out the comments, `search` and `cycles` fail, and `ready` prints otherwise: 23 of 2,200 trials, each by a tree that the list for a read didn't name. And `list` took 19 to 30 seconds on 29 MB, since the reader looked for each issue's line from the top: every answer was right, so no gate had seen it | The parser of `CREATE TABLE` is gone. The reader knows each row of the schema by its digest, in the 162 texts that `br`'s versions left on 90 real databases, and wants the 73 of `br` and nothing else, each with a first page of its own. A read needs every tree whole, as a write does. One pass over the lines: 0.7 seconds. The port now answers in none of 4,930 such trials where `br` fails. 61 new cases, 35 more agreed refusals, 15 of them answered before; 13 bugs more and 10 fewer. What is left: a changed value in a row, 5 of 1,600 trials with a random byte (DISC-026) |
 | 27 | What round 26 left: each value of each row of the database changed by SQL, on a tracker with every kind of field, for ten commands; each setting with each kind of value in each place; random files and the field table for a command that writes; the forms of a prefix and of a number; a header with another version of the schema; and `store_check.py` with ten questions and two writes on each real database | The port answered from the file where `br` prints a changed title, label, link, reason or table of who waits, or fails: no flag tells of these. A prefix that `br` can't use, or a number of more than 64 bits, fails every command of `br`, and the port answered in 328 of 7,755 trials. **One clause of the spec was wrong**: an empty reason and an empty list of gates are printed, and no golden had asked. A count that wasn't zero in a check that passed ("both refuse, with other locks: 5") led to the schema's version: below 13 `br` reads the file, whatever the database holds. The first rule for that knew each row and not whether the rows fit each other, and was wrong on three real databases, whose table some tool had rebuilt | The reader takes every column that `br` prints or writes, prints each row as an export would, and compares it with the line, the order of the links, who waits, the hashes of the lines, and each index with its table (S13.3). S12.8 is corrected in clause, spec, code and bugs. Below version 13 a read is answered from the file, if `br`'s engine can read the schema (S13.3.9): 9,234 real schemas with one row gone, changed or added, and 549 forms of an index more, asked of both, 0 wrong. `list` answers on 48 of 134 real databases instead of 21. 888 new cases, 211 more agreed refusals, 164 more planted bugs. What is left: two reads of the file under one lock can't be planted, as only a race would show it |
+| 28 | What `br` answers a read from: its own database, into which it first imports a file that has changed. Its import read line by line, 540 cases beside 19 more kinds of databases, `merge_check.py` with random pairs of a database and a file, `store_check.py` again, and 70 wrong versions of the new module. Then each odd state of the folder (links, modes, a broken WAL, certificate, header or page, an older schema) once more, beside a file that has changed | The port had refused `list` on 86 of 134 real databases, and one answer was wrong: `br` sorts comments by the text of the date in its database, which has two forms, so those that it made itself come before all others of their day. The random pairs showed no difference in 3,000. The planted bugs did find something, in the cases: 12 of the first 63 survived. Every database whose comments are of both kinds had also differed from its file in something else, so the way where the two agree had no such case; two cases changed another comment than their name says; and some inputs let two rules give the same answer. One condition decided nothing, and went. Of the cases written for the survivors, one took the wrong way too (the row had a path that no export writes), which only planting again showed, and one more survived the run of all 624, since its case moved a comment by hours and by a fraction of a second at once. **Then one real tracker had a wrong answer, and 31 states of the folder with it**: the files that guard its database were open to the group, so that `br` imported nothing before a read, and answered from the rows as they were. An import is a write to the database, and `br` fails where a lock, a mode, the WAL, its certificate or a page stops that. The port answered, as a read alone would. All cases of such states had a file that was equal to the database | A read beside a changed file is answered from the rows after that import (S13.3.10, `merge.rt`), if `br` could make it, and the shell gives the core the numbers of the comments that `br` made (S6.4). `list` answers on 118 of 134 real databases instead of 48, `show` on 83 instead of 21. 1,070 new cases; 77 agreed refusals fewer, 117 more; 91 more planted bugs and 5 fewer. The checker of the real databases had called `br` wrong where it had stopped `br` itself after 300 seconds, and the port where a question of its own had changed the modes of `br`'s copy; it does neither now. What is left: a write still needs both to say the same, and a read where a line falls on the row of another id |

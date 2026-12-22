@@ -2167,6 +2167,7 @@ BESIDE = {
     "said_form": lived(a_1={"updated_at": PAST, "comments": [{**SPOKEN_EARLY, "created_at": "2026-09-21T12:00:00.000+02:00"}]}),
     "said_fraction": lived(a_1={"updated_at": PAST, "comments": [{**SPOKEN_EARLY, "created_at": "2026-09-21T10:00:00.5Z"}]}),
     "said_moved": lived(a_1={"updated_at": PAST, "comments": [{**SPOKEN[0], "created_at": "2026-09-21T10:00:00.5Z"}, *SPOKEN[1:]]}),
+    "said_hours_later": lived(a_1={"updated_at": PAST, "comments": [{**SPOKEN[0], "created_at": "2026-09-21T10:00:00Z"}, *SPOKEN[1:]]}),
     "said_by_other": lived(a_1={"updated_at": PAST, "comments": [{**SPOKEN[0], "author": "y"}, *SPOKEN[1:]]}),
     # br says it twice, and so does the file, or only one of the two.
     "said_twice": lived(a_1={"updated_at": PAST, "comments": [spoken(41, "twice", "21T09"), spoken(42, "twice", "21T09"), *SPOKEN[1:]]}),

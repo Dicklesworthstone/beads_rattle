@@ -111,7 +111,9 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
   the group there, and the database wasn't. `br` imports nothing before a read then, and answers from the rows as they are (S13.3.8).
   The second came from asking each odd state of the folder again beside a file that has changed: an import is a write to the
   database, and `br` fails where a lock, a mode, the WAL, its certificate or a page stops that. In 31 states the port had answered, as the
-  read alone would (S13.3.10.1). Before, all cases of such states had a file that was equal to the database. 525 more cases, 5,573 in all
+  read alone would (S13.3.10.1). Before, all cases of such states had a file that was equal to the database. 525 more cases
+- All 624 wrong shells on this code: one survived, which takes two comments of different hours for the same. The case for it had
+  moved the comment by a fraction of a second, too, and the rule about that caught it. Five more cases, 5,578 in all
 - `merge_check.py` has `br` make and use a database, changes the file at random, and asks both programs
 
 ### The command line as `br` reads it (2026-12-20)
