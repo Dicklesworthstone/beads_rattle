@@ -21,8 +21,10 @@ home folder:
 - `comments add` to the first issue of the file, with the database and with `--no-db`, by each on a copy of its own: where the
   port answers, it has to say what `br` says and to leave the same issues.jsonl; and where both refuse, the same locks.
 
-JOBS trackers at a time (4), each with up to six processes. It prints counts only, since the trackers are private. Exit
-status 1 if the reader or the rule is wrong anywhere.
+JOBS trackers at a time (4), each with up to six processes. A program that runs longer than LIMIT seconds (1800) is stopped. Of
+`br` that says nothing about the port, and its copy may hold half an import then, so that question and the later ones on the
+copy are UNCLEAR. It prints counts only, since the trackers are private. Exit status 1 if the reader or the rule is wrong
+anywhere, or if something stayed unclear.
 """
 import collections
 import concurrent.futures
@@ -45,6 +47,12 @@ SHUT = b"br can't open or make its database here"  # S13.7
 NOW = "1790000000"  # as in legacy/oracle.py
 SCHEMA, WITNESS = 19, "schema-19.contract-v19-typed-dependencies-exact-ddl-version-domain-cookie-fenced.cookie-"  # store.rt
 MIGRATED = 13  # below this `br` makes a new database from the file, or reads the file (S13.3.9)
+LIMIT = int(os.environ.get("LIMIT", "1800"))
+
+
+class Stopped(Exception):
+    """`br` ran longer than LIMIT, so nobody knows what it makes of the file."""
+
 
 
 def database(folder):
@@ -305,8 +313,9 @@ def hashes(text, issues):
 
 
 def run(command, place, env):
+    """The status, None if it was stopped, and what it printed."""
     try:
-        done = subprocess.run(command, cwd=place, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=300,
+        done = subprocess.run(command, cwd=place, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=LIMIT,
                               check=False)
     except subprocess.TimeoutExpired:
         return None, b"", b""
@@ -348,7 +357,9 @@ def written(folder, place, br, port, env, clock):
     found = []
     for option, ((theirs, their_files), (mine, my_files)) in zip(([], ["--no-db"]), (ends[:2], ends[2:])):
         what = "a write" + " with --no-db" * bool(option)
-        if mine[0] == 0:
+        if theirs[0] is None:
+            found.append((f"{what}: UNCLEAR: br was stopped", True))
+        elif mine[0] == 0:
             wrong = theirs[0] != 0 or mine[1] != theirs[1] or my_files[0] != their_files[0]
             found.append((f"{what}: port answers, " + (f"WRONG: br ends with {theirs[0]}" if theirs[0] else "WRONG: br differs" if wrong else "as br does"),
                           wrong))
@@ -399,6 +410,8 @@ def main():
         """What `br` says of the port's answer to one question, and whether the port is wrong."""
         name = " ".join(word for word in words if word in ("dep", "cycles", "search", "show", "comments", "list", "ready", "blocked"))
         theirs = run([br, *words, "--json"], place, env)
+        if theirs[0] is None:
+            return f"{name}: UNCLEAR: br was stopped", True
         if theirs[0] not in (0, mine[0]) and words == ["list"]:
             # A copy can catch the database in the middle of a write: br once more, on a new copy of the same bytes.
             again = copied(folder, place + "-again")
@@ -427,12 +440,17 @@ def main():
             if os.path.isfile(os.path.join(source, ".beads", name)):
                 shutil.copy2(os.path.join(source, ".beads", name), os.path.join(place, ".beads", name))
         done = run([br, "ready", "--json"], place, env)
+        if done[0] is None:
+            raise Stopped
         return os.path.join(place, ".beads", database(os.path.join(place, ".beads"))) if done[0] == 0 else None
 
     def merged(source, place):
         """That of a copy of the tracker in `source` at `place`, after `br` has imported its file."""
         folder = os.path.join(copied(os.path.join(source, ".beads"), place), ".beads")
-        return os.path.join(folder, database(folder)) if run([br, "list", "--json"], place, env)[0] == 0 else None
+        done = run([br, "list", "--json"], place, env)
+        if done[0] is None:
+            raise Stopped
+        return os.path.join(folder, database(folder)) if done[0] == 0 else None
 
     def looked(task):
         """What to count for one tracker, and how often something is wrong there."""
@@ -456,31 +474,48 @@ def main():
         if first[0] == 7 and SETUP in first[2]:
             counts["port refuses the setup (DISC-020)"] += 1
             return counts, wrong
+        def asked(how):
+            """What `br` says where the port answers, on the copy for this kind, one question after the other."""
+            out, is_stopped = [], False
+            for words, one in zip(ask[how], mine[how]):
+                if one[0] == 7:
+                    out.append(None)
+                elif is_stopped:
+                    out.append((f"{words[0]}: UNCLEAR: br was stopped on this copy before", True))
+                else:
+                    out.append(compared(places[how], words, one, before, folder))
+                    is_stopped = "UNCLEAR" in out[-1][0]
+            return out
+
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
             ruled = pool.submit(expected, os.path.join(places["ours"], ".beads"), own,
                                 lambda: imported(places["ours"], os.path.join(at, "imported")),
                                 lambda: merged(places["ours"], os.path.join(at, "merged")))
             writes = pool.submit(written, folder, at, br, port, env, clock)
-            # Of `br` only where the port answers, on a copy for each kind, one question after the other.
-            theirs = {how: pool.submit(lambda how=how: [
-                compared(places[how], words, one, before, folder) if one[0] != 7 else None
-                for words, one in zip(ask[how], mine[how])]) for how in ask}
-            rule, writes, theirs = ruled.result(), writes.result(), {how: one.result() for how, one in theirs.items()}
+            theirs = {how: pool.submit(asked, how) for how in ask}
+            writes, theirs = writes.result(), {how: one.result() for how, one in theirs.items()}
+            try:
+                rule = ruled.result()
+            except Stopped:
+                rule = dict.fromkeys((*ask, "write"), "unclear")
         found = []
+        if "unclear" in rule.values():
+            found.append(("the rule: UNCLEAR: br was stopped", True))
         for how in ask:
             for words, one, other in zip(ask[how], mine[how], theirs[how]):
                 if other:
                     found.append(other)
-                    if rule[how] not in ("answer", "unsure"):
+                    if rule[how] not in ("answer", "unsure", "unclear"):
                         found.append((f"{words[0]}: READER WRONG: port answers, rule says {rule[how]}", True))
                 elif AHEAD in one[2]:
-                    found.append((f"{words[0]}: port refuses, " + {"answer": "where the rule answers", "unsure": "where the rule is unsure"}.get(
+                    found.append((f"{words[0]}: port refuses, " + {
+                        "answer": "where the rule answers", "unsure": "where the rule is unsure", "unclear": "where the rule is unclear"}.get(
                         rule[how], "as the rule"), False))
                 else:
                     found.append((f"{words[0]}: port refuses for another reason", False))
         for what, is_wrong in writes:
             found.append((what, is_wrong))
-            if what.startswith("a write: port answers") and rule["write"] != "answer":
+            if what.startswith("a write: port answers") and rule["write"] not in ("answer", "unclear"):
                 found.append((f"a write: READER WRONG: port answers, rule says {rule['write']}", True))
             elif what.startswith("a write: port refuses, br answers") and rule["write"] == "answer":
                 found.append(("a write: port refuses where the rule answers", False))
