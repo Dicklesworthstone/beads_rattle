@@ -1,5 +1,10 @@
-"""Random trackers for compare_random.py: good ones with many links, and ones with a thing or two wrong."""
+"""Random trackers for compare_random.py: good ones with many links, and ones with a thing or two wrong.
+
+With WRITES=1 in the environment the commands are those that write. Then both programs run in legacy/oracle.py, which prints
+the files after the command, and compare_random.py needs --state-after 1e.
+"""
 import json
+import os
 
 STATUSES = ["open"] * 8 + ["in_progress", "blocked", "deferred", "closed", "closed", "tombstone", "pinned", "review",
             "Open", "DONE", "inprogress", "", "x" * 50, "x" * 51, "a:b", "a b"]
@@ -70,6 +75,11 @@ def issue(rng, odd, name, names):
                            "created_at": date(rng, odd)} for i in range(1, rng.randint(2, 5))]
     if rng.random() < 0.1:
         it["whatever"] = {"deep": [[], {}, {"a": [None, True, -1.5e3]}]}
+    if os.environ.get("WRITES") and rng.random() < 0.15:  # no read prints these, and cases.py has goldens by the numbers drawn so far
+        it["bypassed_policy"] = rng.random() < 0.8
+        for key, values in (("bypass_reason", [None, *texts]), ("policy_gates_fired", [None, [], [""], ["g"], ["z", "a", "z"]])):
+            if rng.random() < 0.6:
+                it[key] = rng.choice(values)
     return it
 
 
@@ -82,7 +92,7 @@ def spoil(rng, data):
 
 def case(rng, _folder):
     count = min(int(rng.expovariate(0.12)) + 1, 40)
-    odd = rng.random() < 0.3
+    odd = rng.random() < (0.1 if os.environ.get("WRITES") else 0.3)
     forms = ["a-%d", "a-%d", "b-c-%d", "a-%d.1", "a-wisp-%d"] if rng.random() < 0.1 else ["a-%d"]
     names = [rng.choice(forms) % i for i in range(1, count + 1)]
     if odd and rng.random() < 0.05:
@@ -93,6 +103,15 @@ def case(rng, _folder):
     data = ("\n".join(lines) + rng.choice(["\n", "", "\n\n", "\r\n"])).encode("utf-8", "surrogatepass")
     if odd and rng.random() < 0.4:
         data = spoil(rng, data)
+    if os.environ.get("WRITES"):
+        said = rng.choice(["hi", " two\nlines ", "\u00e9 \u2003", "\x01\x7f"])
+        asked = rng.choice(names + ["c-1"] * (rng.random() < 0.1))
+        flags = ["--json"] * (rng.random() < 0.7) + ["--no-db"] * (rng.random() < 0.4)
+        # A wisp isn't there for `br`, so it takes `a-2` for a part of `a-12`, and makes its history copy before it refuses (DISC-012).
+        is_wisp = "-wisp-" in asked or any(row["id"] == asked and row.get("ephemeral") for row in rows)
+        if is_wisp and any(asked in name for name in names if name != asked):
+            flags = [flag for flag in flags if flag != "--no-db"]
+        return ["comments", "add", asked, said, *flags], data
     command = rng.choice(["ready", "ready", "blocked", "show", "show", "show", "list", "list", "comments", "cycles", "cycles", "search", "search"])
     if command == "show":
         ids = [rng.choice(names) for _ in range(rng.choice([1, 1, 2, 5]))]

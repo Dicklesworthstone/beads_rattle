@@ -74,6 +74,26 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 - 61 more cases, 3,610 in all, 415 of them agreed refusals; 378 planted bugs in the shell
 - A random write found a refusal that no page named: `metadata` that isn't JSON in a dependency that is there twice, where `br` drops
   one before it looks (DISC-010)
+- **A clause of the proved spec was wrong.** S12.8 left an empty `bypass_reason` and an empty `policy_gates_fired` out of the line that
+  a write exports, and `br` prints both, but for null. The spec, the code and the planted bugs agreed with each other, and no golden
+  had asked. A case of the database did. Clause, spec, code and bugs are corrected behind new goldens
+- The field table and the random files had asked the reading commands alone. They write now, too (`WRITES=1`), with the files that a
+  write leaves, and the table goes over each field a second time on an issue where `bypassed_policy` is set, as others wait for it
+- **A value that somebody changed in `br`'s database, with `sqlite3` say, sets no flag, and `br` prints it. The port had answered from
+  the file.** It reads every column of `issues`, `labels`, `dependencies` and `comments` now, prints each row as an export would,
+  and compares it with the file's line; also the links' order, the table of who waits, the reasons of a policy, the hash
+  of each line, and that each index has the rows of its table (S13.3)
+- An `issue_prefix` that `br` can't use fails each of its commands, and so does a whole number from 2^64 to 2^128 - 1 anywhere in
+  its configuration. The port had answered beside both (S13.1.1, DISC-020)
+- **Beside a database whose schema is older than version 13, the port reads now**, as `br` makes a new one from the file there, or goes on
+  without it: `list` answers on 48 of 134 real trackers, and had on 21. The schema has to be one that `br`'s engine
+  can read: known rows, or a plain index more, that fit each other (S13.3.9)
+- A database that an older `br` left without its hashes of lines takes a comment where each link has its issue, and is refused
+  elsewhere, as `br` then writes each line anew, or none (S13.3.6)
+- Refused writes leave the locks that `br` leaves, also beside a whole database, and counts below 0 are read
+- `store_check.py` asks all ten questions of each real database, and compares each answer with `br`'s
+- 888 more cases, 4,498 in all, 626 of them agreed refusals; 160 more planted bugs in the shell, 538 in all, and 4 more in the
+  spec, 216 in all
 
 ### The command line as `br` reads it (2026-12-20)
 

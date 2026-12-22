@@ -1549,6 +1549,142 @@ fn is_known_row(values: &[Value], rows: &[&str]) -> bool {
     rows.iter().any(|one| digest.starts_with(one.as_bytes()))
 }
 
+/// Whether the text of a table names this column: a piece of it, behind a bracket or a comma, begins with the name, which may stand
+/// in quotes. A comment, from `--` to the end of the line, is no piece.
+fn has_column(table: &[u8], name: &[u8]) -> bool {
+    let (mut is_begin, mut is_comment) = (false, false);
+    let mut at = 0usize;
+    while let Some(rest) = table.get(at..) {
+        let Some(byte) = rest.first() else {
+            break;
+        };
+        is_comment = if is_comment { *byte != b'\n' } else { rest.starts_with(b"--") };
+        if !is_comment {
+            if is_begin && rest.starts_with(name) && matches!(rest.get(name.len()), Some(&32 | &34)) {
+                return true;
+            }
+            is_begin = match *byte {
+                b'(' | b',' => true,
+                b' ' | b'\n' | b'\t' | b'"' => is_begin,
+                _ => false,
+            };
+        }
+        at = at.wrapping_add(1);
+    }
+    false
+}
+
+/// Whether the table has each column in the first brackets of an index's text, where a word of SQL has capitals. No known index
+/// has a condition behind them that names a column which only the condition misses.
+fn has_columns(table: &[u8], index: &[u8]) -> bool {
+    let mut is_inside = false;
+    let mut word: Vec<u8> = Vec::new();
+    for byte in index.iter() {
+        if is_inside && (byte.is_ascii_alphanumeric() || *byte == b'_') {
+            word.push(*byte);
+            continue;
+        }
+        if word.first().is_some_and(|first| first.is_ascii_lowercase()) && !has_column(table, &word) {
+            return false;
+        }
+        word.clear();
+        if *byte == b')' {
+            break;
+        }
+        is_inside = is_inside || *byte == b'(';
+    }
+    true
+}
+
+/// How many indexes SQLite makes by itself for a table with this text: one for each `UNIQUE` and each `PRIMARY KEY`, unless that
+/// is the number of the row. No text of `br` or `bd` has the words elsewhere.
+fn own_indexes(table: &[u8]) -> usize {
+    let mut count = 0usize;
+    let mut at = 0usize;
+    while let Some(rest) = table.get(at..) {
+        if rest.is_empty() {
+            break;
+        }
+        if rest.starts_with(b"UNIQUE") || rest.starts_with(b"PRIMARY KEY") && !table.get(..at).unwrap_or(&[]).ends_with(b"INTEGER ") {
+            count = count.wrapping_add(1);
+        }
+        at = at.wrapping_add(1);
+    }
+    count
+}
+
+/// Whether the rows of a schema fit each other, as `br`'s engine wants it before it reads anything else: each index is on a table
+/// that is there and has its columns, and each table has as many indexes of SQLite's own as its text calls for.
+fn is_fitting(schema: &[Row]) -> bool {
+    for row in schema.iter() {
+        let on = text_of(&row.values, 2);
+        if text_of(&row.values, 0) == Some(b"index".as_slice()) {
+            let Some(table) = table_text(schema, on) else {
+                return false;
+            };
+            if text_of(&row.values, 4).is_some_and(|index| !has_columns(table, index)) {
+                return false;
+            }
+        } else if text_of(&row.values, 0) == Some(b"table".as_slice()) {
+            let is_own = |one: &Row| text_of(&one.values, 2) == on && matches!(one.values.get(4), Some(Value::Null));
+            if schema.iter().filter(|one| is_own(one)).count() != own_indexes(text_of(&row.values, 4).unwrap_or(b"")) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The text of the table of this name.
+fn table_text<'a>(schema: &'a [Row], name: Option<&[u8]>) -> Option<&'a [u8]> {
+    let row = schema.iter().find(|row| text_of(&row.values, 0) == Some(b"table".as_slice()) && text_of(&row.values, 1) == name)?;
+    text_of(&row.values, 4)
+}
+
+/// The words that `br`'s engine doesn't take for an index's name.
+const WORDS: [&str; 58] = [
+    "add", "all", "alter", "and", "as", "autoincrement", "between", "case", "check", "collate", "commit", "constraint", "create", "default",
+    "deferrable", "delete", "distinct", "drop", "else", "escape", "except", "exists", "foreign", "from", "group", "having", "in", "index",
+    "insert", "intersect", "into", "is", "isnull", "join", "limit", "not", "nothing", "notnull", "null", "on", "or", "order", "primary",
+    "references", "returning", "select", "set", "table", "then", "to", "transaction", "union", "unique", "update", "using", "values",
+    "when", "where",
+];
+
+/// Whether this can be the name of an index or a column: small letters, digits and `_`, beginning with a letter. Not all that `br`'s
+/// engine takes: it reads other letters, but no `$`, which SQLite does.
+fn is_name(word: &[u8]) -> bool {
+    word.first().is_some_and(|first| first.is_ascii_lowercase())
+        && word.iter().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'_')
+}
+
+fn are_digits(word: &[u8]) -> bool {
+    !word.is_empty() && word.iter().all(|byte| byte.is_ascii_digit())
+}
+
+/// Whether a row of the schema is an index that somebody else made, in the plain form in which SQLite keeps its text:
+/// `CREATE INDEX name ON table(column, …)`, where a number counts as a column. Whether the table has the columns is for `is_fitting`
+/// to say. `br`'s engine reads other forms, too.
+fn is_added_index(values: &[Value]) -> bool {
+    let (Some(kind), Some(name), Some(on), Some(text)) = (text_of(values, 0), text_of(values, 1), text_of(values, 2), text_of(values, 4)) else {
+        return false;
+    };
+    if kind != b"index" || !is_name(name) || WORDS.iter().any(|word| word.as_bytes() == name) {
+        return false;
+    }
+    for word in [b" ON ", b" on "] {
+        let mut front: Vec<u8> = Vec::new();
+        front.extend_from_slice(b"CREATE INDEX ");
+        front.extend_from_slice(name);
+        front.extend_from_slice(word);
+        front.extend_from_slice(on);
+        front.push(b'(');
+        if let Some(inside) = text.strip_prefix(front.as_slice()).and_then(|rest| rest.strip_suffix(b")")) {
+            return inside.split(|byte| *byte == 44).all(|column| is_name(column.trim_ascii()) || are_digits(column.trim_ascii()));
+        }
+    }
+    false
+}
+
 /// The facts that need no row of the tables.
 fn little(hash: Option<Vec<u8>>, merging: bool, late: bool, is_replaced: bool) -> State {
     State {
@@ -1570,7 +1706,8 @@ fn little(hash: Option<Vec<u8>>, merging: bool, late: bool, is_replaced: bool) -
 /// The facts about a database whose schema has another version. `br` looks for an older one before each command
 /// (`heal_stale_schema`), and holds the file's lock by the time it refuses one to a write. Whether it does depends on its rows.
 /// It finds the version by its engine, which reads the whole schema for that, and fails where it can't. So each row has to be a
-/// known one here, too, with a first page within the file that no other has; a view has none. The tables may be damaged.
+/// known one here, too, or a plain index, with a first page within the file that no other has (a view has none), and the rows have
+/// to fit each other. The tables may be damaged, and there may be none.
 fn aged(pages: &Pages, version: u32, how: Use) -> Option<State> {
     if version > SCHEMA {
         return None;
@@ -1581,8 +1718,13 @@ fn aged(pages: &Pages, version: u32, how: Use) -> Option<State> {
     }
     let mut names: Vec<Vec<u8>> = Vec::new();
     let mut roots: Vec<usize> = Vec::new();
-    for row in whole(pages, 1, false, &mut used)?.iter() {
-        if !is_known_row(&row.values, &OWN_ROWS) && !is_known_row(&row.values, &OLD_ROWS) {
+    let schema = whole(pages, 1, false, &mut used)?;
+    if !is_fitting(&schema) {
+        return None;
+    }
+    for row in schema.iter() {
+        let is_known = is_known_row(&row.values, &OWN_ROWS) || is_known_row(&row.values, &OLD_ROWS);
+        if !is_known && !is_added_index(&row.values) {
             return None;
         }
         names.push(text_of(&row.values, 1)?.to_vec());
@@ -1597,7 +1739,7 @@ fn aged(pages: &Pages, version: u32, how: Use) -> Option<State> {
     names.dedup();
     roots.sort_unstable();
     roots.dedup();
-    if names.len() != named || roots.len() != rooted || rooted == 0 {
+    if names.len() != named || roots.len() != rooted {
         return None;
     }
     match how {

@@ -376,7 +376,7 @@ read the file writes. The answer is standard output, the status, and the files a
   - **S12.8.2** Comments have the numbers of S5.6, with the new one, sorted by date, author, text and number. Cases:
     add_comments_sorted, add_comments_by_date_not_number, add_export_comments_*, add_export_wisp_comments
   Cases: add_full, add_dated, add_labels, add_unknown_fields, add_closed, add_closed_without_date, add_export_bypass_*,
-  add_export_flags, add_random_*
+  add_export_flags, add_random_*. `show` prints none of the three fields of a bypass: show_bypass_*
 - **S12.9** Before the file changes, a copy of it goes to `.beads/.br_history/issues.YYYYMMDD_HHMMSS_NNNNNNNNN.jsonl`, named by now,
   with `.meta.json` beside it that has its SHA-256. Not if the latest copy has that SHA-256, or is less than 5 seconds old. Copies older
   than 30 days go, and all but the newest 100. Cases: add_history_*
@@ -460,8 +460,12 @@ spec in AnTT has none of them, and only the goldens test them.
     these two ways `show` prints other fields in the second (DISC-015), so for `show`, for a write and from 13 on the port refuses. A
     write of `br` holds three locks by the time it refuses an older database, and two for a later one. `br`'s engine reads the schema
     to find its version, and fails where it can't: so the schema's own tree has to be whole, each row one that a version of `br` or
-    `bd` wrote, no name there twice, and each table and index with a first page of its own within the file. For anything else in the
-    schema the port refuses.
+    `bd` wrote, no name there twice, and each table and index with a first page of its own within the file. The rows have to fit each
+    other, too: an index is on a table that is there and has the columns in the index's brackets, and a table has one index without a
+    text (`sqlite_autoindex_…`) for each `UNIQUE` and `PRIMARY KEY` in its own, but for an `INTEGER PRIMARY KEY`. A tool that rebuilt
+    `issues` left that index with a text, and there `br` fails. An index that somebody else made is fine in the form
+    `CREATE INDEX name ON table(column, …)`, with a name of small letters, digits and `_` that is no word of SQL, and a number may
+    stand for a column. For anything else in the schema the port refuses.
     Cases: db_*_version_*, add_db_version_*, db_*_aged_*, add_db_aged_*, db_*_head_schema_*, add_db_head_schema_*
 - **S13.4** The folder is the next one from here upwards that has a folder `.beads`. A file of that name is none, and neither is a link
   that leads nowhere. DISC-020: `br` also takes a `_beads` there. If there is none, it is refused. The path of `-f` counts from where

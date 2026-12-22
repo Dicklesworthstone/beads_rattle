@@ -368,10 +368,26 @@ def main():
             return f"{name}: port answers, as br does", False
         if theirs[0] != mine[0]:
             return f"{name}: RULE WRONG: port answers, br ends with {theirs[0]}", True
-        if words[0] == "search" and database(os.path.join(place, ".beads")) == "beads.db" and corpus_check.by_br_query(
-                pathlib.Path(place), [*words, "--json"], br, env, mine[1]):
-            return f"{name}: port answers, as br's own query does by SQLite (DISC-017)", False
+        if words[0] == "search" and database(os.path.join(place, ".beads")) == "beads.db":
+            db = sqlite3.connect(f"file:{place}/.beads/beads.db?mode=ro", uri=True)
+            version = db.execute("pragma user_version").fetchone()[0]
+            db.close()
+            # Below that version `br` answered from the file, and so its query has to be asked of what it makes of the file.
+            if version < MIGRATED and imported(place, place + "-imported"):
+                place += "-imported"
+            if corpus_check.by_br_query(pathlib.Path(place), [*words, "--json"], br, env, mine[1]):
+                return f"{name}: port answers, as br's own query does by SQLite (DISC-017)", False
         return f"{name}: RULE WRONG: port answers, br differs", True
+
+    def imported(source, place):
+        """The path of a new database in `place`, which `br` makes of the file and the configuration of `source` alone.
+        `ready` has it work out who waits, too."""
+        os.makedirs(os.path.join(place, ".beads"))
+        for name in ("issues.jsonl", "config.yaml", "metadata.json"):
+            if os.path.isfile(os.path.join(source, ".beads", name)):
+                shutil.copy2(os.path.join(source, ".beads", name), os.path.join(place, ".beads", name))
+        done = run([br, "ready", "--json"], place, env)
+        return os.path.join(place, ".beads", database(os.path.join(place, ".beads"))) if done[0] == 0 else None
 
     def looked(task):
         """What to count for one tracker, and how often something is wrong there."""
@@ -388,17 +404,6 @@ def main():
             counts["changed meanwhile"] += 1
             return counts, wrong
 
-        def imported():
-            """The path of a new database, which `br` makes of the file and the configuration alone. `ready` has it work out
-            who waits, too."""
-            place = os.path.join(at, "imported")
-            os.makedirs(os.path.join(place, ".beads"))
-            for name in ("issues.jsonl", "config.yaml", "metadata.json"):
-                if os.path.isfile(os.path.join(places["ours"], ".beads", name)):
-                    shutil.copy2(os.path.join(places["ours"], ".beads", name), os.path.join(place, ".beads", name))
-            done = run([br, "ready", "--json"], place, env)
-            return os.path.join(place, ".beads", database(os.path.join(place, ".beads"))) if done[0] == 0 else None
-
         # The port's copy has only readers, and SQLite last: on closing it may move the WAL into the database.
         ask = questions(os.path.join(places["ours"], ".beads", "issues.jsonl"))
         mine = {how: [run([port, *words, "--json"], places["ours"], env) for words in ask[how]] for how in ask}
@@ -407,7 +412,8 @@ def main():
             counts["port refuses the setup (DISC-020)"] += 1
             return counts, wrong
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
-            ruled = pool.submit(expected, os.path.join(places["ours"], ".beads"), own, imported)
+            ruled = pool.submit(expected, os.path.join(places["ours"], ".beads"), own,
+                                lambda: imported(places["ours"], os.path.join(at, "imported")))
             writes = pool.submit(written, folder, at, br, port, env, clock)
             # Of `br` only where the port answers, on a copy for each kind, one question after the other.
             theirs = {how: pool.submit(lambda how=how: [

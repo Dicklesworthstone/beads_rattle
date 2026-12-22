@@ -2,12 +2,18 @@
 the count to ask for:
 
 python3 -I field_cases.py
+
+With WRITES=1 in the environment the two questions are a comment, with the database and without, whose answer has the whole file as
+it is afterwards. Then both programs run in legacy/oracle.py, and compare_random.py needs --state-after 1e.
 """
 import itertools
 import json
+import os
 
 T = "2026-01-02T03:04:05Z"
 QUESTIONS = [["ready", "--json"], ["show", "a-1", "--json"], ["list", "--json", "--all"]]
+if os.environ.get("WRITES"):
+    QUESTIONS = [["comments", "add", "a-1", "hi", "--json"], ["comments", "add", "a-1", "hi", "--json", "--no-db"]]
 ISSUE = """id title status issue_type description design acceptance_criteria prerequisites notes assignee owner created_by external_ref
 source_system source_repo source_repo_path agent_context close_reason closed_by_session closed_by closed_by_agent_name closed_by_harness
 closed_by_model bypass_reason deleted_by delete_reason original_type compacted_at_commit sender closed_at due_at defer_until deleted_at
@@ -18,12 +24,14 @@ COMMENT = "id issue_id author text created_at revision something".split()
 VALUES = ["", " ", "a", "a-1", " a ", "\u00a0", "\u00e9", "\n", "null", "{}", "0", "x" * 50, "x" * 51, "x" * 200, "x" * 201, "x" * 5000,
           T, "2025-01-01T00:00:00Z", "2027-01-01T00:00:00.123456789+01:00", 0, 1, 4, 5, -1, 2147483647, 2147483648, 1.0, 1.5, True,
           False, None, [], [""], ["a"], ["a", "a"], [None], [1], [[]], [{}], {}, {"a": 1}]
+# The third has what other fields wait for: the reason and the gates count only beside `bypassed_policy`.
+STATES = [{"status": "open"}, {"status": "closed"}, {"status": "closed", "closed_at": T, "bypassed_policy": True}]
 
 
 def rows():
-    for status in ("open", "closed"):
+    for state in STATES:
         for key, value in itertools.product(ISSUE, VALUES):
-            yield [{"id": "a-1", "title": "T", "status": status, "created_at": T, "updated_at": T} | {key: value}]
+            yield [{"id": "a-1", "title": "T"} | state | {"created_at": T, "updated_at": T} | {key: value}]
     for key, value in itertools.product(DEPENDENCY, VALUES):
         one = {"issue_id": "a-1", "depends_on_id": "a-2", "type": "blocks", "created_at": T} | {key: value}
         yield [{"id": "a-1", "title": "T", "created_at": T, "updated_at": T, "dependencies": [one]},

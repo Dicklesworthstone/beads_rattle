@@ -2040,7 +2040,12 @@ for kind in [f"version_{version}{end}" for version in (0, 12, 18, 20) for end in
         case(f"db_list_{kind}_{name}", text, ["@bundle", *LIST, *words])
     add(f"db_{kind}", text, "a-1", "hi", "--json", before=["@bundle"])
     add(f"db_{kind}_no_db", text, "a-1", "hi", "--json", "--no-db", before=["@bundle"])
-for kind in ("version_0_viewed", "version_0_indexed", "version_12_in_wal", "version_18_in_wal"):
+for kind in ("version_0_viewed", "version_0_indexed", "version_12_in_wal", "version_18_in_wal",
+             *(f"version_0_index_{name}" for name in ("two", "column", "tail", "front", "none", "open", "end", "name", "table", "type", "word",
+                                                      "onto", "typed", "elsewhere", "comma", "digit", "words", "unit", "dollar", "number",
+                                                      "select")),
+             *(f"version_0_schema_{name}" for name in ("own_gone", "own_more", "table_gone", "column_gone", "rebuilt", "comment", "quoted", "tabs",
+                                                       "unique", "descending", "table_last", "view_alone"))):
     case(f"db_list_{kind}", stored(kind, None), ["@bundle", *LIST])
     add(f"db_{kind}", stored(kind, None), "a-1", "hi", "--json", before=["@bundle"])
     add(f"db_{kind}_no_db", stored(kind, None), "a-1", "hi", "--json", "--no-db", before=["@bundle"])

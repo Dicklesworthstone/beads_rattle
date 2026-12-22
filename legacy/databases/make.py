@@ -110,6 +110,8 @@ And with another version of the schema, by its number alone (`user_version`):
     version_20    a later one
     version_0_viewed   a view more, as old databases have it
     version_0_indexed  an index more that no `br` made
+    version_0_index_X  the same with another text or type: on two columns, or one that `br`'s engine can't read
+    version_0_schema_X  rows that don't fit each other, or do so in another form: see FITTING
     version_12_in_wal, version_18_in_wal  the number in the WAL alone, and 19 in the header, where `br` looks first
 And two issues in a database without the three rows of rich_older, where the import before a write finds the second as it is stored, or doesn't:
     older_plain   a link twice, of which it keeps one
@@ -207,6 +209,71 @@ VIEW = """CREATE VIEW blocked_issues AS
 \t\t  AND d.type = 'blocks'
 \t\t  AND blocker.status IN ('open', 'in_progress', 'blocked', 'deferred')
 \t\tGROUP BY i.id"""
+
+
+def told(name, text):
+    """The order that gives a table or an index another text: one that an older `br` or `bd` wrote, in FITTING."""
+    return "update sqlite_master set sql = '{}' where name = '{}'".format(text.replace("'", "''"), name)
+
+
+CACHE = """CREATE TABLE blocked_issues_cache (
+        issue_id TEXT PRIMARY KEY,
+        blocked_by TEXT NOT NULL,  -- JSON array of blocking issue IDs
+        blocked_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE
+    )"""
+CACHE_OF_JSON = """CREATE TABLE blocked_issues_cache (
+        issue_id TEXT PRIMARY KEY,
+        blocked_by_json TEXT NOT NULL
+    )"""
+LINKS = """CREATE TABLE "dependencies" (
+\t\t\tissue_id TEXT NOT NULL,
+\t\t\tdepends_on_id TEXT NOT NULL,
+\t\t\ttype TEXT NOT NULL DEFAULT 'blocks',
+\t\t\tcreated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+\t\t\tcreated_by TEXT NOT NULL,
+\t\t\tmetadata TEXT,
+\t\t\tthread_id TEXT,
+\t\t\tPRIMARY KEY (issue_id, depends_on_id, type),
+\t\t\tFOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE
+\t\t)"""
+REBUILT = (
+    "CREATE TABLE issues(id TEXT UNIQUE, content_hash TEXT, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', "
+    "design TEXT NOT NULL DEFAULT '', acceptance_criteria TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', "
+    "status TEXT NOT NULL DEFAULT 'open', priority INTEGER NOT NULL DEFAULT 2, issue_type TEXT NOT NULL DEFAULT 'task', "
+    "assignee TEXT, owner TEXT DEFAULT '', estimated_minutes INTEGER, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+    "created_by TEXT DEFAULT '', updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, closed_at DATETIME, "
+    "close_reason TEXT DEFAULT '', closed_by_session TEXT DEFAULT '', due_at DATETIME, defer_until DATETIME, external_ref TEXT, "
+    "source_system TEXT DEFAULT '', source_repo TEXT NOT NULL DEFAULT '.', deleted_at DATETIME, deleted_by TEXT DEFAULT '', "
+    "delete_reason TEXT DEFAULT '', original_type TEXT DEFAULT '', compaction_level INTEGER DEFAULT 0, compacted_at DATETIME, "
+    "compacted_at_commit TEXT, original_size INTEGER, sender TEXT DEFAULT '', ephemeral INTEGER NOT NULL DEFAULT 0, "
+    "pinned INTEGER NOT NULL DEFAULT 0, is_template INTEGER NOT NULL DEFAULT 0, CHECK(length(title) <= 500), "
+    "CHECK((priority >= 0) AND (priority <= 4)), CHECK((((status = 'closed') AND closed_at IS NOT NULL) OR "
+    "(status = 'tombstone')) OR (status NOT IN ('closed', 'tombstone') AND closed_at IS NULL)))")
+FITTING = {
+    # Which `br`'s engine can't read: SQLite's own index of a table gone, or one too many, a table gone, a column gone, and
+    # an own index that a rebuilt table has under another name and with a text, as three real databases have it.
+    "own_gone": ("delete from sqlite_master where name = 'sqlite_autoindex_labels_1'",),
+    "own_more": ("create index more on metadata(value)",
+                 "update sqlite_master set name = 'sqlite_autoindex_metadata_1', sql = null where name = 'more'"),
+    "table_gone": ("delete from sqlite_master where type = 'table' and name = 'comments'",),
+    "column_gone": (told("blocked_issues_cache", CACHE_OF_JSON),),
+    "rebuilt": (told("issues", REBUILT), "update sqlite_master set name = 'sqlite_autoindex_issues_rebuild_tmp_1', sql = "
+                "'CREATE UNIQUE INDEX \"sqlite_autoindex_issues_rebuild_tmp_1\" ON \"issues\"(\"id\")' "
+                "where name = 'sqlite_autoindex_issues_1'"),
+    # And other forms: a comment before a column, a name in quotes, tabs, UNIQUE for PRIMARY KEY, a word behind an index's
+    # column, a table behind its indexes, and a view on a table that isn't there.
+    "descending": (told("idx_issues_list_active_order",
+                        "CREATE INDEX idx_issues_list_active_order ON issues (priority, created_at DESC) WHERE status NOT IN "
+                        "('closed', 'tombstone') AND ((is_template = 0) OR is_template IS NULL)"),),
+    "comment": (told("blocked_issues_cache", CACHE),),
+    "quoted": (told("config", 'CREATE TABLE IF NOT EXISTS config ("key" TEXT NOT NULL, value TEXT NOT NULL)'),),
+    "tabs": (told("dependencies", LINKS),),
+    "unique": (told("issues", REBUILT),),
+    "table_last": ("create temp table kept as select * from sqlite_master where type = 'table' and name = 'labels'",
+                   "delete from sqlite_master where type = 'table' and name = 'labels'", "insert into sqlite_master select * from kept"),
+    "view_alone": (VIEW, "delete from sqlite_master where tbl_name = 'dependencies'"),
+}
 AFTER = "2026-10-01T00:00:00Z"  # after NOW
 
 
@@ -454,6 +521,25 @@ def main():
                 for number in (0, 12, 18, 20) for end, start in (("", clean), ("_dirty", dirty))},
              "version_0_viewed": (line("A-1", T), changed(clean, (VIEW, "pragma user_version = 0")), ""),
              "version_0_indexed": (line("A-1", T), changed(clean, ("create index more on issues(title)", "pragma user_version = 0")), ""),
+             **{f"version_0_index_{name}": (line("A-1", T), changed(clean, (
+                 "create index more on issues(title)", "pragma writable_schema = on", f"update sqlite_master set {change} where name = 'more'",
+                 "pragma user_version = 0")), "") for name, change in {
+                     "two": "sql = 'CREATE INDEX more ON issues(title, status)'", "column": "sql = 'CREATE INDEX more ON issues(title, nothing)'",
+                     "tail": "sql = 'CREATE INDEX more ON issues(itle)'", "front": "sql = 'CREATE INDEX more ON issues(titl)'",
+                     "none": "sql = 'CREATE INDEX more ON issues()'", "open": "sql = 'CREATE INDEX more ON issues(title'",
+                     "end": "sql = 'CREATE INDEX more ON issues(title) x'", "name": "sql = 'CREATE INDEX less ON issues(title)'",
+                     "table": "tbl_name = 'labels'", "type": "type = 'table'",
+                     "word": "tbl_name = 'labels', sql = 'CREATE INDEX more ON labels(PRIMARY)'",
+                     "onto": "tbl_name = 'idx_dependencies_blocking', sql = 'CREATE INDEX more ON idx_dependencies_blocking(type)'",
+                     "typed": "type = 'table', tbl_name = 'events', sql = 'CREATE INDEX more ON events(actor)'",
+                     "elsewhere": "tbl_name = 'config', sql = 'CREATE INDEX more ON metadata(value)'",
+                     "comma": "sql = 'CREATE INDEX more ON issues(title,)'", "digit": "sql = 'CREATE INDEX more ON issues(1)'",
+                     "words": "sql = 'CREATE INDEX more ON issues(title NOPE)'", "unit": "sql = 'CREATE INDEX more ON issues(1x)'",
+                     "dollar": "name = 'more$', sql = 'CREATE INDEX more$ ON issues(title)'",
+                     "number": "name = '1more', sql = 'CREATE INDEX 1more ON issues(title)'",
+                     "select": "name = 'select', sql = 'CREATE INDEX select ON issues(title)'"}.items()},
+             **{f"version_0_schema_{name}": (line("A-1", T), changed(clean, (
+                 "pragma writable_schema = on", *orders, "pragma user_version = 0")), "") for name, orders in FITTING.items()},
              **{f"version_{number}_in_wal": (line("A-1", T), in_wal(clean, f"pragma user_version = {number}"), "") for number in (12, 18)},
              "wide_older": (WIDE, changed(clean, (OLDER,)), ""), "loose_older": (LOOSE, changed(clean, (OLDER,)), ""),
              **{f"older_{name}": (line("A-1", T) + row, changed(clean, (OLDER,)), "") for name, row in {
