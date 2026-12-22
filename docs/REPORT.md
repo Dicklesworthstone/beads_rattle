@@ -14,27 +14,28 @@ Scope:      9 of br's 101 commands and 60 of its 521 options (12 in part), which
             format but JSON (with -q, text and CSV print nothing, as in br), and br's database, which the port reads only
             to see whether the file says all of it
 Proved:     for each of the nine, the core function that the program calls ≡ its definition in beads_rattle/specs, for
-            all inputs. comments_add ends without a panic. The eight others do if the caller's lock limit is above 34, as a
-            program's main has it. bazel build //... exit 0, Rattle 3237c149, axioms: none
-Tested:     spec == original: 1,103 goldens as equations, checked by antt; the other 2,507 are about the shell
-            program == original: conform PASS on both builds, 3,195 equal and 415 refused as agreed, of 3,610 cases.
-            6,000 random files, 14,391 of each field with each kind of value, and 9,096 questions on 246 real trackers:
-            no different answer
-            the shell's reader of br's database, on copies of 147 real ones: where the port answers (21 for list, 25 for
+            all inputs. Each ends without a panic if the caller's lock limit is above 34, as a program's main has it.
+            bazel build //... exit 0, Rattle 3237c149, axioms: none
+Tested:     spec == original: 1,121 goldens as equations, checked by antt; the other 3,387 are about the shell
+            program == original: conform PASS on both builds, 3,882 equal and 626 refused as agreed, of 4,508 cases.
+            6,000 random files and 6,000 random writes, and 20,664 reads and 13,776 writes of each field with each kind of
+            value: no different answer, but for one write that both refuse, where br leaves a copy in its history. On 246
+            real trackers, 9,096 questions: no different answer, last run before round 27
+            the shell's reader of br's database, on copies of 147 real ones: where the port answers (48 for list, 25 for
             comments add, 87 for that with --no-db), br with its database answers the same and leaves the same files. Its
-            YAML reader, against br's library on 4 million made-up files and 230 real ones: no key taken that br doesn't
-            give, none missed
-Planted:    212 wrong specs, 98 wrong programs and 378 wrong shells, all caught
+            YAML reader, against br's library on 6 million made-up files and actors and 230 real ones: no key taken that
+            br doesn't give
+Planted:    216 wrong specs and 99 wrong programs, all caught. 538 wrong shells, all caught, but not in one run on one code
+Wrong:      the order of comments that br made and imported on one day, beside its database (docs/STATE.md)
 Different:  DISC-001: errors have other text, and the port ends with 7 for each error and each refusal. DISC-002 to
             DISC-016: forms of files and arguments that br reads and the port refuses. DISC-017: br search loses issues on
             large trackers, and the port doesn't. DISC-018: comments add doesn't write br's database. DISC-019 to DISC-022:
             options, setups and databases where br would answer otherwise than from the file, and the port refuses.
             DISC-023, DISC-024: br's help and version, and its commands, options and formats that aren't ported.
             DISC-025: a policy, routes and a town, which the port refuses. DISC-026: a damaged database, or one with somebody
-            else's index, where br goes on and the port refuses; and a value changed in a row of the database by anything
-            but br, such as a title, which br prints and the port doesn't notice
-Not shown:  that the shell's reader of br's database decides right on databases unlike the 147 real ones and the 38 that
-            br made for the cases. That br follows the spec on files that nobody ran. The shell: 4,583 lines whose safety
+            else's index, where br goes on and the port refuses
+Not shown:  that the shell's reader of br's database decides right on databases unlike the 147 real ones and the 121 made
+            for the cases. That br follows the spec on files that nobody ran. The shell: 5,543 lines whose safety
             alone is proved, tested by the goldens and the planted bugs. Anything about time and memory but the commands
             below. That the number in "line N is refused" is the line that br means. That a refusal isn't an error: both
             end with 7, and only their text tells them apart
@@ -64,7 +65,8 @@ nothing about Rust or Rattle. The port reads the file anew each time, and has no
 shell also reads `br`'s database, its setup and its configuration before it answers. On a tracker of 8,378 issues and 29 MB, with a
 database that holds the file, `list` and `ready` take 0.67 to 0.72 s, of which 0.115 s are the answer (`--no-db`), measured on
 2026-12-21 under load. So with its database `br` may well be faster there now. `comments add` takes 2.5 s with the database, as
-`br` does (2.2 to 2.65 s), and 14 to 15 s with `--no-db`, where `br` takes 19 to 20 s: `docs/STATE.md` says why.
+`br` does (2.2 to 2.65 s). With `--no-db`, on 7,900 issues and 83 MB, the port takes 2.4 to 2.8 s (`beads` 3.1 to 3.6 s) and `br`
+24.5 to 24.9 s: two runs of each, one after the other, under load 60 to 75, with the same answer and the same files.
 
 Peak memory for `ready` on the three: the port 122, 162 and 31 MiB, `br` with its database 132, 131 and 85, `br --no-db` 904, 1273 and
 315.
@@ -73,10 +75,10 @@ Peak memory for `ready` on the three: the port 122, 162 and 31 MiB, `br` with it
 
 | | |
 |---|---|
-| Lines | Original: 291,704 of Rust in 130 files at the tag, most of it about other things. Port: 6,220 of core in 20 files, 4,583 of shell in 5, 18 of program. Spec 3,023, proofs 4,687 without the 3,330 of generated equations |
-| Functions, and goals by hand | 451 functions in the core. 102 answers by hand, the names that `beads_rattle/proofs/Lib.antt` exports |
+| Lines | Original: 291,704 of Rust in 130 files at the tag, most of it about other things. Port: 6,249 of core in 20 files, 5,543 of shell in 5, 18 of program. Spec 3,025, proofs 4,700 without the 3,384 of generated equations |
+| Functions, and goals by hand | 452 functions in the core. 110 answers by hand, 102 of them the names that `beads_rattle/proofs/Lib.antt` exports |
 | Time of a gate | The spec with all equations 7.5 s. A build with its proofs and a conform of all 1499 cases 84 to 104 s, three at a time on the build host |
-| Days | Two, 2026-12-19 and 2026-12-20, by an agent |
+| Days | Three, 2026-12-19 to 2026-12-21, by an agent |
 
 ## Evidence
 

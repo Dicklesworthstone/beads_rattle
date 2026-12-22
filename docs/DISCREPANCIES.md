@@ -11,7 +11,7 @@ says how many of them the port refuses for their setup.
 | DISC-001 | Any input that is refused, and wrong use | An error as JSON on standard output, with status 4, 5, 7 or 8 | One line on standard error, and status 7. For wrong use 2 | `br`'s texts come from its libraries | open |
 | DISC-002 | An ignored field with arrays or objects nested deeper than 126 | Ignores it | Refuses | The place in the grammar is one `u128` | open |
 | DISC-003 | `\u0000`, or half a surrogate pair, in a field that `br` ignores or doesn't check | Ignores it | Refuses | One rule for all text | open |
-| DISC-004 | A date with second 60, one digit for a month, a day, an hour, a minute or a second, spaces around its parts, an offset without a colon, `UTC`, or U+2212 as its sign | Takes it | Refuses | They aren't RFC 3339, but for second 60 | open |
+| DISC-004 | A date with second 60, a year of fewer than four digits or with a plus sign, one digit for a month, a day, an hour, a minute or a second, spaces around its parts, an offset without a colon, `UTC`, or U+2212 as its sign | Takes it | Refuses | They aren't RFC 3339, but for second 60 | open |
 | DISC-005 | A status with a space, a colon or a byte outside of ASCII. A type of an issue or of a dependency outside of ASCII | Takes it, in lower case by Unicode's tables | Refuses | No table of letters in the port | open |
 | DISC-006 | A comment with `revision` | Checks its digests | Refuses | No SHA-256 in the port | open |
 | DISC-007 | A dependency on `external:…` | Looks into another project | Refuses | That is another file | open |

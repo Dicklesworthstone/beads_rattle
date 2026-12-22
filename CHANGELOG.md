@@ -94,6 +94,12 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 - `store_check.py` asks all ten questions of each real database, and compares each answer with `br`'s
 - 888 more cases, 4,498 in all, 626 of them agreed refusals; 160 more planted bugs in the shell, 538 in all, and 4 more in the
   spec, 216 in all
+- **`comments add` had read the file with the plain reader of the spec, and looked each link's target up in a list of all ids.** It
+  uses the fast reader, the index of the ids and the starts of the lines now, under the same contract, as the other commands do. With
+  `--no-db` on a tracker of 7,900 issues and 83 MB it takes 3.1 to 3.6 seconds (`beads.o3`: 2.4 to 2.8), where `br` takes 24.5 to
+  24.9 in the same run, with the same answer and the same file
+- `legacy/yamldiff` makes numbers at the limits of 64 and 128 bits, and prefixes that `br` can't use. With the rule for long numbers
+  taken out it counts 5,546 dangers in 400,000 files, and with it none
 
 ### The command line as `br` reads it (2026-12-20)
 

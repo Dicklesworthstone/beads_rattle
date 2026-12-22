@@ -52,6 +52,32 @@ impl Lcg {
     }
 }
 
+/// A whole number at a limit of the parser's (i64, u64, i128, u128) or near it, in one of its bases, perhaps with a sign,
+/// zeros before it, one more digit, or a sign that makes it a text.
+fn number(rng: &mut Lcg) -> String {
+    let limit = [1u128 << 63, 1 << 64, 1 << 127, u128::MAX, 1_000_000_000_000_000_000][(rng.next() % 5) as usize];
+    let value = limit.saturating_sub(2).saturating_add(u128::from(rng.next() % 4));
+    let digits = match rng.next() % 6 {
+        0 => format!("0x{value:x}"),
+        1 => format!("0o{value:o}"),
+        2 => format!("0b{value:b}"),
+        _ => value.to_string(),
+    };
+    let digits = match rng.next() % 12 {
+        0 => format!("{digits}7"),
+        1 => format!("00{digits}"),
+        2 => format!("{digits}_0"),
+        3 => format!("{digits}.5"),
+        _ => digits,
+    };
+    format!("{}{digits}", rng.pick(&["", "", "", "+", "-"]))
+}
+
+/// One of `texts`, or now and then such a number.
+fn scalar(rng: &mut Lcg, texts: &[&str]) -> String {
+    if rng.next() % 6 == 0 { number(rng) } else { rng.pick(texts).to_string() }
+}
+
 /// Valid YAML by construction: maps, lists, texts after `|`, flow lists and scalars, nested up to 3 deep.
 fn render(rng: &mut Lcg, depth: usize, indent: usize, out: &mut String) {
     let keys = ["actor", "Actor", "no-db", "no_db", "sync", "auto_flush", "history_enabled", "db", "issue_prefix", "a", "b",
@@ -77,7 +103,7 @@ fn render(rng: &mut Lcg, depth: usize, indent: usize, out: &mut String) {
                 out.push_str(&format!("{pad}{key}:\n"));
                 let at = if rng.next() % 3 == 0 { indent } else { indent + step };
                 for _ in 0..1 + rng.next() % 3 {
-                    out.push_str(&format!("{}- {}\n", " ".repeat(at), rng.pick(&scalars)));
+                    out.push_str(&format!("{}- {}\n", " ".repeat(at), scalar(rng, &scalars)));
                 }
             }
             2 => {
@@ -86,9 +112,9 @@ fn render(rng: &mut Lcg, depth: usize, indent: usize, out: &mut String) {
                     out.push_str(&format!("{}{}\n", " ".repeat(indent + step), rng.pick(&["text", "a: b", "- x", "# not a comment"])));
                 }
             }
-            3 => out.push_str(&format!("{pad}{key}: [a, b-c, 1]\n")),
+            3 => out.push_str(&format!("{pad}{key}: [a, b-c, {}]\n", scalar(rng, &["1", "2.5", "x y"]))),
             4 => out.push_str(&format!("{pad}{key}:\n")),
-            _ => out.push_str(&format!("{pad}{key}: {}\n", rng.pick(&scalars))),
+            _ => out.push_str(&format!("{pad}{key}: {}\n", scalar(rng, &scalars))),
         }
         if rng.next() % 5 == 0 {
             out.push_str(&format!("{pad}# comment\n"));
@@ -167,6 +193,69 @@ fn compare_actor(text: &str, counts: &mut [u64; 4], shown: &mut usize) {
     }
 }
 
+/// What `br` leaves of a configured prefix (normalize_configured_prefix, src/util/id.rs).
+fn left_of_prefix(text: &str) -> String {
+    let kept: String = text.chars().filter(|c| c.is_ascii_alphanumeric() || "_-.:#".contains(*c)).take(64).collect();
+    kept.trim_end_matches(['_', '-', '.', ':', '#']).to_string()
+}
+
+/// [br fails, agree, port refuses only, danger]: whether each prefix in the file is one that `br` can use. Where a file has
+/// two, `br` looks at one of them by chance, so one that it can't use counts.
+fn compare_prefix(text: &str, counts: &mut [u64; 4], shown: &mut usize) {
+    let takes = yaml_keys(text.as_bytes()).is_some() && is_plain_prefix(text.as_bytes());
+    let Ok(value) = serde_yml::from_str::<serde_yml::Value>(text) else {
+        counts[0] += 1;
+        return;
+    };
+    let mut out = Vec::new();
+    flatten_values(&value, "", &mut out);
+    let is_usable = out.iter().all(|(key, value)| {
+        let key = key.trim().to_lowercase().replace('_', "-");
+        (key != "issue-prefix" && key != "prefix") || !left_of_prefix(value).is_empty()
+    });
+    match (is_usable, takes) {
+        (true, false) => counts[2] += 1,
+        (false, true) => {
+            counts[3] += 1;
+            if *shown < 15 {
+                *shown += 1;
+                println!("PREFIX DIFFERS {text:?}");
+            }
+        }
+        _ => counts[1] += 1,
+    }
+}
+
+const PREFIXES: [&str; 32] = [
+    "a", "--", "\"--\"", "'-'", "\"\"", "''", "~", "null", "NULL", "true", "...", "é", "\"é\"", "é1", "# c", "-- # c", "-a", "a b",
+    "[a, b]", "[]", "[--, _]", "{}", "|", ">", "\"\\x2d\"", "\"\\u0041\"", "_", "_-_", "1", "0x1", "(!)", "\"# a\"",
+];
+
+/// Files with a prefix: its key in several spellings, a value, perhaps on the lines below, perhaps a second one.
+fn prefix_doc(rng: &mut Lcg) -> String {
+    let mut text = String::new();
+    if rng.next() % 4 == 0 {
+        text.push_str(rng.pick(&["actor: x\n", "# c\n", "---\n", "sync:\n  auto_flush: true\n"]));
+    }
+    for _ in 0..1 + rng.next() % 2 {
+        let key = rng.pick(&["issue_prefix", "issue-prefix", "prefix", "Issue_Prefix", "\"prefix\"", "'issue_prefix'", "prefixes", "a"]);
+        let mut value = scalar(rng, &PREFIXES);
+        if rng.next() % 8 == 0 {
+            value = format!("{}{value}", rng.pick(&["_-.:#", "-", "!", " "]).repeat(12 + (rng.next() % 4) as usize));
+        }
+        match rng.next() % 5 {
+            0 => {
+                let pad = rng.pick(&["", "  "]);
+                text.push_str(&format!("{key}:\n{}{pad}- {value}\n", rng.pick(&["", "\n", "# c\n", "  # c\n"])));
+            }
+            1 => text.push_str(&format!("{key}:\n  {value}\n")),
+            2 => text.push_str(&format!("{key}:\n  {}: {value}\n", rng.pick(&["prefix", "a"]))),
+            _ => text.push_str(&format!("{key}: {value}{}", rng.pick(&["\n", "\r\n", "\n  more\n", " # c\n"]))),
+        }
+    }
+    text
+}
+
 const ACTOR_VALUES: [&str; 52] = [
     "carol", "carol smith", "\"carol\"", "'carol'", "\"a b\"", "'x y'", "\"\"", "''", "~", "null", "Null", "NULL", "true",
     "True", "TRUE", "false", "yes", "No", "on", "off", "y", "n", "0", "1", "0x10", "0o17", "1e3", "1.0", ".5", "+1", "-1",
@@ -186,11 +275,11 @@ fn actor_doc(rng: &mut Lcg) -> String {
             text.push_str(&format!("{key}:\n"));
             let pad = rng.pick(&["", "  ", "    "]);
             for _ in 0..1 + rng.next() % 3 {
-                text.push_str(&format!("{pad}- {}\n", rng.pick(&ACTOR_VALUES)));
+                text.push_str(&format!("{pad}- {}\n", scalar(rng, &ACTOR_VALUES)));
             }
         }
-        1 => text.push_str(&format!("{key}:\n  {}: {}\n", rng.pick(&["name", "actor", "x"]), rng.pick(&ACTOR_VALUES))),
-        _ => text.push_str(&format!("{key}: {}\n", rng.pick(&ACTOR_VALUES))),
+        1 => text.push_str(&format!("{key}:\n  {}: {}\n", rng.pick(&["name", "actor", "x"]), scalar(rng, &ACTOR_VALUES))),
+        _ => text.push_str(&format!("{key}: {}\n", scalar(rng, &ACTOR_VALUES))),
     }
     if rng.next() % 3 == 0 {
         text.push_str(rng.pick(&["actor: dan\n", "\"\":\n  actor: eve\n", "db: x\n", "  more\n", "# c\n"]));
@@ -331,6 +420,30 @@ fn main() {
         if structured > 0 {
             println!(
                 "{{\"mode\": \"actor\", \"docs\": {}, \"refused_both\": {}, \"agree\": {}, \"port_refuses_more\": {}, \"danger\": {}}}",
+                2 * structured, counts[0], counts[1], counts[2], counts[3]
+            );
+        }
+    }
+    {
+        // The prefix of new ids, the same way.
+        let mut rng = Lcg(0x9ef1);
+        let mut counts = [0u64; 4];
+        let mut shown = 0;
+        for i in 0..2 * structured {
+            let mut text = String::new();
+            if i % 2 == 0 {
+                text = prefix_doc(&mut rng);
+            } else {
+                render(&mut rng, 0, 0, &mut text);
+            }
+            if i % 3 == 1 {
+                text = mutate(&mut rng, &text);
+            }
+            compare_prefix(&text, &mut counts, &mut shown);
+        }
+        if structured > 0 {
+            println!(
+                "{{\"mode\": \"prefix\", \"docs\": {}, \"br_fails\": {}, \"agree\": {}, \"port_refuses_more\": {}, \"danger\": {}}}",
                 2 * structured, counts[0], counts[1], counts[2], counts[3]
             );
         }

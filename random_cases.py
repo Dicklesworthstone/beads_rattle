@@ -107,9 +107,10 @@ def case(rng, _folder):
         said = rng.choice(["hi", " two\nlines ", "\u00e9 \u2003", "\x01\x7f"])
         asked = rng.choice(names + ["c-1"] * (rng.random() < 0.1))
         flags = ["--json"] * (rng.random() < 0.7) + ["--no-db"] * (rng.random() < 0.4)
-        # A wisp isn't there for `br`, so it takes `a-2` for a part of `a-12`, and makes its history copy before it refuses (DISC-012).
+        # A wisp isn't there for `br`, so it takes the 2 of `a-2` for a part of `a-12`, and makes its history copy before it refuses
+        # (DISC-012).
         is_wisp = "-wisp-" in asked or any(row["id"] == asked and row.get("ephemeral") for row in rows)
-        if is_wisp and any(asked in name for name in names if name != asked):
+        if is_wisp and any(asked.rsplit("-", 1)[1] in name for name in names if name != asked):
             flags = [flag for flag in flags if flag != "--no-db"]
         return ["comments", "add", asked, said, *flags], data
     command = rng.choice(["ready", "ready", "blocked", "show", "show", "show", "list", "list", "comments", "cycles", "cycles", "search", "search"])

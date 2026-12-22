@@ -44,8 +44,8 @@ br 0.7.6  ==  the spec in AnTT  ==  the code in Rattle
        tested on goldens          proved by the compiler
 ```
 
-- **The spec equals `br`**: a script captures what `br` printed for each of 3,610 cases. Each answer that the core decides
-  becomes an equation about the spec, 1,103 of them, which AnTT checks. The others, about the command line, the folder and
+- **The spec equals `br`**: a script captures what `br` printed for each of 4,508 cases. Each answer that the core decides
+  becomes an equation about the spec, 1,121 of them, which AnTT checks. The others, about the command line, the folder and
   `br`'s database, test the program itself.
 - **The code equals the spec**: every function carries `ensures { result ≡ spec … }`, but for one helper whose result is only a
   hint, and `bazel build //...` exits with 0 only if every proof goes through. The core is `#![total]`, so it is also proved to
@@ -216,20 +216,20 @@ rattle-mega-skill. All nine commands, `comments add` among them:
 
 | Gate | Shows | Last |
 |---|---|---|
-| `check-spec.sh` | The spec type-checks with `antt` alone, and each golden that the core decides holds as an equation | ADMITTED, 1,103 equations |
+| `check-spec.sh` | The spec type-checks with `antt` alone, and each golden that the core decides holds as an equation | ADMITTED, 1,121 equations |
 | `bazel build //...` | Every function meets its contract, ends, and doesn't panic | exit 0 |
-| `plant-bugs.sh` | Each wrong spec, wrong program and wrong shell is caught | 212 of 212 specs, 98 of 98 programs, 378 of 378 shells |
-| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 3,195 equal, 415 refused as agreed, 0 different |
-| `compare_random.py` | Both programs on random files, and on each field with each kind of value | 6,000 random files and 14,391 fields: 0 different |
-| Real trackers | Both programs on the files of 246 private trackers, `br` with a database that has just read the file | 9,096 questions: 0 different, 0 refused without a number |
-| `store_check.py` | The reader of `br`'s database, on copies of the 147 real ones, against SQLite and `br` | `list` answered on 21, `comments add` on 25, and on 87 with `--no-db`, all as `br`; 0 wrong |
+| `plant-bugs.sh` | Each wrong spec, wrong program and wrong shell is caught | 216 of 216 specs, 99 of 99 programs; 538 of 538 shells, in several runs as they were written |
+| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 3,882 equal, 626 refused as agreed, 0 different |
+| `compare_random.py` | Both programs on random files, and on each field with each kind of value | 6,000 random files and 20,664 fields read: 0 different. 6,000 random and 13,776 field writes: 1 different, where both refuse |
+| Real trackers | Both programs on the files of 246 private trackers, `br` with a database that has just read the file | 9,096 questions: 0 different, 0 refused without a number (before round 27) |
+| `store_check.py` | The reader of `br`'s database, on copies of the 147 real ones, against SQLite and `br` | `list` answered on 48, `comments add` on 25, and on 87 with `--no-db`, all as `br`; 0 wrong |
 
 What the real trackers hold stays out of this repository. Only counts are recorded. In place, `br` answers from its database,
 which can hold what the file doesn't: changes not yet written out, rows that its export drops, and the folder that each issue
 was made in, which it prints and keeps over the file's. So the port reads the database's file and its WAL, and refuses unless
 the schema is `br`'s own, nothing says that the file is behind, and each issue has its line's dates and folder and the file's
 comments with their numbers ([DISC-022](docs/DISCREPANCIES.md)). Of the 134 real databases that reach that check, `list`
-answers on 21, as `br` does with its database, and refuses on 113.
+answers on 48, as `br` does with its database, and refuses on 86.
 
 ---
 

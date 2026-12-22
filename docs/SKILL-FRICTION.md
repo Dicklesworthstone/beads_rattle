@@ -148,6 +148,11 @@ With the skills as they were after the first round. The changes are in the commi
 | 125 | P, PLANTED-BUGS | A kind of database named `closed` held no row of closings, and a helper that ignored its argument made cases twice | PLANTED-BUGS: print once what a case holds |
 | 126 | P, PARITY-GATE | Three random runs ended with timeouts of `br` itself, since the check on real databases copied gigabytes beside them | PARITY-GATE: a timeout of the original is no difference and no agreement; run it again alone |
 | 127 | P, PARITY-GATE | The proof that a difference is the agreed one asked `br`'s query of the old database, where `br` had read the file, and called a right answer wrong | PARITY-GATE: prove an agreed difference where the original's answer came from |
+| 128 | P, PERFORMANCE | `comments add` was proved with the plain reader, and stayed on it when the other commands got the fast one: 28.9 s on the largest tracker. An index, the lines' places and the fast reader made it 2.4 s, and `br` took 24.5 s in the same run | PERFORMANCE: when a fast version is there, search for who still calls the plain one |
+| 129 | P, HAZARDS | `br` sorts comments by the text of the date in its database, which has two forms. The port sorts by time, a wrong answer that no golden and no check on real data had shown: the port refused the two trackers that have it | HAZARDS, Order: a column sorts by what is stored; make a row in each way that one gets in |
+| 130 | P, ARCHITECTURE | Whether answering from `br`'s database was worth its work, nobody knew. A script of 286 lines, on copies of the real ones, said that 67 of 86 refusals would go, and found row 129 | ARCHITECTURE, The draft: a rule about the original's own data is drafted as a script |
+| 131 | P, PARITY-GATE | "0 dangerous" of the YAML comparison could have meant that it never makes the odd numbers and prefixes. With their rule taken out it found 5,546 in 400,000 | PARITY-GATE: blind a comparison once |
+| 132 | P, PLANTED-BUGS | A planted bug survived whose rule stood behind a newer one, as in row 124: a later schema version in the WAL alone, under an older header. The rule was right, and nothing had asked it | None: the page has it. A new case |
 
 What worked as written:
 

@@ -2049,6 +2049,10 @@ for kind in ("version_0_viewed", "version_0_indexed", "version_12_in_wal", "vers
     case(f"db_list_{kind}", stored(kind, None), ["@bundle", *LIST])
     add(f"db_{kind}", stored(kind, None), "a-1", "hi", "--json", before=["@bundle"])
     add(f"db_{kind}_no_db", stored(kind, None), "a-1", "hi", "--json", "--no-db", before=["@bundle"])
+# A later version in the WAL, under each header: br looks at the header first, and then its engine at the WAL.
+thrice("db", "version_20_in_wal", DATABASES["version_20_in_wal"], file=own)
+for version in (12, 18):
+    thrice("db", f"version_20_in_wal_over_{version}", aged("version_20_in_wal", version), file=own)
 for kind in ("rich", "rich_title", "rich_label", "rich_waits", "rich_prefix", "rich_policy", "merging", "short"):
     for version in (12, 13):
         text = bundle(**aged(kind, version))

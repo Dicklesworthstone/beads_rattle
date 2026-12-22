@@ -458,7 +458,8 @@ spec in AnTT has none of them, and only the goldens test them.
     a new database from the file, if the file has every issue of the old one as it is there or newer, and else it leaves the old one,
     and a read goes on without it. So below 13 a read answers from the file, whatever the tables hold, and so does the port. Of
     these two ways `show` prints other fields in the second (DISC-015), so for `show`, for a write and from 13 on the port refuses. A
-    write of `br` holds three locks by the time it refuses an older database, and two for a later one. `br`'s engine reads the schema
+    write of `br` holds three locks by the time it refuses an older database, and two for a later one. One whose WAL says a later
+    version is a later one, also under an older header. `br`'s engine reads the schema
     to find its version, and fails where it can't: so the schema's own tree has to be whole, each row one that a version of `br` or
     `bd` wrote, no name there twice, and each table and index with a first page of its own within the file. The rows have to fit each
     other, too: an index is on a table that is there and has the columns in the index's brackets, and a table has one index without a

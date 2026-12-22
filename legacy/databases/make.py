@@ -112,7 +112,7 @@ And with another version of the schema, by its number alone (`user_version`):
     version_0_indexed  an index more that no `br` made
     version_0_index_X  the same with another text or type: on two columns, or one that `br`'s engine can't read
     version_0_schema_X  rows that don't fit each other, or do so in another form: see FITTING
-    version_12_in_wal, version_18_in_wal  the number in the WAL alone, and 19 in the header, where `br` looks first
+    version_12_in_wal, version_18_in_wal, version_20_in_wal  the number in the WAL alone, and 19 in the header, where `br` looks first
 And two issues in a database without the three rows of rich_older, where the import before a write finds the second as it is stored, or doesn't:
     older_plain   a link twice, of which it keeps one
     older_nobody  a link to nobody: the write exports each issue anew
@@ -540,7 +540,7 @@ def main():
                      "select": "name = 'select', sql = 'CREATE INDEX select ON issues(title)'"}.items()},
              **{f"version_0_schema_{name}": (line("A-1", T), changed(clean, (
                  "pragma writable_schema = on", *orders, "pragma user_version = 0")), "") for name, orders in FITTING.items()},
-             **{f"version_{number}_in_wal": (line("A-1", T), in_wal(clean, f"pragma user_version = {number}"), "") for number in (12, 18)},
+             **{f"version_{number}_in_wal": (line("A-1", T), in_wal(clean, f"pragma user_version = {number}"), "") for number in (12, 18, 20)},
              "wide_older": (WIDE, changed(clean, (OLDER,)), ""), "loose_older": (LOOSE, changed(clean, (OLDER,)), ""),
              **{f"older_{name}": (line("A-1", T) + row, changed(clean, (OLDER,)), "") for name, row in {
                  "plain": line("A-2", T, id="a-2", dependencies=[link("a-2", "a-1", "blocks"), link("a-2", "a-1", "blocks", created_at=LATER)]),

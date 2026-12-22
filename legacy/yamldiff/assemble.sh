@@ -6,15 +6,17 @@
 #   ... | cargo run --release -- --files              paths of real config.yaml files on standard input; only counts leave
 #
 # Danger is any input where br's parser fails and the reader takes it, or br has a key that the shell refuses and the reader
-# doesn't see it, or br's actor differs from the one the shell reads. Each count of danger has to be 0.
+# doesn't see it, or br's actor differs from the one the shell reads, or br can't use a prefix that the shell lets through.
+# Each count of danger has to be 0.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 mkdir -p "$here/src"
 {
   cat "$here/head.rs"
-  for name in byte starts stripped normal colon is_printable uncommented is_block_header is_quoted is_sign is_simple_value \
-      is_null yaml_keys has_colon_tab tab_first is_item is_plain_actor; do
+  for name in byte starts stripped normal colon is_printable uncommented is_block_header is_quoted is_sign is_long_number \
+      is_simple_value is_null yaml_keys has_colon_tab tab_first is_item is_plain_actor is_prefix_key is_usable_prefix \
+      is_continued is_plain_prefix; do
     awk "/^(pub )?fn ${name}\\(/,/^}/" "$root/shell/src/setup.rt"
   done
   # The actor's reader; its byte and starts are the same as setup.rt's, and trimmed is head.rs's.

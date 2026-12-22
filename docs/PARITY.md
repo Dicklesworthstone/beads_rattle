@@ -1,6 +1,6 @@
 # Parity of beads_rattle
 
-Programs: `tool/beads` (SHA-256 `6b76a93f…7013`) and `tool/beads.o3` (`adfac32a…4569`), built by `bazel build` from the tree of the
+Programs: `tool/beads` (SHA-256 `c024ede8…7167`) and `tool/beads.o3` (`3d265d81…5804`), built by `bazel build` from the tree of the
 commit that wrote this page. Both pass the same goldens. Everything below about random and real files ran on `beads.o3`.
 
 | Clause | Function | Evidence | Status |
@@ -16,9 +16,9 @@ commit that wrote this page. Both pass the same goldens. Everything below about 
 | S7 numbers | all | No overflow, since the core is `#![total]` | proved |
 | S8 effects | `shell` | Read line by line. The goldens of a write hold every file that it left | tested |
 | S9 which error wins | the core | The number of the line is in the contract. `br` gives no number, so nothing compares it | proved, and not compared |
-| S12 `comments add` | `write::comments_add`; `shell/src/write.rt` for the locks, the history, the file and `last-touched` | `ensures result ≡ twin.comments_add …` for the answer and the new file. 1,419 goldens of `comments add`, each with the files it left | proved (core), tested (shell) |
+| S12 `comments add` | `write::comments_add`; `shell/src/write.rt` for the locks, the history, the file and `last-touched` | `ensures result ≡ twin.comments_add …` for the answer and the new file. 1,912 goldens of `comments add`, each with the files it left | proved (core), tested (shell) |
 | S13 the folder around the file | `shell/src/setup.rt`, `shell/src/store.rt` | Goldens `setup_*`, `add_setup_*`, `db_*`, `add_db_*`, among them links, unreadable files and the folders above. `legacy/yamldiff`, `store_check.py`, `corpus_check.py` | tested |
-| DISC-002 … DISC-026 | | 415 goldens that the port refuses, by name in `differences.tsv`, with status 7 | excluded |
+| DISC-002 … DISC-026 | | 626 goldens that the port refuses, by name in `differences.tsv`, with status 7 | excluded |
 
 What `br` does is behind "proved" only as far as the goldens and the comparisons below say it. The proofs speak of the spec.
 
@@ -26,22 +26,23 @@ What `br` does is behind "proved" only as far as the goldens and the comparisons
 
 ```
 build:               bazel build //...   exit 0, no axiom
-check-spec:          ADMITTED, 34 modules, 2088 declarations, 0 refused; 1103 equations
-conform:             PASS, 3195 equal, 415 refused as agreed, 3610 cases; the same for both programs
-field table:         compare_random.py, field_cases.py: PASS, 14,391 cases (each field with each kind of value), 192
-                     refused, 0 differing
-random input:        compare_random.py, random_cases.py, 6,000 files of seed 41: PASS, 0 differing, 20 refused
-real trackers:       corpus_check.py on 246 files, 11,233 questions: 0 wrong, 0 refused without a number. On the files alone
-                     9,258 equal, 253 refused by both, 14 by the port alone (DISC-016), 63 where br's engine loses issues
-                     (DISC-017); and 1,645 with the configuration beside 235 of them
-br's database:       store_check.py on copies of 147: 13 refused by the setup; of 134, `list` answered on 21, all as br with
-                     its database, and refused on 113; `comments add` answered on 25, and on 87 with --no-db, each with
+check-spec:          ADMITTED, 34 modules, 2106 declarations, 0 refused; 1121 equations
+conform:             PASS, 3882 equal, 626 refused as agreed, 4508 cases; the same for both programs
+field table:         compare_random.py, field_cases.py: PASS, 20,664 reads (each field with each kind of value), 225 refused, 0
+                     differing; 13,776 writes, 150 refused, 0 differing
+random input:        compare_random.py, random_cases.py: 6,000 reads of seed 84, 0 differing, 25 refused; 6,000 writes of seed
+                     83, 10 refused, 1 differing: both refuse, and br has left a copy in its history (DISC-004)
+real trackers:       before round 27: corpus_check.py on 246 files, 11,233 questions: 0 wrong, 0 refused without a number. On the
+                     files alone 9,258 equal, 253 refused by both, 14 by the port alone (DISC-016), 63 where br's engine loses
+                     issues (DISC-017); and 1,645 with the configuration beside 235 of them
+br's database:       store_check.py on copies of 147: 13 refused by the setup; of 134, `list` answered on 48, all as br with
+                     its database, and refused on 86; `comments add` answered on 25, and on 87 with --no-db, each with
                      br's answer and files; the reader decides as SQLite's reading of the rule in all 134
-YAML reader:         legacy/yamldiff: 4,000,000 made-up files and 4,000,000 actors, 0 dangerous; 230 real files alike
-plant-bugs (spec):   212 of 212 caught
-plant-bugs (code):   98 of 98 caught
-plant-bugs (shell):  378 of 378 caught on the shell as it is, 34 of them about the command line. Three first ended as "other":
-                     since a read asks for every tree, another case than the one they name had caught them
+YAML reader:         legacy/yamldiff: 2,000,000 made-up files, 2,000,000 with an actor and as many with a prefix, 0 dangerous
+plant-bugs (spec):   216 of 216 caught
+plant-bugs (code):   99 of 99 caught
+plant-bugs (shell):  538 of 538 caught, not in one run: 378 on the code before round 27, the others on that round's as they
+                     were written. Six first survived or ended as "other": each names a case now that catches it
 ```
 
 conform runs with `--no-stderr --refuses differences.tsv --answers 5 --refusal 7 --state-after 1e`.
