@@ -1,0 +1,474 @@
+//! What `br` answers a read from where its database isn't what the file says (S13.3, DISC-022): its own rows, into which it
+//! imports the file first if that has changed (`auto_import_if_stale` and `import_from_jsonl`, src/sync/mod.rs). This puts the
+//! rows and the lines together as that import does, and writes the file that would say the same, for the core to answer from.
+//! In the end it reads that file as any other, and what a new database would then hold has to be these rows: a value that the
+//! core would read otherwise than `br` prints it is found there. Whatever this isn't sure of is `None`, and the port refuses.
+//! merge_check.py compares it with `br` on random pairs of a database and a file.
+
+use super::{
+    date_shown, date_written, file_hash, is_sqlite_date, is_waiting_so, issue_shown, line_shown, link_shown, nothing, pair_of,
+    push_eight, push_link, push_sized, rows_of, said_stored, sorted, text_of, ties_of, told, Row, State, Tied, Use, Value,
+    COMMENT_AUTHOR, COMMENT_DATE, COMMENT_ISSUE, COMMENT_TEXT, ISSUE_ID, ISSUE_PATH, ISSUE_STATUS, LINK_TYPE,
+};
+use crate::write::sha256;
+use beads_rattle::answer::{push_listed, push_number, push_plain, push_quoted};
+use beads_rattle::dates::{date, is_earlier};
+use beads_rattle::fields::{find, flag_in, text_in};
+use beads_rattle::issues::{kept, kind_of, priority_in, reference_in, status_in};
+use beads_rattle::json::{parts_of, scan};
+use beads_rattle::record::{after_line, first_line, parts_of_line};
+use beads_rattle::{Date, Part, Said};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+/// What a read is answered from: the file, or this text in its place. Behind it, the numbers of the comments that `br` made
+/// itself and has not read from a file since, for the core (S6.4).
+#[derive(Drop)]
+pub enum Source {
+    File(Vec<u64>),
+    Rows(Vec<u8>, Vec<u64>),
+}
+
+const ISSUE_HASH: usize = 1;
+const ISSUE_CREATED: usize = 13;
+const ISSUE_UPDATED: usize = 15;
+const ISSUE_REFERENCE: usize = 21;
+
+/// A comment, and whether its date still has the form that `br` gives its own.
+#[derive(Clone, Drop)]
+struct Remark {
+    said: Said,
+    is_own: bool,
+}
+
+/// An issue with all that `br` prints of it: from its rows, or from its line as an import stores that.
+#[derive(Drop)]
+struct Entry {
+    id: Vec<u8>,
+    /// As `Held` has the issue.
+    shown: Vec<u8>,
+    labels: Vec<Vec<u8>>,
+    links: Vec<Tied>,
+    remarks: Vec<Remark>,
+}
+
+/// What an import looks at in a row to decide about a line.
+#[derive(Drop)]
+struct Known {
+    /// `external_ref`, or nothing.
+    reference: Vec<u8>,
+    /// `content_hash`, by which it finds an issue that has another id in the file.
+    hash: Vec<u8>,
+    created: Date,
+    updated: Date,
+    is_tombstone: bool,
+    /// `source_repo_path`, unless it is NULL: an import doesn't replace it (`COALESCE`).
+    path: Option<Vec<u8>>,
+}
+
+/// Where each id is.
+fn places_of(entries: &[Entry]) -> HashMap<Vec<u8>, usize> {
+    let mut places: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut at = 0usize;
+    for one in entries.iter() {
+        places.insert(one.id.clone(), at);
+        at = at.wrapping_add(1);
+    }
+    places
+}
+
+fn place_of(places: &HashMap<Vec<u8>, usize>, id: &[u8]) -> Option<usize> {
+    places.get(&id.to_vec()).copied()
+}
+
+/// The date of a row as the core reads it.
+fn moment_of(text: &[u8]) -> Option<Date> {
+    date(&date_shown(text)?)
+}
+
+/// The rows of the database, in their order. `None` if a label, a link or a comment has no issue.
+fn entries_of(state: &State) -> Option<Vec<Entry>> {
+    let mut out: Vec<Entry> = Vec::new();
+    for Row { values, .. } in rows_of(b"issues", &state.tables)?.iter() {
+        out.push(Entry {
+            id: text_of(values, ISSUE_ID)?.to_vec(),
+            shown: issue_shown(values, true)?,
+            labels: Vec::new(),
+            links: Vec::new(),
+            remarks: Vec::new(),
+        });
+    }
+    let places = places_of(&out);
+    for Row { values, .. } in rows_of(b"labels", &state.tables)?.iter() {
+        let at = place_of(&places, text_of(values, 0)?)?;
+        out.get_mut(at)?.labels.push(text_of(values, 1)?.to_vec());
+    }
+    for Row { values, .. } in rows_of(b"dependencies", &state.tables)?.iter() {
+        let at = place_of(&places, text_of(values, 0)?)?;
+        let tied = Tied { target: text_of(values, 1)?.to_vec(), kind: text_of(values, LINK_TYPE)?.to_vec(), shown: link_shown(values)? };
+        out.get_mut(at)?.links.push(tied);
+    }
+    for Row { number, values } in rows_of(b"comments", &state.tables)?.iter() {
+        let at = place_of(&places, text_of(values, COMMENT_ISSUE)?)?;
+        let written = text_of(values, COMMENT_DATE)?;
+        let said = Said {
+            number: *number,
+            author: text_of(values, COMMENT_AUTHOR)?.to_vec(),
+            text: text_of(values, COMMENT_TEXT)?.to_vec(),
+            created: moment_of(&date_written(written))?,
+        };
+        out.get_mut(at)?.remarks.push(Remark { said, is_own: is_sqlite_date(written) });
+    }
+    Some(out)
+}
+
+/// What an import knows of the same rows, in the same order.
+fn known_of(state: &State) -> Option<Vec<Known>> {
+    let mut out: Vec<Known> = Vec::new();
+    for Row { values, .. } in rows_of(b"issues", &state.tables)?.iter() {
+        out.push(Known {
+            reference: text_of(values, ISSUE_REFERENCE).unwrap_or(b"").to_vec(),
+            hash: text_of(values, ISSUE_HASH).unwrap_or(b"").to_vec(),
+            created: moment_of(text_of(values, ISSUE_CREATED)?)?,
+            updated: moment_of(text_of(values, ISSUE_UPDATED)?)?,
+            is_tombstone: text_of(values, ISSUE_STATUS)? == b"tombstone".as_slice(),
+            path: match values.get(ISSUE_PATH) {
+                Some(Value::Text(path)) => Some(path.clone()),
+                _ => None,
+            },
+        });
+    }
+    Some(out)
+}
+
+/// `br`'s hash of what an issue says (`content_hash`, src/util/hash.rs): some of its fields, each behind its length, then those
+/// that `br` has no use for yet, and the prerequisites, if there are any.
+fn content_hash(parts: &[Part]) -> Vec<u8> {
+    let mut key: Vec<u8> = Vec::new();
+    for name in ["title", "description", "design", "acceptance_criteria", "notes"] {
+        push_sized(&mut key, text_in(name.as_bytes(), parts));
+    }
+    push_sized(&mut key, &status_in(parts));
+    let mut digits: Vec<u8> = Vec::new();
+    push_number(&mut digits, priority_in(parts));
+    push_sized(&mut key, &digits);
+    push_sized(&mut key, &kind_of(parts));
+    for name in ["assignee", "owner", "created_by"] {
+        push_sized(&mut key, text_in(name.as_bytes(), parts));
+    }
+    push_sized(&mut key, &reference_in(parts));
+    push_sized(&mut key, text_in(b"source_system", parts));
+    for (name, word) in [("pinned", "pinned"), ("is_template", "template")] {
+        push_sized(&mut key, if flag_in(name.as_bytes(), parts) { word.as_bytes() } else { b"".as_slice() });
+    }
+    for unused in ["", "", "", "", "0", "", "", "", "", "", "", "", "", "", "", "", ""] {
+        push_sized(&mut key, unused.as_bytes());
+    }
+    let prerequisites = text_in(b"prerequisites", parts);
+    if !prerequisites.is_empty() {
+        push_sized(&mut key, b"prerequisites");
+        push_sized(&mut key, prerequisites);
+    }
+    sha256(&key)
+}
+
+/// The fields of a line with the path that its row has.
+fn with_path(parts: Vec<Part>, path: &[u8]) -> Option<Vec<Part>> {
+    let mut out: Vec<Part> = Vec::new();
+    for part in parts {
+        if part.key.as_slice() != b"source_repo_path" {
+            out.push(part);
+        }
+    }
+    let mut value: Vec<u8> = Vec::new();
+    push_quoted(&mut value, path);
+    out.push(Part { key: b"source_repo_path".to_vec(), value: scan(&value)? });
+    Some(out)
+}
+
+fn is_same_remark(a: &Said, b: &Said) -> bool {
+    a.created.at == b.created.at && a.created.nanos == b.created.nanos && a.author == b.author && a.text == b.text
+}
+
+/// The comments of both sides, each as often as the side that has it more often (`union_comment_lists`): the first ones as they
+/// are if the others add none, and else all by date, author, text and number.
+fn united(first: Vec<Remark>, second: &[Remark]) -> Vec<Remark> {
+    let mut is_found: Vec<bool> = Vec::new();
+    for _ in first.iter() {
+        is_found.push(false);
+    }
+    let mut more: Vec<Remark> = Vec::new();
+    for one in second.iter() {
+        let mut at = 0usize;
+        let mut is_new = true;
+        for other in first.iter() {
+            if is_new && is_found.get(at) == Some(&false) && is_same_remark(&one.said, &other.said) {
+                if let Some(slot) = is_found.get_mut(at) {
+                    *slot = true;
+                }
+                is_new = false;
+            }
+            at = at.wrapping_add(1);
+        }
+        if is_new {
+            more.push(one.clone());
+        }
+    }
+    if more.is_empty() {
+        return first;
+    }
+    let mut order: Vec<(u64, u32, Vec<u8>, Vec<u8>, u64, usize)> = Vec::new();
+    let mut all = first;
+    all.extend(more);
+    let mut at = 0usize;
+    for one in all.iter() {
+        let said = &one.said;
+        order.push((said.created.at, said.created.nanos, said.author.clone(), said.text.clone(), said.number, at));
+        at = at.wrapping_add(1);
+    }
+    order.sort_unstable();
+    let mut out: Vec<Remark> = Vec::new();
+    for (_, _, _, _, _, at) in order.iter() {
+        if let Some(one) = all.get(*at) {
+            out.push(one.clone());
+        }
+    }
+    out
+}
+
+/// The table of comments while an import writes to it: the numbers that are taken, and the greatest that it ever gave before,
+/// as `sqlite_sequence` has it.
+#[derive(Drop)]
+struct Numbers {
+    taken: BTreeSet<u64>,
+    counter: u64,
+}
+
+/// Stores the comments of an issue in their order, each with its number, or, if that is taken or 0, with the one that
+/// AUTOINCREMENT gives (`insert_comment_for_import`). Their dates have the form of an import then.
+fn stored(numbers: &mut Numbers, remarks: Vec<Remark>) -> Vec<Remark> {
+    let mut out: Vec<Remark> = Vec::new();
+    for one in remarks {
+        let mut said = one.said;
+        let most = numbers.taken.last().copied().unwrap_or(0);
+        if said.number == 0 || numbers.taken.contains(&said.number) {
+            said.number = most.max(numbers.counter).saturating_add(1);
+        }
+        numbers.taken.insert(said.number);
+        out.push(Remark { said, is_own: false });
+    }
+    out
+}
+
+/// The rows after an import of the file (`import_from_jsonl`), of which `known` says the rest. `None` where the port refuses the
+/// file, where `br` fails, and where a line meets a row of another id: by its `external_ref`, or, if it is new, by its content.
+fn imported(rows: Vec<Entry>, known: &[Known], file: &[u8], counter: u64) -> Option<Vec<Entry>> {
+    let Ok(all) = beads_rattle::fast::read(file) else {
+        return None;
+    };
+    let all = kept(all);
+    let mut rows = rows;
+    let places = places_of(&rows);
+    let mut references: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut hashes: HashSet<Vec<u8>> = HashSet::new();
+    let mut at = 0usize;
+    for row in known {
+        if !row.reference.is_empty() {
+            references.insert(row.reference.clone(), at);
+        }
+        if !row.is_tombstone {
+            hashes.insert(row.hash.clone());
+        }
+        at = at.wrapping_add(1);
+    }
+    // A later line replaces its row, unless that is a tombstone. The comments of all these rows go first, so that their numbers
+    // are free for any other.
+    let mut replaced: HashSet<Vec<u8>> = HashSet::new();
+    for issue in all.iter() {
+        let place = places.get(&issue.id).copied();
+        let referred = references.get(&issue.external).copied();
+        if referred.is_some() && referred != place {
+            return None;
+        }
+        if let Some(at) = place {
+            let row = known.get(at)?;
+            // `br` takes a row that it knows by its id alone for another issue if it was made at another time.
+            if referred.is_none() && (row.created.at != issue.created.at || row.created.nanos != issue.created.nanos) {
+                return None;
+            }
+            if !row.is_tombstone && is_earlier(&row.updated, &issue.updated) {
+                replaced.insert(issue.id.clone());
+            }
+        }
+    }
+    let mut numbers = Numbers { taken: BTreeSet::new(), counter };
+    for row in rows.iter() {
+        if !replaced.contains(&row.id) {
+            for one in row.remarks.iter() {
+                numbers.taken.insert(one.said.number);
+            }
+        }
+    }
+    let (mut rest, mut line) = (file, 1usize);
+    for issue in all.iter() {
+        while line < issue.line {
+            rest = after_line(rest);
+            line = line.wrapping_add(1);
+        }
+        let mut parts = parts_of_line(first_line(rest));
+        let mut remarks: Vec<Remark> = Vec::new();
+        for said in beads_rattle::comments::said_from(0, &issue.numbers, &parts_of(find(b"comments", &parts))) {
+            remarks.push(Remark { said, is_own: false });
+        }
+        let place = places.get(&issue.id).copied();
+        let links = ties_of(&issue.id, &parts);
+        if let Some(at) = place {
+            let row = rows.get_mut(at)?;
+            if !replaced.contains(&issue.id) {
+                let before = row.remarks.len();
+                let both = united(row.remarks.clone(), &remarks);
+                if before < both.len() {
+                    for one in row.remarks.iter() {
+                        numbers.taken.remove(&one.said.number);
+                    }
+                    row.remarks = stored(&mut numbers, both);
+                }
+                continue;
+            }
+            remarks = united(remarks, &row.remarks);
+            if let Some(path) = &known.get(at)?.path {
+                parts = with_path(parts, path)?;
+            }
+        } else if hashes.contains(&content_hash(&parts)) {
+            return None;
+        }
+        let entry = Entry {
+            id: issue.id.clone(),
+            shown: line_shown(parts, true),
+            labels: issue.labels.clone(),
+            links,
+            remarks: stored(&mut numbers, remarks),
+        };
+        match place {
+            Some(at) => *rows.get_mut(at)? = entry,
+            None => rows.push(entry),
+        }
+    }
+    // In the end it drops each link to an issue that isn't there, but for one into another project, which the core refuses.
+    let places = places_of(&rows);
+    for row in rows.iter_mut() {
+        let mut links: Vec<Tied> = Vec::new();
+        for one in std::mem::take(&mut row.links) {
+            if places.get(&one.target).is_some() || beads_rattle::text::starts(b"external:", &one.target) {
+                links.push(one);
+            }
+        }
+        row.links = links;
+    }
+    Some(rows)
+}
+
+/// The line of an issue. It ends as `push_fields` does, before the labels.
+fn push_line(out: &mut Vec<u8>, one: &Entry) {
+    out.extend_from_slice(&one.shown);
+    if !one.labels.is_empty() {
+        push_plain(out, b"labels", b"[");
+        push_listed(out, &one.labels);
+    }
+    let mut is_first = true;
+    for link in one.links.iter() {
+        if is_first {
+            push_plain(out, b"dependencies", b"[");
+        } else {
+            out.push(44);
+        }
+        is_first = false;
+        out.extend_from_slice(&link.shown);
+    }
+    if !is_first {
+        out.push(93);
+    }
+    is_first = true;
+    for remark in one.remarks.iter() {
+        if is_first {
+            push_plain(out, b"comments", b"[");
+        } else {
+            out.push(44);
+        }
+        is_first = false;
+        beads_rattle::comments::push_said_row(out, &one.id, &remark.said);
+    }
+    if !is_first {
+        out.push(93);
+    }
+    out.push(125);
+    out.push(10);
+}
+
+/// The numbers of the comments whose dates have the form of `br`'s own.
+fn own_of(state: &State) -> Option<Vec<u64>> {
+    let mut own: Vec<u64> = Vec::new();
+    for Row { number, values } in rows_of(b"comments", &state.tables)?.iter() {
+        if is_sqlite_date(text_of(values, COMMENT_DATE)?) {
+            own.push(*number);
+        }
+    }
+    Some(own)
+}
+
+/// What `br` answers a read from, or `None` if the port doesn't know. `file` is `None` if there is none, and `no_import` is for
+/// `--no-auto-import` and `--allow-stale`. `how` is the use that `state` was read for.
+pub fn source(state: &State, file: Option<&[u8]>, how: Use, no_import: bool) -> Option<Source> {
+    if state.is_replaced {
+        return Some(Source::File(Vec::new()));
+    }
+    if let Some(file) = file {
+        if !super::is_ahead(state, file, how, no_import) {
+            return Some(Source::File(own_of(state)?));
+        }
+    }
+    if state.is_strange {
+        return None;
+    }
+    let mut rows = entries_of(state)?;
+    let mut is_imported = false;
+    if let Some(file) = file {
+        let is_stale = state.is_stale || !state.is_receipted || state.hash != Some(file_hash(file));
+        if is_stale && !state.is_newer && !no_import {
+            rows = imported(rows, &known_of(state)?, file, state.counter)?;
+            is_imported = true;
+        }
+    }
+    let (mut text, mut own): (Vec<u8>, Vec<u64>) = (Vec::new(), Vec::new());
+    let mut held = nothing();
+    let mut said: Vec<Vec<u8>> = Vec::new();
+    let mut seen: HashMap<Vec<u8>, u64> = HashMap::new();
+    for one in rows.iter() {
+        push_line(&mut text, one);
+        held.issues.push(one.shown.clone());
+        for label in one.labels.iter() {
+            held.labels.push(pair_of(&one.id, label));
+        }
+        for link in one.links.iter() {
+            push_link(&mut held.links, &mut seen, &one.id, &link.target, &link.kind, &link.shown);
+        }
+        for remark in one.remarks.iter() {
+            said.push(said_stored(&one.id, &remark.said));
+            if remark.is_own {
+                own.push(remark.said.number);
+            }
+        }
+    }
+    said.sort_unstable();
+    let held = sorted(held);
+    let read = told(&text, how)?;
+    if read.held.issues != held.issues || read.held.labels != held.labels || read.held.links != held.links || read.said != said {
+        return None;
+    }
+    // `br` believes its table of who waits for whom, unless an import has just made it.
+    if let Some(waits) = &state.waits {
+        if !is_imported && !is_waiting_so(waits, &read) {
+            return None;
+        }
+    }
+    Some(Source::Rows(text, own))
+}
