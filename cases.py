@@ -1580,7 +1580,8 @@ def stored(kind, text, name="beads.db", **more):
     """A folder with the database of `kind`, its files named after `name`, and `text` as issues.jsonl, or, with None, the
     file and the metadata.json that br left with it."""
     files = {path.replace("beads.db", name, 1): data for path, data in DATABASES[kind].items()}
-    return bundle(**(({} if text is None else {"issues.jsonl": text}) | files | more))
+    said = {} if text is None else {"issues.jsonl": text}
+    return bundle(**(said | files | said | more))  # first, as it was when most cases were captured, and over the kind's own
 
 
 FILE = jsonl(issue("a-1", title="FILE"))
@@ -2073,6 +2074,162 @@ for name, version in (("empty", 12), ("empty_0", 0), ("empty_19", 19)):  # one p
     page = b"\x0d\0\0\0\0\x10\0\0" + bytes(4096 - 108)
     thrice("db", f"aged_{name}", SETTLED | {MAIN: patched(main, (28, struct.pack(">3I", 1, 0, 0)), (52, bytes(4)),
                                                           (60, struct.pack(">I", version)), (100, page), (4096, b""))}, file=own)
+
+# Beside `lived`, a file that says more or less than the database: `br` imports it before a read, and answers from its rows. Each
+# name is for what the import does with one kind of line.
+ROWS = {row["id"]: row for row in map(json.loads, BYTES[DATABASES["lived"]["issues.jsonl"]].decode().splitlines())}
+PAST = "2026-10-01T00:00:00Z"  # after each date of `lived`
+
+
+def lived(*more, **changes):
+    """Its file with other fields in some issues (a_1={...}), without one (a_1=...), and with more lines."""
+    rows = []
+    for id_, row in ROWS.items():
+        change = changes.pop(id_.replace("-", "_"), {})
+        if change is not ...:
+            rows.append({key: value for key, value in {**row, **change}.items() if value is not ...})
+    assert not changes, changes
+    return jsonl(*rows, *more)
+
+
+def spoken(number, text, at, id_="a-1", author="x"):
+    return comment(id_, id=number, text=text, author=author, created_at=f"2026-09-{at}:00:00Z")
+
+
+SPOKEN = ROWS["a-1"]["comments"]
+BESIDE = {
+    "turned": jsonl(*reversed(ROWS.values())),
+    "new": lived(issue("a-9", labels=["q"], source_repo_path="/n", dependencies=[
+        dep("a-9", "a-6"), dep("a-9", "a-405"), dep("a-9", "a-3", "parent-child")], comments=[
+            spoken(1, "taken", "21T09", "a-9"), spoken(20, "free", "21T08", "a-9"), spoken(2, "taken too", "21T07", "a-9")])),
+    "found": lived(issue("a-404")), "found_later": lived(issue("a-404"), a_5={"updated_at": PAST}),  # the first import dropped the link to it
+    "later": lived(a_1={"title": "NEW", "updated_at": PAST, "description": ..., "labels": ["z"], "dependencies": [dep("a-1", "a-6", "related")],
+                        "comments": [SPOKEN[1], spoken(30, "one more", "21T12")]}),
+    "later_path": lived(a_1={"updated_at": PAST, "source_repo_path": "/v"}, a_2={"updated_at": PAST, "source_repo_path": "/v"}),
+    "later_alone": lived(a_2={"title": "NEW", "updated_at": PAST}),
+    "later_fraction": lived(a_2={"title": "NEW", "updated_at": "2026-02-02T03:04:05.5Z"}),
+    "later_twice": lived(a_1={"updated_at": PAST, "comments": [spoken(1, "other", "21T11")]}),
+    "later_renumbered": lived(a_1={"updated_at": PAST, "comments": [{**SPOKEN[1], "id": 50}, *SPOKEN[2:]]}),
+    "later_swapped": lived(a_1={"updated_at": PAST, "comments": [spoken(7, "x7", "19T01")]},
+                           a_2={"updated_at": PAST, "comments": [spoken(1, "x1", "19T01", "a-2")]}),
+    "later_ref": lived(a_2={"title": "NEW", "updated_at": PAST, "external_ref": "E-3"}),
+    "older": lived(a_1={"title": "OLD", "updated_at": T, "labels": [], "comments": [spoken(40, "found late", "21T09"), *SPOKEN[:3]]}),
+    "older_alone": lived(a_1={"title": "OLD", "updated_at": T}),
+    "older_moved": lived(a_1={"updated_at": T, "comments": [spoken(7, "taken", "21T09")]}),
+    "equal": lived(a_1={"title": "OTHER", "source_repo_path": "/v"}),
+    "tomb_later": lived(a_4={"title": "BACK", "status": "open", "deleted_at": ..., "updated_at": PAST, "comments": [spoken(60, "to a grave", "21T09", "a-4")]}),
+    "tomb_line": lived(a_2={"status": "tombstone", "deleted_at": "2026-09-20T00:00:00Z", "updated_at": PAST}),
+    "less": lived(a_2=..., a_3=..., a_6=...),
+    "wisp": lived(a_6={"title": "W", "ephemeral": True, "updated_at": PAST}),
+    "counted": lived(issue("a-8", comments=[spoken(100, "far", "21T09", "a-8")]), issue("a-9", comments=[spoken(1, "taken", "21T09", "a-9")])),
+    "created": lived(a_6={"created_at": "2026-01-01T00:00:00Z"}),
+    "created_later": lived(a_6={"created_at": "2026-01-01T00:00:00Z", "updated_at": PAST}),
+    "displaced": lived({**ROWS["a-3"], "id": "a-33"}, a_3={"title": "ANOTHER", "created_at": "2026-01-01T00:00:00Z"}),
+    "ref_taken": lived(a_2=..., a_6={"external_ref": "E-2", "updated_at": PAST}),
+    "ref_moved": lived(issue("a-9", external_ref="E-2"), a_2={"external_ref": ...}),
+    "same_content": lived({**ROWS["a-3"], "id": "b-3", "updated_at": PAST, "title": "A-3"}),
+    "same_content_tomb": lived({**ROWS["a-4"], "id": "b-4", "updated_at": PAST}),
+    "tomb_older": lived(a_2={"status": "tombstone", "deleted_at": "2026-01-20T00:00:00Z", "updated_at": T}),
+    # The same moments in other forms, and others by a fraction of a second.
+    "same_moment": lived(a_2={"title": "OTHER", "updated_at": "2026-02-02T04:04:05.000+01:00"}),
+    "created_form": lived(a_2={"title": "NEW", "created_at": "2026-01-02T05:04:05.0+02:00", "updated_at": PAST}),
+    "created_fraction": lived(a_2={"created_at": "2026-01-02T03:04:05.000000001Z"}),
+    "said_form": lived(a_1={"updated_at": PAST, "comments": [{**SPOKEN[0], "created_at": "2026-09-21T12:00:00.000+02:00"}, *SPOKEN[1:]]}),
+    "said_fraction": lived(a_1={"updated_at": PAST, "comments": [{**SPOKEN[0], "created_at": "2026-09-21T10:00:00.5Z"}, *SPOKEN[1:]]}),
+    "said_by_other": lived(a_1={"updated_at": PAST, "comments": [{**SPOKEN[0], "author": "y"}, *SPOKEN[1:]]}),
+    # br says it twice, and so does the file, or only one of the two.
+    "said_twice": lived(a_1={"updated_at": PAST, "comments": [spoken(41, "twice", "21T09"), spoken(42, "twice", "21T09"), *SPOKEN[1:]]}),
+    "said_twice_older": lived(a_1={"updated_at": T, "comments": [{**SPOKEN[1], "id": 41}, {**SPOKEN[1], "id": 42}]}),
+    "broken": lived("{"), "bytes": "hex:" + (lived() + "{").encode().hex() + "ff", "conflict": lived("<<<<<<< HEAD"), "line_twice": lived(ROWS["a-2"]),
+    # Which of two comments is new, and in which order new ones get their numbers: 7 and 11 are taken, and 0 is none.
+    "said_second": lived(a_1={"updated_at": PAST, "comments": [one for one in SPOKEN if one["text"] == "mine, too"]}),
+    "later_taken": lived(a_1={"updated_at": PAST, "comments": [spoken(7, "zz", "21T23"), spoken(11, "yy", "21T03")]}),
+    "later_tied": lived(a_1={"updated_at": PAST, "comments": [
+        spoken(7, "q", "21T23", author="z"), spoken(0, "r", "21T23", author="b"), spoken(11, "p", "21T23", author="b")]}),
+    "later_fractions": lived(a_1={"updated_at": PAST, "comments": [
+        {**spoken(7, "a", "21T23"), "created_at": "2026-09-21T23:00:00.5Z"}, spoken(11, "b", "21T23")]}),
+    "later_same": lived(a_1={"updated_at": PAST, "comments": [spoken(50, "s", "21T23"), spoken(7, "s", "21T23")]}),
+    "far_most": lived(issue("a-8", comments=[spoken((1 << 63) - 1, "far", "21T09", "a-8")])),
+    "far_over": lived(issue("a-8", comments=[spoken((1 << 63) - 1, "far", "21T09", "a-8")]), issue("a-9", comments=[spoken(1, "taken", "21T09", "a-9")])),
+    "created_fraction_alone": lived(a_6={"created_at": "2026-01-02T03:04:05.000000001Z"}),
+    "external": lived(issue("a-9", dependencies=[dep("a-9", "external:x:y")])),
+    "empty": "", "blank": "\n \n"}
+MORE = {"new": ["a-9"], "counted": ["a-9"], "same_content_tomb": ["b-4"], "far_most": ["a-8"], "far_over": ["a-8", "a-9"], "external": ["a-9"]}
+for name, text in BESIDE.items():
+    ids = [*ROWS, *MORE.get(name, [])]
+    for kind in ("lived", *(["lived_dirty"] if name in ("new", "later", "older", "less", "empty", "broken", "bytes", "conflict", "line_twice") else [])):
+        beside = stored(kind, text)
+        case(f"db_list_{kind}_{name}", beside, ["@bundle", *LIST, "--all"])
+        case(f"db_show_{kind}_{name}", beside, ["@bundle", "show", *(id_ for id_ in ids if kind == "lived" or id_ in ROWS), "--json"])
+        case(f"db_ready_{kind}_{name}", beside, ["@bundle", "--json", "ready"])
+        case(f"db_blocked_{kind}_{name}", beside, ["@bundle", "--json", "blocked"])
+        case(f"db_comments_{kind}_{name}", beside, ["@bundle", "comments", "a-1", "--json"])
+for name, text in (("new", BESIDE["new"]), ("later", BESIDE["later"])):
+    for flag, word in (("--no-auto-import", "no_import"), ("--allow-stale", "stale")):
+        case(f"db_list_lived_{name}_{word}", stored("lived", text), ["@bundle", *LIST, "--all", flag])
+        case(f"db_comments_lived_{name}_{word}", stored("lived", text), ["@bundle", "comments", "a-1", "--json", flag])
+# Its own file; none, where br answers from the rows; and the rows that lack a row of `metadata`, where br imports the same file again.
+for kind in ("lived", "lived_dirty"):
+    alone = bundle(**{path: data for path, data in DATABASES[kind].items() if path != "issues.jsonl"})
+    for name, beside in (("own", stored(kind, None)), ("no_file", alone)):
+        case(f"db_list_{kind}_{name}", beside, ["@bundle", *LIST, "--all"])
+        case(f"db_show_{kind}_{name}", beside, ["@bundle", "show", *ROWS, "--json"])
+        case(f"db_ready_{kind}_{name}", beside, ["@bundle", "--json", "ready"])
+        case(f"db_blocked_{kind}_{name}", beside, ["@bundle", "--json", "blocked"])
+        case(f"db_comments_{kind}_{name}", beside, ["@bundle", "comments", "a-1", "--json"])
+for name in ("broken", "bytes", "conflict", "line_twice"):  # which br reads only to import it
+    case(f"db_list_lived_{name}_stale", stored("lived", BESIDE[name]), ["@bundle", *LIST, "--all", "--allow-stale"])
+    case(f"db_ready_lived_{name}_no_import", stored("lived", BESIDE[name]), ["@bundle", "--json", "ready", "--no-auto-import"])
+case("db_search_lived_new", stored("lived", BESIDE["new"]), ["@bundle", "search", "a-9", "--json"])
+case("db_cycles_lived_later", stored("lived", lived(a_6={"dependencies": [dep("a-6", "a-1")], "updated_at": PAST},
+                                                    a_2={"dependencies": [dep("a-2", "a-6")], "updated_at": PAST})),
+     ["@bundle", "dep", "cycles", "--json"])
+# Flags of `metadata` with other values, beside the file that br left and beside another.
+for kind in ("flags_odd", "receipt_2", "flush_needed", "unimported"):
+    said = BYTES[DATABASES[kind]["issues.jsonl"]].decode()
+    case(f"db_list_{kind}_as_is", stored(kind, None), ["@bundle", *LIST])
+    case(f"db_list_{kind}_more", stored(kind, said + jsonl(issue("a-2"))), ["@bundle", *LIST])
+    case(f"db_comments_{kind}_as_is", stored(kind, None), ["@bundle", "comments", "a-1", "--json"])  # an import gives br's own another form of date
+    add(f"db_{kind}_as_is", stored(kind, None), "a-1", "ho", "--json", before=["@bundle"])
+# The file that the database last saw, whose comment it has with another text: a flag has br import it again, and join the two.
+for kind in ("said_text", "said_text_unimported", "said_text_receipt_2", "said_text_older", "said_text_dirty"):
+    case(f"db_comments_{kind}_as_is", stored(kind, None), ["@bundle", "comments", "a-1", "--json"])
+    case(f"db_comments_{kind}_stale", stored(kind, None), ["@bundle", "comments", "a-1", "--json", "--allow-stale"])
+# A row that no import stores, and a counter below the numbers that are there.
+for kind in ("lived_passing", "lived_sequence_low"):
+    for name, beside in (("own", stored(kind, None)), ("new", stored(kind, BESIDE["new"]))):
+        case(f"db_list_{kind}_{name}", beside, ["@bundle", *LIST, "--all"])
+        case(f"db_show_{kind}_{name}", beside, ["@bundle", "show", "a-1", "a-6", "--json"])
+        case(f"db_ready_{kind}_{name}", beside, ["@bundle", "--json", "ready"])
+        case(f"db_comments_{kind}_{name}", beside, ["@bundle", "comments", "a-1", "--json"])
+    case(f"db_comments_{kind}_new_a_9", stored(kind, BESIDE["new"]), ["@bundle", "comments", "a-9", "--json"])
+# Databases of older schemas without a file, and with one that lacks their issue.
+for kind in ("version_0", "version_12", "version_0_dirty"):
+    alone = bundle(**{path: data for path, data in DATABASES[kind].items() if path != "issues.jsonl"})
+    for name, beside in (("no_file", alone), ("empty", stored(kind, "")), ("other", stored(kind, jsonl(issue("a-2"))))):
+        case(f"db_list_{kind}_{name}", beside, ["@bundle", *LIST, "--all"])
+        case(f"db_ready_{kind}_{name}", beside, ["@bundle", "--json", "ready"])
+# An import keeps the path of a row also if it is empty, and gives one to a row that has none.
+for kind, old in (("path_empty", ""), ("path_in_file", "/w"), ("clean", None)):
+    for name, new in (("other", {"source_repo_path": "/v"}), ("none", {})):
+        case(f"db_show_{kind}_later_{name}", stored(kind, jsonl(issue("a-1", updated_at=PAST, **new))), ["@bundle", "show", "a-1", "--json"])
+# Of two links to one issue in a line, an import keeps the later one, and both if they are of two types.
+case("db_show_lived_later_links", stored("lived", lived(a_1={"updated_at": PAST, "dependencies": [
+    dep("a-1", "a-2", created_at=PAST, created_by="y"), dep("a-1", "a-2"), dep("a-1", "a-2", "related"), dep("a-1", "a-404")]})),
+     ["@bundle", "show", "a-1", "a-2", "--json"])
+# The table of who waits, which an import makes anew, and which br believes without one.
+for kind in ("rich_waits", "rich_waits_more", "rich_waits_done", "rich_title", "rich_label", "rich_link", "rich_turned_parents"):
+    lines = BYTES[DATABASES[kind]["issues.jsonl"]].decode().splitlines()
+    for name, words in (("list", [*LIST, "--all"]), ("ready", ["--json", "ready"]), ("blocked", ["--json", "blocked"]), ("show", ["show", "a-2", "a-7", "--json"])):
+        case(f"db_{name}_{kind}_moved", stored(kind, jsonl(*reversed(lines))), ["@bundle", *words])
+# The hash by which an import finds an issue under another id: it covers these fields, and no others.
+HASHED = json.loads(BYTES[DATABASES["hashed"]["issues.jsonl"]])
+for name, change in {"same": {}, "labels": {"labels": ["q"], "due_at": T, "source_repo": "r", "updated_at": PAST, "estimated_minutes": 3},
+                     **{key: {key: ...} for key in HASHED if key not in ("id", "title", "created_at", "updated_at")}, "title": {"title": "A-2"},
+                     "status_open": {"status": "open"}, "priority_0": {"priority": 0}, "reference": {"external_ref": "r"}}.items():
+    more = {key: value for key, value in {**HASHED, "id": "b-1", "updated_at": PAST, **change}.items() if value is not ...}
+    case(f"db_show_hashed_{name}", stored("hashed", jsonl(HASHED, more)), ["@bundle", "show", "a-1", "--json"])  # its date says if b-1 is a-1
+case("db_show_hashed_otherwise", stored("hashed_otherwise", jsonl(HASHED, {**HASHED, "id": "b-1", "updated_at": PAST})), ["@bundle", "show", "a-1", "--json"])
 
 
 

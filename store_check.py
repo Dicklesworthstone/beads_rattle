@@ -10,9 +10,10 @@ are only read, and one whose files changed while they were copied is counted apa
 home folder:
 
 - the port's decision against the rule of S13.3, for each command, with what real SQLite reads of the same copy as its input:
-  where they differ, the reader is wrong. The rule asks SQLite whether the database is whole, compares its tables, columns
-  and indexes with those of a new one that BR makes, and compares its rows with those that BR stores when it imports the same
-  file into a new database;
+  where they differ, the reader is wrong. The rule asks SQLite whether the database is whole, and compares its tables, columns
+  and indexes with those of a new one that BR makes. For a read it has BR import the file into a copy, where BR would, and looks
+  whether each line met the row of its own id; for a write it compares the rows with those that BR stores when it imports the
+  same file into a new database;
 - where the port answers, `br` with its database against the port: where they differ, or where `br` fails, the rule is
   wrong. A copy can catch the database in the middle of a write, so where `br` fails on `list` it runs again on another
   copy of the same bytes. A `search` counts as DISC-017 if br's own query, run by real SQLite, gives the port's answer;
@@ -25,6 +26,7 @@ status 1 if the reader or the rule is wrong anywhere.
 """
 import collections
 import concurrent.futures
+import datetime
 import hashlib
 import importlib.util
 import json
@@ -43,7 +45,6 @@ SHUT = b"br can't open or make its database here"  # S13.7
 NOW = "1790000000"  # as in legacy/oracle.py
 SCHEMA, WITNESS = 19, "schema-19.contract-v19-typed-dependencies-exact-ddl-version-domain-cookie-fenced.cookie-"  # store.rt
 MIGRATED = 13  # below this `br` makes a new database from the file, or reads the file (S13.3.9)
-QUIET = {"needs_flush": "false", "jsonl_unimported_source": "false", "jsonl_row_receipt_version": "1"}
 
 
 def database(folder):
@@ -168,12 +169,51 @@ def is_prefix_unusable(db):
     return False
 
 
-def expected(folder, own, imported):
+def moment(date):
+    """A date that compares as its moment does."""
+    at, _, rest = of_database(date).partition(".")
+    nanos = re.match(r"\d*", rest).group()
+    at = datetime.datetime.fromisoformat((at if not rest else at + rest[len(nanos):]).replace("Z", "+00:00"))
+    return at.astimezone(datetime.timezone.utc), nanos.ljust(9, "0")
+
+
+def made(path):
+    """When each issue of a database was made, by its id, and which has which `external_ref`."""
+    db = sqlite3.connect(path, timeout=5)
+    try:
+        rows = db.execute("select id, created_at, external_ref from issues").fetchall()
+        return {row[0]: moment(row[1]) for row in rows}, {row[2]: row[0] for row in rows if row[2]}
+    finally:
+        db.close()
+
+
+def met(path, text, new):
+    """"answer" if an import of the file `text` into the database at `path` finds each issue by its id, or none, and else why
+    not. `new` is such a database after `br` has imported the file, or None where `br` failed (S13.3.10)."""
+    if new is None:
+        return "refuse_import"
+    (before, references), (after, _) = made(path), made(new)
+    lines = [json.loads(line) for line in text.splitlines() if line.strip()]
+    lines = [line for line in lines if not line.get("ephemeral") and "-wisp-" not in line["id"]]
+    if any(references.get(line.get("external_ref"), line["id"]) != line["id"] for line in lines):
+        return "refuse_reference"
+    if set(after) != set(before) | {line["id"] for line in lines}:
+        return "refuse_other_row"
+    # With the same `external_ref` it is the same issue, whenever it was made.
+    known = {line["id"] for line in lines if line.get("external_ref") in references}
+    return "refuse_displaced" if any(after[one] != at for one, at in before.items() if one not in known) else "answer"
+
+
+def expected(folder, own, imported, merged):
     """The rule of S13.3, on what SQLite reads: for a "read", for "waits" (`ready` and `blocked`), for "show" and for a "write",
-    "answer" or why the port has to refuse. `own` is the schema of a new database, and `imported` makes a new one of the
-    tracker's file by `br` and gives its path, or None where `br` doesn't take the file."""
+    "answer" or why the port has to refuse, or "unsure" for `waits` where only `br`'s answer can tell whether its table of who
+    waits is up to date. `own` is the schema of a new database, `imported` makes a new one of the tracker's file by `br`, and
+    `merged` has `br` import that file into a copy of this one; both give its path, or None where `br` doesn't take the file."""
     def all_of(why):
         return dict.fromkeys(("read", "waits", "show", "write"), why)
+
+    def reads(why, waits=None):
+        return {"read": why, "waits": waits or why, "show": why}
 
     path = os.path.join(folder, database(folder))
     if not os.path.isfile(path):
@@ -192,8 +232,7 @@ def expected(folder, own, imported):
             meta = dict(db.execute("select key, value from metadata"))
             if version != SCHEMA or meta.get("runtime_schema_witness_v1") != f"{WITNESS}{cookie}":
                 return all_of("refuse_schema")
-            if db.execute("select count(*) from dirty_issues").fetchone()[0]:
-                return all_of("refuse_dirty")
+            is_dirty = db.execute("select count(*) from dirty_issues").fetchone()[0] > 0
             both, each = held(db)
             counter = (db.execute("select max(seq) from sqlite_sequence where name = 'comments'").fetchone()[0] or 0,
                        db.execute("select max(id) from comments").fetchone()[0] or 0)
@@ -204,21 +243,26 @@ def expected(folder, own, imported):
         return all_of("refuse_unreadable")
     if any(key.startswith("sync_merge_pending") for key in meta):
         return all_of("refuse_merging")
-    if any(key in meta and meta[key] != quiet for key, quiet in QUIET.items()):
-        return all_of("refuse_pending")
+    if unusable:
+        return all_of("refuse_prefix")
     try:
         with open(os.path.join(folder, "issues.jsonl"), "rb") as f:
             text = f.read()
     except OSError:
-        return all_of("refuse_no_file")
-    if meta.get("jsonl_content_hash") != file_hash(text):
-        return all_of("refuse_hash")
-    if unusable:
-        return all_of("refuse_prefix")
-    # What is left has to be what `br` makes of the file. That takes it minutes on the largest.
+        text = None
+    # A read of `br` imports the file first, unless it is as the database last saw it, or the database has something newer.
+    is_newer = is_dirty or meta.get("needs_flush") == "true"
+    is_same = text is not None and meta.get("jsonl_content_hash") == file_hash(text) and meta.get("jsonl_unimported_source") != "true"
+    if text is None or is_newer or is_same and meta.get("jsonl_row_receipt_version") == "1":
+        read = reads("answer", "answer" if meta.get("blocked_cache_state") == "stale" else "unsure")
+    else:
+        read = reads(met(path, text, merged()))
+    if is_newer or not is_same or meta.get("jsonl_row_receipt_version", "1") != "1":
+        return read | {"write": "refuse_dirty" if is_dirty else "refuse_pending" if is_newer else "refuse_hash"}
+    # For a write, what is left has to be what `br` makes of the file. That takes it minutes on the largest.
     new = imported()
     if new is None:
-        return all_of("refuse_import")
+        return read | {"write": "refuse_import"}
     db = sqlite3.connect(new)
     try:
         new_both, new_each = held(db)
@@ -226,15 +270,11 @@ def expected(folder, own, imported):
         db.close()
     for name, value in both.items():
         if value != new_both[name]:
-            return all_of(f"refuse_{name}")
-    if meta.get("blocked_cache_state") == "stale":
-        each["waits"] = new_each["waits"]
-    rule = {}
-    for how in each:
-        parts = ["read"] * (how == "waits") + [how]
-        other = [name for part in parts for name in each[part] if each[part][name] != new_each[part][name]]
-        rule[how] = f"refuse_{other[0]}" if other else "answer"
-    rule["show"] = rule["read"]
+            return read | {"write": f"refuse_{name}"}
+    if read["waits"] == "unsure":
+        read["waits"] = "answer" if each["waits"] == new_each["waits"] else "refuse_cache"
+    other = [name for name, value in each["write"].items() if value != new_each["write"][name]]
+    rule = read | {"write": f"refuse_{other[0]}" if other else "answer"}
     if rule["write"] == "answer" and counter[0] > counter[1]:
         rule["write"] = "refuse_counter"
     # Without the receipt `br` imports the file again before the write, and stores the hashes of its lines anew. If that import
@@ -389,6 +429,11 @@ def main():
         done = run([br, "ready", "--json"], place, env)
         return os.path.join(place, ".beads", database(os.path.join(place, ".beads"))) if done[0] == 0 else None
 
+    def merged(source, place):
+        """That of a copy of the tracker in `source` at `place`, after `br` has imported its file."""
+        folder = os.path.join(copied(os.path.join(source, ".beads"), place), ".beads")
+        return os.path.join(folder, database(folder)) if run([br, "list", "--json"], place, env)[0] == 0 else None
+
     def looked(task):
         """What to count for one tracker, and how often something is wrong there."""
         number, jsonl = task
@@ -413,7 +458,8 @@ def main():
             return counts, wrong
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
             ruled = pool.submit(expected, os.path.join(places["ours"], ".beads"), own,
-                                lambda: imported(places["ours"], os.path.join(at, "imported")))
+                                lambda: imported(places["ours"], os.path.join(at, "imported")),
+                                lambda: merged(places["ours"], os.path.join(at, "merged")))
             writes = pool.submit(written, folder, at, br, port, env, clock)
             # Of `br` only where the port answers, on a copy for each kind, one question after the other.
             theirs = {how: pool.submit(lambda how=how: [
@@ -425,10 +471,11 @@ def main():
             for words, one, other in zip(ask[how], mine[how], theirs[how]):
                 if other:
                     found.append(other)
-                    if rule[how] != "answer":
+                    if rule[how] not in ("answer", "unsure"):
                         found.append((f"{words[0]}: READER WRONG: port answers, rule says {rule[how]}", True))
                 elif AHEAD in one[2]:
-                    found.append((f"{words[0]}: port refuses, " + ("where the rule answers" if rule[how] == "answer" else "as the rule"), False))
+                    found.append((f"{words[0]}: port refuses, " + {"answer": "where the rule answers", "unsure": "where the rule is unsure"}.get(
+                        rule[how], "as the rule"), False))
                 else:
                     found.append((f"{words[0]}: port refuses for another reason", False))
         for what, is_wrong in writes:

@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""The import that `br` makes before a read (shell/src/store/merge.rt, S13.3.10), on random pairs of a database and a file.
+
+    python3 -I merge_check.py BR CLOCK PORT WORK [COUNT [SEED [NUMBER..]]]
+
+BR and CLOCK as for legacy/oracle.py. For each of COUNT pairs (200) `br` makes a database of a random file, and mostly works in
+it, sometimes without writing to the file. Then the file is changed line by line, as by somebody else, or is gone. Each
+question goes to the port and to `br`, which gets a copy of its own for each, since its import changes the database. Where the
+port answers, `br` has to say the same. Where only the port refuses, a pair is counted apart if by the rule of store_check.py
+the port could have answered. NUMBERs run those pairs alone. WORK is a new empty folder, where all of it stays.
+
+JOBS pairs at a time (16). The last line is JSON. Exit status 1 if an answer differs, or if too few were compared.
+"""
+import collections
+import concurrent.futures
+import importlib.util
+import json
+import os
+import pathlib
+import random
+import shutil
+import sqlite3
+import sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+
+
+def loaded(name):
+    spec = importlib.util.spec_from_file_location(name, HERE / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+store_check, random_cases, corpus_check = (loaded(name) for name in ("store_check", "random_cases", "corpus_check"))
+NOW = store_check.NOW
+LATER = ["2026-03-01T00:00:00Z", "2026-09-21T14:13:20Z", "2026-09-21T14:13:20.5Z", "2026-09-22T00:00:00Z"]
+
+
+def lines_of(rng, names):
+    rows = [random_cases.issue(rng, False, name, names) for name in names]
+    if len(rows) > 1 and rng.random() < 0.1:  # the same content twice, which `br` knows an issue by, too
+        first, second = rng.sample(rows, 2)
+        second.update({key: value for key, value in first.items() if key not in ("id", "dependencies", "comments", "external_ref")})
+    return rows
+
+
+def said_again(rng, row, names):
+    """The comments of a line as another copy of the tracker may have them."""
+    said = [dict(one) for one in row.get("comments") or []]
+    for one in list(said):
+        what = rng.random()
+        if what < 0.15:
+            said.remove(one)
+        elif what < 0.3:
+            one["id"] = rng.randint(0, 9)
+        elif what < 0.4:
+            one["text"] = rng.choice("xyz")
+        elif what < 0.45:
+            one["created_at"] = random_cases.date(rng, False)
+    for _ in range(rng.choice([0, 0, 1, 2])):
+        said.append({"id": rng.randint(1, 9), "issue_id": row["id"], "author": rng.choice("ab"), "text": rng.choice("xyz"),
+                     "created_at": rng.choice([random_cases.date(rng, False), "2026-09-21T13:00:00Z"])})
+    rng.shuffle(said)
+    return said
+
+
+def changed(rng, rows, names):
+    """The file as somebody else would leave it: lines gone, new, older, later, or with something else in them."""
+    out = []
+    for row in rows:
+        what = rng.random()
+        if what < 0.1:
+            continue
+        row = dict(row)
+        if what > 0.45:
+            other = random_cases.issue(rng, False, row["id"], names)
+            keep = ["created_at"] if rng.random() < 0.97 else []
+            keep += rng.choice([["external_ref"], ["external_ref"], []])
+            taken = {key: row[key] for key in keep if key in row}
+            if rng.random() < 0.5:
+                row = other | taken
+            else:
+                for key in rng.sample(sorted(other), rng.randint(0, 3)):
+                    row[key] = other[key]
+                row |= taken | {"updated_at": other["updated_at"]}
+            if rng.random() < 0.5:
+                row["updated_at"] = rng.choice(LATER)
+            if rng.random() < 0.1:
+                row["source_repo_path"] = rng.choice(["", "/somewhere"])
+        if rng.random() < 0.3:
+            row["comments"] = said_again(rng, row, names)
+        out.append(row)
+    more = [f"a-{len(names) + i}" for i in range(1, rng.choice([1, 1, 2, 3]))]
+    for name in more:
+        row = random_cases.issue(rng, False, name, names + more)
+        if rng.random() < 0.15 and rows:
+            row = {**rng.choice(rows), "id": name}
+        out.append(row)
+    if rng.random() < 0.05 and len(out) > 1:
+        out[0]["external_ref"] = rng.choice(names) + "-x"
+    if rng.random() < 0.3:
+        rng.shuffle(out)
+    return out
+
+
+def written(rows):
+    return "".join(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n" for row in rows)
+
+
+def act(rng, names):
+    """A command that changes the database, and mostly the file."""
+    name = rng.choice(names)
+    words = rng.choice([["comments", "add", name, rng.choice(["x", "hi"])], ["comments", "add", name, "y"], ["update", name, "--title", "DB"],
+                        ["update", name, "--priority", str(rng.randint(0, 4))], ["label", "add", name, "c"], ["close", name],
+                        ["dep", "add", name, rng.choice(names)]])
+    return words + ["--no-auto-flush"] * (rng.random() < 0.25)
+
+
+def questions(rng, names):
+    show = rng.sample(names, min(len(names), 3))
+    asked = [["list", "--all", "--limit", "0"], ["ready", "--limit", "0"], ["blocked", "--limit", "0"], ["show", *show],
+             ["dep", "cycles"], ["search", rng.choice(["a", "t", "x"]), "--all"]]
+    return asked + [["comments", name] for name in rng.sample(names, min(len(names), 3))]
+
+
+def main():
+    if len(sys.argv) < 5:
+        sys.exit(__doc__)
+    br, clock, port, work = sys.argv[1], os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3]), os.path.abspath(sys.argv[4])
+    count, seed = (int(word) for word in (*sys.argv[5:7], *("200", "1")[len(sys.argv[5:7]):]))
+    if not os.path.isdir(work) or os.listdir(work):
+        sys.exit("WORK has to be an empty folder")
+    home = os.path.join(work, "home")
+    os.mkdir(home)
+    env = {"HOME": home, "PATH": "/usr/bin:/bin", "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
+    fixed = env | {"LD_PRELOAD": clock, "FIXED_CLOCK": NOW}
+
+    def pair(number):
+        """What to count for one pair, what differs in it, and whether the port could have answered more."""
+        rng = random.Random(f"{seed}/{number}")
+        place = os.path.join(work, str(number), "ours")
+        folder = os.path.join(place, ".beads")
+        os.makedirs(folder)
+        file = os.path.join(folder, "issues.jsonl")
+        names = [f"a-{i}" for i in range(1, rng.randint(2, 7))]
+        with open(file, "w", encoding="utf-8") as f:
+            f.write(written(lines_of(rng, names)))
+        if store_check.run([br, "list", "--json"], place, fixed)[0] != 0:
+            return collections.Counter({"br makes no database of the first file": 1}), [], False
+        for _ in range(rng.choice([0, 0, 1, 1, 2, 3])):
+            store_check.run([br, *act(rng, names)], place, fixed)
+        with open(file, encoding="utf-8") as f:
+            now = [json.loads(line) for line in f]
+        how = rng.random()
+        if how < 0.05:
+            os.rename(file, os.path.join(work, str(number), "gone.jsonl"))
+        elif how < 0.9:
+            text = written(changed(rng, now, names))
+            with open(file, "w", encoding="utf-8") as f:
+                f.write(text)
+        option = rng.choice([[], [], [], [], [], [], ["--no-auto-import"], ["--allow-stale"]])
+        counts, differing, refused = collections.Counter(), [], False
+        for i, words in enumerate(questions(rng, names)):
+            copy = os.path.join(work, str(number), str(i))
+            shutil.copytree(place, copy)
+            words = [*words, *option, "--json"]
+            mine = store_check.run([port, "--now", NOW, *words], place, env)
+            theirs = store_check.run([br, *words], copy, fixed)
+            name = "dep cycles" if words[0] == "dep" else words[0]
+            if mine[0] == 7:
+                failed = theirs[0] not in (0, 5) or not theirs[1] or theirs[1].startswith(b'{"error"')
+                counts[f"{name}: " + ("both refuse" if failed else "the port refuses")] += 1
+                refused = refused or not failed
+            elif mine[:2] == theirs[:2]:
+                counts[f"{name}: equal"] += 1
+            elif name == "search" and corpus_check.by_br_query(pathlib.Path(copy), words, br, env, mine[1]):
+                counts["search: as br's own query by SQLite (DISC-017)"] += 1
+            else:
+                counts[f"{name}: DIFFERENT"] += 1
+                differing.append(f"{number}: {' '.join(words)}")
+        could = False
+        # A line that the port never takes, such as one of DISC-009, is reason enough.
+        is_read = store_check.run([port, "--jsonl", file, "list", "--json"], place, env)[0] == 0
+        if refused and not option and is_read:
+            with open(file, "rb") as f:
+                text = f.read()
+            db = os.path.join(work, str(number), "0", ".beads", "beads.db")
+            try:
+                could = store_check.met(os.path.join(folder, "beads.db"), text, db) == "answer"
+            except (sqlite3.Error, ValueError):
+                pass
+        return counts, differing, could
+
+    counts, differing, could = collections.Counter(), [], []
+    numbers = [int(word) for word in sys.argv[7:]] or range(count)
+    with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("JOBS", "16"))) as pool:
+        for number, (some, bad, more) in zip(numbers, pool.map(pair, numbers)):
+            counts += some
+            differing += bad
+            could += [number] * more
+    equal = sum(value for key, value in counts.items() if key.endswith("equal"))
+    is_enough = equal > sum(counts.values()) / 2
+    print(json.dumps({"verdict": "PASS" if is_enough and not differing else "FAIL", "pairs": len(numbers), "seed": seed, "differing": differing,
+                      "could_answer": could, **dict(sorted(counts.items()))}))
+    return 0 if is_enough and not differing else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

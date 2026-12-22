@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import json
 import pathlib
+import sqlite3
 
 HERE = pathlib.Path(__file__).parent
 DATABASES = json.loads((HERE / "legacy" / "databases" / "databases.json").read_text())
@@ -16,6 +17,9 @@ OF_THE_SHELL = ("show_no_db", "comments_no_id", "add_no_auto_flush")  # it refus
 # S13, the folder around the file: the configuration, the terminal, `br`'s database. The spec has no clause about them, and the
 # goldens test them on the program alone.
 OF_THE_FOLDER = ("setup_", "add_setup_", "add_format_", "add_tty", "db_", "add_db_")
+# But for the order of comments, which depends on who made them (S6.4): here the database holds the same issues as the file.
+OF_ROWS = ("db_comments_lived_own", "db_show_lived_own", "db_comments_lived_turned", "db_show_lived_turned")
+NEXT = b"\x1e"  # legacy/oracle.py: between the answer and the files after it
 # S1.1 and S1.9, the forms of the command line: the shell reads them (shell/src/line.rt), and the spec has no clause about
 # them. What they ask of the core, other cases ask in the plain form; the goldens test the reading on the program alone.
 OF_THE_LINE = ("cli_ready_", "cli_blocked_", "cli_show_", "cli_list_", "cli_search_", "cli_comment", "cli_dep_",
@@ -182,12 +186,28 @@ def added(arguments, text):
     return call, files[".beads/issues.jsonl"]
 
 
-def call(words):
+def beside(text):
+    """What a database adds that holds the same issues as the file beside it (S6.4, S13.3): the numbers of the comments whose
+    dates have the form that `br` gives its own, and the file with the paths that only the database has. The shell reads both
+    from the database's pages (shell/src/merge.rt), and the goldens check that, too."""
+    files = {path: bundled(value) for path, value in json.loads(text).items()}
+    main = bytearray(files[".beads/beads.db"])
+    main[18:20] = b"\1\1"  # without its WAL, which is empty
+    rows = sqlite3.connect(":memory:")
+    rows.deserialize(bytes(main))
+    own = [number for number, date in rows.execute("select id, created_at from comments order by id") if date[10] == " "]
+    paths = dict(rows.execute("select id, source_repo_path from issues where source_repo_path is not null"))
+    lines = [json.loads(line) for line in files[".beads/issues.jsonl"].splitlines()]
+    lines = [line | ({"source_repo_path": paths[line["id"]]} if line["id"] in paths else {}) for line in lines]
+    return own, "".join(json.dumps(line, ensure_ascii=False, separators=(",", ":")) + "\n" for line in lines).encode()
+
+
+def call(words, own=()):
     """The spec's function for a command line that `br` accepts."""
     command, words = words[0], [word for word in words[1:] if word != "--json"]
     words = [word for word in words if word not in ("--no-db", "--no-auto-flush", "--no-daemon")]
     if command == "show":
-        return f"show {texts(words)}"
+        return f"show {listed(own)} {texts(words)}"
     if command == "list":
         return filtered(words)
     if command == "search":
@@ -195,7 +215,7 @@ def call(words):
         asked = next(word for word in words if word not in ("--limit", "--all", "-a"))
         return f"search {limit} {str('--all' in words or '-a' in words).lower()} {listed(asked.encode())}"
     if command == "comments":
-        return f"comments {listed(words[-1].encode())}"
+        return f"comments {listed(own)} {listed(words[-1].encode())}"
     if command == "dep":
         return f"cycles {str('--blocking-only' in words).lower()} {str('--include-closed' in words).lower()}"
     options = {"--limit": "0" if command == "ready" else "50", "--sort": "hybrid"}
@@ -226,6 +246,11 @@ def main():
             continue
         if PENDING and name.startswith(PENDING):
             pending += 1
+            continue
+        if name in OF_ROWS:
+            own, rows = beside(text)
+            lines.append(f"pub {name} : {call(arguments[1:], own)} {listed(rows)} ≡ Ok {listed(unpack(case['out']).partition(NEXT)[0])}\n"
+                         f"{name} = refl\n")
             continue
         if name.startswith(OF_THE_FOLDER) or name.startswith(OF_THE_LINE):
             left.append(name)

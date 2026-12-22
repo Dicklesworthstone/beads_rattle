@@ -60,6 +60,9 @@ Then settled as SQLite leaves it after one change, which `br` makes only at its 
     flush_needed  needs_flush `true`, which `br` sets where its import keeps a row of its own, and nothing else
     unimported    jsonl_unimported_source `true`, by which `br` refuses to export, and nothing else. `br` 0.7.6 writes
                   only `false` there
+    flags_odd     both flags with a value that is neither `true` nor `false`
+    receipt_2     jsonl_row_receipt_version 2, as a later `br` might write it
+    said_text_*   said_text with jsonl_unimported_source `true`, with that receipt, without one (_older), and so with needs_flush (_dirty)
 And settled with another schema and the count of its changes as it was, so that `br` still believes that it has checked it:
     extended      an index more, named as `br` names its own
     row_twice     the row of one index twice
@@ -94,6 +97,13 @@ And one whose file says more than an import keeps, and says it in another order:
                   ephemeral issue, two more kinds of links that block, and a comment 256 before a comment 3
     loose_older   the same without the three rows
     paired        `br list` on a link three times, by another author each time, the last two of one date: it keeps the first of those
+And one that has imported issues of every kind and got comments of its own, beside which a file may say more or less (LIVED):
+    lived         `br list`, then `br comments add` on two issues
+    lived_dirty   lived, then `br --no-auto-flush update a-2 --title DB`: a row of dirty_issues, so that no file is imported
+    lived_passing  lived, with an ephemeral a-6 as SQLite leaves it
+    lived_sequence_low  lived, with a counter of comments at 1
+    hashed        `br list` on an issue with each field that `content_hash` covers, by which an import finds an issue under another id
+    hashed_otherwise  the same with another text in that column
 And some for the table of closings, `close_metadata`:
     closed        `br close a-1` without a policy, which leaves no row there, beside a template that isn't pinned
     policed       the same under a policy that it meets: a row that passed by none, without gates
@@ -147,6 +157,14 @@ CHANGES = {
     "said_text": ("update comments set text = 'ho'",),
     "flush_needed": ("update metadata set value = 'true' where key = 'needs_flush'",),
     "unimported": ("update metadata set value = 'true' where key = 'jsonl_unimported_source'",),
+    "flags_odd": ("update metadata set value = 'TRUE' where key = 'needs_flush'",
+                  "update metadata set value = '1' where key = 'jsonl_unimported_source'"),
+    "receipt_2": ("update metadata set value = '2' where key = 'jsonl_row_receipt_version'",),
+    "said_text_unimported": ("update comments set text = 'ho'", "update metadata set value = 'true' where key = 'jsonl_unimported_source'"),
+    "said_text_receipt_2": ("update comments set text = 'ho'", "update metadata set value = '2' where key = 'jsonl_row_receipt_version'"),
+    "said_text_older": ("update comments set text = 'ho'", "delete from metadata where key = 'jsonl_row_receipt_version'"),
+    "said_text_dirty": ("update comments set text = 'ho'", "delete from metadata where key = 'jsonl_row_receipt_version'",
+                        "update metadata set value = 'true' where key = 'needs_flush'"),
     "extended": ("create index idx_more on issues(title)", "pragma schema_version = COOKIE"),
     "row_twice": ("pragma writable_schema = on",
                   "insert into sqlite_master select * from sqlite_master where name = 'idx_labels_label'",
@@ -313,6 +331,21 @@ LOOSE = "".join((
     line("A-10", T, id="a-10", dependencies=[link("a-10", "a-1", "conditional-blocks"), link("a-10", "a-2", "waits-for")])))
 
 
+# Comments of the day of NOW before and after it, and of the days around it: `br` keeps its own comments' dates in another form.
+LIVED = "".join((
+    line("A-1", LATER, description="d", source_repo_path="/w", labels=["m", "k"], dependencies=[
+        link("a-1", "a-2", "blocks"), link("a-1", "a-3", "parent-child")], comments=[
+            {**said(number, text=text), "created_at": f"2026-09-{at}:00:00Z"} for number, text, at in (
+                (1, "early", "21T10"), (2, "late", "21T20"), (3, "before", "20T20"), (4, "after", "22T01"))]),
+    line("A-2", LATER, id="a-2", external_ref="E-2", comments=[said(7, "a-2", "of two")]),
+    line("A-3", LATER, id="a-3", issue_type="epic"),
+    line("T", LATER, id="a-4", status="tombstone", deleted_at="2026-09-20T00:00:00Z"),
+    line("A-5", LATER, id="a-5", dependencies=[link("a-5", "a-404", "blocks"), link("a-5", "a-1", "related")]),  # nobody has the id a-404
+    line("A-6", LATER, id="a-6", assignee="z", priority=1)))
+HASHED = line("A-1", T, description="d", design="e", acceptance_criteria="c", notes="n", status="in_progress", priority=1, issue_type="bug",
+              assignee="x", owner="o", created_by="y", source_system="s", pinned=True, is_template=True, prerequisites="p")
+
+
 def main():
     br, clock, folder = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3])
     if not os.path.isfile(clock):  # the loader skips a library it can't find, and `br` would run on the real clock
@@ -428,6 +461,15 @@ def main():
         rewrite(place, line("A-1", LATER, comments=[said(1)]) + line("A-2", T, id="a-2", comments=[said(1, "a-2", "yo")]))
         clean(place)
 
+    def lived(place):
+        clean(place)
+        for id_, text, second in (("a-1", "mine, a minute later", 60), ("a-1", "mine", 0), ("a-1", "mine, too", 0), ("a-6", "of six", 0)):
+            br_in(place, "comments", "add", id_, text, now=str(int(NOW) + second))
+
+    def lived_dirty(place):
+        lived(place)
+        br_in(place, "--no-auto-flush", "update", "a-2", "--title", "DB")
+
     def closed(place):
         clean(place)
         br_in(place, "close", "a-1")
@@ -502,7 +544,10 @@ def main():
              **{kind: (line("A-1", T), changed(settled, orders), "") for kind, orders in CHANGES.items()},
              "rich": (RICH, rich, ""),
              **{kind: (RICH, changed(rich, orders), "") for kind, orders in CHANGES_OF_RICH.items()},
-             "wide": (WIDE, clean, ""), "loose": (LOOSE, clean, ""),
+             "wide": (WIDE, clean, ""), "loose": (LOOSE, clean, ""), "lived": (LIVED, lived, ""), "lived_dirty": (LIVED, lived_dirty, ""),
+             "lived_passing": (LIVED, changed(lived, ("update issues set ephemeral = 1 where id = 'a-6'",)), ""),
+             "lived_sequence_low": (LIVED, changed(lived, ("update sqlite_sequence set seq = 1 where name = 'comments'",)), ""),
+             "hashed": (HASHED, clean, ""), "hashed_otherwise": (HASHED, changed(clean, ("update issues set content_hash = 'x'",)), ""),
              "paired": (line("A-1", T) + line("A-2", T, id="a-2", dependencies=[
                  link("a-2", "a-1", "blocks"), link("a-2", "a-1", "blocks", created_at=LATER, created_by="y"),
                  link("a-2", "a-1", "blocks", created_at=LATER, created_by="z")]), clean, ""),
