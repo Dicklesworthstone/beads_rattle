@@ -31,8 +31,8 @@ check-spec:          ADMITTED, 34 modules, 2110 declarations, 0 refused; 1125 eq
 conform:             PASS, 5675 equal, 792 refused as agreed, 6467 cases; the same for both programs
 field table:         compare_random.py, field_cases.py: PASS, 20,664 reads (each field with each kind of value), 225 refused, 0
                      differing; 13,776 writes, 150 refused, 0 differing
-random input:        compare_random.py, random_cases.py: 6,000 reads of seed 86, 0 differing, 25 refused; 6,000 writes of seed
-                     85, 0 differing, 12 refused. Of 6,000 writes of seed 83, in round 27, 1 differed: both refuse, and br has
+random input:        compare_random.py, random_cases.py: 6,000 reads of seed 88, 0 differing, 19 refused; 6,000 writes of seed
+                     87, 0 differing, 12 refused. Of 6,000 writes of seed 83, in round 27, 1 differed: both refuse, and br has
                      left a copy in its history (DISC-004)
 real trackers:       corpus_check.py on 246 files, 11,233 questions: 0 wrong, 0 refused without a number. On the files alone
                      9,260 equal, 253 refused by both, 13 by the port alone (DISC-016), 62 where br's engine loses issues
