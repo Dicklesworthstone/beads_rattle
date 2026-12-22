@@ -168,6 +168,8 @@ To decide, by the owner:
    bring databases that `br` made. It refuses 96 of those 133 real folders. The owner may still agree that the port answers
    there as `br --no-db` does. Since then it also compares each row of `issues` with the file: the row has to be an issue
    of the file, and for a read have the `source_repo_path` of its line, which `br` prints and its import doesn't compare.
+   Done on 21 December: a read is answered from the rows, after the import that `br` would do (S13.3.10). Nobody has to agree to
+   anything there, since the answer is `br`'s own. A write still needs a database that holds the file.
 
 Order: the canonical form and the two ways of writing the file, then `comments add`, `update`, `close`, `create` (its ids), and
 `sync --flush-only`, `--status`, `--import-only`.

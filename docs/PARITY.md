@@ -49,8 +49,8 @@ conform runs with `--no-stderr --refuses differences.tsv --answers 5 --refusal 7
 
 The real trackers are private, and are read where they are. Only counts are recorded. Each was compared in a new folder with
 `br` and a database that has just read the file, which the port then checks as it does in place. In place `br` answers from
-its own database, which the port doesn't read for an answer: there it refuses (DISC-022), unless the database holds the file
-and nothing else.
+its own database, after an import if the file has changed. Since round 28 the port reads there what `br` reads (S13.3.10), and
+`store_check.py` compares the two on copies.
 
 ## Review rounds
 

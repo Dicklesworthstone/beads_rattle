@@ -303,7 +303,10 @@ character, at least as often, and only spaces and tabs behind it. Cases: show_ch
 
 - **S6.3** `list`, `search`, and the relations of `show`: by priority, then the newest first, then by id. Relations to one issue stay as they are
   in the file. Cases: list_order, list_order_*, search_order, show_relations_order, show_pair_*
-- **S6.4** Comments: by date, then by number. Cases: show_comments, comments_list
+- **S6.4** Comments: by date, then by number. Those that `br` made itself and has read from no file since go before all others of their day
+  in UTC, as its database has their dates as `2026-09-21 14:13:20` and others' as `2026-09-21T14:13:20Z`, and it sorts by that text. The
+  file doesn't tell which they are, so the shell gives the core their numbers. Cases: show_comments, comments_list, db_show_lived_own,
+  db_comments_lived_own, db_show_lived_turned, db_comments_lived_turned
 - **S6.5** Cycles: by their smallest id, in the order of bytes. Cases: cycles_separate, cycles_separate_over
 
 ## S7. Numbers
@@ -330,8 +333,8 @@ Copied, since nobody has said otherwise:
 - **S10.1** An id can be twice in `blocked_by`, and then counts twice. Cases: graph_blocked_by_parent_blocked
 - **S10.2** A blocker that isn't in the file doesn't block. The query in `br`'s source says the opposite, but the import has removed such
   dependencies before. Cases: graph_missing_ready
-- **S10.4** `show` numbers comments as a new database would (S5.6). A database that has been in use may have others, where two issues of the
-  file have a comment with one number. Cases: show_comments_clash_*
+- **S10.4** `show` numbers comments as a new database would (S5.6). One that has been in use may have others, where two issues of the file
+  have a comment with one number, and then `br` prints those (S13.3.10). Cases: show_comments_clash_*
 - **S10.3** A child of a closed issue that has an open blocker is blocked. Cases: graph_closed_parent_ready
 
 ## S11. What is slow in the original
@@ -413,14 +416,16 @@ spec in AnTT has none of them, and only the goldens test them.
 - **S13.2** `comments add` without `--json` and `-q` prints as `BR_OUTPUT_FORMAT`, `TOON_DEFAULT_FORMAT` and a terminal say. The port
   prints the plain text, and refuses where `br` prints otherwise (DISC-021). Cases: add_format_*, add_tty*
 - **S13.3** `br`'s database: `.beads/beads.db`, or the one `metadata.json` names, read with the committed frames of its WAL. Without
-  `--no-db` the port answers only if there is none, or if it holds what an import of the file into a new database would store, and
-  nothing says that `br` would import the file first. Else, and where it can't read the database or the file, it refuses, status 7
-  (DISC-022). Cases: db_*, add_db_*
-  - **S13.3.1** What `br` says of the two. `dirty_issues` has no row, `needs_flush` and `jsonl_unimported_source` are absent or `false`,
+  `--no-db` it is what `br` answers from, after an import of the file if that has changed. The database holds the file if it has what
+  an import into a new one would store (S13.3.1 to S13.3.8). There the port answers from the file, and writes only there. Else a read
+  is answered from the rows as that import leaves them (S13.3.10). Where the port can't tell what they are, and where it can't read the
+  database or the file, it refuses, status 7 (DISC-022). Cases: db_*, add_db_*
+  - **S13.3.1** What `br` says of the two. `dirty_issues` has no row, `needs_flush` and `jsonl_unimported_source` aren't `true`,
     `jsonl_row_receipt_version` is absent or `1`, there is no `sync_merge_pending_v1` or `_v2`, and `jsonl_content_hash` is the
     file's: SHA-256 of each line that isn't blank, without the ASCII white space around it (not `\x0b`), and `\n` after it. Each of
     these decides alone: a change that `br` makes in the second of an issue's dates leaves the dates as they were, and then only the
-    row in `dirty_issues` tells of it, where `br` answers with its own row.
+    row in `dirty_issues` tells of it, where `br` answers with its own row. Only `true` is a flag that is set: `TRUE` and `1` are none.
+    Cases: db_*_flags_odd_*, add_db_flags_odd_*, db_*_receipt_2_*, add_db_receipt_2_*, db_*_flush_needed*, db_*_unimported*
   - **S13.3.2** Each row of `issues`, printed as an export prints it, is the line of an issue that the port reads from the file (S3,
     S12.8), and each such issue has its row: every column but `content_hash`, which `br` reads for none of these commands. `br`
     prints the row, and a row that somebody changed with a script has no flag. Neither has one that `br` kept: its import skips
@@ -449,9 +454,9 @@ spec in AnTT has none of them, and only the goldens test them.
     add_db_loose*, add_db_older_*
   - **S13.3.7** The table `config` has no prefix of new ids that `br` couldn't use (S13.1.1): `show` and `comments` fail with one.
     Cases: db_*_rich_prefix, add_db_rich_prefix*
-  - **S13.3.8** `--no-auto-import` and `--allow-stale` have `br` skip its import, and answer from the database as it is. Where the port
-    answers, the database holds the file, so they change nothing there, but for one thing: a write with one of them needs the right
-    map of S13.3.6 also without the receipt, since nothing stores it anew.
+  - **S13.3.8** `--no-auto-import` and `--allow-stale` have `br` skip its import, and answer from the database as it is. Where that holds
+    the file they change nothing, but for one thing: a write with one of them needs the right map of S13.3.6 also without the receipt,
+    since nothing stores it anew.
     Cases: db_*_no_import, db_*_stale, add_db_*_no_import, add_db_*_stale
   - **S13.3.9** A database whose schema is older (`user_version` below 19, in its header and in the WAL). `br` brings it up to date
     before the command (`heal_stale_schema`). From version 13 on it changes the tables with the rows that are there. Below 13 it makes
@@ -467,7 +472,43 @@ spec in AnTT has none of them, and only the goldens test them.
     `issues` left that index with a text, and there `br` fails. An index that somebody else made is fine in the form
     `CREATE INDEX name ON table(column, …)`, with a name of small letters, digits and `_` that is no word of SQL, and a number may
     stand for a column. For anything else in the schema the port refuses.
+    Without a file `br` keeps a database below 13 that has issues, and a read without it finds none.
     Cases: db_*_version_*, add_db_version_*, db_*_aged_*, add_db_aged_*, db_*_head_schema_*, add_db_head_schema_*
+  - **S13.3.10** A read beside a database that doesn't hold the file (`auto_import_if_stale`, `import_from_jsonl`). `merge_check.py`
+    compares all of this with `br` on random pairs of a database and a file.
+    - **S13.3.10.1** When. `br` imports the file first if its hash isn't the stored one, if `jsonl_unimported_source` is `true`, or if
+      `jsonl_row_receipt_version` isn't `1` or is absent. It doesn't without a file, with a flag of S13.3.8, or where the database has
+      changes of its own: a row in `dirty_issues`, or `needs_flush` `true`. Then it answers from the rows as they are, and what the file
+      says doesn't matter, nor whether it can be read. The table of S13.3.5 counts then, and an import makes it anew.
+      Cases: db_*_lived_own, db_*_lived_no_file, db_*_lived_*_no_import, db_*_lived_*_stale, db_*_lived_dirty_*, db_comments_said_text_*,
+      db_list_*_as_is, db_comments_*_as_is, add_db_*_as_is, db_list_flags_odd_more, db_list_receipt_2_more, db_list_flush_needed_more,
+      db_list_unimported_more, db_*_lived_sequence_low_own
+    - **S13.3.10.2** Which issues. Those of the file as S3 keeps them. One without a row is stored. One with a row replaces that if its
+      `updated_at` is later, and the row is no tombstone; else the row stays, as does one that the file lacks. A replaced row keeps its
+      `source_repo_path`, unless that is NULL, and has the labels and links of the line, of two links with one target and type the later
+      one (S12.8.1). In the end each link to an issue without a row goes, but for `external:…`. `br` fails, status 7, for a line that it
+      can't read, and for one whose row, known by its id alone, was made at another time, by the nanosecond. A row with the line's
+      `external_ref` it takes whenever it was made.
+      Cases: db_*_lived_new, db_*_lived_later, db_*_lived_later_alone, db_*_lived_later_fraction, db_*_lived_later_path,
+      db_*_lived_later_ref, db_*_lived_later_twice, db_show_lived_later_links, db_*_lived_older, db_*_lived_older_alone, db_*_lived_equal,
+      db_*_lived_same_moment, db_*_lived_less, db_*_lived_empty, db_*_lived_blank, db_*_lived_wisp, db_*_lived_tomb_*, db_*_lived_found*,
+      db_*_lived_created*, db_*_lived_broken, db_*_lived_bytes, db_*_lived_conflict, db_*_lived_line_twice, db_show_path_*_later_*,
+      db_show_clean_later_*
+    - **S13.3.10.3** Comments. Those of row and line are joined, whether the row stays or not: each is known by its date, author and
+      text, and is there as often as on the side that has it more often. If the second side (the row's for a line that replaces it, else
+      the line's) adds none, those of the first keep their order, and a row that stays keeps its comments untouched. Else all are sorted
+      by date, author, text and number. The comments of all rows to be replaced are deleted before the first issue is stored, those of a
+      row that stays just before they are stored anew. Each gets its own number, or, where that is 0 or taken, the one after the greatest
+      that the table has or ever gave (`sqlite_sequence`). Their dates then have the form of an import (S6.4).
+      Cases: db_*_lived_turned, db_*_lived_said_*, db_*_lived_later_renumbered, db_*_lived_later_same, db_*_lived_later_swapped,
+      db_*_lived_later_taken, db_*_lived_later_tied, db_*_lived_later_fractions, db_*_lived_older_moved, db_*_lived_counted,
+      db_*_lived_far_over, db_*_lived_sequence_low_new*
+    - **S13.3.10.4** What the port refuses, and `br` doesn't. A line that meets a row of another id: by its `external_ref`, or, if it has
+      no row, by its `content_hash`, the SHA-256 of 32 of the issue's values, each behind its length. Rows that `br` would print otherwise
+      than the port reads a file that says the same, as with a value of DISC-007 or DISC-014, or an ephemeral issue. A table of
+      S13.3.5 that says otherwise than S4, where it counts. And everything beside a merge that has begun, or a changed schema that `br`
+      hasn't checked. Cases: db_*_lived_displaced, db_*_lived_ref_*, db_*_lived_same_content*, db_show_hashed_*, db_*_lived_external,
+      db_*_lived_far_most, db_*_lived_passing_*
 - **S13.4** The folder is the next one from here upwards that has a folder `.beads`. A file of that name is none, and neither is a link
   that leads nowhere. DISC-020: `br` also takes a `_beads` there. If there is none, it is refused. The path of `-f` counts from where
   the program began. A tracker without `issues.jsonl` has no issues. A write there is refused, and leaves `.write.lock` and the lock

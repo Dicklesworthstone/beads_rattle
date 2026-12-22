@@ -117,7 +117,7 @@ proved. They are short so that a person can read every line, and the goldens tes
 | | `br` (beads_rust) | beads_rattle |
 |---|---|---|
 | Commands | All 101 | 8 that read, from `.beads/issues.jsonl`, and `comments add`, which writes it |
-| Storage | SQLite, exported to JSONL | The JSONL file. It reads `br`'s database only to see whether the file says all ([DISC-022](docs/DISCREPANCIES.md)) |
+| Storage | SQLite, exported to JSONL | The JSONL file. Beside `br`'s database a read answers from both, as `br` does after its import; a write needs the two to say the same ([DISC-022](docs/DISCREPANCIES.md)) |
 | Correctness | Tests | The core is proved equal to its spec; the spec is tested against `br` |
 | Ends without a panic | Tested | Proved for the core (`#![total]`) |
 | Platforms | Linux, macOS, Windows | x86-64-v3 Linux, as Rattle is |
@@ -248,6 +248,7 @@ legacy/                  how br is run for goldens: oracle.py, fixed_clock.c, an
 legacy/databases/        databases that br made for the cases, and make.py, which has br make them
 legacy/yamldiff/         the shell's YAML reader against br's library, on made-up and real files
 store_check.py           the shell's reader of br's database against SQLite and br, on copies of real databases
+merge_check.py           reads beside a database and a changed file against br, on random pairs of the two
 cases.py, cases.tsv      the cases
 goldens.json             what br printed for each case. Never edited by hand
 vectors.py               turns goldens into equations
@@ -274,11 +275,12 @@ The port refuses some files that `br` reads, and names the line. Each kind is in
 
 The port has no configuration. When one in `.beads/` could change the answer, it refuses with status 7 instead of guessing.
 
-### "br's database here may hold what .beads/issues.jsonl doesn't"
+### "br's database here and .beads/issues.jsonl differ", or "may hold what .beads/issues.jsonl doesn't"
 
-`br` answers from its database. That can hold changes not yet written to the file, rows that the file lacks, and the folder
-that each issue was made in, which `br list` and `br show` print, also where the file's line says another. The port reads only
-the file, and refuses with status 7 where the two may differ (DISC-022). With `--no-db` both answer from the file alone, but for `show` (DISC-015).
+`br` answers from its database, into which it first imports the file if that has changed. The port reads the database too, and
+puts rows and lines together as that import does. It can't always tell what comes out, for example where `br` takes a line for
+an issue that has another id, and it writes no database, so `comments add` needs one that says what the file says. There it
+refuses with status 7 (DISC-022). With `--no-db` both programs use the file alone, and answer the same but for `show` (DISC-015).
 
 ### `bazel build` fails with goals
 
@@ -294,8 +296,10 @@ Rattle builds only on x86-64-v3 Linux, and needs its compiler built at `3237c149
 ## Limitations
 
 - Only 9 of `br`'s 101 commands: 8 that read, with `--json`, and `comments add`, which writes the file as `br` does
-- No database of its own, and no `policy.yaml` or routes. Where `br` would answer from its database, or read a setting of
-  `config.yaml`, the environment or the home folder that changes the answer, the port refuses (DISC-020, DISC-022)
+- No database of its own. It reads `br`'s, and never writes it: a write is refused where the file and the database differ, and a
+  read where the port can't tell what `br`'s import would make of them (DISC-022)
+- No `policy.yaml` or routes, and no setting of `config.yaml`, the environment or the home folder that changes the answer (DISC-020,
+  DISC-025). There it refuses, too
 - The text and status of errors differ from `br`'s (DISC-001)
 - Only the core's meaning is proved. The shell's safety is proved and its meaning tested. Nothing about time or memory is proved
 - x86-64-v3 Linux only. Rattle is a research preview, pinned at `3237c149`

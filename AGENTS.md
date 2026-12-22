@@ -134,6 +134,12 @@ age and size bring, such as the texts that an older `br` gave its tables (`OWN_R
 change of `store.rt`, and time `list` on the largest of its copies: the goldens don't notice a reader that takes 20 seconds.
 `CORPUS=LIST python3 -I store_check.py BR legacy/fixed_clock.so PORT WORK`, with WORK a new empty folder.
 
+What a read answers beside a changed file (`shell/src/store/merge.rt`, S13.3.10) has `merge_check.py`: `br` makes and uses a
+database, the file changes at random, and both programs answer. Real trackers seldom show the import's odd ways, and a case shows
+only what somebody thought of. Run it with a new seed after a change of `merge.rt`:
+`python3 -I merge_check.py BR legacy/fixed_clock.so PORT WORK [COUNT [SEED]]`. `could_answer` has the pairs where the port refuses
+and nothing in the pair says why. It should be empty.
+
 The shell's YAML reader (`setup.rt`, `write.rt`) is checked against `br`'s own parser, `serde_norway` 0.9.42, in
 `legacy/yamldiff`: `assemble.sh` copies the reader's functions into a Rust program that runs both on random YAML and on the real
 `config.yaml` files, and prints counts. Each count of danger has to be 0. Run it after a change of those functions.
