@@ -100,8 +100,15 @@ And one whose file says more than an import keeps, and says it in another order:
 And one that has imported issues of every kind and got comments of its own, beside which a file may say more or less (LIVED):
     lived         `br list`, then `br comments add` on two issues
     lived_dirty   lived, then `br --no-auto-flush update a-2 --title DB`: a row of dirty_issues, so that no file is imported
+    lived_whole   the same as lived, with no link to an issue that isn't there: the rows say one thing more than the file, the
+                  path of a-1, which no export writes
+    lived_agreed  lived_whole without that path: the file says all that the rows say
     lived_passing  lived, with an ephemeral a-6 as SQLite leaves it
     lived_sequence_low  lived, with a counter of comments at 1
+    passing       `br list` on two issues, the second of which is then ephemeral, and nothing else says a word of it
+    passing_by_id  the same, but the second one gets the id of a wisp
+    twins         `br list` on an issue with the same comment twice
+    elsewhere     `br list` on an issue with a link into another project
     hashed        `br list` on an issue with each field that `content_hash` covers, by which an import finds an issue under another id
     hashed_otherwise  the same with another text in that column
 And some for the table of closings, `close_metadata`:
@@ -109,7 +116,8 @@ And some for the table of closings, `close_metadata`:
     policed       the same under a policy that it meets: a row that passed by none, without gates
     policed_past  the same under a policy that it passes by, with a reason
     bypassed      `br list` on an issue whose closing passed by a policy, without a reason and without gates
-    bypassed_empty  the same with a list of gates that has none
+    bypassed_odd  the same, whose row then says 2 for yes
+    bypassed_empty  bypassed, with a list of gates that has none
     bypassed_nothing  one with an empty reason and no list, and one with neither
 And one for numbers:
     below         `br list` on counts below 0, of one byte to four in SQLite's record
@@ -342,6 +350,8 @@ LIVED = "".join((
     line("T", LATER, id="a-4", status="tombstone", deleted_at="2026-09-20T00:00:00Z"),
     line("A-5", LATER, id="a-5", dependencies=[link("a-5", "a-404", "blocks"), link("a-5", "a-1", "related")]),  # nobody has the id a-404
     line("A-6", LATER, id="a-6", assignee="z", priority=1)))
+LIVED_WHOLE = LIVED.replace("a-404", "a-3")
+LIVED_AGREED = LIVED_WHOLE.replace('"source_repo_path":"/w",', "")
 HASHED = line("A-1", T, description="d", design="e", acceptance_criteria="c", notes="n", status="in_progress", priority=1, issue_type="bug",
               assignee="x", owner="o", created_by="y", source_system="s", pinned=True, is_template=True, prerequisites="p")
 
@@ -545,8 +555,13 @@ def main():
              "rich": (RICH, rich, ""),
              **{kind: (RICH, changed(rich, orders), "") for kind, orders in CHANGES_OF_RICH.items()},
              "wide": (WIDE, clean, ""), "loose": (LOOSE, clean, ""), "lived": (LIVED, lived, ""), "lived_dirty": (LIVED, lived_dirty, ""),
+             "lived_whole": (LIVED_WHOLE, lived, ""), "lived_agreed": (LIVED_AGREED, lived, ""),
              "lived_passing": (LIVED, changed(lived, ("update issues set ephemeral = 1 where id = 'a-6'",)), ""),
              "lived_sequence_low": (LIVED, changed(lived, ("update sqlite_sequence set seq = 1 where name = 'comments'",)), ""),
+             "passing": (line("A-1", T) + line("A-2", T, id="a-2"), changed(clean, ("update issues set ephemeral = 1 where id = 'a-2'",)), ""),
+             "passing_by_id": (line("A-1", T) + line("A-2", T, id="a-2"), changed(clean, ("update issues set id = 'a-wisp-2' where id = 'a-2'",)), ""),
+             "twins": (line("A-1", T, comments=[said(1), said(2)]), clean, ""),
+             "elsewhere": (line("A-1", T, dependencies=[link("a-1", "external:x:y", "blocks")]), clean, ""),
              "hashed": (HASHED, clean, ""), "hashed_otherwise": (HASHED, changed(clean, ("update issues set content_hash = 'x'",)), ""),
              "paired": (line("A-1", T) + line("A-2", T, id="a-2", dependencies=[
                  link("a-2", "a-1", "blocks"), link("a-2", "a-1", "blocks", created_at=LATER, created_by="y"),
@@ -557,6 +572,8 @@ def main():
              "policed": (line("A-1", T), policed("done now"), ""),
              "policed_past": (line("A-1", T), policed("x", "--bypass-policy", "--bypass-reason", "why"), ""),
              "bypassed": (line("A-1", T) + line("A-2", LATER, id="a-2", status="closed", closed_at=LATER, bypassed_policy=True), clean, ""),
+             "bypassed_odd": (line("A-1", T) + line("A-2", LATER, id="a-2", status="closed", closed_at=LATER, bypassed_policy=True),
+                              changed(clean, ("update close_metadata set bypassed_policy = 2",)), ""),
              "bypassed_empty": (line("A-1", T) + line("A-2", LATER, id="a-2", status="closed", closed_at=LATER, bypassed_policy=True,
                                                       policy_gates_fired=[]), clean, ""),
              "bypassed_nothing": (line("A-1", T) + line("A-2", LATER, id="a-2", status="closed", closed_at=LATER, bypassed_policy=True,

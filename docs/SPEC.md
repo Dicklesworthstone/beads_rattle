@@ -305,8 +305,10 @@ character, at least as often, and only spaces and tabs behind it. Cases: show_ch
   in the file. Cases: list_order, list_order_*, search_order, show_relations_order, show_pair_*
 - **S6.4** Comments: by date, then by number. Those that `br` made itself and has read from no file since go before all others of their day
   in UTC, as its database has their dates as `2026-09-21 14:13:20` and others' as `2026-09-21T14:13:20Z`, and it sorts by that text. The
-  file doesn't tell which they are, so the shell gives the core their numbers. Cases: show_comments, comments_list, db_show_lived_own,
-  db_comments_lived_own, db_show_lived_turned, db_comments_lived_turned
+  file doesn't tell which they are, so the shell gives the core their numbers, also where the rows say no more than the file. With
+  `--no-db` nobody knows them, and all go by their dates. Cases: show_comments, comments_list, db_show_lived_agreed,
+  db_comments_lived_agreed, db_comments_lived_agreed_no_db, db_*_lived_whole*, db_show_lived_own, db_comments_lived_own, db_show_lived_turned,
+  db_comments_lived_turned
 - **S6.5** Cycles: by their smallest id, in the order of bytes. Cases: cycles_separate, cycles_separate_over
 
 ## S7. Numbers
@@ -450,9 +452,10 @@ spec in AnTT has none of them, and only the goldens test them.
     none, where `jsonl_row_receipt_version` is absent, as an older `br` leaves a database: there `br` imports the file again before
     the write, though its hash is the same, and stores the map anew. There each link of an issue that an import stores has its
     issue: an import drops one to nobody, or to an ephemeral issue, and so finds that line otherwise than it is stored the next
-    time, and the write after it exports every issue anew, or none.
-    Cases: add_db_rich_policy*, add_db_rich_hashes*, add_db_sequence*, add_db_advanced*, add_db_rich_unsealed*, add_db_*_older*,
-    add_db_loose*, add_db_older_*
+    time, and the write after it exports every issue anew, or none. No read looks at `close_metadata`: beside a row there that isn't
+    `br`'s a write is refused, and a read goes on.
+    Cases: db_*_bypassed_odd, add_db_bypassed_odd_*, add_db_rich_policy*, add_db_rich_hashes*, add_db_sequence*, add_db_advanced*,
+    add_db_rich_unsealed*, add_db_*_older*, add_db_loose*, add_db_older_*
   - **S13.3.7** The table `config` has no prefix of new ids that `br` couldn't use (S13.1.1): `show` and `comments` fail with one.
     Cases: db_*_rich_prefix, add_db_rich_prefix*
   - **S13.3.8** `--no-auto-import` and `--allow-stale` have `br` skip its import, and answer from the database as it is. Where that holds
@@ -489,27 +492,28 @@ spec in AnTT has none of them, and only the goldens test them.
       `source_repo_path`, unless that is NULL, and has the labels and links of the line, of two links with one target and type the later
       one (S12.8.1). In the end each link to an issue without a row goes, but for `external:…`. `br` fails, status 7, for a line that it
       can't read, and for one whose row, known by its id alone, was made at another time, by the nanosecond. A row with the line's
-      `external_ref` it takes whenever it was made.
+      `external_ref` it takes whenever it was made, and also if it has another id: a file that hands the reference of a-2 on to a-6
+      has `br` write the line of a-6 over a-2 (S13.3.10.4).
       Cases: db_*_lived_new, db_*_lived_later, db_*_lived_later_alone, db_*_lived_later_fraction, db_*_lived_later_path,
-      db_*_lived_later_ref, db_*_lived_later_twice, db_show_lived_later_links, db_*_lived_older, db_*_lived_older_alone, db_*_lived_equal,
-      db_*_lived_same_moment, db_*_lived_less, db_*_lived_empty, db_*_lived_blank, db_*_lived_wisp, db_*_lived_tomb_*, db_*_lived_found*,
-      db_*_lived_created*, db_*_lived_broken, db_*_lived_bytes, db_*_lived_conflict, db_*_lived_line_twice, db_show_path_*_later_*,
-      db_show_clean_later_*
+      db_*_lived_later_behind_*, db_*_lived_later_ref, db_*_lived_later_twice, db_show_lived_later_links, db_*_lived_older,
+      db_*_lived_older_alone, db_*_lived_equal, db_*_lived_same_moment, db_*_lived_less, db_*_lived_empty,
+      db_*_lived_blank, db_*_lived_wisp, db_*_lived_tomb_*, db_*_lived_found*, db_*_lived_created*, db_*_lived_broken, db_*_lived_bytes,
+      db_*_lived_conflict, db_*_lived_line_twice, db_show_path_*_later_*, db_show_clean_later_*
     - **S13.3.10.3** Comments. Those of row and line are joined, whether the row stays or not: each is known by its date, author and
       text, and is there as often as on the side that has it more often. If the second side (the row's for a line that replaces it, else
       the line's) adds none, those of the first keep their order, and a row that stays keeps its comments untouched. Else all are sorted
       by date, author, text and number. The comments of all rows to be replaced are deleted before the first issue is stored, those of a
       row that stays just before they are stored anew. Each gets its own number, or, where that is 0 or taken, the one after the greatest
       that the table has or ever gave (`sqlite_sequence`). Their dates then have the form of an import (S6.4).
-      Cases: db_*_lived_turned, db_*_lived_said_*, db_*_lived_later_renumbered, db_*_lived_later_same, db_*_lived_later_swapped,
-      db_*_lived_later_taken, db_*_lived_later_tied, db_*_lived_later_fractions, db_*_lived_older_moved, db_*_lived_counted,
-      db_*_lived_far_over, db_*_lived_sequence_low_new*
+      Cases: db_comments_twins_*, db_*_lived_later_unsorted, db_*_lived_later_counted, db_*_lived_turned, db_*_lived_said_*,
+      db_*_lived_later_renumbered, db_*_lived_later_same, db_*_lived_later_swapped, db_*_lived_later_taken, db_*_lived_later_tied,
+      db_*_lived_later_fractions, db_*_lived_older_moved, db_*_lived_counted, db_*_lived_far_over, db_*_lived_sequence_low_new*
     - **S13.3.10.4** What the port refuses, and `br` doesn't. A line that meets a row of another id: by its `external_ref`, or, if it has
       no row, by its `content_hash`, the SHA-256 of 32 of the issue's values, each behind its length. Rows that `br` would print otherwise
-      than the port reads a file that says the same, as with a value of DISC-007 or DISC-014, or an ephemeral issue. A table of
+      than the port reads a file that says the same, as with a value of DISC-007 or DISC-014, or a wisp (S2.14). A table of
       S13.3.5 that says otherwise than S4, where it counts. And everything beside a merge that has begun, or a changed schema that `br`
-      hasn't checked. Cases: db_*_lived_displaced, db_*_lived_ref_*, db_*_lived_same_content*, db_show_hashed_*, db_*_lived_external,
-      db_*_lived_far_most, db_*_lived_passing_*
+      hasn't checked. Cases: db_*_passing_*, db_*_elsewhere_gone, db_*_lived_displaced, db_*_lived_ref_*, db_*_lived_same_content*,
+      db_show_hashed_*, db_*_lived_external, db_*_lived_far_most, db_*_lived_passing_*
 - **S13.4** The folder is the next one from here upwards that has a folder `.beads`. A file of that name is none, and neither is a link
   that leads nowhere. DISC-020: `br` also takes a `_beads` there. If there is none, it is refused. The path of `-f` counts from where
   the program began. A tracker without `issues.jsonl` has no issues. A write there is refused, and leaves `.write.lock` and the lock
@@ -572,11 +576,10 @@ spec in AnTT has none of them, and only the goldens test them.
     its own within the file. `br`'s engine reads the schema before anything else, also with `--no-db`, and fails where a letter is
     another; where one of the 73 is gone, `br` fails once it needs that. Beside an index or a trigger of somebody else's it goes on
     (DISC-026). A row of `issues` that ends before its last columns has their defaults.
-    A write also needs the
-    list of free pages whole, and no root of a tree on it. A row `sync_merge_pending_v1` or `_v2` in `metadata` stops a write, also with
-    `--no-db`, and `br` reads there as before, where the port refuses. The row `runtime_schema_witness_v1` names version 19 and the
-    schema's cookie, unless the schema was changed: `br` then mends it, and the port refuses (DISC-022), but for a trigger or an index
-    of another's name, where both do.
+    A write also needs the list of free pages whole, and no root of a tree on it. A row `sync_merge_pending_v1` or `_v2` in `metadata`
+    stops a write, also with `--no-db`, when it holds two locks, before it could find such damage; and `br` reads there as before,
+    where the port refuses. The row `runtime_schema_witness_v1` names version 19 and the schema's cookie, unless the schema was
+    changed: `br` then mends it, and the port refuses (DISC-022), but for a trigger or an index of another's name, where both do.
     Cases: db_*_page_*, add_db_page_*, db_list_head_*, add_db_head_*, db_list_merging*, add_db_merging*, db_list_unchecked, add_db_unchecked*,
     db_list_indexed, add_db_indexed*, db_list_triggered, add_db_triggered*, db_list_freed*, add_db_freed*, db_list_text_*, add_db_text_*,
     db_list_nothing_*, add_db_nothing_*, db_list_schema_*, add_db_schema_*, db_list_extended, add_db_extended*, db_list_row_twice,

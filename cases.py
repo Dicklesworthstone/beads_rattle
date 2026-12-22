@@ -2008,7 +2008,8 @@ for kind, id_ in (("wide_older", "a-20"), ("loose_older", "a-1")):
     case(f"db_list_{kind}", stored(kind, None), ["@bundle", *LIST, "--limit", "1"])
     add(f"db_{kind}", stored(kind, None), id_, "hi", "--json", before=["@bundle"])
 case("db_show_below", stored("below", None), ["@bundle", "show", "a-1", "a-2", "a-3", "--json"])
-for kind in ("closed", "bypassed", "below"):
+case("db_show_bypassed_odd", stored("bypassed_odd", None), ["@bundle", "show", "a-1", "a-2", "--json"])  # no read prints that row
+for kind in ("closed", "bypassed", "below", "bypassed_odd"):
     case(f"db_list_{kind}", stored(kind, None), ["@bundle", *LIST, "--all"])
     for id_ in ("a-1", "a-2"):
         add(f"db_{kind}_{id_[2:]}", stored(kind, None), id_, "hi", "--json", before=["@bundle"])
@@ -2106,6 +2107,7 @@ def spoken(number, text, at, id_="a-1", author="x"):
 
 
 SPOKEN = ROWS["a-1"]["comments"]
+SPOKEN_EARLY = next(one for one in SPOKEN if one["text"] == "early")
 BESIDE = {
     "turned": jsonl(*reversed(ROWS.values())),
     "new": lived(issue("a-9", labels=["q"], source_repo_path="/n", dependencies=[
@@ -2143,8 +2145,9 @@ BESIDE = {
     "same_moment": lived(a_2={"title": "OTHER", "updated_at": "2026-02-02T04:04:05.000+01:00"}),
     "created_form": lived(a_2={"title": "NEW", "created_at": "2026-01-02T05:04:05.0+02:00", "updated_at": PAST}),
     "created_fraction": lived(a_2={"created_at": "2026-01-02T03:04:05.000000001Z"}),
-    "said_form": lived(a_1={"updated_at": PAST, "comments": [{**SPOKEN[0], "created_at": "2026-09-21T12:00:00.000+02:00"}, *SPOKEN[1:]]}),
-    "said_fraction": lived(a_1={"updated_at": PAST, "comments": [{**SPOKEN[0], "created_at": "2026-09-21T10:00:00.5Z"}, *SPOKEN[1:]]}),
+    "said_form": lived(a_1={"updated_at": PAST, "comments": [{**SPOKEN_EARLY, "created_at": "2026-09-21T12:00:00.000+02:00"}]}),
+    "said_fraction": lived(a_1={"updated_at": PAST, "comments": [{**SPOKEN_EARLY, "created_at": "2026-09-21T10:00:00.5Z"}]}),
+    "said_moved": lived(a_1={"updated_at": PAST, "comments": [{**SPOKEN[0], "created_at": "2026-09-21T10:00:00.5Z"}, *SPOKEN[1:]]}),
     "said_by_other": lived(a_1={"updated_at": PAST, "comments": [{**SPOKEN[0], "author": "y"}, *SPOKEN[1:]]}),
     # br says it twice, and so does the file, or only one of the two.
     "said_twice": lived(a_1={"updated_at": PAST, "comments": [spoken(41, "twice", "21T09"), spoken(42, "twice", "21T09"), *SPOKEN[1:]]}),
@@ -2157,6 +2160,14 @@ BESIDE = {
         spoken(7, "q", "21T23", author="z"), spoken(0, "r", "21T23", author="b"), spoken(11, "p", "21T23", author="b")]}),
     "later_fractions": lived(a_1={"updated_at": PAST, "comments": [
         {**spoken(7, "a", "21T23"), "created_at": "2026-09-21T23:00:00.5Z"}, spoken(11, "b", "21T23")]}),
+    # All that br has is there, and so they get their numbers in the order of the line, and not of their dates.
+    "later_unsorted": lived(a_2={"updated_at": PAST, "comments": [
+        spoken(1, "zz", "21T23", "a-2"), *ROWS["a-2"]["comments"], spoken(8, "yy", "21T03", "a-2")]}),
+    "later_counted": lived(a_6={"updated_at": PAST, "comments": [spoken(1, "zz", "21T03", "a-6")]}),  # 11 was the greatest, and is free now
+    "later_behind_blanks": lived(a_3={"title": "NEW", "updated_at": PAST}).replace('{"id":"a-3"', '\n \n{"id":"a-3"'),
+    "later_behind_a_wisp": lived(a_2={"ephemeral": True}, a_3={"title": "NEW", "updated_at": PAST}, a_5={"title": "NEW", "updated_at": PAST}),
+    "ref_handed_on": lived(a_2={"external_ref": ..., "updated_at": PAST}, a_6={"external_ref": "E-2", "updated_at": PAST}),
+    "ref_moved_later": lived(issue("a-9", external_ref="E-2"), a_2={"external_ref": ..., "updated_at": PAST}),
     "later_same": lived(a_1={"updated_at": PAST, "comments": [spoken(50, "s", "21T23"), spoken(7, "s", "21T23")]}),
     "far_most": lived(issue("a-8", comments=[spoken((1 << 63) - 1, "far", "21T09", "a-8")])),
     "far_over": lived(issue("a-8", comments=[spoken((1 << 63) - 1, "far", "21T09", "a-8")]), issue("a-9", comments=[spoken(1, "taken", "21T09", "a-9")])),
@@ -2204,6 +2215,27 @@ for kind in ("flags_odd", "receipt_2", "flush_needed", "unimported"):
 for kind in ("said_text", "said_text_unimported", "said_text_receipt_2", "said_text_older", "said_text_dirty"):
     case(f"db_comments_{kind}_as_is", stored(kind, None), ["@bundle", "comments", "a-1", "--json"])
     case(f"db_comments_{kind}_stale", stored(kind, None), ["@bundle", "comments", "a-1", "--json", "--allow-stale"])
+# Its own comments beside imported ones of the same day where the rows say no more than the file but a path, which a write leaves
+# alone, and where they say no more at all, so that a read, too, answers from the file.
+for kind in ("lived_whole", "lived_agreed"):
+    case(f"db_list_{kind}", stored(kind, None), ["@bundle", *LIST, "--all"])
+    case(f"db_show_{kind}", stored(kind, None), ["@bundle", "show", "a-1", "a-6", "--json"])
+    for flag, word in ((None, ""), ("--allow-stale", "_stale"), ("--no-db", "_no_db")):
+        case(f"db_comments_{kind}{word}", stored(kind, None), ["@bundle", "comments", "a-1", "--json", *([flag] if flag else [])])
+    add(f"db_{kind}", stored(kind, None), "a-1", "hi", "--json", before=["@bundle"])
+# A row that the port can't say as a line, as it would read that as no issue: by its flag, and by its id alone.
+for name, words in (("list", LIST), ("show", ["show", "a-2", "--json"]), ("ready", ["--json", "ready"])):
+    case(f"db_{name}_passing_more", stored("passing", jsonl(issue("a-1"), issue("a-2"), issue("a-3"))), ["@bundle", *words])
+for name, words in (("list", LIST), ("show", ["show", "a-wisp-2", "--json"]), ("ready", ["--json", "ready"])):
+    case(f"db_{name}_passing_by_id_more", stored("passing_by_id", jsonl(issue("a-1"), issue("a-3"))), ["@bundle", *words])
+# A comment that the database has twice, beside a newer line that has it once, twice and three times.
+TWIN = json.loads(BYTES[DATABASES["twins"]["issues.jsonl"]])
+for count, name in ((1, "once"), (2, "twice"), (3, "thrice")):
+    text = jsonl({**TWIN, "updated_at": PAST, "comments": [{**TWIN["comments"][0], "id": 51 + at} for at in range(count)]})
+    case(f"db_comments_twins_{name}", stored("twins", text), ["@bundle", "comments", "a-1", "--json"])
+# A link into another project that only the database has: br keeps it, as it keeps the row.
+for name, words in (("list", LIST), ("show", ["show", "a-1", "--json"]), ("ready", ["--json", "ready"]), ("comments", ["comments", "a-1", "--json"])):
+    case(f"db_{name}_elsewhere_gone", stored("elsewhere", jsonl(issue("a-1"), issue("a-2"))), ["@bundle", *words])
 # A row that no import stores, and a counter below the numbers that are there.
 for kind in ("lived_passing", "lived_sequence_low"):
     for name, beside in (("own", stored(kind, None)), ("new", stored(kind, BESIDE["new"]))):

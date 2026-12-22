@@ -100,6 +100,14 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
   24.9 in the same run, with the same answer and the same file
 - `legacy/yamldiff` makes numbers at the limits of 64 and 128 bits, and prefixes that `br` can't use. With the rule for long numbers
   taken out it counts 5,546 dangers in 400,000 files, and with it none
+- **A read beside a database that isn't what the file says is answered now.** The port had refused there, on more than half of the real
+  trackers. It reads the rows, puts the lines of a changed file into them as `br`'s import does, writes nothing, and answers from
+  the result (`shell/src/store/merge.rt`, S13.3.10). It refuses where it can't tell: where a line falls on the row of another id, and
+  where a row is something that the core reads otherwise (S13.3.10.4). A write still needs the two to say the same
+- **A wrong answer is mended**: `br` prints the comments that it made itself before all others of their day, also before earlier ones, as
+  its database has the dates of the two in different forms. The port had sorted them by time. The shell gives the core the numbers of
+  those comments now, and the order is in the spec (S6.4)
+- `merge_check.py` has `br` make and use a database, changes the file at random, and asks both programs
 
 ### The command line as `br` reads it (2026-12-20)
 
