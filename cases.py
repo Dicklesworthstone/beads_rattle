@@ -1630,6 +1630,7 @@ for lock, path in LOCKS.items():
     for kind, data in (("link", "link:other"), ("read", "mode:444:")):
         case(f"db_list_lock_{lock}_{kind}", stored("clean", ONE, **{"other": "", path: data}), ["@bundle", *LIST])
         case(f"db_list_lock_{lock}_{kind}_later", stored("clean", newer(ONE), **{"other": "", path: data}), ["@bundle", *LIST])
+        add(f"db_lock_{lock}_{kind}_later_write", stored("clean", newer(ONE), **{"other": "", path: data}), "a-1", "hi", "--json", before=["@bundle"])
     case(f"setup_list_lock_{lock}_no_file", bundle(**{"other": "", path: "link:other"}), ["@bundle", *LIST])
 # The folder that br moves an old database to, the journal of SQLite, which br never makes, and what a database that is
 # gone may have left: each of them as something that br can't use. The links lead to names of the database, which the
@@ -1644,7 +1645,8 @@ def side(path):
 
 # Writes that no golden can hold, by what `br` does there, also to import a file. The port refuses each at once.
 NO_GOLDEN = {"db_settled_cert_read": "waits without end", "db_fsqlite_migration_state_fifo": "waits without end",
-             "db_wal_cert_fifo": "ends with 0 in some runs and with 7 in others"}
+             "db_wal_cert_fifo": "ends with 0 in some runs and with 7 in others",
+             "db_settled_cert_fifo": "ends with 0 in most runs and with 7 in others, also where a read imports"}
 
 
 def thrice(place, name, files, *words, file=ONE):
@@ -1658,6 +1660,7 @@ def thrice(place, name, files, *words, file=ONE):
         later = newer(files.get("issues.jsonl", ""))
         if place == "db" and later:
             case(f"db_list_{name}_later", bundle(**files | {"issues.jsonl": later}), ["@bundle", *words, *LIST])
+            add(f"db_{name}_later_write", bundle(**files | {"issues.jsonl": later}), "a-1", "hi", "--json", before=["@bundle", *words])
     add(f"{place}_{name}_no_db", text, "a-1", "hi", "--json", "--no-db", before=["@bundle", *words])
 
 
@@ -1789,6 +1792,10 @@ for kind in ("clean", "settled"):
         states |= {"cert_fifo": {CERT: "fifo:"}, "head_fifo": {HEAD: "fifo:"}, "wal_fifo": {WAL: "fifo:"}, "index_fifo": {SHM: "fifo:"}}
     for name, change in states.items():
         thrice("db", f"{kind}_{name}", files | change, file=DATABASES[kind].get("issues.jsonl", ONE))
+        if name in ("wal_header_cert_x", "wal_gone_cert_x"):  # what an import finds under two locks, a write without one finds under three
+            text = {path: data for path, data in (files | change).items() if data is not ...}
+            add(f"db_{kind}_{name}_later_no_import", bundle(**text | {"issues.jsonl": newer(DATABASES[kind].get("issues.jsonl", ONE))}),
+                "a-1", "hi", "--json", "--no-auto-import", before=["@bundle"])
 # The database's own file. br takes only a header that its engine knows, its own version of the schema, and whole pages where
 # the command reads them; a write needs them all. With --no-db it looks only for a merge that is half done, and it does
 # nothing with a file that isn't SQLite's.
@@ -1830,6 +1837,8 @@ for name, page in (("issues_updated", 9), ("issues_ready", 17), ("issues_active"
                    ("events_created", 39), ("events_actor", 40), ("dirty_index", 46), ("dirty_marked", 47)):  # br finds the damage as it writes
     text = bundle(**{"issues.jsonl": own} | SETTLED | {MAIN: patched(main, ((page - 1) * 4096, b"\xff"))})
     add(f"db_page_{name}", text, "a-1", "hi", "--json", before=["@bundle"])
+    if name in ("dirty_index", "dirty_marked"):  # it looks for changes that wait before it imports, and not at all with the flag
+        add(f"db_page_{name}_no_import", text, "a-1", "hi", "--json", "--no-auto-import", before=["@bundle"])
 thrice("db", "page_cells", SETTLED | {MAIN: patched(main, (4096 + 3, b"\1\0"))}, file=own)  # more cells than the page of `issues` holds
 thrice("db", "page_cell_start", SETTLED | {MAIN: patched(main, (4096 + 8, b"\0\1"))}, file=own)  # and its first cell elsewhere
 # The one cell of the schema's last leaf, page 79, placed in the page's own header, where the bytes behind it read as a
@@ -1888,6 +1897,7 @@ for kind, data in SHUT[2:]:
     add(f"setup_touched_{kind}", configured("", **{"last-touched" + "/" * (kind == "folder"): data}), "a-1", "hi", "--json", before=["@bundle"])
 case("setup_list_file_folder", bundle(**{"issues.jsonl/": "mode:755"}), ["@bundle", *LIST])
 add("setup_file_folder", bundle(**{"issues.jsonl/": "mode:755"}), "a-1", "hi", "--json", before=["@bundle"])
+add("setup_file_folder_no_db", bundle(**{"issues.jsonl/": "mode:755"}), "a-1", "hi", "--json", "--no-db", before=["@bundle"])
 # A folder that can't be written: br can make neither its locks nor its database there.
 for name, text in (("", configured("", root={".beads/": "mode:555"})), ("_db", stored("clean", ONE, root={".beads/": "mode:555"})),
                    ("_locks", configured("", root={".beads/": "mode:555"}, **{path: "" for path in LOCKS.values()})),
@@ -1903,6 +1913,7 @@ for name, paths in [(side(path), [path]) for path in DATABASES["clean"]] + [("al
         if (name, kind) != ("wal_cert", "read"):  # br waits there without end
             add(f"db_mode_{name}_{kind}", text, "a-1", "hi", "--json", before=["@bundle"])
             case(f"db_list_mode_{name}_{kind}_later", later, ["@bundle", *LIST])
+            add(f"db_mode_{name}_{kind}_later_write", later, "a-1", "hi", "--json", before=["@bundle"])
         add(f"db_mode_{name}_{kind}_no_db", text, "a-1", "hi", "--json", "--no-db", before=["@bundle"])
         if name == "all":
             case(f"db_list_mode_{name}_{kind}_no_db", text, ["@bundle", *LIST, "--no-db"])
@@ -1994,6 +2005,7 @@ add("db_paired", stored("paired", None), "a-2", "hi", "--json", before=["@bundle
 PAIRED = BYTES[DATABASES["paired"]["issues.jsonl"]].decode()
 for name, text in (("reordered", "".join(reversed(PAIRED.splitlines(True)))), ("respaced", PAIRED.replace(",", ", ", 1))):
     add(f"db_paired_{name}", stored("paired", text), "a-2", "hi", "--json", before=["@bundle"])
+    add(f"db_paired_{name}_no_import", stored("paired", text), "a-2", "hi", "--json", "--no-auto-import", before=["@bundle"])
     case(f"db_list_paired_{name}", stored("paired", text), ["@bundle", *LIST])
     case(f"db_show_paired_{name}", stored("paired", text), ["@bundle", "show", "a-1", "a-2", "--json"])
 # And one of 130 issues, whose table and some indexes have a page above their leaves: whole, and with a number there that sends
@@ -2040,6 +2052,13 @@ for name in ("plain", "nobody", "nobody_first", "ephemeral", "passing", "tomb"):
     add(f"db_older_{name}", stored(f"older_{name}", None), "a-1", "hi", "--json", before=["@bundle"])
 add("db_older_tomb_itself", stored("older_tomb", None), "a-2", "hi", "--json", before=["@bundle"])
 case("db_list_older_nobody", stored("older_nobody", None), ["@bundle", *LIST])
+# With the hashes of the lines `br` imports the file only if its bytes are others, though each line is the same, or if it is told to.
+NOBODY = BYTES[DATABASES["nobody"]["issues.jsonl"]].decode()
+for name, kind, text in (("as_is", "nobody", None), ("blanks", "nobody", NOBODY + "\n"), ("unimported", "nobody_unimported", None),
+                         ("turned", "nobody", "".join(reversed(NOBODY.splitlines(keepends=True))))):
+    case(f"db_list_nobody_{name}", stored(kind, text), ["@bundle", *LIST])
+    for flags, word in (([], ""), (["--no-auto-import"], "_no_import"), (["--allow-stale"], "_stale")):
+        add(f"db_nobody_{name}{word}", stored(kind, text), "a-1", "hi", "--json", *flags, before=["@bundle"])
 # A refusal beside a database that is there: br takes the file's lock only once it has something to write there.
 for kind in sorted(DATABASES):
     add(f"db_{kind}_missing", stored(kind, None if "issues.jsonl" in DATABASES[kind] else ONE), "a-404", "hi", "--json", before=["@bundle"])
@@ -2054,6 +2073,7 @@ for kind in ("clean", "settled", "older_plain"):
         files = {"issues.jsonl": file or ""} | {path: data for path, data in DATABASES[kind].items() if path != "issues.jsonl"}
         if file is None:
             del files["issues.jsonl"]
+            add(f"db_{kind}_{name}_no_db", bundle(**files), id_, "hi", "--json", "--no-db", before=["@bundle"])
         add(f"db_{kind}_{name}", bundle(**files), id_, "hi", "--json", before=["@bundle"])
 # A database of another version of the schema. br brings an older one up to date first: from 13 on with its rows, and below that
 # it makes a new one from the file if that has all of its issues, and else it reads the file.
@@ -2110,10 +2130,10 @@ for name, version in (("empty", 12), ("empty_0", 0), ("empty_19", 19)):  # one p
 ROWS = {row["id"]: row for row in map(json.loads, BYTES[DATABASES["lived"]["issues.jsonl"]].decode().splitlines())}
 
 
-def lived(*more, **changes):
+def lived(*more, of=ROWS, **changes):
     """Its file with other fields in some issues (a_1={...}), without one (a_1=...), and with more lines."""
     rows = []
-    for id_, row in ROWS.items():
+    for id_, row in of.items():
         change = changes.pop(id_.replace("-", "_"), {})
         if change is not ...:
             rows.append({key: value for key, value in {**row, **change}.items() if value is not ...})
@@ -2231,6 +2251,9 @@ for kind in ("flags_odd", "receipt_2", "flush_needed", "unimported"):
     case(f"db_list_{kind}_more", stored(kind, said + jsonl(issue("a-2"))), ["@bundle", *LIST])
     case(f"db_comments_{kind}_as_is", stored(kind, None), ["@bundle", "comments", "a-1", "--json"])  # an import gives br's own another form of date
     add(f"db_{kind}_as_is", stored(kind, None), "a-1", "ho", "--json", before=["@bundle"])
+    add(f"db_{kind}_as_is_no_import", stored(kind, None), "a-1", "ho", "--json", "--no-auto-import", before=["@bundle"])
+    # Only an import needs the lock, so this shows whether br makes one also where it changes nothing.
+    case(f"db_list_{kind}_as_is_locked", stored(kind, None, **{"other": "", LOCKS["write"]: "link:other"}), ["@bundle", *LIST])
 # The file that the database last saw, whose comment it has with another text: a flag has br import it again, and join the two.
 for kind in ("said_text", "said_text_unimported", "said_text_receipt_2", "said_text_older", "said_text_dirty"):
     case(f"db_comments_{kind}_as_is", stored(kind, None), ["@bundle", "comments", "a-1", "--json"])
@@ -2243,6 +2266,117 @@ for kind in ("lived_whole", "lived_agreed"):
     for flag, word in ((None, ""), ("--allow-stale", "_stale"), ("--no-db", "_no_db")):
         case(f"db_comments_{kind}{word}", stored(kind, None), ["@bundle", "comments", "a-1", "--json", *([flag] if flag else [])])
     add(f"db_{kind}", stored(kind, None), "a-1", "hi", "--json", before=["@bundle"])
+# A write beside a changed file, which `br` imports first. It writes one line anew where each other row says what its line says,
+# as those of `lived_agreed` do. Each name is for what else the import finds.
+AGREED = {row["id"]: row for row in map(json.loads, BYTES[DATABASES["lived_agreed"]["issues.jsonl"]].decode().splitlines())}
+PASSED = {"status": "closed", "closed_at": PAST, "bypassed_policy": True, "bypass_reason": "why"}
+
+
+def agreed(*more, **changes):
+    return lived(*more, of=AGREED, **changes)
+
+
+def as_name(id_):
+    """An id in the name of a case, which has no capitals."""
+    return "upper_" * (id_ != id_.lower()) + id_.lower().replace("-", "_")
+
+
+CHANGED = {
+    "later": agreed(a_2={"title": "NEW", "updated_at": PAST}),
+    "later_self": agreed(a_1={"title": "NEW", "updated_at": PAST, "description": ..., "labels": ["z"], "dependencies": [dep("a-1", "a-6", "related")]}),
+    "later_said": agreed(a_1={"updated_at": PAST, "comments": [*AGREED["a-1"]["comments"], spoken(30, "one more", "21T12")]}),
+    "later_unsaid": agreed(a_1={"updated_at": PAST, "comments": AGREED["a-1"]["comments"][:1]}),
+    "later_unsaid_most": agreed(a_6={"updated_at": PAST, "comments": ...}),  # it had the greatest number, which only the counter knows now
+    "later_said_twice": agreed(a_1={"updated_at": PAST, "comments": [spoken(7, "taken", "21T12")]}),  # 7 is on a-2
+    "new": agreed(issue("a-9", labels=["q"], dependencies=[dep("a-9", "a-6")], comments=[spoken(20, "free", "21T08", "a-9")])),
+    "new_taken": agreed(issue("a-9", comments=[spoken(7, "taken", "21T08", "a-9")])),
+    "new_far": agreed(issue("a-9", comments=[spoken(1000, "far", "21T08", "a-9")])),
+    "new_wisp": agreed(issue("a-9", ephemeral=True)),
+    "new_dangling": agreed(issue("a-9", dependencies=[dep("a-9", "a-404")])),
+    "new_elsewhere": agreed(issue("a-9", dependencies=[dep("a-9", "external:x:y")])),
+    "new_passed": agreed(issue("a-9", **PASSED)),
+    "less": agreed(a_5=...),  # nobody has a link to it
+    "less_said": agreed(a_6=...),  # which has the greatest number
+    "less_linked": agreed(a_3=...),
+    "less_tomb": agreed(a_4=...),
+    "older": agreed(a_2={"title": "OLD", "updated_at": T}),
+    "equal": agreed(a_2={"title": "OTHER"}),
+    "equal_label": agreed(a_2={"labels": ["z"]}),
+    "equal_link": agreed(a_2={"dependencies": [dep("a-2", "a-6")]}),
+    "equal_said": agreed(a_2={"comments": []}),
+    "path": agreed(a_1={"source_repo_path": "/v"}, a_2={"source_repo_path": "/v"}),
+    "path_later": agreed(a_1={"updated_at": PAST, "source_repo_path": "/v"}, a_2={"updated_at": PAST, "source_repo_path": "/v"}),
+    "same_moment": agreed(a_2={"updated_at": "2026-02-02T04:04:05.000+01:00"}),
+    "later_passed": agreed(a_2={"updated_at": PAST, **PASSED}),
+    "turned": jsonl(*reversed(AGREED.values())),
+    "blanks": agreed().replace("\n", "\n \n\n"),
+    "broken": agreed("{"), "line_twice": agreed(AGREED["a-2"]), "conflict": agreed("<<<<<<< HEAD"), "empty": ""}
+for name, text in CHANGED.items():
+    add(f"db_lived_agreed_{name}", stored("lived_agreed", text), "a-1", "hi", "--json", before=["@bundle"])
+for name, id_ in (("later", "a-2"), ("less", "a-5"), ("less", "A-5"), ("less", "a-2"), ("new", "a-9"), ("new_wisp", "a-9"), ("less_tomb", "a-4"), ("later", "a-404")):
+    add(f"db_lived_agreed_{name}_to_{as_name(id_)}", stored("lived_agreed", CHANGED[name]), id_, "hi", "--json", before=["@bundle"])
+# With a flag `br` imports nothing. Then other bytes that say the same don't matter, and anything else does.
+for name in ("later", "new", "less", "blanks", "turned", "same_moment"):
+    for flag, word in (("--no-auto-import", "no_import"), ("--allow-stale", "stale"), ("--no-db", "no_db")):
+        add(f"db_lived_agreed_{name}_{word}", stored("lived_agreed", CHANGED[name]), "a-1", "hi", "--json", flag, before=["@bundle"])
+# Without a tombstone nobody sorts the lines, and with one that only the database has, `br` does.
+add("db_clean_new_unsorted", stored("clean", jsonl(issue("a-3"), issue("a-1"), issue("a-2"))), "a-1", "hi", "--json", before=["@bundle"])
+add("db_lived_agreed_less_tomb_turned", stored("lived_agreed", jsonl(*(row for row in reversed(AGREED.values()) if row["id"] != "a-4"))),
+    "a-1", "hi", "--json", before=["@bundle"])
+# A row of closings stays, whatever a later line says.
+GATED = {row["id"]: row for row in map(json.loads, BYTES[DATABASES["bypassed"]["issues.jsonl"]].decode().splitlines())}
+for name, row in (("as_is", GATED["a-2"]), ("other", GATED["a-2"] | {"bypass_reason": "new", "updated_at": PAST}),
+                  ("gone", {key: value for key, value in GATED["a-2"].items() if not key.startswith("bypass")} | {"updated_at": PAST})):
+    add(f"db_bypassed_{name}_later", stored("bypassed", jsonl(GATED["a-1"] | {"title": "NEW", "updated_at": PAST}, row)),
+        "a-1", "hi", "--json", before=["@bundle"])
+
+# A number that only a row without a line has, below which the counter stands; an id in capitals that only the database has; and
+# one whose schema `br` hasn't checked.
+add("db_lived_agreed_low_less_said", stored("lived_agreed_low", CHANGED["less_said"]), "a-1", "hi", "--json", before=["@bundle"])
+for id_ in ("a-9", "A-9"):
+    add(f"db_upper_new_to_{as_name(id_)}", stored("upper", jsonl(issue("a-1"), issue("a-9", title="NEW"))), id_, "hi", "--json", before=["@bundle"])
+add("db_unchecked_other_file", stored("unchecked", OTHER), "a-1", "hi", "--json", before=["@bundle"])
+add("db_unchecked_later", stored("unchecked", jsonl(
+    json.loads(BYTES[DATABASES["unchecked"]["issues.jsonl"]]) | {"title": "NEW", "updated_at": PAST})), "a-1", "hi", "--json", before=["@bundle"])
+# The counter stands far above each comment that is left. And a path that the database alone has isn't written.
+for name in ("later", "new"):
+    add(f"db_lived_agreed_high_{name}", stored("lived_agreed_high", CHANGED[name]), "a-1", "hi", "--json", before=["@bundle"])
+add("db_path_new", stored("path", ONE + jsonl(issue("a-9"))), "a-1", "hi", "--json", before=["@bundle"])
+
+# A database below version 13, of which `br` makes a new one, if the file has each of its issues.
+for name in ("later", "later_said", "new", "new_dangling", "less", "less_tomb", "older", "equal", "equal_label", "equal_said", "path", "turned",
+             "broken", "line_twice", "empty"):
+    files = aged("lived_agreed", 12) | {"issues.jsonl": CHANGED[name]}
+    add(f"db_aged_lived_{name}", bundle(**files), "a-1", "hi", "--json", before=["@bundle"])
+    case(f"db_show_aged_lived_{name}", bundle(**files), ["@bundle", "show", "a-1", "a-2", "a-6", "--json"])
+# A line whose `updated_at` lies before its `created_at`: an import raises it to that, and `br` compares here before it imports.
+for name, created, updated in (("below", "2026-02-02T03:04:05Z", T), ("raised", "2026-03-02T03:04:05Z", "2026-02-02T03:04:05Z")):
+    files = aged("lived_agreed", 12) | {"issues.jsonl": agreed(a_2={"created_at": created, "updated_at": updated})}
+    add(f"db_aged_lived_date_{name}", bundle(**files), "a-1", "hi", "--json", before=["@bundle"])
+    case(f"db_show_aged_lived_date_{name}", bundle(**files), ["@bundle", "show", "a-1", "a-2", "a-6", "--json"])
+for name, text in (("own", None), ("tomb", agreed(a_2={"status": "tombstone", "deleted_at": "2026-01-20T00:00:00Z", "updated_at": T})),
+                   ("later", CHANGED["later"]), ("less", CHANGED["less"])):  # a change of a-2 waits there
+    files = aged("lived_dirty", 12) | ({} if text is None else {"issues.jsonl": text})
+    add(f"db_aged_waiting_{name}", bundle(**files), "a-1", "hi", "--json", before=["@bundle"])
+    case(f"db_show_aged_waiting_{name}", bundle(**files), ["@bundle", "show", "a-1", "--json"])
+for flag, word in (("--no-auto-import", "no_import"), ("--allow-stale", "stale"), ("--no-db", "no_db")):
+    add(f"db_aged_lived_{word}", bundle(**aged("lived_agreed", 12)), "a-1", "hi", "--json", flag, before=["@bundle"])
+for kind in (kind for kind in DATABASES if kind.startswith("old_")):
+    add(f"db_{kind}", stored(kind, None), "a-1", "hi", "--json", before=["@bundle"])
+    case(f"db_show_{kind}", stored(kind, None), ["@bundle", "show", "a-1", "a-2", "--json"])
+    case(f"db_list_{kind}", stored(kind, None), ["@bundle", *LIST, "--all"])
+add("db_old_untracked_tombs", stored("old_untracked", jsonl(*(issue(id_, status="tombstone", deleted_at=T) for id_ in ("a-1", "a-2")), issue("a-3"))),
+    "a-3", "hi", "--json", before=["@bundle"])  # nobody knows which of its changes wait, and a tombstone wins over each
+# Where the old database goes, and what else is in the way of a new one.
+for name, files in (("file", {".br_recovery": "x"}), ("folder", {".br_recovery/": "mode:755"}), ("folder_read", {".br_recovery/": "mode:555"}),
+                    ("link", {".br_recovery": "link:elsewhere"}), ("wal_read", {"beads.db-wal": "mode:0:"})):
+    thrice("setup", f"aged_recovery_{name}", aged("settled", 12) | files)
+    case(f"setup_show_aged_recovery_{name}", bundle(**(aged("settled", 12) | files)), ["@bundle", "show", "a-1", "--json"])
+for lock, path in LOCKS.items():
+    for kind, data in (("folder", "mode:755"), ("none", "mode:0:")):
+        case(f"setup_show_aged_{lock}_{kind}", bundle(**(aged("settled", 12) | {path + "/" * (kind == "folder"): data})),
+             ["@bundle", "show", "a-1", "--json"])
+
 # A row that the port can't say as a line, as it would read that as no issue: by its flag, and by its id alone.
 for name, words in (("list", LIST), ("show", ["show", "a-2", "--json"]), ("ready", ["--json", "ready"])):
     case(f"db_{name}_passing_more", stored("passing", jsonl(issue("a-1"), issue("a-2"), issue("a-3"))), ["@bundle", *words])
@@ -2292,11 +2426,16 @@ for word, flag in (("no_import", "--no-auto-import"), ("stale", "--allow-stale")
     case(f"db_list_lived_later_loose_{word}", stored("lived", BESIDE["later"], **LOOSE), ["@bundle", *LIST, "--all", flag])
 add("db_lived_later_loose", stored("lived", BESIDE["later"], **LOOSE), "a-1", "hi", "--json", before=["@bundle"])
 # A database below schema version 13 `br` replaces before a read, and it needs the locks of a write for that, and the right to.
-for kind, files in (("version_0", DATABASES["version_0"]), ("rich_aged_12", aged("rich", 12))):
+for kind, files in (("version_0", DATABASES["version_0"]), ("rich_aged_12", aged("rich", 12)), ("version_18", DATABASES["version_18"])):
     for name, more in {**{f"lock_{lock}_{how}": {"other": "", LOCKS[lock]: data} for lock in LOCKS for how, data in (("link", "link:other"), ("read", "mode:444:"))},
                        "read": {MAIN: "mode:444:" + files[MAIN]}, "loose": {path: mode + files[path] for path, mode in zip(GUARDS, ("mode:600:", "mode:600:", "mode:644:"))},
                        "open": {path: "mode:644:" + files[path] for path in GUARDS}}.items():
         case(f"db_list_{kind}_{name}", bundle(**files | more), ["@bundle", *LIST, "--all"])
+        case(f"db_show_{kind}_{name}_too", bundle(**files | more), ["@bundle", "show", "a-1", "--json"])
+        add(f"db_{kind}_{name}_write", bundle(**files | more), "a-1", "hi", "--json", before=["@bundle"])
+for modes in ("600_640_600", "600_600_610", "640_640_640", "644_600_654", "666_666_666"):
+    add(f"db_lived_agreed_later_guards_{modes}", stored("lived_agreed", newer(DATABASES["lived_agreed"]["issues.jsonl"]), **guarded("lived_agreed", modes)),
+        "a-1", "hi", "--json", before=["@bundle"])
 # An import keeps the path of a row also if it is empty, and gives one to a row that has none.
 for kind, old in (("path_empty", ""), ("path_in_file", "/w"), ("clean", None)):
     for name, new in (("other", {"source_repo_path": "/v"}), ("none", {})):

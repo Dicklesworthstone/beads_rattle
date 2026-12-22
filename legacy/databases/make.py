@@ -105,6 +105,8 @@ And one that has imported issues of every kind and got comments of its own, besi
     lived_agreed  lived_whole without that path: the file says all that the rows say
     lived_passing  lived, with an ephemeral a-6 as SQLite leaves it
     lived_sequence_low  lived, with a counter of comments at 1
+    lived_agreed_high, lived_agreed_low  lived_agreed, with that counter: 50, or 1
+    upper         `br list` on two issues, the second of which then has the id A-9
     passing       `br list` on two issues, the second of which is then ephemeral, and nothing else says a word of it
     passing_by_id  the same, but the second one gets the id of a wisp
     twins         `br list` on an issue with the same comment twice
@@ -131,10 +133,14 @@ And with another version of the schema, by its number alone (`user_version`):
     version_0_index_X  the same with another text or type: on two columns, or one that `br`'s engine can't read
     version_0_schema_X  rows that don't fit each other, or do so in another form: see FITTING
     version_12_in_wal, version_18_in_wal, version_20_in_wal  the number in the WAL alone, and 19 in the header, where `br` looks first
+    old_X         version 12 on two issues with a label, a link and a comment, and one value more that `br` can read, or can't, or one
+                  row that has lost its issue, or no table of the changes that wait: see CHANGES_OF_OLD
 And two issues in a database without the three rows of rich_older, where the import before a write finds the second as it is stored, or doesn't:
     older_plain   a link twice, of which it keeps one
     older_nobody  a link to nobody: the write exports each issue anew
     older_nobody_first  the same with a link to a-1 after it
+    nobody        older_nobody with the three rows: `br` imports the file again only if its bytes are others
+    nobody_unimported  nobody with jsonl_unimported_source `true`, so that `br` imports the same bytes, too
     older_ephemeral  an ephemeral issue, which it leaves out: that alone doesn't matter
     older_passing  the same, and a third that links to it: the write exports nothing, and ends with 0
     older_tomb    a tombstone, which doesn't matter either
@@ -352,6 +358,30 @@ LIVED = "".join((
     line("A-6", LATER, id="a-6", assignee="z", priority=1)))
 LIVED_WHOLE = LIVED.replace("a-404", "a-3")
 LIVED_AGREED = LIVED_WHOLE.replace('"source_repo_path":"/w",', "")
+# What `br` looks at in a database below version 13 before it makes a new one from the file (S13.3.9): `old_X` is OLD with such a change.
+OLD = (line("A-1", T, labels=["k"], dependencies=[link("a-1", "a-2", "blocks")], comments=[said(1)])
+       + line("A-2", LATER, id="a-2", status="closed", closed_at=LATER))
+CHANGES_OF_OLD = {
+    "plain": (), "changed": ("update issues set title = 'DB' where id = 'a-1'",), "untracked": ("drop table dirty_issues",),
+    "date_other": ("update issues set updated_at = '2026-02-02 03:04:05' where id = 'a-2'",),
+    "date_later": ("update issues set updated_at = '2026-02-02 03:04:06' where id = 'a-2'",),
+    "date_broken": ("update issues set updated_at = 'x' where id = 'a-2'",),
+    "closed_blank": ("update issues set closed_at = ' ' where id = 'a-2'",), "closed_broken": ("update issues set closed_at = 'x' where id = 'a-2'",),
+    "title_bytes": ("update issues set title = x'41' where id = 'a-2'",), "notes_bytes": ("update issues set notes = x'41' where id = 'a-2'",),
+    "context_bytes": ("update issues set agent_context = x'41' where id = 'a-2'",),  # `br` has comments before this column
+    "flag_two": ("update issues set pinned = 2 where id = 'a-2'",),
+    "priority_text": ("update issues set priority = 'x' where id = 'a-2'",), "minutes_text": ("update issues set estimated_minutes = 'x' where id = 'a-2'",),
+    "label_nobody": ("insert into labels (issue_id, label) values ('a-404', 'k')",), "label_blank": ("update labels set label = ' '",),
+    "link_nobody": ("update dependencies set issue_id = 'a-404'",), "link_bytes": ("update dependencies set metadata = x'41'",),
+    "link_date_blank": ("update dependencies set created_at = ''",),
+    "link_type_blank": ("update dependencies set type = ''",), "link_type_bytes": ("update dependencies set type = x'41'",),
+    "link_id_blank": ("update dependencies set depends_on_id = ' '",), "type_blank": ("update issues set issue_type = ' ' where id = 'a-2'",),
+    "said_blank": ("update comments set text = ''",), "said_author_blank": ("update comments set author = ' '",),
+    **{f"{column}_{name}": (f"update issues set {column} = '{text}' where id = 'a-2'",)
+       for column in ("title", "status") for name, text in (("blank", " "), ("empty", ""))},
+    "id_blank": ("pragma foreign_keys = off", "update issues set id = ' ' where id = 'a-2'"),
+    "said_nobody": ("update comments set issue_id = 'a-404'",), "said_date_blank": ("update comments set created_at = ' '",),
+    "said_date_broken": ("update comments set created_at = 'x'",), "said_date_other": ("update comments set created_at = '2026-01-02 03:04:05'",)}
 HASHED = line("A-1", T, description="d", design="e", acceptance_criteria="c", notes="n", status="in_progress", priority=1, issue_type="bug",
               assignee="x", owner="o", created_by="y", source_system="s", pinned=True, is_template=True, prerequisites="p")
 
@@ -558,6 +588,9 @@ def main():
              "lived_whole": (LIVED_WHOLE, lived, ""), "lived_agreed": (LIVED_AGREED, lived, ""),
              "lived_passing": (LIVED, changed(lived, ("update issues set ephemeral = 1 where id = 'a-6'",)), ""),
              "lived_sequence_low": (LIVED, changed(lived, ("update sqlite_sequence set seq = 1 where name = 'comments'",)), ""),
+             "lived_agreed_high": (LIVED_AGREED, changed(lived, ("update sqlite_sequence set seq = 50 where name = 'comments'",)), ""),
+             "lived_agreed_low": (LIVED_AGREED, changed(lived, ("update sqlite_sequence set seq = 1 where name = 'comments'",)), ""),
+             "upper": (line("A-1", T) + line("A-2", T, id="a-2"), changed(clean, ("update issues set id = 'A-9' where id = 'a-2'",)), ""),
              "passing": (line("A-1", T) + line("A-2", T, id="a-2"), changed(clean, ("update issues set ephemeral = 1 where id = 'a-2'",)), ""),
              "passing_by_id": (line("A-1", T) + line("A-2", T, id="a-2"), changed(clean, ("update issues set id = 'a-wisp-2' where id = 'a-2'",)), ""),
              "twins": (line("A-1", T, comments=[said(1), said(2)]), clean, ""),
@@ -581,6 +614,8 @@ def main():
                                   + line("A-3", LATER, id="a-3", status="closed", closed_at=LATER, bypassed_policy=True), clean, ""),
              **{f"version_{number}{end}": (line("A-1", T), changed(start, (f"pragma user_version = {number}",)), "")
                 for number in (0, 12, 18, 20) for end, start in (("", clean), ("_dirty", dirty))},
+             **{f"old_{name}": (OLD, changed(clean, ("pragma ignore_check_constraints = on", *orders, "pragma user_version = 12")), "")
+                for name, orders in CHANGES_OF_OLD.items()},
              "version_0_viewed": (line("A-1", T), changed(clean, (VIEW, "pragma user_version = 0")), ""),
              "version_0_indexed": (line("A-1", T), changed(clean, ("create index more on issues(title)", "pragma user_version = 0")), ""),
              **{f"version_0_index_{name}": (line("A-1", T), changed(clean, (
@@ -604,6 +639,8 @@ def main():
                  "pragma writable_schema = on", *orders, "pragma user_version = 0")), "") for name, orders in FITTING.items()},
              **{f"version_{number}_in_wal": (line("A-1", T), in_wal(clean, f"pragma user_version = {number}"), "") for number in (12, 18, 20)},
              "wide_older": (WIDE, changed(clean, (OLDER,)), ""), "loose_older": (LOOSE, changed(clean, (OLDER,)), ""),
+             **{f"nobody{name}": (line("A-1", T) + line("A-2", T, id="a-2", dependencies=[link("a-2", "a-404", "blocks")]), steps, "")
+                for name, steps in (("", clean), ("_unimported", changed(clean, CHANGES["unimported"])))},
              **{f"older_{name}": (line("A-1", T) + row, changed(clean, (OLDER,)), "") for name, row in {
                  "plain": line("A-2", T, id="a-2", dependencies=[link("a-2", "a-1", "blocks"), link("a-2", "a-1", "blocks", created_at=LATER)]),
                  "nobody": line("A-2", T, id="a-2", dependencies=[link("a-2", "a-404", "blocks")]),

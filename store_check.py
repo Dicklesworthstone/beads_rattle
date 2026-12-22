@@ -5,9 +5,9 @@
 
 BR and CLOCK as for legacy/oracle.py. CORPUS names a file that lists the trackers' issues.jsonl, one on a line, as for
 corpus_check.py. For each tracker with a database, what `br` reads of it (the database with the files of its engine,
-issues.jsonl, config.yaml and metadata.json) is copied into WORK, a new empty folder, where the copies stay. The trackers
-are only read, and one whose files changed while they were copied is counted apart. Then, on the copies, with an empty
-home folder:
+issues.jsonl, config.yaml and metadata.json) is copied into WORK, a new empty folder. The copies stay where something is
+wrong, and the others go once their tracker is done, as all of them together take 20 GB. The trackers are only read, and one
+whose files changed while they were copied is counted apart. Then, on the copies, with an empty home folder:
 
 - the port's decision against the rule of S13.3, for each command, with what real SQLite reads of the same copy as its input:
   where they differ, the reader is wrong. The rule asks SQLite whether the database is whole, and compares its tables, columns
@@ -225,6 +225,67 @@ def met(path, text, new):
     return "refuse_displaced" if any(after[one] != at for one, at in before.items() if one not in known) else "answer"
 
 
+def renewed(db, text):
+    """"answer" if `br` makes a new database from the file `text` in the place of this one, whose schema is below MIGRATED, and else
+    why the port has to refuse (S13.3.9): the file has each issue as a tombstone, or not older while no change of it waits."""
+    if text is None:
+        return "refuse_schema"
+    tables = {row[0] for row in db.execute("select name from sqlite_master where type = 'table'")}
+    if "issues" not in tables:
+        return "refuse_schema"
+    try:
+        lines = [json.loads(line) for line in text.splitlines() if line.strip()]
+        file = {line["id"]: (line.get("status") == "tombstone", moment(line["updated_at"])) for line in lines}
+        if len(file) != len(lines):
+            return "refuse_import"
+        waiting = {row[0] for row in db.execute("select issue_id from dirty_issues")} if "dirty_issues" in tables else None
+        rows = {row[0]: moment(row[1]) for row in db.execute("select id, updated_at from issues")}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return "refuse_unreadable"
+    for table in ("labels", "dependencies", "comments"):
+        if table in tables and any(row[0] not in rows for row in db.execute(f"select issue_id from {table}")):
+            return "refuse_orphan"
+    for one, at in rows.items():
+        if one not in file:
+            return "refuse_only_here"
+        is_tombstone, there = file[one]
+        if not is_tombstone and (waiting is None or one in waiting or there < at):
+            return "refuse_newer_here"
+    return "answer"
+
+
+def beside(after, new, text):
+    """"answer" if a comment goes as with the file alone, once `br` has imported the file `text` into the database at `after`, and
+    else why the port has to refuse (S13.3.11). `new` is a database that `br` has made of the file alone."""
+    found = []
+    for path in (after, new):
+        db = sqlite3.connect(path, timeout=5)
+        try:
+            both, each = held(db)
+            most = max(db.execute("select max(seq) from sqlite_sequence where name = 'comments'").fetchone()[0] or 0,
+                       db.execute("select max(id) from comments").fetchone()[0] or 0)
+        finally:
+            db.close()
+        found.append((both, each["write"]["policy"], most))
+    (both, policy, most), (new_both, new_policy, new_most) = found
+    ids = set(new_both["issues"])
+    if any(row["status"] == "tombstone" for one, row in both["issues"].items() if one not in ids):
+        return "refuse_tombstone_here"
+    ours = {
+        "issues": {one: row for one, row in both["issues"].items() if one in ids},
+        "labels": [row for row in both["labels"] if row[0] in ids],
+        "links": {key: rows for key, rows in both["links"].items() if (key[0] if isinstance(key, tuple) else key) in ids},
+        "comments": [row for row in both["comments"] if row[1] in ids]}
+    for name, value in ours.items():
+        if value != new_both[name]:
+            return f"refuse_kept_{name}"
+    if [row for row in policy if row[0] in ids] != new_policy:
+        return "refuse_kept_policy"
+    if most > new_most:
+        return "refuse_counter"
+    return "answer" if is_settled(text) else "refuse_unsettled"
+
+
 def expected(folder, own, imported, merged):
     """The rule of S13.3, on what SQLite reads: for a "read", for "waits" (`ready` and `blocked`), for "show" and for a "write",
     "answer" or why the port has to refuse, or "unsure" for `waits` where only `br`'s answer can tell whether its table of who
@@ -240,6 +301,11 @@ def expected(folder, own, imported, merged):
     if not os.path.isfile(path):
         return all_of("answer")
     try:
+        with open(os.path.join(folder, "issues.jsonl"), "rb") as f:
+            text = f.read()
+    except OSError:
+        text = None
+    try:
         db = sqlite3.connect(path, timeout=5)
         try:
             version, cookie = (db.execute(f"pragma {name}").fetchone()[0] for name in ("user_version", "schema_version"))
@@ -250,7 +316,7 @@ def expected(folder, own, imported, merged):
                     return all_of("refuse_damaged")
             if version < MIGRATED:
                 read = "refuse_loose" if is_loose(folder) else "answer"  # br can't make the new database there
-                return all_of("refuse_schema") | {"read": read, "waits": read}
+                return all_of("refuse_loose" if is_loose(folder) else renewed(db, text)) | {"read": read, "waits": read}
             meta = dict(db.execute("select key, value from metadata"))
             if version != SCHEMA or meta.get("runtime_schema_witness_v1") != f"{WITNESS}{cookie}":
                 return all_of("refuse_schema")
@@ -267,11 +333,6 @@ def expected(folder, own, imported, merged):
         return all_of("refuse_merging")
     if unusable:
         return all_of("refuse_prefix")
-    try:
-        with open(os.path.join(folder, "issues.jsonl"), "rb") as f:
-            text = f.read()
-    except OSError:
-        text = None
     # A read of `br` imports the file first, unless it is as the database last saw it, or the database has something newer, or
     # its guards are open to others.
     is_newer = is_dirty or meta.get("needs_flush") == "true"
@@ -279,9 +340,18 @@ def expected(folder, own, imported, merged):
     if text is None or is_newer or is_loose(folder) or is_same and meta.get("jsonl_row_receipt_version") == "1":
         read = reads("answer", "answer" if meta.get("blocked_cache_state") == "stale" else "unsure")
     else:
-        read = reads(met(path, text, merged()))
-    if is_newer or not is_same or meta.get("jsonl_row_receipt_version", "1") != "1":
+        after = merged()
+        read = reads(met(path, text, after))
+    if is_newer or text is None:
         return read | {"write": "refuse_dirty" if is_dirty else "refuse_pending" if is_newer else "refuse_hash"}
+    if not is_same or meta.get("jsonl_row_receipt_version", "1") != "1":
+        if is_loose(folder):  # a write closes the guards first, and imports then
+            after = merged()
+        why = met(path, text, after)
+        if why != "answer":
+            return read | {"write": why}
+        new = imported()
+        return read | {"write": beside(after, new, text) if new else "refuse_import"}
     # For a write, what is left has to be what `br` makes of the file. That takes it minutes on the largest.
     new = imported()
     if new is None:
@@ -470,23 +540,32 @@ def main():
         return os.path.join(place, ".beads", database(os.path.join(place, ".beads"))) if done[0] == 0 else None
 
     def merged(source, place):
-        """That of a copy of the tracker in `source` at `place`, after `br` has imported its file."""
+        """That of a copy of the tracker in `source` at `place`, after `br` has imported its file, which it does with closed guards."""
         folder = os.path.join(copied(os.path.join(source, ".beads"), place), ".beads")
+        for path in guards(folder):
+            os.chmod(path, 0o600)
         done = run([br, "list", "--json"], place, env)
         if done[0] is None:
             raise Stopped
         return os.path.join(folder, database(folder)) if done[0] == 0 else None
 
-    def looked(task):
-        """What to count for one tracker, and how often something is wrong there."""
+    def looked_at(task):
+        """The same as `looked`, whose copies stay under the tracker's number if something is wrong."""
         number, jsonl = task
+        with tempfile.TemporaryDirectory(prefix=f"{number}-", dir=work, ignore_cleanup_errors=True) as at:
+            counts, wrong = looked(number, jsonl, at)
+            if wrong:
+                os.rename(at, os.path.join(work, str(number)))
+        return counts, wrong
+
+    def looked(number, jsonl, at):
+        """What to count for one tracker, and how often something is wrong there, on copies in `at`."""
         counts, wrong = collections.Counter(), 0
         folder = os.path.dirname(jsonl)
         if not os.path.isfile(os.path.join(folder, database(folder))):
             return counts, wrong
         counts["databases"] += 1
         before = digest(folder)
-        at = os.path.join(work, str(number))
         places = {copy: copied(folder, os.path.join(at, copy)) for copy in ("ours", "read", "waits", "show", "cost")}
         if digest(folder) != before:
             counts["changed meanwhile"] += 1
@@ -563,7 +642,7 @@ def main():
 
     counts, wrong = collections.Counter(), 0
     with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("JOBS", "4"))) as pool:
-        for some, bad in pool.map(looked, enumerate(corpus)):
+        for some, bad in pool.map(looked_at, enumerate(corpus)):
             counts += some
             wrong += bad
     print(json.dumps(dict(sorted(counts.items())), indent=1))

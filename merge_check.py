@@ -4,10 +4,11 @@
     python3 -I merge_check.py BR CLOCK PORT WORK [COUNT [SEED [NUMBER..]]]
 
 BR and CLOCK as for legacy/oracle.py. For each of COUNT pairs (200) `br` makes a database of a random file, and mostly works in
-it, sometimes without writing to the file. Then the file is changed line by line, as by somebody else, or is gone. Each
-question goes to the port and to `br`, which gets a copy of its own for each, since its import changes the database. Where the
-port answers, `br` has to say the same. Where only the port refuses, a pair is counted apart if by the rule of store_check.py
-the port could have answered. NUMBERs run those pairs alone. WORK is a new empty folder, where all of it stays.
+it, sometimes without writing to the file. Some get the number of an old schema. Then the file is changed line by line, as by
+somebody else, or is gone. Each question goes to the port and to `br`, which gets a copy of its own for each, since its import
+changes the database. Where the port answers, `br` has to say the same, and for `comments add` to leave the same file. Where only
+the port refuses, a pair is counted apart if by the rule of store_check.py the port could have answered. NUMBERs run those pairs
+alone. WORK is a new empty folder, where all of it stays.
 
 JOBS pairs at a time (16). The last line is JSON. Exit status 1 if an answer differs, or if too few were compared.
 """
@@ -104,6 +105,26 @@ def changed(rng, rows, names):
     return out
 
 
+def only_later(rng, rows, names):
+    """The file as somebody else's work mostly leaves it: issues changed later, some with one comment more, and new ones. Now and
+    then a line is gone."""
+    number = max((one["id"] for row in rows for one in row.get("comments") or []), default=0)
+    out = []
+    for row in rows:
+        row = dict(row)
+        if rng.random() < 0.4:
+            row |= {"title": rng.choice("xyz"), "updated_at": "2026-09-22T00:00:00Z"}
+            if rng.random() < 0.5:
+                number += rng.choice([1, 1, 5])
+                row["comments"] = [*(row.get("comments") or []), {
+                    "id": number, "issue_id": row["id"], "author": "c", "text": "later", "created_at": "2026-09-21T23:00:00Z"}]
+        out.append(row)
+    out += [random_cases.issue(rng, False, f"a-{len(names) + i}", names) for i in range(1, rng.choice([1, 2, 3]))]
+    if rng.random() < 0.1:
+        out.pop(rng.randrange(len(out)))
+    return out
+
+
 def written(rows):
     return "".join(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n" for row in rows)
 
@@ -150,13 +171,20 @@ def main():
             return collections.Counter({"br makes no database of the first file": 1}), [], False
         for _ in range(rng.choice([0, 0, 1, 1, 2, 3])):
             store_check.run([br, *act(rng, names)], place, fixed)
+        is_aged = rng.random() < 0.15
+        if is_aged:  # by its number, as the `br` of that schema had the same tables, but for what came later
+            db = sqlite3.connect(os.path.join(folder, "beads.db"))
+            db.execute("pragma user_version = 12")
+            db.commit()
+            db.execute("pragma wal_checkpoint(truncate)")
+            db.close()
         with open(file, encoding="utf-8") as f:
             now = [json.loads(line) for line in f]
         how = rng.random()
         if how < 0.05:
             os.rename(file, os.path.join(work, str(number), "gone.jsonl"))
         elif how < 0.9:
-            text = written(changed(rng, now, names))
+            text = written((only_later if rng.random() < 0.35 else changed)(rng, now, names))
             with open(file, "w", encoding="utf-8") as f:
                 f.write(text)
         option = rng.choice([[], [], [], [], [], [], ["--no-auto-import"], ["--allow-stale"]])
@@ -179,15 +207,45 @@ def main():
             else:
                 counts[f"{name}: DIFFERENT"] += 1
                 differing.append(f"{number}: {' '.join(words)}")
+        # And a write, by each on a copy of its own.
+        words = ["comments", "add", rng.choice(names), "one more", "--json", *option]
+
+        def add(who, command, own, without=()):
+            copy = os.path.join(work, str(number), who)
+            shutil.copytree(place, copy, ignore=shutil.ignore_patterns(*without))
+            done = store_check.run([*command, *words], copy, own)
+            left = os.path.join(copy, ".beads", "issues.jsonl")
+            if not os.path.exists(left):
+                return done[:2], None
+            with open(left, "rb") as f:
+                return done[:2], f.read()
+
+        mine, theirs = add("add-port", [port, "--now", NOW], env), add("add-br", [br], fixed)
+        if mine[0][0] == 0:
+            counts["add: " + ("equal" if mine == theirs else "DIFFERENT")] += 1
+            differing += [f"{number}: {' '.join(words)}"] * (mine != theirs)
+        elif os.path.exists(file) and mine[1] != pathlib.Path(file).read_bytes():
+            counts["add: refused, and the file is ANOTHER"] += 1
+            differing.append(f"{number}: {' '.join(words)}")
+        elif theirs[0][0] != 0:
+            counts["add: both refuse"] += 1
+        else:
+            alone = add("add-alone", [port, "--now", NOW], env, ("beads.db*",))
+            counts["add: the port refuses" + ", and br answers as with the file alone" * (alone == theirs)] += 1
         could = False
         # A line that the port never takes, such as one of DISC-009, is reason enough.
         is_read = store_check.run([port, "--jsonl", file, "list", "--json"], place, env)[0] == 0
         if refused and not option and is_read:
             with open(file, "rb") as f:
                 text = f.read()
-            db = os.path.join(work, str(number), "0", ".beads", "beads.db")
+            ours = os.path.join(folder, "beads.db")
             try:
-                could = store_check.met(os.path.join(folder, "beads.db"), text, db) == "answer"
+                if is_aged:
+                    db = sqlite3.connect(ours)
+                    could = store_check.renewed(db, text) == "answer"
+                    db.close()
+                else:
+                    could = store_check.met(ours, text, os.path.join(work, str(number), "0", ".beads", "beads.db")) == "answer"
             except (sqlite3.Error, ValueError):
                 pass
         return counts, differing, could

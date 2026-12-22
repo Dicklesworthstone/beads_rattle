@@ -388,7 +388,9 @@ read the file writes. The answer is standard output, the status, and the files a
 - **S12.10** `.beads/last-touched` is the id and the actor, each with a line feed. `issues.jsonl` and it get mode 600, the history the
   mode of the umask. The locks `.write.lock`, `.br-db-write-H.lock` and `.br-jsonl-write-H.lock` stay, also after a refusal, where H
   begins a SHA-256 of the path. The last one, the file's, is taken only to write the file where a database is there that `br` can use:
-  a refusal of the issue, the text or the author comes before it. Cases: all add_*, among them add_db_*_missing, add_db_*_blank
+  a refusal of the issue, the text or the author comes before it. With `--no-db` a write takes it at once, also where there is no
+  `issues.jsonl`, but not where a link or a folder stands there. Cases: all add_*, among them add_db_*_missing, add_db_*_blank,
+  add_db_*_no_file_no_db, add_db_*_no_file_missing_no_db, add_setup_file_folder_no_db
 - **S12.11** With `--no-db` each issue that isn't a wisp is written as its export line, in the order of the ids, as bytes. The others
   keep their `updated_at` (S2.6.4). Refused if the file has a wisp: `br` won't write a file that lost issues. What a database
   beside the file holds doesn't matter. Cases: add_no_db, add_deps_gone_no_db, add_deps_gone_tombstone, add_export_others_no_db,
@@ -449,13 +451,13 @@ spec in AnTT has none of them, and only the goldens test them.
     the counter of `comments` in `sqlite_sequence` (AUTOINCREMENT), from which `br` takes the next number, isn't above the greatest
     number of the file; and `jsonl_row_hashes` is a map from each id to the SHA-256 of its line, without the white space around it,
     in the order of the ids, as without the right one `br` leaves the line of the issue as it was. That map may be another one, or
-    none, where `jsonl_row_receipt_version` is absent, as an older `br` leaves a database: there `br` imports the file again before
-    the write, though its hash is the same, and stores the map anew. There each link of an issue that an import stores has its
-    issue: an import drops one to nobody, or to an ephemeral issue, and so finds that line otherwise than it is stored the next
-    time, and the write after it exports every issue anew, or none. No read looks at `close_metadata`: beside a row there that isn't
-    `br`'s a write is refused, and a read goes on.
+    none, where `br` imports the file before the write (S13.3.10.1), and stores the map anew: where `jsonl_row_receipt_version` is
+    absent, as an older `br` leaves a database, where `jsonl_unimported_source` is `true`, and where the lines stand in another order,
+    though each is the same. There each link of an issue that an import stores has its issue: an import drops one to nobody, or to an
+    ephemeral issue, and so finds that line otherwise than it is stored the next time, and the write after it exports every issue
+    anew, or none. No read looks at `close_metadata`: beside a row there that isn't `br`'s a write is refused, and a read goes on.
     Cases: db_*_bypassed_odd, add_db_bypassed_odd_*, add_db_rich_policy*, add_db_rich_hashes*, add_db_sequence*, add_db_advanced*,
-    add_db_rich_unsealed*, add_db_*_older*, add_db_loose*, add_db_older_*
+    add_db_rich_unsealed*, add_db_*_older*, add_db_loose*, add_db_older_*, db_*_nobody_*
   - **S13.3.7** The table `config` has no prefix of new ids that `br` couldn't use (S13.1.1): `show` and `comments` fail with one.
     Cases: db_*_rich_prefix, add_db_rich_prefix*
   - **S13.3.8** `--no-auto-import` and `--allow-stale` have `br` skip its import, and answer from the database as it is. Where that holds
@@ -470,23 +472,44 @@ spec in AnTT has none of them, and only the goldens test them.
     Cases: db_*_no_import, db_*_stale, add_db_*_no_import, add_db_*_stale, db_list_lived_later_guards_*, db_*_lived_later_loose,
     db_list_lived_*_loose, db_list_lived_later_loose_*, add_db_lived_later_loose
   - **S13.3.9** A database whose schema is older (`user_version` below 19, in its header and in the WAL). `br` brings it up to date
-    before the command (`heal_stale_schema`). From version 13 on it changes the tables with the rows that are there. Below 13 it makes
-    a new database from the file, if the file has every issue of the old one as it is there or newer, and else it leaves the old one,
-    and a read goes on without it. So below 13 a read answers from the file, whatever the tables hold, and so does the port. Of
-    these two ways `show` prints other fields in the second (DISC-015), so for `show`, for a write and from 13 on the port refuses. A
-    write of `br` holds three locks by the time it refuses an older database, and two for a later one. One whose WAL says a later
-    version is a later one, also under an older header. `br`'s engine reads the schema
-    to find its version, and fails where it can't: so the schema's own tree has to be whole, each row one that a version of `br` or
-    `bd` wrote, no name there twice, and each table and index with a first page of its own within the file. The rows have to fit each
-    other, too: an index is on a table that is there and has the columns in the index's brackets, and a table has one index without a
-    text (`sqlite_autoindex_…`) for each `UNIQUE` and `PRIMARY KEY` in its own, but for an `INTEGER PRIMARY KEY`. A tool that rebuilt
-    `issues` left that index with a text, and there `br` fails. An index that somebody else made is fine in the form
-    `CREATE INDEX name ON table(column, …)`, with a name of small letters, digits and `_` that is no word of SQL, and a number may
-    stand for a column. For anything else in the schema the port refuses.
-    Without a file `br` keeps a database below 13 that has issues, and a read without it finds none.
-    To put a new database in the place of one below 13, `br` needs the folder's lock and the database's, as a write does, a database
-    that it can write, and guards that aren't open to others as in S13.3.8. Without one of these a read fails, status 7.
-    Cases: db_*_version_*, db_list_rich_aged_12_*, add_db_version_*, db_*_aged_*, add_db_aged_*, db_*_head_schema_*, add_db_head_schema_*
+    before the command (`heal_stale_schema`). From version 13 on it changes the tables with the rows that are there, and the port
+    refuses all commands. With `--no-db` a write of `br` fails beside each older schema, and so does the port's. A write of `br` holds
+    three locks by the time it refuses an older database, and two for a later one. One whose WAL says a later version is a later one,
+    also under an older header.
+    Cases: db_*_version_*, add_db_version_*, db_*_rich_aged_13, add_db_aged_lived_no_db
+    - **S13.3.9.1** The schema. `br`'s engine reads it to find the version, and fails where it can't: so the schema's own tree has to be
+      whole, each row one that a version of `br` or `bd` wrote, no name there twice, and each table and index with a first page of its
+      own within the file. The rows have to fit each other, too: an index is on a table that is there and has the columns in the index's
+      brackets, and a table has one index without a text (`sqlite_autoindex_…`) for each `UNIQUE` and `PRIMARY KEY` in its own, but for
+      an `INTEGER PRIMARY KEY`. A tool that rebuilt `issues` left that index with a text, and there `br` fails. An index that somebody
+      else made is fine in the form `CREATE INDEX name ON table(column, …)`, with a name of small letters, digits and `_` that is no
+      word of SQL, and a number may stand for a column. For anything else in the schema the port refuses.
+      Cases: db_*_version_0_schema_*, add_db_version_0_schema_*, db_*_version_0_ind*, add_db_version_0_ind*, db_*_aged_extended*,
+      add_db_aged_extended*, db_*_head_schema_*, add_db_head_schema_*
+    - **S13.3.9.2** Below 13 `br` makes a new database from the file, if nothing gets lost by that: the file has each issue of the old
+      one, as a tombstone, with the same content, or in a copy whose `updated_at` isn't earlier while no row of `dirty_issues` names the
+      issue (without that table each may have changed). The date counts as the line says it, also one before `created_at`, which an
+      import would raise (S2.6.4). Then a write is the one with the file alone (S12), whatever else the two say, and `show` answers from
+      the file. Else `br` keeps the old one, and a write fails. The port doesn't compare the content: an issue that is newer in the
+      database, or in `dirty_issues`, is one that the file lacks, unless it is a tombstone there.
+      Cases: add_db_aged_lived_*, db_show_aged_lived_*, add_db_aged_waiting_*, db_show_aged_waiting_*, add_db_old_plain,
+      add_db_old_changed, add_db_old_untracked
+    - **S13.3.9.3** `br` has to read the old rows for that, and it reads less than SQLite holds. An issue needs an id that isn't blank,
+      a title, a status, a type, a priority and the two dates. A date is one of S2.4 or in SQLite's form, and one that may be missing
+      may be blank. A flag is a number, a text no blob. A label, a link and a comment needs its issue, which has to be there, and what
+      it says: a label that isn't blank, the other id and the type, the author and the text. Beside a row that isn't so, or a table
+      that can't be read, a write fails, and `show` answers as in S13.3.9.4. Cases: add_db_old_*
+    - **S13.3.9.4** A read but `show` answers from the file, whatever the tables hold: `br` makes the new database, or goes on without the
+      old one. In the second case `show` prints other fields (DISC-015), so there the port refuses it. The same holds where `br` can't
+      put the old database away (S13.7.7). Cases: db_*_aged_*, db_*_old_*, setup_*_aged_recovery_*, setup_show_aged_*
+    - **S13.3.9.5** Without a file `br` keeps a database below 13 that has issues, and a read without it finds none.
+      Cases: db_list_aged_no_file, add_db_aged_no_file*, setup_show_aged_file_none, db_*_version_*_no_file
+    - **S13.3.9.6** To put a new database in the place of one below 13, `br` needs the folder's lock and the database's, as a write does, a
+      database that it can write, and guards that aren't open to others as in S13.3.8. Without one of these a read fails, status 7,
+      and a write too, which holds two locks by then. A lock of the openers or of the transition that can't be opened, or the file's,
+      has a read go on without the old database, where the port refuses `show`; a write finds the first two under all three locks.
+      Cases: db_list_version_0_lock_*, db_list_version_0_read, db_list_version_0_loose, db_list_version_0_open, db_list_rich_aged_12_*,
+      db_show_version_*_too, db_show_rich_aged_*_too, add_db_version_*_write, add_db_rich_aged_*_write
   - **S13.3.10** A read beside a database that doesn't hold the file (`auto_import_if_stale`, `import_from_jsonl`). `merge_check.py`
     compares all of this with `br` on random pairs of a database and a file.
     - **S13.3.10.1** When. `br` imports the file first if its hash isn't the stored one, if `jsonl_unimported_source` is `true`, or if
@@ -527,6 +550,23 @@ spec in AnTT has none of them, and only the goldens test them.
       S13.3.5 that says otherwise than S4, where it counts. And everything beside a merge that has begun, or a changed schema that `br`
       hasn't checked. Cases: db_*_passing_*, db_*_elsewhere_gone, db_*_lived_displaced, db_*_lived_ref_*, db_*_lived_same_content*,
       db_show_hashed_*, db_*_lived_external, db_*_lived_far_most, db_*_lived_passing_*
+  - **S13.3.11** A write beside a database that doesn't hold the file. `br` imports the file first by the rule of S13.3.10.1. Then it
+    writes the line of the one issue anew in its place, and leaves the others as they are, if each row that has a line says what the
+    line says, the path aside. Rows that the file lacks stay in the database, and are no change. So there the answer and the file are
+    those with the file alone (S12), and the port gives them, if after the import
+    - the rows that have a line are those of a new database made from the file (S13.3.1), in every column but the path, with their
+      labels, links, comments and rows of `close_metadata`;
+    - each link in the file has its issue there: `br` drops one to nobody;
+    - neither a comment of any row nor the counter of S13.3.6 has a greater number than the file's comments (S5.6);
+    - no row that the file lacks is a tombstone, since then `br` sorts the lines (S12.7), or has the id of the command.
+
+    Everywhere else the port refuses (DISC-022). Where a row differs from its line `br` writes every line from its rows, or, if the file
+    also lacks a row, none, with status 0. With a flag of S13.3.8 it imports nothing, and writes the line from its row: there only
+    what the lines say has to be what the rows say, and not the bytes, such as blanks or the order of the lines.
+    `br` imports as soon as it holds the folder's lock and the database's. What stops an import (S13.3.10.1) stops the write there,
+    before the file's lock, status 7. Without an import the same faults are found under three.
+    Cases: add_db_lived_agreed_*, add_db_clean_new_unsorted, add_db_bypassed_*_later, add_db_upper_new_to_*, add_db_unchecked_*,
+    add_db_*_later_write, add_db_*_as_is_no_import, add_db_paired_*
 - **S13.4** The folder is the next one from here upwards that has a folder `.beads`. A file of that name is none, and neither is a link
   that leads nowhere. DISC-020: `br` also takes a `_beads` there. If there is none, it is refused. The path of `-f` counts from where
   the program began. A tracker without `issues.jsonl` has no issues. A write there is refused, and leaves `.write.lock` and the lock
@@ -579,7 +619,8 @@ spec in AnTT has none of them, and only the goldens test them.
     same and not 0; `user_version` 19 (for another one see S13.3.9); and pages whose kind and
     cells are those of a tree, each page in one tree, and each cell a record with nothing behind its values, which stands behind the
     places of the cells. This holds for all trees, but with `--no-db` for the schema, `sqlite_sequence` and `metadata` alone. `br` finds
-    damage in the ten indexes that only the write itself changes when it has three locks, and a read of `br` sees only the trees that
+    damage in the ten indexes that only the write itself changes when it has three locks. That of `dirty_issues` a write reads before it
+    imports, with two locks, and with `--no-auto-import` as late as the ten. A read of `br` sees only the trees that
     its search takes: beside another it answers, and beside a damaged index it may print less, with status 0 (DISC-026).
     The numbers of a table's rows grow, and each inner cell's number parts those on its two sides. A page's cells begin where its
     header says, behind their places. Each of the 55 indexes has what its table has: for each row that its condition takes, the values
@@ -610,7 +651,8 @@ spec in AnTT has none of them, and only the goldens test them.
   - **S13.7.6** The certificate of the WAL, for a write without `--no-db`. `-wal-cert` is absent, empty, or ends with a whole record: `FSQLCERT`,
     version 4, its length, its CRC-32C and its length again. `-wal-cert-head` is absent or one such record. Where frames count, the
     certificate alone is read (two locks). Else the head has to be one that can be read (two locks), and what they hold comes later
-    (three). The port writes through no link there (DISC-020).
+    (three). The port writes through no link there (DISC-020). A named pipe there has `br` end with 0 in some runs and with 7 in others,
+    also in a read that imports: no golden holds that, and the port refuses.
     Cases: db_list_*_cert_*, add_db_*_cert_*, db_list_wal_cert_*, add_db_wal_cert_*, db_list_*_head_*, add_db_*_head_*, db_list_*_loose,
     add_db_*_loose*, db_list_*_use_long, add_db_*_use_long*
   - **S13.7.7** No database, but files of one. A `-wal` of more than 32 bytes or a `-journal` with something in it, or either as anything

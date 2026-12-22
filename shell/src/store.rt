@@ -8,6 +8,7 @@
 //! store_check.py checks the decision against SQLite on the real trackers, and against `br` on copies of them.
 
 pub mod merge;
+pub mod old;
 
 use crate::setup::{is_link, is_prefix_key, is_usable_prefix, normal};
 use beads_rattle::answer::{push_always, push_behind, push_count, push_listed, push_name, push_number, push_plain, push_quoted};
@@ -16,6 +17,7 @@ use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::thread;
 
 // ---- Where `br` fails to open its database, or to make it (S13.7)
 
@@ -226,13 +228,8 @@ pub fn opened(name: &str, no_db: bool) -> Opened {
         }
         return Opened::Settled;
     }
-    // Where frames count, the engine reads the certificate. At a named pipe there `br` ends with 0 in some runs and with 7 in
-    // others: no golden holds that, and the port refuses.
-    let is_pipe = match fs::metadata(certificate.as_str()) {
-        Ok(info) => info.file_type().is_fifo(),
-        Err(_) => false,
-    };
-    if !is_pipe && is_certified(certificate.as_str()) { Opened::Changed } else { Opened::Shut }
+    // Where frames count, the engine reads the certificate.
+    if is_certified(certificate.as_str()) { Opened::Changed } else { Opened::Shut }
 }
 
 /// Whether the certificate beside the database `name`, or its head, stops the engine as it writes: `br` finds that holding
@@ -251,11 +248,22 @@ pub fn is_uncertified(name: &str) -> bool {
     }
 }
 
-/// Whether a certificate is absent, empty or ends with a whole record.
+/// Whether a named pipe is there, also at the end of a link.
+#[unconfined]
+#[partial]
+fn is_pipe(path: &str) -> bool {
+    match fs::metadata(path) {
+        Ok(info) => info.file_type().is_fifo(),
+        Err(_) => false,
+    }
+}
+
+/// Whether a certificate is absent, empty or ends with a whole record. At a named pipe there `br` ends with 0 in some runs and
+/// with 7 in others: no golden holds that, and the port refuses.
 #[unconfined]
 #[partial]
 fn is_certified(path: &str) -> bool {
-    if is_link(path) {
+    if is_link(path) || is_pipe(path) {
         return false;
     }
     match contents(path) {
@@ -746,8 +754,10 @@ pub struct State {
     /// That it holds what the file doesn't: a row of `dirty_issues`, or `needs_flush`. Then `br` imports no file.
     is_newer: bool,
     hash: Option<Vec<u8>>,
-    /// That `metadata` asks for an import, also of a file with that hash: rows that only the file has
-    /// (`jsonl_unimported_source`), or a receipt of another `br`. Without a receipt (`is_receipted`) `br` imports it, too.
+    /// That the file isn't known to have that hash (`compare`).
+    is_unseen: bool,
+    /// That `metadata` asks for an import, also of a file with that hash: rows that only the file has (`jsonl_unimported_source`).
+    /// Without its receipt (`is_receipted`) `br` imports it, too.
     is_stale: bool,
     /// A merge half done, or a schema that `br` hasn't checked.
     is_strange: bool,
@@ -755,9 +765,14 @@ pub struct State {
     pub merging: bool,
     /// That one of `LATE` is damaged, a prefix unusable, or the schema older, which stops a write once it has that lock.
     pub late: bool,
+    /// That the index of `dirty_issues` is damaged. `br` looks into it before it imports, and with `--no-auto-import` as late as
+    /// into those.
+    pub is_unsure_of_changes: bool,
+    /// That the schema is older, which `br` brings up to date before it does anything else, under all three locks.
+    pub is_aged: bool,
     /// That a read of `br` doesn't ask this database: its schema is older than `MIGRATED`. `br` makes a new one from the file,
     /// if the file has all of its issues, and else it goes on without one, as with `--no-db`.
-    pub is_replaced: bool,
+    is_replaced: bool,
     held: Held,
     /// For `ready` and `blocked`, unless `br` knows its table to be out of date (`blocked_cache_state`): each issue of that
     /// table, and why it is blocked.
@@ -770,6 +785,9 @@ pub struct State {
     is_receipted: bool,
     /// The rows themselves, for `merge.rt`.
     tables: Vec<Table>,
+    /// For a write and for `show`, the issues of a database whose schema is older than `MIGRATED`. `br` makes a new one from the
+    /// file, if that has all of them (`old.rt`), and takes the file's lock before it looks.
+    pub olds: Option<Vec<old::Old>>,
 }
 
 /// A row of `blocked_issues_cache`: the issue, and a list in JSON of who holds it up, and by what.
@@ -1717,14 +1735,17 @@ fn is_added_index(values: &[Value]) -> bool {
 }
 
 /// The facts that need no row of the tables.
-fn little(hash: Option<Vec<u8>>, merging: bool, late: bool, is_replaced: bool) -> State {
+fn little(hash: Option<Vec<u8>>, merging: bool, late: bool, is_replaced: bool, is_aged: bool) -> State {
     State {
         is_newer: false,
         hash,
+        is_unseen: true,
         is_stale: false,
         is_strange: merging,
         merging,
         late,
+        is_unsure_of_changes: false,
+        is_aged,
         is_replaced,
         held: nothing(),
         waits: None,
@@ -1733,11 +1754,16 @@ fn little(hash: Option<Vec<u8>>, merging: bool, late: bool, is_replaced: bool) -
         lines: None,
         is_receipted: false,
         tables: Vec::new(),
+        olds: None,
     }
 }
 
+/// The tables of an old database that `br` looks into before it makes a new one.
+const KEPT: [&str; 5] = ["issues", "labels", "dependencies", "comments", "dirty_issues"];
+
 /// The facts about a database whose schema has another version. `br` looks for an older one before each command
-/// (`heal_stale_schema`), and holds the file's lock by the time it refuses one to a write. Whether it does depends on its rows.
+/// (`heal_stale_schema`), and holds the file's lock by the time it refuses one to a write. Below version 13 it doesn't refuse one
+/// whose issues the file has, and that takes the rows (`old.rt`). From 13 on the port refuses it.
 /// It finds the version by its engine, which reads the whole schema for that, and fails where it can't. So each row has to be a
 /// known one here, too, or a plain index, with a first page within the file that no other has (a view has none), and the rows have
 /// to fit each other. The tables may be damaged, and there may be none.
@@ -1775,11 +1801,27 @@ fn aged(pages: &Pages, version: u32, how: Use) -> Option<State> {
     if names.len() != named || roots.len() != rooted {
         return None;
     }
-    match how {
-        Use::Write => Some(little(None, false, true, false)),
-        Use::Read | Use::Ready if version < MIGRATED => Some(little(None, false, false, true)),
-        _ => None,
+    // With `--no-db` a write of `br` fails beside each older schema.
+    if version >= MIGRATED || how == Use::Without {
+        return if how == Use::Write { Some(little(None, false, true, false, true)) } else { None };
     }
+    if how == Use::Read || how == Use::Ready {
+        return Some(little(None, false, false, true, true));
+    }
+    let mut tables: Vec<Table> = Vec::new();
+    for row in schema.iter() {
+        let name = text_of(&row.values, 1);
+        if let (Some(Value::Number(root)), true) = (row.values.get(3), is_one_of(name, &KEPT)) {
+            if let Some(rows) = whole(pages, *root as usize, false, &mut used) {
+                tables.push(Table { name: name?.to_vec(), rows });
+            }
+        }
+    }
+    let olds = old::olds_of(&schema, &tables);
+    // Without them `br` keeps the database, and refuses a write.
+    let mut state = little(None, false, olds.is_none(), false, true);
+    state.olds = olds;
+    Some(state)
 }
 
 /// The facts, from the bytes of the database, of its WAL (empty if there is none), and of the WAL's index. `None` if the
@@ -1797,7 +1839,7 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use) -> Option<S
     }
     let cookie = four(first, 40)?;
     let mut free: Vec<usize> = Vec::new();
-    let mut late = false;
+    let (mut late, mut is_unsure_of_changes) = (false, false);
     if how == Use::Write {
         // The formats of a write and of a read: with a WAL, or both without.
         if byte(first, 18) != byte(first, 19) || byte(first, 19) == 0 {
@@ -1855,10 +1897,13 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use) -> Option<S
             None => (false, is_one_of(Some(name.as_bytes()), &LATE)),
         };
         if !is_right {
-            if how != Use::Write || !is_late {
+            if how == Use::Write && is_late {
+                late = true;
+            } else if how == Use::Write && name == "sqlite_autoindex_dirty_issues_1" {
+                is_unsure_of_changes = true;
+            } else {
                 return None;
             }
-            late = true;
         }
     }
     // metadata: key, value. `br` asks for the value of a key, and two rows of one key would leave it to the order.
@@ -1904,14 +1949,13 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use) -> Option<S
         }
     }
     if how == Use::Without {
-        return Some(little(hash, merging, late, false));
+        return Some(little(hash, merging, late, false, false));
     }
     let is_unchecked = witness != Some(format!("{WITNESS}{cookie}").into_bytes());
     let (flushes, imports) = (flush.as_deref() == Some(b"true".as_slice()), unimported.as_deref() == Some(b"true".as_slice()));
     let is_newer = flushes || !rows_of(b"dirty_issues", &tables)?.is_empty();
     let is_strange = merging || is_unchecked;
     let is_receipted = receipt == Some(b"1".to_vec());
-    let is_stale = imports || (receipt.is_some() && !is_receipted);
     let mut held = nothing();
     for Row { values, .. } in rows_of(b"issues", &tables)?.iter() {
         held.issues.push(issue_shown(values, how != Use::Write)?);
@@ -1998,7 +2042,8 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use) -> Option<S
         };
     }
     Some(State {
-        is_newer, hash, is_stale, is_strange, merging, late, is_replaced: false, held, waits, said, counter, lines, is_receipted, tables,
+        is_newer, hash, is_unseen: true, is_stale: imports, is_strange, merging, late, is_unsure_of_changes, is_aged: false,
+        is_replaced: false, held, waits, said, counter, lines, is_receipted, tables, olds: None,
     })
 }
 
@@ -2124,9 +2169,9 @@ fn ties_of(id: &[u8], parts: &[beads_rattle::Part]) -> Vec<Tied> {
 
 /// Those of an issue that an import leaves there: none to an issue that isn't there. `ids` are those of all issues, in order.
 /// Whether each is there.
-fn push_links(links: &mut Vec<Vec<u8>>, seen: &mut HashMap<Vec<u8>, u64>, ids: &[Vec<u8>], id: &[u8], parts: &[beads_rattle::Part]) -> bool {
+fn push_links(links: &mut Vec<Vec<u8>>, seen: &mut HashMap<Vec<u8>, u64>, ids: &[Vec<u8>], id: &[u8], ties: &[Tied]) -> bool {
     let mut are_there = true;
-    for one in ties_of(id, parts).iter() {
+    for one in ties.iter() {
         if ids.binary_search(&one.target).is_ok() {
             push_link(links, seen, id, &one.target, &one.kind, &one.shown);
         } else {
@@ -2146,6 +2191,59 @@ fn line_shown(parts: Vec<beads_rattle::Part>, with_path: bool) -> Vec<u8> {
     }
     let mut out: Vec<u8> = Vec::new();
     beads_rattle::record::push_fields(&mut out, &kept);
+    out
+}
+
+/// Where an issue stands in the file: its line, and how many comments come before its own.
+#[derive(Drop)]
+struct Place<'a> {
+    issue: &'a beads_rattle::Issue,
+    text: &'a [u8],
+    before: usize,
+}
+
+/// What an issue's line says without any other line: the line as `Held` has it, its row of closings, its links, its comments as
+/// they are stored, and the greatest number of those.
+#[derive(Drop)]
+struct Alone {
+    shown: Vec<u8>,
+    close: Vec<u8>,
+    ties: Vec<Tied>,
+    said: Vec<Vec<u8>>,
+    most: u64,
+}
+
+fn line_told(place: &Place, given: &[u64], how: Use) -> Alone {
+    let parts = beads_rattle::record::parts_of_line(place.text);
+    let comments = beads_rattle::json::parts_of(beads_rattle::fields::find(b"comments", &parts));
+    let mut said: Vec<Vec<u8>> = Vec::new();
+    let mut most = 0u64;
+    for one in beads_rattle::comments::said_from(place.before, given, &comments).iter() {
+        said.push(said_stored(&place.issue.id, one));
+        most = most.max(one.number);
+    }
+    let ties = ties_of(&place.issue.id, &parts);
+    let mut close: Vec<u8> = Vec::new();
+    if how == Use::Write {
+        beads_rattle::write::push_bypass(&mut close, &parts);
+    }
+    Alone { shown: line_shown(parts, how != Use::Write), close, ties, said, most }
+}
+
+/// Each line by itself. That takes most of the time that a large file needs, so `threads` share it.
+fn lines_told(places: &[Place], given: &[u64], how: Use, threads: usize) -> Vec<Alone> {
+    if threads < 2 || places.len() < 2 {
+        let mut out: Vec<Alone> = Vec::new();
+        for place in places.iter() {
+            out.push(line_told(place, given, how));
+        }
+        return out;
+    }
+    let half = places.len() / 2;
+    let (front, back) = (places.get(..half).unwrap_or(&[]), places.get(half..).unwrap_or(&[]));
+    let (mut out, mut others) =
+        thread::join(move || lines_told(front, given, how, threads / 2), move || lines_told(back, given, how, threads / 2));
+    out.append(&mut others);
     out
 }
 
@@ -2170,33 +2268,32 @@ fn told(file: &[u8], how: Use) -> Option<Told> {
     // The issues come in the order of their lines, so this goes from one's line on to the next one's: to look for each from
     // the top would read a file of 8,000 issues 8,000 times.
     let (mut rest, mut line) = (file, 1usize);
+    let mut places: Vec<Place> = Vec::new();
     for issue in all.iter() {
         while line < issue.line {
             rest = beads_rattle::record::after_line(rest);
             line = line.wrapping_add(1);
         }
-        let parts = beads_rattle::record::parts_of_line(beads_rattle::record::first_line(rest));
-        let comments = beads_rattle::json::parts_of(beads_rattle::fields::find(b"comments", &parts));
-        for one in beads_rattle::comments::said_from(before, &given, &comments).iter() {
-            said.push(said_stored(&issue.id, one));
-            if most < one.number {
-                most = one.number;
-            }
-        }
+        places.push(Place { issue, text: beads_rattle::record::first_line(rest), before });
         before = before.saturating_add(issue.numbers.len());
+    }
+    let mut at = 0usize;
+    for mut one in lines_told(&places, &given, how, 8) {
+        let Some(issue) = all.get(at) else {
+            return None;
+        };
+        said.append(&mut one.said);
+        most = most.max(one.most);
         for label in issue.labels.iter() {
             held.labels.push(pair_of(&issue.id, label));
         }
-        let are_there = push_links(&mut held.links, &mut seen, &ids, &issue.id, &parts);
+        let are_there = push_links(&mut held.links, &mut seen, &ids, &issue.id, &one.ties);
         is_settled = is_settled && are_there;
-        if how == Use::Write {
-            let mut close: Vec<u8> = Vec::new();
-            beads_rattle::write::push_bypass(&mut close, &parts);
-            if !close.is_empty() {
-                held.closes.push(pair_of(&issue.id, &close));
-            }
+        if !one.close.is_empty() {
+            held.closes.push(pair_of(&issue.id, &one.close));
         }
-        held.issues.push(line_shown(parts, how != Use::Write));
+        held.issues.push(one.shown);
+        at = at.wrapping_add(1);
     }
     said.sort_unstable();
     let (mut waits, mut done): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
@@ -2268,18 +2365,26 @@ pub fn facts(name: &str, how: Use) -> Option<State> {
     state_of(&main, &wal.unwrap_or(Vec::new()), index, how)
 }
 
-/// Whether `br`'s database may hold what the file doesn't, or `br` would import the file into it first: then a write is refused,
-/// and a read answers from the rows (`merge::source`). That is so also where the port refuses the file, and where a row of the
-/// database isn't what an import of the file would store, one is gone, or one is there that the file doesn't have. `how` is the
-/// use that `state` was read for. The counter of comments must not give a new comment another number than S12.5 does, one more
-/// than the greatest that S5.6 gives. The hashes of the lines matter only to a write, and only where `br` doesn't import the
-/// file again before it: with `no_import`, or if they are receipted. Where it does, that import has to find each line as it is
-/// stored.
+/// Notes whether the file is the one of the last import or export. To hash a large file takes a while, so it is done once.
+pub fn compare(state: &mut State, file: &[u8]) {
+    state.is_unseen = state.hash != Some(file_hash(file));
+}
+
+/// Whether `br`'s database may hold what the file doesn't. Then a read answers from the rows (`merge::source`), and a write is
+/// refused, unless the import mends it (`merge::is_as_alone`). That is so also where the port refuses the file, and where a row of
+/// the database isn't what an import of the file would store, one is gone, or one is there that the file doesn't have. Where all
+/// agree, an import of the file would change nothing that a read shows. `how` is the use that `state` was read for. The counter of
+/// comments must not give a new comment another number than S12.5 does, one more than the greatest that S5.6 gives. The hashes of
+/// the lines matter only to a write, and only where `br` doesn't import the file before it (`merge::is_importing`). Where it does,
+/// that import has to find each line as it is stored, also where each has its hash: the same lines in another order are another file.
 pub fn is_ahead(state: &State, file: &[u8], how: Use, no_import: bool) -> bool {
     if state.is_replaced {
         return false;
     }
-    if state.is_newer || state.is_stale || state.is_strange || state.hash != Some(file_hash(file)) {
+    if let Some(olds) = &state.olds {
+        return !old::is_carried(olds, file);
+    }
+    if state.is_newer || state.is_strange {
         return true;
     }
     let Some(told) = told(file, how) else {
@@ -2294,6 +2399,6 @@ pub fn is_ahead(state: &State, file: &[u8], how: Use, no_import: bool) -> bool {
         Some(waits) => is_waiting_so(waits, &told),
         None => true,
     };
-    let are_lines_known = if state.is_receipted || no_import { told.lines == state.lines } else { told.is_settled };
+    let are_lines_known = if merge::is_importing(state, no_import) { told.is_settled } else { told.lines == state.lines };
     !is_same || !is_waiting || told.most < state.counter || (how == Use::Write && !are_lines_known)
 }

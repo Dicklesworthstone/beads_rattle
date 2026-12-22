@@ -115,6 +115,22 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 - All 624 wrong shells on this code: one survived, which takes two comments of different hours for the same. The case for it had
   moved the comment by a fraction of a second, too, and the rule about that caught it. Five more cases, 5,578 in all
 - `merge_check.py` has `br` make and use a database, changes the file at random, and asks both programs
+- **A comment beside a file that has changed is written now**, where `br`'s import leaves each row as its line says it: then `br` writes
+  the one line anew, and so does the port (S13.3.11). It had refused each such write. And beside a database below version 13, of which
+  `br` makes a new one, `comments add` and `show` answer if the file has each of the old issues (`shell/src/store/old.rt`, S13.3.9)
+- Three wrong answers of that code were found before it was committed, by random pairs and what they led to, while every golden passed.
+  Beside an old database `br` compares its dates with those that the lines say, and the port had taken those that an import stores,
+  which are never before `created_at`. The same lines in another order are another file, which `br` imports, and beside a link to
+  nobody it then writes every line anew. With `jsonl_unimported_source` it does so for the same bytes, too. The pairs that were refused
+  for no reason showed a fourth fault: in an old database only an id and a label can't be blank, and the port had asked that of each
+  text that has to be there. Each has its goldens and its planted bugs now
+- A refused write leaves the locks that `br` leaves: two where it fails while it imports, three where it fails later, and the file's
+  lock with `--no-db` where there is no file. Beside a named pipe as the certificate `br` ends with 0 in some runs and with 7 in others,
+  so the port refuses there, and the two goldens that held an answer are gone
+- The file is hashed once, and its lines are read on eight threads
+- `merge_check.py` writes, too, and gives one database in seven an older version. `store_check.py` keeps a copy only where something is
+  wrong: they had taken 20 GB in each run
+- 891 more cases, 6,467 in all, 792 of them agreed refusals; 79 more planted bugs in the shell and 2 fewer, 701 in all
 
 ### The command line as `br` reads it (2026-12-20)
 
