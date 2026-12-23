@@ -5,6 +5,24 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Text beyond ASCII, and the format variables for the other commands: slices 26 and 19 (2026-12-23)
+
+Joined with the slices below, and checked again as one port: the spec admitted (97 modules, 12,009 declarations, 0 refused; 7,893 equations
+from goldens), `bazel build //...` exit 0, and all 18,360 cases with both programs: 16,648 equal to `br`, 1,712 refused as agreed, 0 different.
+
+- Text beyond ASCII as `br` takes it (slice 26): Unicode 17.0's small letters for statuses, types, the kinds of a dependency and the
+  checklist of acceptance; `regex-syntax`'s simple case folding for `search`; `unicode-width` 0.2.2 for the wrap of `show` and the cut of
+  titles in `blocked --wrap` and `coordination status`; `\u0000` and lone surrogates in the JSON scanner; spaces around `external_ref`;
+  partial and spaced ids for `ready --parent`/`--epic`. All 89 cases of DISC-003, 005, 008, 013, 016, 033, 036, 038, 039, 040 and 110 are
+  answered: no case of those numbers is refused now
+- `BR_OUTPUT_FORMAT` and `TOON_DEFAULT_FORMAT` for `create`, `where`, `version`, `info`, `config`, `gate`, `epic`, `lint`, `orphans`,
+  `changelog`, `vcs-status`, `label` and `defer` (slice 19): 23 older refusals answered (DISC-021, 041, 044, 049, 051 in part). What is
+  left of those numbers is the terminal's colored panels
+- The generator now leaves to the running program every older case that another slice answers, not only those whose format a variable
+  chooses: 26 equations of older owners went to conform that way, where their cases pass
+
+**Not planted** (the owner's order).
+
 ### TOON for the other reads, and `doctor` beside a database: slices 18 and 24 (2026-12-23)
 
 The first two slices of a second round, which works on what the port still refused, by number. Joined with the seventeen slices below,

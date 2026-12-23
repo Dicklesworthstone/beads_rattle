@@ -7,11 +7,16 @@ use crate::{
     FOLDER, ODD_ACTOR, RULED, SET_UP_OTHERWISE, SHUT, amount, bytes_of, fail, is_database_shut, order, setup, source,
     store, write,
 };
+use beads_rattle::edgetext::trimmed_edge;
+use beads_rattle::setting::{self, ConfigLayer};
 use beads_rattle::sifting::{BlockedQuery, Query, ReadyQuery};
-use beads_rattle::text::natural;
-use beads_rattle::{Date, Order};
+use beads_rattle::text::{is_same, lower, natural, within};
+use beads_rattle::{Date, Named, Order};
+use std::env;
 use std::fs;
 use std::io::{self, Write as _};
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
 
 /// A `u8` that `line` found to fit in `Takes::Byte` (which allows `+N` and `-0`).
 fn byte_amount(value: &str) -> u8 {
@@ -26,6 +31,78 @@ fn byte_amount(value: &str) -> u8 {
     if n <= 255 { n as u8 } else { 255 }
 }
 
+/// Load startup config layer from legacy home, user home, project `.beads/config.yaml`, and env vars.
+#[unconfined]
+#[partial]
+fn load_layer(in_folder: bool) -> Result<ConfigLayer, ()> {
+    let read_opt = |path: Option<PathBuf>| -> Result<Option<Vec<u8>>, ()> {
+        let Some(p) = path else { return Ok(None) };
+        match fs::read(&p) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(()),
+        }
+    };
+    let legacy_path = env::var("HOME").ok().map(|h| PathBuf::from(h).join(".beads").join("config.yaml"));
+    let user_path = env::var("HOME").ok().map(|h| {
+        let root = PathBuf::from(h).join(".config");
+        let beads_p = root.join("beads").join("config.yaml");
+        if beads_p.exists() { beads_p } else {
+            let bd_p = root.join("bd").join("config.yaml");
+            if bd_p.exists() { bd_p } else { beads_p }
+        }
+    });
+    let project_path = if in_folder { Some(PathBuf::from(".beads/config.yaml")) } else { None };
+    let legacy_yaml = read_opt(legacy_path)?;
+    let user_yaml = read_opt(user_path)?;
+    let project_yaml = read_opt(project_path)?;
+    let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for (k, v) in env::vars_os() {
+        let (kb, vb) = (k.as_bytes(), v.as_bytes());
+        if std::str::from_utf8(kb).is_ok() && std::str::from_utf8(vb).is_ok() {
+            pairs.push((kb.to_vec(), vb.to_vec()));
+        }
+    }
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut env_pairs = Vec::new();
+    for (k, v) in pairs {
+        env_pairs.push(Named { key: k, text: v });
+    }
+    match setting::build_startup_layer(&legacy_yaml, &user_yaml, &project_yaml, &env_pairs) {
+        Ok(layer) => Ok(layer),
+        Err(_) => Err(()),
+    }
+}
+
+fn layer_lookup<'a>(key: &[u8], entries: &'a [Named]) -> Option<&'a [u8]> {
+    for e in entries {
+        if is_same(&e.key, key) {
+            return Some(&e.text);
+        }
+    }
+    None
+}
+
+fn normalize_prefix(raw: &[u8]) -> Vec<u8> {
+    let mut usable = Vec::new();
+    for &b in raw {
+        let low = lower(b);
+        let ok = within(97, 122, low) || within(48, 57, low)
+            || low == 95 || within(45, 46, low) || low == 58 || low == 35;
+        if ok && usable.len() < 64 {
+            usable.push(low);
+        }
+    }
+    while let Some(&last) = usable.last() {
+        if last == 95 || within(45, 46, last) || last == 58 || last == 35 {
+            usable.pop();
+        } else {
+            break;
+        }
+    }
+    if usable.len() == 0 { b"br".to_vec() } else { usable }
+}
+
 /// `None` if the line doesn't use a slice 03 option of `list`, `search`, `ready`, or `blocked`, or asks for `--db`,
 /// or asks for non-silent non-JSON output.
 #[unconfined]
@@ -34,7 +111,7 @@ pub fn run<L, S, R, B>(line: &Line, list: L, search: S, ready: R, blocked: B) ->
 where
     L: Fn(&Date, &Query, &[u8]) -> Result<Vec<u8>, usize> + Drop,
     S: Fn(&Date, &Query, &[u8], &[u8]) -> Result<Vec<u8>, usize> + Drop,
-    R: Fn(u64, &ReadyQuery, &[u8]) -> Result<Vec<u8>, usize> + Drop,
+    R: Fn(&[u8], u64, &ReadyQuery, &[u8]) -> Result<Vec<u8>, usize> + Drop,
     B: Fn(&BlockedQuery, &[u8]) -> Result<Vec<u8>, usize> + Drop,
     requires lists_any { (arguments : _) → L-Fn.pre list arguments }
     requires searches_any { (arguments : _) → S-Fn.pre search arguments }
@@ -201,9 +278,6 @@ where
         if setup::is_set_up_otherwise(kind) || setup::is_prefix_unusable() || store::is_no_file(".beads/issues.jsonl") {
             return Some(fail(SET_UP_OTHERWISE, 7));
         }
-        if needs_actor && setup::is_actor_set_otherwise() {
-            return Some(fail(SET_UP_OTHERWISE, 7));
-        }
         if setup::is_ruled(false) {
             return Some(fail(RULED, 7));
         }
@@ -230,11 +304,28 @@ where
         Err(why) => return Some(fail(why, 7)),
     };
 
-    if needs_actor {
-        let Ok(layer) = write::layer_actor(bytes_of(&actor)) else {
+    let mut default_prefix = b"br".to_vec();
+    if needs_actor || (line.level == Level::Ready && parent.is_some()) {
+        let Ok(layer) = load_layer(in_folder) else {
             return Some(fail(ODD_ACTOR, 7));
         };
-        assignee = Some(write::actor_of(bytes_of(&layer)));
+        if let Some(raw_pfx) = setting::configured_prefix(&layer.runtime) {
+            default_prefix = normalize_prefix(&raw_pfx);
+        }
+        if needs_actor {
+            let raw_actor = match bytes_of(&actor) {
+                Some(a) => Some(a),
+                None => layer_lookup(b"actor", &layer.startup),
+            };
+            let trimmed_actor = match raw_actor {
+                Some(a) => {
+                    let t = trimmed_edge(a);
+                    if t.len() == 0 { None } else { Some(t.to_vec()) }
+                }
+                None => None,
+            };
+            assignee = Some(write::actor_of(bytes_of(&trimmed_actor)));
+        }
     }
 
     let as_json = is_json || is_toon;
@@ -324,7 +415,7 @@ where
                 recursive,
                 brief,
             };
-            ready(clock, &query, &text)
+            ready(&default_prefix, clock, &query, &text)
         }
         Level::Blocked => {
             let query = BlockedQuery {
