@@ -1,5 +1,10 @@
 # Report: a part of `br` in Rattle
 
+**Version**: this report is of e52763c (2026-12-22), when the port had 16 of `br`'s commands. Since then two rounds of slices have
+answered all 101 commands in their cases (`docs/SURFACE.tsv` has each one's state, worked out from the cases), and each round's gates
+are in `CHANGELOG.md` and `docs/STATE.md`. The checks below that only this report has (random runs, real trackers, planted wrong
+versions) were run on that version; it will be written again when they have run on the last.
+
 **Hold**: nobody has agreed yet to the differences in `docs/DISCREPANCIES.md`, where the port refuses what `br` answers. The
 command line, open in the last report, is read as `br` reads it now (`docs/PARITY.md`, rounds 15 and 16).
 
