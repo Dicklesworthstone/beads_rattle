@@ -44,8 +44,8 @@ br 0.7.6  ==  the spec in AnTT  ==  the code in Rattle
        tested on goldens          proved by the compiler
 ```
 
-- **The spec equals `br`**: a script captures what `br` printed for each of 19,518 cases. Each answer that the core decides
-  becomes an equation about the spec, 8,431 of them, which AnTT checks. The others, about the command line, the folder and
+- **The spec equals `br`**: a script captures what `br` printed for each of 19,748 cases. Each answer that the core decides
+  becomes an equation about the spec, 8,646 of them, which AnTT checks. The others, about the command line, the folder and
   `br`'s database, test the program itself.
 - **The code equals the spec**: every function carries `ensures { result ≡ spec … }`, but for one helper whose result is only a
   hint, and `bazel build //...` exits with 0 only if every proof goes through. The core is `#![total]`, so it is also proved to
@@ -278,11 +278,11 @@ say, from [docs/SURFACE.tsv](docs/SURFACE.tsv). A refusal that no case can hold 
 | `doctor undo` | 0 | 5 | none |
 | `history diff` | 0 | 47 | none |
 | `label rename` | 0 | 31 | DISC-051 1 |
-| `query` | 0 | 145 | DISC-114 6 |
+| `query` | 0 | 378 | DISC-114 3 |
 | `query delete` | 0 | 11 | none |
-| `query list` | 0 | 23 | DISC-114 2 |
-| `query run` | 0 | 89 | DISC-114 4 |
-| `query save` | 0 | 20 | none |
+| `query list` | 0 | 24 | DISC-114 2 |
+| `query run` | 0 | 243 | DISC-114 1 |
+| `query save` | 0 | 98 | none |
 | `stale` | 0 | 58 | DISC-048 1 |
 | `undefer` | 0 | 38 | DISC-051 1 |
 
@@ -311,8 +311,8 @@ All of them read the file with `Json.antt`, `Fields.antt`, `Issues.antt`, `Dates
 [docs/SURFACE.tsv](docs/SURFACE.tsv) lists every command and option of `br` 0.7.6, with how often agents used it in 30 days, and
 what the cases say of it: `surface.py` works each state out from `cases.tsv` and `differences.tsv`, and nothing in it is written by hand.
 Each of the 101 commands has cases: 42 are answered in all of them, and 59 have some cases that the port refuses, with their numbers. Of
-the 472 options (each command's own, and the global ones once), 407 are answered in all their cases, 31 in some, none in none, and 34
-are named by no case. Those 34 had no use in 30 days, and slices are at work on them. What that is worth in real calls is counted apart: over
+the 472 options (each command's own, and the global ones once), 429 are answered in all their cases, 28 in some, none in none, and 15
+are named by no case. Those 15 had no use in 30 days, and slices are at work on them. What that is worth in real calls is counted apart: over
 473,966 calls of 30 days, sorted by their form, the program of 6604cd3 answers 78.3 %, refuses 17.9 % only because of the state of the tracker it was
 tried on, and 3.8 % are usage errors in `br` too. None is refused for its form.
 
@@ -325,15 +325,15 @@ rattle-mega-skill:
 
 | Gate | Shows | Last |
 |---|---|---|
-| `check-spec.sh` | The spec type-checks with `antt` alone, and each golden that the core decides holds as an equation | ADMITTED, 8,431 equations |
+| `check-spec.sh` | The spec type-checks with `antt` alone, and each golden that the core decides holds as an equation | ADMITTED, 8,646 equations |
 | `bazel build //...` | Every function meets its contract, ends, and doesn't panic | exit 0 |
 | `plant-bugs.sh` | Each wrong spec, wrong program and wrong shell is caught | 690 of 690 specs, 367 of 367 programs, 987 of 987 shells, on the code before the join. On the join's slices: their wrong specs, and some of their wrong programs and shells, all caught; the rest not run (CHANGELOG) |
-| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 19,185 equal, 333 refused as agreed, 0 different, with both programs. What a refusal leaves is compared, too |
+| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 19,418 equal, 330 refused as agreed, 0 different, with both programs. What a refusal leaves is compared, too |
 | `compare_random.py` | Both programs on random files, and on each field with each kind of value | 2,500 random reads: 0 differ. 13,500 writes: 1 differs, where both refuse and `br` has made a copy of the file by then (DISC-009). 69 are refused. 21,000 of the table for reads and as many for writes: 0 differ (on e52763c) |
 | Real trackers | Both programs on the files of private trackers, `br` with a database that has just read the file | 462 real trackers, 38,393 questions in JSON and text: no wrong answer, and no refusal without a number (on the program of 0da6c50) |
 | `store_check.py` | The reader of `br`'s database, on copies of real ones, against SQLite and `br` | copies of 151 databases: no wrong answer; how many get one is below (on e52763c) |
 | `merge_check.py` | Reads and writes beside a database and a file that has changed since, on random pairs of the two, against `br` | 500 pairs, and 2,000 on the programs before: no answer differs (on e52763c) |
-| `legacy/db_after_check.py` | What each program reads after its own write, `br` against the port, with the database: the cases' state after a write leaves it out (DISC-018) | 11,764 writes that pass every case: 10,491 read the same after, 1,273 (10.8 %) don't. That is the next work |
+| `legacy/db_after_check.py` | What each program reads after its own write, `br` against the port, with the database: the cases' state after a write leaves it out (DISC-018) | On d7725b9's program, 11,764 writes that pass every case: 10,491 read the same after, 1,273 (10.8 %) don't. That is the next work (slices 40 and 41). On this one, the 106 writes of saved queries: all the same |
 
 What the real trackers hold stays out of this repository. Only counts are recorded. In place, `br` answers from its database,
 which can hold what the file doesn't: changes not yet written out, rows that its export drops, and the folder that each issue
@@ -409,13 +409,13 @@ Rattle builds only on x86-64-v3 Linux, and needs its compiler built at `3237c149
 
 ## Limitations
 
-- Of the 19,518 cases, 333 are refused, each with its number ([Commands](#commands)). Most are a folder's setup that the port doesn't follow
+- Of the 19,748 cases, 330 are refused, each with its number ([Commands](#commands)). Most are a folder's setup that the port doesn't follow
   (`metadata.json` naming another file, `.beads/redirect`, a linked git worktree: DISC-020), rules in `policy.yaml` (DISC-025), damaged
   databases where `br` goes on (DISC-026), and rich output on a terminal or in TOON for some commands (DISC-021, 035, 037, 041, 044,
   045, 048, 049, 051, 054, 114). Slices are at work on all of them
 - No program is started: `upgrade`, `doctor --selftest` and `doctor --bundle` start one, so the port refuses them (DISC-062). Rattle's
   standard library has no way to start a process, and none to speak TLS
-- What a write leaves in `br`'s database is not yet always what `br` leaves: of 11,764 writes that pass every case, 1,273 leave
+- What a write leaves in `br`'s database is not yet always what `br` leaves: on d7725b9's program, of 11,764 writes that pass every case, 1,273 leave
   a tracker whose next reads differ from `br`'s (`legacy/db_after_check.py`). The cases compare the files, and leave the database out
   (DISC-018)
 - No configuration of its own: it reads `config.yaml` and `policy.yaml` as `br` does, or refuses where it can't (DISC-020, DISC-025)
@@ -441,7 +441,7 @@ whether either would notice a wrong program.
 
 ### Can it replace `br`?
 
-Not yet. It has all 101 of `br`'s commands, and reads the command line as `br` does, but it refuses 333 of the 19,518 cases
+Not yet. It has all 101 of `br`'s commands, and reads the command line as `br` does, but it refuses 330 of the 19,748 cases
 ([Limitations](#limitations)), and after a write its database is not yet always `br`'s: 1,273 of 11,764 writes leave a tracker
 whose next reads differ. A refusal is safe, since it says so with status 7 and changes nothing; a difference after a write is not.
 

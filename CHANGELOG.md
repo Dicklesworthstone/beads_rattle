@@ -5,6 +5,23 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Text beyond ASCII in `query run`, and `query save` with all its options: slice 33 (2026-12-23)
+
+Joined on d7725b9, and checked again as one port: the spec admitted (115 modules, 13,500 declarations, 0 refused, 8,646 equations from
+goldens and the same 24 facts), `bazel build //...` exit 0, and all 19,748 cases with both programs: 19,418 equal to `br`, 330 refused
+as agreed, 0 different. Of the agreed refusals the joined program answers none.
+
+- `query run` folds `--status`, `--type`, `--desc-contains` and `--notes-contains` as Rust's `to_lowercase` does, beyond ASCII (`İ`,
+  the final sigma, `K`), and `--title-contains` and `--sort title` as SQLite's ASCII `LIKE` and `NOCASE` do; 3 cases of DISC-114 answered.
+  The 3 left are on a terminal
+- `query save` with all 29 of its options, and `query run --overdue`. Its checks and its record are the core's, proved, and slice 23's
+  writer stores them: one `query save`, where the two slices had one each
+- What each program reads after its own write: the 106 writes of saved queries read the same after `br`'s and after the port's
+- `docs/SURFACE.tsv` again: of 472 options, 429 are answered in all their cases, 28 in some, and 15 are named by no case (slices 35 and
+  38 work on them)
+
+**Not planted** (the owner's order).
+
 ### `br`'s database written, and the rare options of `doctor`, `status` and `scheduler`: slices 23 and 34 (2026-12-23)
 
 Joined on cfb75a4, and checked again as one port: the spec admitted (114 modules, 13,285 declarations, 0 refused, 8,431 equations from
