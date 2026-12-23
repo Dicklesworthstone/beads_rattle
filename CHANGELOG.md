@@ -5,6 +5,26 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### The swarm's commands, and the other options of `update` and `create`: slices 10 and 11 (2026-12-22)
+
+Joined with the eleven slices below, and checked again as one port: the spec admitted (78 modules, 10,190 declarations, 0 refused; 7,017
+equations from goldens), `bazel build //...` exit 0, and all 17,049 cases with both programs: 15,173 equal to `br`, 1,876 refused as agreed,
+0 different. The 466 new cases were captured in the joined tree, each three times with equal results.
+
+- `coordination status`, `scheduler`, `capacity exemptions`, `capacity exempt`, `capacity renew`, `capacity revoke`, `audit log`,
+  `audit summary`, `audit record`, `audit coordination`, `audit label` (slice 10). Where `br` writes only to tables of its database that
+  never reach the file, or answers with an id made from its process id, the port refuses: DISC-055, DISC-056. TOON and the panels for a
+  terminal: DISC-054. Titles beyond the table of widths that the port has: DISC-110
+- `update --type`, `-t`, `--due`, `--defer`, `--estimate`, `--parent`, `--external-ref`, `--source-repo`, `--source-repo-path`,
+  `--agent-context`, and `create --due`, `--defer`, `--ephemeral`, `--agent-context`, `--dry-run`, `--file` (slice 11), which were refused
+  under DISC-024. Dates without a zone are read in UTC alone, and refused where the time zone is another (DISC-068); seven facts in
+  `VectorsChanging.antt` say so, and are no goldens. A float or a YAML anchor in `--agent-context`: DISC-057. Names matched only by Unicode
+  case folding in `create --file`: DISC-058
+- The join needed the same three mends as before, by hand: one `mod zone;` for the four slices that use it, slice 02's `--fields` with
+  JSON, and its agreed refusal that the joined port answers
+
+**Not planted**: neither slice ran its wrong cores or shells (the owner's order). Wrong specs: 10 43, 11 45, all caught.
+
 ### Text output, the options of the reads, settings, gates, links, figures, lint, labels, the modes of `sync`, and help: eleven slices of a fleet (2026-12-22)
 
 Eleven slices, written by a fleet of agents, each from cases to proved code in a tree of its own (`slices/`), then joined and checked again

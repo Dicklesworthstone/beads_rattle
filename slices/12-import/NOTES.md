@@ -68,12 +68,12 @@ Discrepancy numbers: `DISC-059`, `DISC-060`
 ## Shared files touched
 - `alone/types.antt` (added `KnownRow`, `Exported`)
 - `beads_rattle/specs/Lib.antt` (added `pub mod Importing`)
-- `beads_rattle/proofs/Lib.antt` (added `pub mod VectorsImporting`; will add `pub mod Importing` + proof exports in Step 7)
-- `beads_rattle/proofs/Invariants.antt` (added `use Rattle.beads_rattle.specs.Importing as importing` under `-- of slice 12` and loop invariants under `-- invariants of slice 12: the other modes of sync`)
+- `beads_rattle/proofs/Lib.antt` (added `pub mod Importing`, `pub mod VectorsImporting`, and exported the 11 proof answers from `Importing`)
+- `beads_rattle/proofs/Invariants.antt` (added `use Rattle.beads_rattle.specs.Importing as importing` under `-- of slice 12` and all 19 loop invariants under `-- invariants of slice 12: the other modes of sync`)
 - `beads_rattle/src/lib.rt` (added `pub mod importing;`, `KnownRow`, `Exported`)
 - `beads_rattle/src/sync.rt` (made `has_mark`, `push_truth`, `policy_of` `pub`)
 - `shell/src/store/standing.rt` (added `pub fn reconcile_state`)
-- `shell/src/write.rt` (added `pub fn write_base`)
+- `shell/src/write.rt` (added `pub fn write_base`, `pub fn take_base_lock`, `pub fn take_db_lock`)
 - `shell/src/lib.rt` (added `pub mod importing;`)
 - `tool/src/main.rt` (wired `shell::importing::run(...)` before `shell::run(...)`)
 
@@ -82,14 +82,19 @@ Discrepancy numbers: `DISC-059`, `DISC-060`
    - `sync --import-only` (text, without `-q`) when `issues.jsonl` is missing (`No JSONL file found at /.../tmpXXXXXX/.beads/issues.jsonl`) — implemented in `shell/src/importing.rt`, while `cases.py` golden-tests `--json`, `--robot`, and `-q` which are deterministic.
    - `sync --reconcile --dry-run --json` / `--robot` / `BR_OUTPUT_FORMAT=json` (prints `"jsonl_path": "/.../tmpXXXXXX/.beads/issues.jsonl"` and real-clock `"mtime"`). Currently refused under DISC-060 because it cannot be golden-tested until `oracle.py` scrubs paths and mtimes for `sync` (observed in Round 1 & 2 `ask` cases `b_dry_fmt_json`, `e_witness_q`, `e_additive_q`, `e_migrate_settled`).
    - `sync --witness` (text/JSON), `sync --reconcile-additive` (all non-error runs, including `-q`), `sync --migrate-source-repo-path` (non-`-q`), `sync --flush-only --force --manifest` (prints manifest path), and `sync --import-only --skip-invalid-records` (leaves PID-named `.beads/issues.jsonl.<PID>.tmp` file).
-2. **Not counted metrics** (repeated in `DISCREPANCIES.md` and final reply):
+2. **fsqlite #215 crash in `br` 0.7.6 on `--import-only --no-db` with both ephemeral/wisp rows and a non-empty blocked cache** (discovered by `random` seed 7, confirmed via `ask` on `t_blocked_wisp` / `t_related_wisp` / `t_closed_wisp` / `t_blocked_wisp_force`): when `issues.jsonl` has a wisp/ephemeral row (triggering coverage-drift re-import without `--force`/`--rebuild`) *and* at least one kept issue is blocked (populating `blocked_issues_cache` during `--no-db` startup), `br` 0.7.6 crashes with exit 7 on the second `rebuild_blocked_cache(true)` in the same in-memory fsqlite DB due to fsqlite phantom B-tree entries after bulk `DELETE`, whereas `--force` succeeds because it replaces the DB. The port cleanly computes the import result instead of reproducing the fsqlite crash.
+3. **Not counted metrics** (repeated in `DISCREPANCIES.md` and final reply):
    - Under `DISC-059`: how many of the 2,510 `--import-only` calls hit a DB that does not already match `issues.jsonl` (changed hash, missing `last_import_time`, coverage drift, no DB without `--no-db`, or `--force`/`--rebuild`/`--skip-invalid-records` without `--no-db`), and how many of the `--flush-only --force` calls hit a dirty/diverged DB vs a settled DB.
    - Under `DISC-060`: how many of the `--reconcile --dry-run` calls (out of 74 `--reconcile` / 126 `--dry-run`) request JSON/robot output vs text output.
 
 ## Gates
-- `cases`: `253 cases of the slice; 158 are answered by br` (`14008 in all`)
-- `clauses`: `14008 cases, 14008 named by a clause`
-- `spec`: `148 equations in VectorsImporting` (`819 declaration(s) admitted, 0 not, in 2.92 s`; `ADMITTED`)
-- `plant spec`: `{"verdict": "PASS", "planted": 16, "CAUGHT": 16, "SURVIVED": 0, ...}` (before owner order; re-plant after saturation tweak: not planted)
-- `plant code`: not planted (owner order: no more planted bugs)
-- `plant shell`: not planted (owner order: no more planted bugs)
+- `cases`: `255 cases of the slice; 160 are answered by br` (`14010 in all`)
+- `clauses`: `14010 cases, 14010 named by a clause`
+- `spec`: `{"verdict": "ADMITTED", "status": 0, "modules": 20, "declarations": 821, "not_admitted": 0, "left_to_the_build": [], "only_equations": 150, "stand_in_types": true, "seconds": 2.71, "project": null}` (`150 equations in VectorsImporting`)
+- `plant spec`: `{"verdict": "PASS", "planted": 16, "CAUGHT": 16, "SURVIVED": 0, ...}` (completed before owner order; final spec after policy-header/force-rebuild fixes: not planted)
+- `plant code`: not planted (owner order 21:27: PLANT IS OFF)
+- `plant shell`: not planted (owner order 21:27: PLANT IS OFF)
+- `build`: `BUILT AND PROVED: bazel build //... exit 0`
+- `run`: `233 of 255 cases match the original (stderr not compared), and 22 are refused as agreed in DISC-021, DISC-022, DISC-059, DISC-060. 13755 others weren't asked` (`{"verdict": "PART", "passed": 233, "refused_as_agreed": 22, "failed": 0, ...}`)
+- `run-all`: `RUN-ALL IS OFF (12-22 21:27): the join runs all cases. Your gates are build and run; print READY when they pass` (`sync_flush_opt_force`, `sync_flush_opt_force_short`, and `sync_status_opt_force` individually verified via `diff`: exit 0, identical output)
+- `random`: ran `random 200 7` (caught 2 real spec bugs — non-strict policy header on `--flush-only --force` text and `--force --rebuild` prefix skip — both fixed, proved, and added to `cases.py`; remaining seed-7 diffs were `br` 0.7.6's fsqlite #215 in-memory blocked-cache crash documented under `OPEN`)

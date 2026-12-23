@@ -1,0 +1,951 @@
+//! Shell helpers for slice 11: `--agent-context` `@file` (including bounded YAML-to-JSON, DISC-057),
+//! markdown bulk import (`br create --file` / `-f`, S31.9), and non-UTC refusal wiring (DISC-068).
+
+use crate::line::{Key, Level, Line};
+use crate::{
+    asked, bytes_of, fail, finished, folder_here, opened, refused, setup, store, write, zone,
+    SET_UP_OTHERWISE, SHUT,
+};
+use beads_rattle::answer::push_quoted;
+use beads_rattle::text::is_same;
+use beads_rattle::{Creation, Date, Imported, Named};
+use std::env;
+use std::fs;
+use std::path::Path;
+
+const MAX_MARKDOWN_BYTES: usize = 10 * 1024 * 1024;
+const MAX_YAML_DEPTH: usize = 64;
+
+fn byte(s: &[u8], i: usize) -> u8 {
+    match s.get(i) {
+        Some(&b) => b,
+        None => 0,
+    }
+}
+
+fn trim_ascii_spaces(s: &[u8]) -> &[u8] {
+    let mut left = s;
+    while byte(left, 0) == 32 || byte(left, 0) == 9 {
+        left = left.get(1..).unwrap_or(b"");
+    }
+    while left.len() != 0 && (byte(left, left.len() - 1) == 32 || byte(left, left.len() - 1) == 9) {
+        left = left.get(..left.len() - 1).unwrap_or(b"");
+    }
+    left
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    48 <= b && b <= 57
+}
+
+fn is_hex_digit(b: u8) -> bool {
+    is_ascii_digit(b) || (65 <= b && b <= 70) || (97 <= b && b <= 102)
+}
+
+fn eq_ascii_ci(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        let mut x = byte(a, i);
+        let mut y = byte(b, i);
+        if 65 <= x && x <= 90 {
+            x += 32;
+        }
+        if 65 <= y && y <= 90 {
+            y += 32;
+        }
+        if x != y {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// ---- Bounded YAML-to-JSON reader (DISC-057)
+
+/// Rejects control chars and Unicode line breaks where YAML differs from simple line-based parsing.
+fn is_printable_yaml(text: &[u8]) -> bool {
+    if std::str::from_utf8(text).is_err() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < text.len() {
+        let one = byte(text, i);
+        let next = byte(text, i.wrapping_add(1));
+        let third = byte(text, i.wrapping_add(2));
+        if (one < 32 && one != 9 && one != 10 && !(one == 13 && next == 10)) || one == 127 {
+            return false;
+        }
+        if (one == 194 && 128 <= next && next <= 159)
+            || (one == 226 && next == 128 && (third == 168 || third == 169))
+            || (one == 239 && ((next == 187 && third == 191) || (next == 191 && (third == 190 || third == 191))))
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Strips a trailing `# ...` comment outside quotes. Returns `None` if a quote is unclosed on the line.
+fn strip_yaml_comment(s: &[u8]) -> Option<&[u8]> {
+    let (mut in_single, mut in_double) = (false, false);
+    let mut i = 0usize;
+    while i < s.len() {
+        let c = byte(s, i);
+        if in_single {
+            if c == 39 {
+                if byte(s, i.wrapping_add(1)) == 39 {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if c == 92 {
+                if i.wrapping_add(1) >= s.len() {
+                    return None;
+                }
+                i += 2;
+                continue;
+            }
+            if c == 34 {
+                in_double = false;
+            }
+        } else if c == 39 {
+            in_single = true;
+        } else if c == 34 {
+            in_double = true;
+        } else if c == 35 && (i == 0 || byte(s, i - 1) == 32 || byte(s, i - 1) == 9) {
+            return Some(trim_ascii_spaces(s.get(..i).unwrap_or(b"")));
+        }
+        i += 1;
+    }
+    if in_single || in_double {
+        return None;
+    }
+    Some(trim_ascii_spaces(s))
+}
+
+/// Position of a block mapping `:` outside quotes and flow brackets, followed by space/tab/end.
+fn find_mapping_colon(s: &[u8]) -> Option<usize> {
+    let (mut in_single, mut in_double) = (false, false);
+    let (mut bracket, mut brace) = (0usize, 0usize);
+    let mut i = 0usize;
+    while i < s.len() {
+        let c = byte(s, i);
+        if in_single {
+            if c == 39 {
+                if byte(s, i.wrapping_add(1)) == 39 {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if c == 92 {
+                i += 2;
+                continue;
+            }
+            if c == 34 {
+                in_double = false;
+            }
+        } else if c == 39 {
+            in_single = true;
+        } else if c == 34 {
+            in_double = true;
+        } else if c == 91 {
+            bracket = bracket.saturating_add(1);
+        } else if c == 93 {
+            if bracket == 0 {
+                return None;
+            }
+            bracket -= 1;
+        } else if c == 123 {
+            brace = brace.saturating_add(1);
+        } else if c == 125 {
+            if brace == 0 {
+                return None;
+            }
+            brace -= 1;
+        } else if c == 58 && bracket == 0 && brace == 0 {
+            if i.wrapping_add(1) == s.len() || byte(s, i.wrapping_add(1)) == 32 || byte(s, i.wrapping_add(1)) == 9 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_seq_item(content: &[u8]) -> bool {
+    is_same(content, b"-") || (2 <= content.len() && byte(content, 0) == 45 && byte(content, 1) == 32)
+}
+
+/// Validates a JSON-compatible double-quoted YAML string and returns the slice including quotes + end offset.
+fn take_double_quoted(s: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
+    if byte(s, start) != 34 {
+        return None;
+    }
+    let mut i = start.wrapping_add(1);
+    while i < s.len() {
+        let c = byte(s, i);
+        if c < 32 {
+            return None;
+        }
+        if c == 34 {
+            let end = i.wrapping_add(1);
+            return Some((s.get(start..end)?.to_vec(), end));
+        }
+        if c == 92 {
+            let esc = byte(s, i.wrapping_add(1));
+            if esc == 34 || esc == 92 || esc == 47 || esc == 98 || esc == 102 || esc == 110 || esc == 114 || esc == 116 {
+                i += 2;
+                continue;
+            }
+            if esc == 117 {
+                if i.wrapping_add(5) >= s.len()
+                    || !is_hex_digit(byte(s, i + 2))
+                    || !is_hex_digit(byte(s, i + 3))
+                    || !is_hex_digit(byte(s, i + 4))
+                    || !is_hex_digit(byte(s, i + 5))
+                {
+                    return None;
+                }
+                i += 6;
+                continue;
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parses a single-quoted YAML string into unescaped raw bytes + end offset.
+fn take_single_quoted(s: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
+    if byte(s, start) != 39 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut i = start.wrapping_add(1);
+    while i < s.len() {
+        let c = byte(s, i);
+        if c == 39 {
+            if byte(s, i.wrapping_add(1)) == 39 {
+                out.push(39);
+                i += 2;
+                continue;
+            }
+            return Some((out, i.wrapping_add(1)));
+        }
+        out.push(c);
+        i += 1;
+    }
+    None
+}
+
+fn is_yaml_indicator(b: u8) -> bool {
+    for &c in b"-?:,[]{}#&*!|>'\"%@`" {
+        if b == c {
+            return true;
+        }
+    }
+    false
+}
+
+/// Converts a plain YAML scalar to a JSON token. Refuses floats, `-0`, octals/hex, and YAML indicators (DISC-057).
+fn plain_scalar_to_json(raw: &[u8]) -> Option<Vec<u8>> {
+    let s = trim_ascii_spaces(raw);
+    if s.len() == 0 {
+        return Some(b"null".to_vec());
+    }
+    let first = byte(s, 0);
+    if is_yaml_indicator(first) && !(first == 45 && 2 <= s.len() && is_ascii_digit(byte(s, 1))) {
+        return None;
+    }
+    if s.contains(&44) || s.contains(&91) || s.contains(&93) || s.contains(&123) || s.contains(&125) {
+        return None;
+    }
+    if find_mapping_colon(s).is_some() {
+        return None;
+    }
+    if is_same(s, b"null") || is_same(s, b"Null") || is_same(s, b"NULL") || is_same(s, b"~") {
+        return Some(b"null".to_vec());
+    }
+    if is_same(s, b"true") || is_same(s, b"True") || is_same(s, b"TRUE") {
+        return Some(b"true".to_vec());
+    }
+    if is_same(s, b"false") || is_same(s, b"False") || is_same(s, b"FALSE") {
+        return Some(b"false".to_vec());
+    }
+    if eq_ascii_ci(s, b".inf")
+        || eq_ascii_ci(s, b"+.inf")
+        || eq_ascii_ci(s, b"-.inf")
+        || eq_ascii_ci(s, b".nan")
+    {
+        return None;
+    }
+    if first == 43 || first == 45 || first == 46 || is_ascii_digit(first) {
+        if is_same(s, b"0") {
+            return Some(b"0".to_vec());
+        }
+        let digits = if first == 45 { s.get(1..).unwrap_or(b"") } else { s };
+        let is_pure_int = first != 43
+            && first != 46
+            && digits.len() != 0
+            && byte(digits, 0) != 48
+            && digits.iter().all(|b| is_ascii_digit(*b));
+        if is_pure_int {
+            return Some(s.to_vec());
+        }
+        return None;
+    }
+    let mut out = Vec::new();
+    push_quoted(&mut out, s);
+    Some(out)
+}
+
+/// Parses a mapping key into its JSON-quoted form (`"..."`).
+fn yaml_key_to_json(raw: &[u8]) -> Option<Vec<u8>> {
+    let s = trim_ascii_spaces(raw);
+    if s.len() == 0 {
+        return None;
+    }
+    let first = byte(s, 0);
+    if first == 34 {
+        let (quoted, end) = take_double_quoted(s, 0)?;
+        if end != s.len() {
+            return None;
+        }
+        return Some(quoted);
+    }
+    if first == 39 {
+        let (raw_bytes, end) = take_single_quoted(s, 0)?;
+        if end != s.len() {
+            return None;
+        }
+        let mut out = Vec::new();
+        push_quoted(&mut out, &raw_bytes);
+        return Some(out);
+    }
+    if is_same(s, b"<<") || is_yaml_indicator(first) {
+        return None;
+    }
+    if s.contains(&44) || s.contains(&91) || s.contains(&93) || s.contains(&123) || s.contains(&125) {
+        return None;
+    }
+    // Refuse typed keys (booleans/null/numbers) so key serialization never diverges from serde_yml.
+    if first == 43
+        || first == 45
+        || first == 46
+        || is_ascii_digit(first)
+        || is_same(s, b"null")
+        || is_same(s, b"Null")
+        || is_same(s, b"NULL")
+        || is_same(s, b"~")
+        || is_same(s, b"true")
+        || is_same(s, b"True")
+        || is_same(s, b"TRUE")
+        || is_same(s, b"false")
+        || is_same(s, b"False")
+        || is_same(s, b"FALSE")
+    {
+        return None;
+    }
+    let mut out = Vec::new();
+    push_quoted(&mut out, s);
+    Some(out)
+}
+
+fn skip_ws(s: &[u8], mut i: usize) -> usize {
+    while i < s.len() && (byte(s, i) == 32 || byte(s, i) == 9) {
+        i += 1;
+    }
+    i
+}
+
+/// Parses one flow value (scalar, `[...]`, or `{...}`) starting at `pos`, returning JSON bytes and new offset.
+#[partial]
+fn parse_flow_value(s: &[u8], start: usize, depth: usize) -> Option<(Vec<u8>, usize)> {
+    if MAX_YAML_DEPTH < depth {
+        return None;
+    }
+    let i = skip_ws(s, start);
+    if i >= s.len() {
+        return None;
+    }
+    let first = byte(s, i);
+    if first == 34 {
+        return take_double_quoted(s, i);
+    }
+    if first == 39 {
+        let (raw, end) = take_single_quoted(s, i)?;
+        let mut out = Vec::new();
+        push_quoted(&mut out, &raw);
+        return Some((out, end));
+    }
+    if first == 91 {
+        let mut out = vec![91];
+        let mut cur = skip_ws(s, i.wrapping_add(1));
+        if byte(s, cur) == 93 {
+            out.push(93);
+            return Some((out, cur.wrapping_add(1)));
+        }
+        let mut first_item = true;
+        loop {
+            if !first_item {
+                out.push(44);
+            }
+            first_item = false;
+            let (val, next) = parse_flow_value(s, cur, depth + 1)?;
+            out.extend_from_slice(&val);
+            cur = skip_ws(s, next);
+            let sep = byte(s, cur);
+            if sep == 93 {
+                out.push(93);
+                return Some((out, cur.wrapping_add(1)));
+            }
+            if sep != 44 {
+                return None;
+            }
+            cur = skip_ws(s, cur.wrapping_add(1));
+        }
+    }
+    if first == 123 {
+        let mut out = vec![123];
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        let mut cur = skip_ws(s, i.wrapping_add(1));
+        if byte(s, cur) == 125 {
+            out.push(125);
+            return Some((out, cur.wrapping_add(1)));
+        }
+        let mut first_item = true;
+        loop {
+            let is_quoted_key = byte(s, cur) == 34 || byte(s, cur) == 39;
+            let (key_json, after_key) = if byte(s, cur) == 34 {
+                take_double_quoted(s, cur)?
+            } else if byte(s, cur) == 39 {
+                let (raw, end) = take_single_quoted(s, cur)?;
+                let mut q = Vec::new();
+                push_quoted(&mut q, &raw);
+                (q, end)
+            } else {
+                let mut end = cur;
+                while end < s.len() && byte(s, end) != 58 && byte(s, end) != 44 && byte(s, end) != 125 {
+                    end += 1;
+                }
+                let raw_key = s.get(cur..end)?;
+                (yaml_key_to_json(raw_key)?, end)
+            };
+            if seen.iter().any(|k| is_same(k, &key_json)) {
+                return None;
+            }
+            seen.push(key_json.clone());
+            cur = skip_ws(s, after_key);
+            if byte(s, cur) != 58 {
+                return None;
+            }
+            // In YAML 1.2 flow maps, an unquoted key requires whitespace after `:` (or else `a:1` is one scalar key).
+            if !is_quoted_key {
+                let next_b = byte(s, cur.wrapping_add(1));
+                if next_b != 32 && next_b != 9 {
+                    return None;
+                }
+            }
+            cur = skip_ws(s, cur.wrapping_add(1));
+            let (val, next) = parse_flow_value(s, cur, depth + 1)?;
+            if !first_item {
+                out.push(44);
+            }
+            first_item = false;
+            out.extend_from_slice(&key_json);
+            out.push(58);
+            out.extend_from_slice(&val);
+            cur = skip_ws(s, next);
+            let sep = byte(s, cur);
+            if sep == 125 {
+                out.push(125);
+                return Some((out, cur.wrapping_add(1)));
+            }
+            if sep != 44 {
+                return None;
+            }
+            cur = skip_ws(s, cur.wrapping_add(1));
+        }
+    }
+    let mut end = i;
+    while end < s.len() {
+        let c = byte(s, end);
+        if c == 44 || c == 93 || c == 125 {
+            break;
+        }
+        end += 1;
+    }
+    let slice = trim_ascii_spaces(s.get(i..end)?);
+    if slice.len() == 0 {
+        return None;
+    }
+    Some((plain_scalar_to_json(slice)?, end))
+}
+
+#[partial]
+fn parse_inline_value(raw: &[u8], depth: usize) -> Option<Vec<u8>> {
+    let s = trim_ascii_spaces(raw);
+    if s.len() == 0 {
+        return Some(b"null".to_vec());
+    }
+    let (val, end) = parse_flow_value(s, 0, depth)?;
+    if skip_ws(s, end) != s.len() {
+        return None;
+    }
+    Some(val)
+}
+
+#[derive(Drop)]
+struct YLine {
+    indent: usize,
+    content: Vec<u8>,
+}
+
+#[partial]
+fn parse_block_seq(lines: &[YLine], pos: &mut usize, base: usize, depth: usize) -> Option<Vec<u8>> {
+    if MAX_YAML_DEPTH < depth {
+        return None;
+    }
+    let mut out = vec![91];
+    let mut first = true;
+    while let Some(line) = lines.get(*pos) {
+        if line.indent != base || !is_seq_item(&line.content) {
+            break;
+        }
+        *pos += 1;
+        if !first {
+            out.push(44);
+        }
+        first = false;
+        let after = line.content.get(1..).unwrap_or(b"");
+        if byte(after, 0) == 9 {
+            return None;
+        }
+        let rest = trim_ascii_spaces(after);
+        if rest.len() == 0 {
+            if let Some(next) = lines.get(*pos) {
+                if base < next.indent {
+                    let val = parse_block(lines, pos, base + 1, depth + 1)?;
+                    out.extend_from_slice(&val);
+                    continue;
+                }
+            }
+            out.extend_from_slice(b"null");
+            continue;
+        }
+        if is_seq_item(rest) || find_mapping_colon(rest).is_some() {
+            // Compact nested collections on the `- ` line are outside the basic YAML subset (DISC-057).
+            return None;
+        }
+        if let Some(next) = lines.get(*pos) {
+            if base < next.indent {
+                return None;
+            }
+        }
+        let val = parse_inline_value(rest, depth + 1)?;
+        out.extend_from_slice(&val);
+    }
+    if let Some(next) = lines.get(*pos) {
+        if base < next.indent {
+            return None;
+        }
+    }
+    out.push(93);
+    Some(out)
+}
+
+#[partial]
+fn parse_block_map(lines: &[YLine], pos: &mut usize, base: usize, depth: usize) -> Option<Vec<u8>> {
+    if MAX_YAML_DEPTH < depth {
+        return None;
+    }
+    let mut out = vec![123];
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    let mut first = true;
+    while let Some(line) = lines.get(*pos) {
+        if line.indent != base || is_seq_item(&line.content) {
+            break;
+        }
+        let colon_at = find_mapping_colon(&line.content)?;
+        let key_json = yaml_key_to_json(line.content.get(..colon_at).unwrap_or(b""))?;
+        if seen.iter().any(|k| is_same(k, &key_json)) {
+            return None;
+        }
+        seen.push(key_json.clone());
+        let after = line.content.get(colon_at.wrapping_add(1)..).unwrap_or(b"");
+        if byte(after, 0) == 9 {
+            return None;
+        }
+        let raw_val = trim_ascii_spaces(after);
+        *pos += 1;
+        if !first {
+            out.push(44);
+        }
+        first = false;
+        out.extend_from_slice(&key_json);
+        out.push(58);
+        if raw_val.len() == 0 {
+            if let Some(next) = lines.get(*pos) {
+                if base < next.indent {
+                    let val = parse_block(lines, pos, base + 1, depth + 1)?;
+                    out.extend_from_slice(&val);
+                    continue;
+                }
+                if next.indent == base && is_seq_item(&next.content) {
+                    let val = parse_block_seq(lines, pos, base, depth + 1)?;
+                    out.extend_from_slice(&val);
+                    continue;
+                }
+            }
+            out.extend_from_slice(b"null");
+            continue;
+        }
+        if let Some(next) = lines.get(*pos) {
+            if base < next.indent {
+                return None;
+            }
+        }
+        let val = parse_inline_value(raw_val, depth + 1)?;
+        out.extend_from_slice(&val);
+    }
+    if let Some(next) = lines.get(*pos) {
+        if base < next.indent {
+            return None;
+        }
+    }
+    out.push(125);
+    Some(out)
+}
+
+#[partial]
+fn parse_block(lines: &[YLine], pos: &mut usize, min_indent: usize, depth: usize) -> Option<Vec<u8>> {
+    if MAX_YAML_DEPTH < depth {
+        return None;
+    }
+    let Some(line) = lines.get(*pos) else {
+        return Some(b"null".to_vec());
+    };
+    if line.indent < min_indent {
+        return Some(b"null".to_vec());
+    }
+    let base = line.indent;
+    if is_seq_item(&line.content) {
+        return parse_block_seq(lines, pos, base, depth);
+    }
+    if find_mapping_colon(&line.content).is_some() {
+        return parse_block_map(lines, pos, base, depth);
+    }
+    *pos += 1;
+    if let Some(next) = lines.get(*pos) {
+        if base < next.indent {
+            return None;
+        }
+    }
+    parse_inline_value(&line.content, depth)
+}
+
+/// Parses a bounded YAML document into JSON bytes. Returns `None` on invalid YAML or unsupported features (DISC-057).
+#[partial]
+pub fn yaml_to_json(text: &[u8]) -> Option<Vec<u8>> {
+    if !is_printable_yaml(text) {
+        return None;
+    }
+    let mut lines: Vec<YLine> = Vec::new();
+    let mut seen_doc = false;
+    let mut rest: &[u8] = text;
+    while rest.len() != 0 {
+        let mut end = 0usize;
+        while end < rest.len() && byte(rest, end) != 10 {
+            end += 1;
+        }
+        let mut line = rest.get(..end).unwrap_or(b"");
+        rest = rest.get(end.saturating_add(1)..).unwrap_or(b"");
+        if line.len() != 0 && byte(line, line.len() - 1) == 13 {
+            line = line.get(..line.len() - 1).unwrap_or(b"");
+        }
+        let mut indent = 0usize;
+        while indent < line.len() && byte(line, indent) == 32 {
+            indent += 1;
+        }
+        let after = line.get(indent..).unwrap_or(b"");
+        if byte(after, 0) == 9 {
+            return None;
+        }
+        let clean = strip_yaml_comment(after)?;
+        if clean.len() == 0 {
+            continue;
+        }
+        if indent == 0 && (is_same(clean, b"---") || is_same(clean, b"...")) {
+            if is_same(clean, b"---") && lines.len() == 0 && !seen_doc {
+                seen_doc = true;
+                continue;
+            }
+            return None;
+        }
+        if indent == 0
+            && ((4 <= clean.len() && is_same(clean.get(..3).unwrap_or(b""), b"---") && (byte(clean, 3) == 32 || byte(clean, 3) == 9))
+                || (4 <= clean.len() && is_same(clean.get(..3).unwrap_or(b""), b"...") && (byte(clean, 3) == 32 || byte(clean, 3) == 9)))
+        {
+            return None;
+        }
+        lines.push(YLine { indent, content: clean.to_vec() });
+    }
+    if lines.len() == 0 {
+        return Some(b"null".to_vec());
+    }
+    let mut pos = 0usize;
+    let json = parse_block(&lines, &mut pos, 0, 0)?;
+    if pos != lines.len() {
+        return None;
+    }
+    Some(json)
+}
+
+/// The extension of a Unix path, matching Rust's `Path::extension`.
+fn path_ext(path: &[u8]) -> Option<&[u8]> {
+    let mut end = path.len();
+    while 0 < end && byte(path, end - 1) == 47 {
+        end -= 1;
+    }
+    let trimmed = path.get(..end).unwrap_or(b"");
+    let mut start = trimmed.len();
+    while 0 < start && byte(trimmed, start - 1) != 47 {
+        start -= 1;
+    }
+    let name = trimmed.get(start..).unwrap_or(b"");
+    if name.len() == 0 || is_same(name, b".") || is_same(name, b"..") {
+        return None;
+    }
+    let mut dot = name.len();
+    while 0 < dot {
+        dot -= 1;
+        if byte(name, dot) == 46 {
+            return if dot == 0 { None } else { name.get(dot + 1..) };
+        }
+    }
+    None
+}
+
+fn has_parent_dir(path: &[u8]) -> bool {
+    path.split(|b| *b == 47).any(|seg| is_same(seg, b".."))
+}
+
+// ---- `--agent-context` resolution (S31.6)
+
+fn is_yaml_path(path: &[u8]) -> bool {
+    match path_ext(path) {
+        Some(ext) => eq_ascii_ci(ext, b"yaml") || eq_ascii_ci(ext, b"yml"),
+        None => false,
+    }
+}
+
+/// Resolves `--agent-context` value: inline JSON stays `"agent_context"`, `@path` reads JSON or YAML from `start`
+/// and becomes `"agent_context_file"`. Returns `None` if `@path` can't be read or fails YAML parsing.
+#[unconfined]
+#[partial]
+pub fn agent_context_arg(start: &Path, raw: &[u8]) -> Option<Named> {
+    let trimmed = write::trimmed(raw);
+    if trimmed.len() == 0 {
+        return Some(Named { key: b"agent_context".to_vec(), text: Vec::new() });
+    }
+    if byte(trimmed, 0) == 64 {
+        let path_bytes = trimmed.get(1..).unwrap_or(b"");
+        let path_str = std::str::from_utf8(path_bytes).ok()?;
+        if path_str.len() == 0 {
+            return None;
+        }
+        let full = start.join(path_str);
+        let bytes = fs::read(full).ok()?;
+        if std::str::from_utf8(&bytes).is_err() {
+            return None;
+        }
+        let body = if is_yaml_path(path_bytes) {
+            yaml_to_json(&bytes)?
+        } else {
+            bytes
+        };
+        return Some(Named { key: b"agent_context_file".to_vec(), text: body });
+    }
+    Some(Named { key: b"agent_context".to_vec(), text: raw.to_vec() })
+}
+
+// ---- `create --file` / `-f` (S31.9)
+
+fn is_markdown_ext(path: &[u8]) -> bool {
+    match path_ext(path) {
+        Some(ext) => eq_ascii_ci(ext, b"md") || eq_ascii_ci(ext, b"markdown"),
+        None => false,
+    }
+}
+
+/// Validates and reads a markdown import file as `br` does (`parse_markdown_file`).
+#[unconfined]
+#[partial]
+fn read_markdown(start: &Path, path_str: &str) -> Option<Vec<u8>> {
+    let raw = path_str.as_bytes();
+    if !is_markdown_ext(raw) || has_parent_dir(raw) {
+        return None;
+    }
+    let full = start.join(path_str);
+    let meta = fs::symlink_metadata(&full).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || (MAX_MARKDOWN_BYTES as u64) < meta.len() {
+        return None;
+    }
+    let content = fs::read(&full).ok()?;
+    if MAX_MARKDOWN_BYTES < content.len() || std::str::from_utf8(&content).is_err() {
+        return None;
+    }
+    Some(content)
+}
+
+fn has_import_file(line: &Line) -> bool {
+    if line.level != Level::Create {
+        return false;
+    }
+    for one in &line.given {
+        if one.opt.key == Key::ImportFile {
+            return true;
+        }
+    }
+    false
+}
+
+/// `br create --file` / `-f` (S31.9). Returns `None` if the command is not `create --file`.
+#[unconfined]
+#[partial]
+pub fn run<S, C>(line: &Line, import_seeds: S, import_create: C) -> Option<u8>
+where
+    S: Fn(&Date, &[u8]) -> Vec<Vec<u8>> + Drop,
+    C: Fn(&Date, bool, bool, &Creation, &[u8], &[u8], &[u64], &[u8]) -> Result<Imported, usize> + Drop,
+    requires seeds_any { (arguments : _) → S-Fn.pre import_seeds arguments }
+    requires creates_any { (arguments : _) → C-Fn.pre import_create arguments }
+{
+    if !has_import_file(line) {
+        return None;
+    }
+    let Ok(start) = env::current_dir() else {
+        return Some(fail("error: cannot read the current folder\n", 7));
+    };
+    let mut it = match asked(line) {
+        Ok(it) => it,
+        Err(status) => return Some(status),
+    };
+    let Some(import_path) = it.import_file.clone() else {
+        return None;
+    };
+    if setup::go_to_tracker().is_none() {
+        return Some(fail("error: no .beads/ here or in a folder above\n", 7));
+    }
+    if setup::is_unloadable(setup::Kind::Write) {
+        return Some(fail(SET_UP_OTHERWISE, 7));
+    }
+    if !it.no_db && store::is_hidden("beads.db") {
+        return Some(fail(SHUT, 7));
+    }
+    if !it.json && !it.quiet && !it.new.silent && (setup::is_in_another_format() || setup::is_in_colors()) {
+        return Some(fail(
+            "error: br would print this as BR_OUTPUT_FORMAT or TOON_DEFAULT_FORMAT says, or in colors to a terminal, and the \
+             port prints plain text: add --json or --quiet\n",
+            7,
+        ));
+    }
+    let mut opened = match opened(&mut it, None) {
+        Ok(opened) => opened,
+        Err(status) => return Some(status),
+    };
+    if setup::is_creation_set_otherwise() {
+        return Some(fail(SET_UP_OTHERWISE, 7));
+    }
+    if let Some(name) = it.unported {
+        return Some(fail(&format!("error: the port doesn't take {name} of br create\n"), 7));
+    }
+    if it.is_minus {
+        return Some(fail("error: --estimate is below 0\n", 7));
+    }
+    if it.has_title {
+        return Some(fail("error: --file cannot be combined with title arguments\n", 7));
+    }
+    if it.has_ext_ref {
+        return Some(fail("error: --external-ref is not supported with --file\n", 7));
+    }
+    let Some(md) = read_markdown(&start, import_path.as_str()) else {
+        return Some(fail(
+            "error: the file of --file must have .md or .markdown extension, no '..', exist as a regular non-symlink file, \
+             be at most 10 MiB, and be valid UTF-8\n",
+            7,
+        ));
+    };
+    let Ok(prefix) = write::prefix(opened.locks.state.as_ref()) else {
+        return Some(fail(
+            "error: the prefix of new ids is in a form that the port doesn't read, in .beads/config.yaml or in br's database\n",
+            7,
+        ));
+    };
+    let Some((name, path)) = folder_here() else {
+        return Some(fail("error: the name of this folder isn't UTF-8, or it has none\n", 7));
+    };
+    it.new.actor = write::actor_of(bytes_of(&opened.actor));
+    it.new.prefix = prefix;
+    it.new.repo = name;
+    it.new.place = path;
+    if !zone::is_utc() {
+        it.new.texts.push(Named { key: b"non_utc".to_vec(), text: Vec::new() });
+    }
+    let mut numbers: Vec<u64> = Vec::new();
+    for seed in import_seeds(&opened.clock, &md).iter() {
+        numbers.push(write::first_eight(&write::sha256(seed)));
+    }
+    Some(match import_create(
+        &opened.clock,
+        it.no_db,
+        it.json,
+        &it.new,
+        import_path.as_bytes(),
+        &md,
+        &numbers,
+        &opened.text,
+    ) {
+        Ok(imported) => {
+            if imported.failed {
+                let status = finished(&it, &mut opened, bytes_of(&imported.file), &imported.id, &[]);
+                if status != 0 {
+                    return Some(status);
+                }
+                return Some(fail("error: br create --file dropped unresolved or cyclic dependencies\n", 7));
+            }
+            finished(&it, &mut opened, bytes_of(&imported.file), &imported.id, &imported.out)
+        }
+        Err(line) => {
+            let wisp = line == 0
+                && it.no_db
+                && import_create(
+                    &opened.clock,
+                    false,
+                    it.json,
+                    &it.new,
+                    import_path.as_bytes(),
+                    &md,
+                    &numbers,
+                    &opened.text,
+                )
+                .is_ok();
+            refused(
+                &opened,
+                line,
+                wisp,
+                "error: br create --file refuses this, or the port does: invalid date, non-UTC local date, tombstone status, \
+                 external dependency, non-ASCII intra-file case fold, wisp under --no-db, or zero issues created\n",
+            )
+        }
+    })
+}

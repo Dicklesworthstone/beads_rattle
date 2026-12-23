@@ -1,0 +1,547 @@
+//! `br capacity` and `br audit` (S30.7 - S30.13).
+
+use crate::coordination::env_format_kind;
+use crate::line::{Key, Level, Line, More};
+use crate::{amount, asked, bytes_of, fail, issues, setup, store, write, zone, LOCKED, ODD_ACTOR, SET_UP_OTHERWISE, UNSURE};
+use beads_rattle::auditing::{Event, Exemption, ExemptionHist};
+use beads_rattle::coordination::{opt_date_ok, opt_text_ok};
+use beads_rattle::fast::{is_utf8, scan};
+use beads_rattle::fields::{find, has, text_in};
+use beads_rattle::issues::is_text;
+use beads_rattle::json::{first_is, is_json, parts_of};
+use beads_rattle::tasks::trimmed;
+use beads_rattle::text::is_blank;
+use beads_rattle::{Date, Written};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write as _};
+
+const INTERACTIONS: &str = ".beads/interactions.jsonl";
+
+/// Mode resolution for commands without `--format` (`capacity exemptions`, `audit log`, `audit summary`, `audit record`,
+/// `audit coordination`). Returns `(is_json, is_toon, is_rich_tty, is_quiet_silent)`.
+#[unconfined]
+#[partial]
+fn mode_no_format(explicit_json: bool, quiet: bool, rich_on_tty: bool) -> (bool, bool, bool, bool) {
+    if explicit_json {
+        return (true, false, false, false);
+    }
+    if quiet {
+        return (false, false, false, true);
+    }
+    let env_kind = env_format_kind();
+    if env_kind == 2 {
+        (true, false, false, false)
+    } else if env_kind == 3 {
+        (false, true, false, false)
+    } else if rich_on_tty && setup::is_in_colors() {
+        (false, false, true, false)
+    } else {
+        (false, false, false, false)
+    }
+}
+
+/// Read auxiliary SQLite tables if `!no_db` and a database exists.
+#[unconfined]
+#[partial]
+fn read_db_state(no_db: bool) -> Result<Option<store::State>, u8> {
+    if no_db {
+        return Ok(None);
+    }
+    let Some(name) = setup::database_name() else {
+        return Err(fail(UNSURE, 7));
+    };
+    if !store::is_there(name.as_str()) {
+        return Ok(None);
+    }
+    match store::facts(name.as_str(), store::Use::Read) {
+        Some(state) => Ok(Some(state)),
+        None => Err(fail(UNSURE, 7)),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn read_stdin_limited() -> Option<Vec<u8>> {
+    let mut data = Vec::new();
+    let mut reader = io::stdin().take((write::MOST_TEXT as u64).saturating_add(1));
+    if reader.read_to_end(&mut data).is_err() {
+        return None;
+    }
+    if write::MOST_TEXT < data.len() {
+        return None;
+    }
+    Some(data)
+}
+
+#[unconfined]
+#[partial]
+pub fn run<CE, EX, AL, AS, AR, ACS, ACA, ALE>(
+    line: &Line,
+    capacity_exemptions: CE,
+    expires_class: EX,
+    audit_log: AL,
+    audit_summary: AS,
+    audit_record: AR,
+    audit_coord_seed: ACS,
+    audit_coord_answer: ACA,
+    audit_label_exists: ALE,
+) -> Option<u8>
+where
+    CE: Fn(&Date, bool, bool, &Option<Vec<u8>>, &[Exemption], &[ExemptionHist], &[u8]) -> Result<Vec<u8>, usize> + Drop,
+    EX: Fn(&Date, &Option<Vec<u8>>) -> u8 + Drop,
+    AL: Fn(bool, &[u8], &[Event], &[u8]) -> Result<Vec<u8>, usize> + Drop,
+    AS: Fn(&Date, bool, u64, &[Event]) -> Result<Vec<u8>, usize> + Drop,
+    AR: Fn(&Date, bool, &[u8], &[u8], &[u8]) -> Result<Written, usize> + Drop,
+    ACS: Fn(&[u8]) -> Option<Vec<u8>> + Drop,
+    ACA: Fn(bool, &[u8]) -> Vec<u8> + Drop,
+    ALE: Fn(&[u8], &[u8]) -> bool + Drop,
+    requires ce_any { (arguments : _) → CE-Fn.pre capacity_exemptions arguments }
+    requires ex_any { (arguments : _) → EX-Fn.pre expires_class arguments }
+    requires al_any { (arguments : _) → AL-Fn.pre audit_log arguments }
+    requires as_any { (arguments : _) → AS-Fn.pre audit_summary arguments }
+    requires ar_any { (arguments : _) → AR-Fn.pre audit_record arguments }
+    requires acs_any { (arguments : _) → ACS-Fn.pre audit_coord_seed arguments }
+    requires aca_any { (arguments : _) → ACA-Fn.pre audit_coord_answer arguments }
+    requires ale_any { (arguments : _) → ALE-Fn.pre audit_label_exists arguments }
+{
+    let more = match line.level {
+        Level::More(m) => m,
+        _ => return None,
+    };
+    match more {
+        More::CapacityExemptions => Some(run_cap_exemptions(line, capacity_exemptions)),
+        More::CapacityExempt | More::CapacityRenew | More::CapacityRevoke => Some(run_cap_mutate(line, more, expires_class)),
+        More::AuditLog => Some(run_audit_log(line, audit_log)),
+        More::AuditSummary => Some(run_audit_summary(line, audit_summary)),
+        More::AuditRecord => Some(run_audit_record(line, audit_record)),
+        More::AuditCoordination => Some(run_audit_coord(line, audit_coord_seed, audit_coord_answer)),
+        More::AuditLabel => Some(run_audit_label(line, audit_label_exists)),
+        _ => None,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn run_cap_exemptions<CE>(line: &Line, capacity_exemptions: CE) -> u8
+where
+    CE: Fn(&Date, bool, bool, &Option<Vec<u8>>, &[Exemption], &[ExemptionHist], &[u8]) -> Result<Vec<u8>, usize> + Drop,
+    requires ce_any { (arguments : _) → CE-Fn.pre capacity_exemptions arguments }
+{
+    let it = match asked(line) {
+        Ok(it) => it,
+        Err(status) => return status,
+    };
+    let (is_json, is_toon, is_rich, is_quiet_silent) = mode_no_format(it.json, it.quiet, true);
+    let mut with_hist = false;
+    let mut at = 0usize;
+    while let Some(one) = line.given.get(at) {
+        at += 1;
+        if one.opt.key == Key::Own && one.opt.name == "--history" {
+            with_hist = true;
+        }
+    }
+    let (text, _) = match issues(&it, setup::Kind::Read, store::Use::Read, false) {
+        Ok(found) => found,
+        Err(status) => return status,
+    };
+    let (exs, hist) = match read_db_state(it.no_db) {
+        Ok(Some(state)) => store::capacity_tables(&state),
+        Ok(None) => (Vec::new(), Vec::new()),
+        Err(status) => return status,
+    };
+    let Some(clock) = write::clock_of(write::now(it.now)) else {
+        return fail("error: the clock doesn't give a date\n", 7);
+    };
+    let asked_id = it.ids.first().cloned();
+    let out = match capacity_exemptions(&clock, is_json || is_toon, with_hist, &asked_id, &exs, &hist, &text) {
+        Ok(out) => out,
+        Err(0) => return fail("error: issue not found\n", 7),
+        Err(at) => return fail(&format!("error: line {at} of .beads/issues.jsonl is refused\n"), 7),
+    };
+    if is_toon || is_rich {
+        return fail("error: br prints TOON or rich terminal output here, and the port doesn't (DISC-054): add --json\n", 7);
+    }
+    if is_quiet_silent {
+        return 0;
+    }
+    match io::stdout().write_all(&out) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn run_cap_mutate<EX>(line: &Line, more: More, expires_class: EX) -> u8
+where
+    EX: Fn(&Date, &Option<Vec<u8>>) -> u8 + Drop,
+    requires ex_any { (arguments : _) → EX-Fn.pre expires_class arguments }
+{
+    let it = match asked(line) {
+        Ok(it) => it,
+        Err(status) => return status,
+    };
+    if setup::go_to_tracker().is_none() {
+        return fail("error: no .beads/ here or in a folder above\n", 7);
+    }
+    let (mut has_status, mut has_group) = (false, false);
+    let mut expires: Option<Vec<u8>> = None;
+    let mut at = 0usize;
+    while let Some(one) = line.given.get(at) {
+        at += 1;
+        if one.opt.key == Key::Own {
+            match one.opt.name {
+                "--status" => has_status = true,
+                "--group" => has_group = true,
+                "--expires" => expires = Some(one.value.clone().into_bytes()),
+                _ => {}
+            }
+        }
+    }
+    let wait = it.lock_timeout.unwrap_or(30000);
+    let _locks = match write::workspace_locked(wait) {
+        Some(workspace) => write::locked(workspace, wait, it.no_db, it.no_import, false, true),
+        None => None,
+    };
+    if has_status == has_group {
+        return fail("error: pass exactly one of --status <name> or --group <name>\n", 7);
+    }
+    if more != More::CapacityRevoke {
+        let Some(clock) = write::clock_of(write::now(it.now)) else {
+            return fail("error: the clock doesn't give a date\n", 7);
+        };
+        let cls = expires_class(&clock, &expires);
+        if cls == 0 {
+            return fail("error: invalid --expires timestamp\n", 7);
+        }
+        if cls == 2 && !zone::is_utc() {
+            return fail("error: local-time --expires requires UTC timezone (DISC-068)\n", 7);
+        }
+    }
+    fail("error: capacity exemption mutations require SQLite writes and policy.yaml (DISC-055)\n", 7)
+}
+
+#[unconfined]
+#[partial]
+fn run_audit_log<AL>(line: &Line, audit_log: AL) -> u8
+where
+    AL: Fn(bool, &[u8], &[Event], &[u8]) -> Result<Vec<u8>, usize> + Drop,
+    requires al_any { (arguments : _) → AL-Fn.pre audit_log arguments }
+{
+    let it = match asked(line) {
+        Ok(it) => it,
+        Err(status) => return status,
+    };
+    let (is_json, is_toon, is_rich, is_quiet_silent) = mode_no_format(it.json, it.quiet, true);
+    let Some(id) = it.ids.first() else {
+        return fail("error: audit log requires an issue id\n", 2);
+    };
+    let (text, _) = match issues(&it, setup::Kind::Read, store::Use::Read, true) {
+        Ok(found) => found,
+        Err(status) => return status,
+    };
+    let evs = match read_db_state(it.no_db) {
+        Ok(Some(state)) => match store::audit_events(&state) {
+            Some(evs) => evs,
+            None => return fail(UNSURE, 7),
+        },
+        Ok(None) => Vec::new(),
+        Err(status) => return status,
+    };
+    let out = match audit_log(is_json || is_toon, id, &evs, &text) {
+        Ok(out) => out,
+        Err(0) => return fail("error: issue not found or invalid event timestamp\n", 7),
+        Err(at) => return fail(&format!("error: line {at} of .beads/issues.jsonl is refused\n"), 7),
+    };
+    if is_toon || is_rich {
+        return fail("error: br prints TOON or rich terminal output here, and the port doesn't (DISC-054): add --json\n", 7);
+    }
+    if is_quiet_silent {
+        return 0;
+    }
+    match io::stdout().write_all(&out) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn run_audit_summary<AS>(line: &Line, audit_summary: AS) -> u8
+where
+    AS: Fn(&Date, bool, u64, &[Event]) -> Result<Vec<u8>, usize> + Drop,
+    requires as_any { (arguments : _) → AS-Fn.pre audit_summary arguments }
+{
+    let it = match asked(line) {
+        Ok(it) => it,
+        Err(status) => return status,
+    };
+    let (is_json, is_toon, is_rich, is_quiet_silent) = mode_no_format(it.json, it.quiet, true);
+    let mut days: u64 = 30;
+    let mut at = 0usize;
+    while let Some(one) = line.given.get(at) {
+        at += 1;
+        if one.opt.key == Key::Own && one.opt.name == "--days" {
+            days = amount(one.value.as_str());
+        }
+    }
+    let (text, _) = match issues(&it, setup::Kind::Read, store::Use::Read, false) {
+        Ok(found) => found,
+        Err(status) => return status,
+    };
+    if let Err(at) = beads_rattle::issues::read(&text) {
+        return fail(&format!("error: line {at} of .beads/issues.jsonl is refused\n"), 7);
+    }
+    let evs = match read_db_state(it.no_db) {
+        Ok(Some(state)) => match store::audit_events(&state) {
+            Some(evs) => evs,
+            None => return fail(UNSURE, 7),
+        },
+        Ok(None) => Vec::new(),
+        Err(status) => return status,
+    };
+    let Some(clock) = write::clock_of(write::now(it.now)) else {
+        return fail("error: the clock doesn't give a date\n", 7);
+    };
+    let out = match audit_summary(&clock, is_json || is_toon, days, &evs) {
+        Ok(out) => out,
+        Err(_) => return fail("error: invalid event timestamp or tied actor totals (DISC-056)\n", 7),
+    };
+    if is_toon || is_rich {
+        return fail("error: br prints TOON or rich terminal output here, and the port doesn't (DISC-054): add --json\n", 7);
+    }
+    if is_quiet_silent {
+        return 0;
+    }
+    match io::stdout().write_all(&out) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+/// `br`'s `append_entry` creates `.beads/interactions.jsonl` before validating that `kind` is non-blank.
+#[unconfined]
+#[partial]
+fn is_blank_kind_entry(raw: &[u8]) -> bool {
+    if !is_utf8(raw) || is_blank(raw) {
+        return false;
+    }
+    let Some(tokens) = scan(raw) else {
+        return false;
+    };
+    if !is_json(&tokens) || !first_is(123, &tokens) {
+        return false;
+    }
+    let parts = parts_of(&tokens);
+    has(b"kind", &parts)
+        && is_text(find(b"kind", &parts))
+        && trimmed(text_in(b"kind", &parts)).len() == 0
+        && opt_text_ok(b"id", &parts)
+        && opt_date_ok(b"created_at", &parts)
+        && opt_text_ok(b"actor", &parts)
+}
+
+#[unconfined]
+#[partial]
+fn run_audit_record<AR>(line: &Line, audit_record: AR) -> u8
+where
+    AR: Fn(&Date, bool, &[u8], &[u8], &[u8]) -> Result<Written, usize> + Drop,
+    requires ar_any { (arguments : _) → AR-Fn.pre audit_record arguments }
+{
+    let it = match asked(line) {
+        Ok(it) => it,
+        Err(status) => return status,
+    };
+    if setup::go_to_tracker().is_none() {
+        return fail("error: no .beads/ here or in a folder above\n", 7);
+    }
+    if setup::is_unloadable(setup::Kind::Write) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let wait = it.lock_timeout.unwrap_or(30000);
+    let Some(workspace) = write::workspace_locked(wait) else {
+        return fail(LOCKED, 7);
+    };
+    if setup::is_set_up_otherwise(setup::Kind::Write) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    // `audit record` always acquires workspace + database write lock (never JSONL write lock).
+    let Some(_locks) = write::locked(workspace, wait, true, true, false, true) else {
+        return fail(LOCKED, 7);
+    };
+    let (is_json, is_toon, _, is_quiet_silent) = mode_no_format(it.json, it.quiet, false);
+    if is_toon {
+        return fail("error: br prints TOON here, and the port doesn't (DISC-054): add --json\n", 7);
+    }
+    let mut use_stdin = false;
+    let mut at = 0usize;
+    while let Some(one) = line.given.get(at) {
+        at += 1;
+        if one.opt.key == Key::Own && one.opt.name == "--stdin" {
+            use_stdin = true;
+        }
+    }
+    if !use_stdin {
+        // Without --stdin, br either fails (missing/blank --kind) or mints a PID-hashed int-* ID (DISC-056).
+        return fail("error: audit record without --stdin requires PID-hashed id generation (DISC-056)\n", 7);
+    }
+    let Some(raw) = read_stdin_limited() else {
+        return fail("error: failed to read stdin or input exceeds 10 MiB\n", 7);
+    };
+    let Ok(layer) = write::layer_actor(bytes_of(&it.actor)) else {
+        return fail(ODD_ACTOR, 7);
+    };
+    let actor = write::actor_of(bytes_of(&layer));
+    if store::is_no_file(INTERACTIONS) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let existing = match fs::read(INTERACTIONS) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return fail("error: cannot read .beads/interactions.jsonl\n", 7),
+    };
+    let Some(clock) = write::clock_of(write::now(it.now)) else {
+        return fail("error: the clock doesn't give a date\n", 7);
+    };
+    let written = match audit_record(&clock, is_json, &actor, &raw, &existing) {
+        Ok(w) => w,
+        Err(_) => {
+            if is_blank_kind_entry(&raw) {
+                let _ = OpenOptions::new().write(true).create_new(true).open(INTERACTIONS);
+            }
+            return fail(
+                "error: invalid audit record stdin JSON or omitted id requiring PID-hashed generation (DISC-056)\n",
+                7,
+            );
+        }
+    };
+    let Ok(mut file) = OpenOptions::new().create(true).write(true).truncate(true).open(INTERACTIONS) else {
+        return fail("error: cannot write .beads/interactions.jsonl\n", 7);
+    };
+    if file.write_all(&written.file).is_err() || file.sync_all().is_err() {
+        return fail("error: cannot write .beads/interactions.jsonl\n", 7);
+    }
+    if is_quiet_silent {
+        return 0;
+    }
+    match io::stdout().write_all(&written.out) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn run_audit_coord<ACS, ACA>(line: &Line, audit_coord_seed: ACS, audit_coord_answer: ACA) -> u8
+where
+    ACS: Fn(&[u8]) -> Option<Vec<u8>> + Drop,
+    ACA: Fn(bool, &[u8]) -> Vec<u8> + Drop,
+    requires acs_any { (arguments : _) → ACS-Fn.pre audit_coord_seed arguments }
+    requires aca_any { (arguments : _) → ACA-Fn.pre audit_coord_answer arguments }
+{
+    let it = match asked(line) {
+        Ok(it) => it,
+        Err(status) => return status,
+    };
+    if setup::go_to_tracker().is_none() {
+        return fail("error: no .beads/ here or in a folder above\n", 7);
+    }
+    if setup::is_set_up_otherwise(setup::Kind::Read) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let (is_json, is_toon, _, is_quiet_silent) = mode_no_format(it.json, it.quiet, false);
+    let mut use_stdin = false;
+    let mut at = 0usize;
+    while let Some(one) = line.given.get(at) {
+        at += 1;
+        if one.opt.key == Key::Own && one.opt.name == "--stdin" {
+            use_stdin = true;
+        }
+    }
+    if !use_stdin {
+        return fail("error: audit coordination requires --stdin\n", 7);
+    }
+    let Some(raw) = read_stdin_limited() else {
+        return fail("error: failed to read stdin or input exceeds 10 MiB\n", 7);
+    };
+    let Some(seed) = audit_coord_seed(&raw) else {
+        return fail(
+            "error: invalid coordination JSON or non-empty claims requiring PID-hashed id generation (DISC-056)\n",
+            7,
+        );
+    };
+    if is_toon {
+        return fail("error: br prints TOON here, and the port doesn't (DISC-054): add --json\n", 7);
+    }
+    if is_quiet_silent {
+        return 0;
+    }
+    let digest = write::sha256(&seed);
+    let out = audit_coord_answer(is_json, &digest);
+    match io::stdout().write_all(&out) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn run_audit_label<ALE>(line: &Line, audit_label_exists: ALE) -> u8
+where
+    ALE: Fn(&[u8], &[u8]) -> bool + Drop,
+    requires ale_any { (arguments : _) → ALE-Fn.pre audit_label_exists arguments }
+{
+    let it = match asked(line) {
+        Ok(it) => it,
+        Err(status) => return status,
+    };
+    if setup::go_to_tracker().is_none() {
+        return fail("error: no .beads/ here or in a folder above\n", 7);
+    }
+    if setup::is_unloadable(setup::Kind::Write) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let wait = it.lock_timeout.unwrap_or(30000);
+    let Some(workspace) = write::workspace_locked(wait) else {
+        return fail(LOCKED, 7);
+    };
+    if setup::is_set_up_otherwise(setup::Kind::Write) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let Some(_locks) = write::locked(workspace, wait, true, true, false, true) else {
+        return fail(LOCKED, 7);
+    };
+    let mut label: Option<Vec<u8>> = None;
+    let mut at = 0usize;
+    while let Some(one) = line.given.get(at) {
+        at += 1;
+        if one.opt.key == Key::Own && one.opt.name == "--label" {
+            label = Some(one.value.clone().into_bytes());
+        }
+    }
+    let has_label = match &label {
+        Some(l) => !is_blank(l),
+        None => false,
+    };
+    if !has_label {
+        return fail("error: --label is required\n", 7);
+    }
+    let Some(entry_id) = it.ids.first() else {
+        return fail("error: entry_id is required\n", 7);
+    };
+    if is_blank(entry_id) {
+        return fail("error: entry_id is required\n", 7);
+    }
+    if store::is_no_file(INTERACTIONS) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let existing = match fs::read(INTERACTIONS) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return fail("error: cannot read .beads/interactions.jsonl\n", 7),
+    };
+    if !audit_label_exists(entry_id, &existing) {
+        return fail("error: audit entry not found\n", 7);
+    }
+    fail("error: audit label requires PID-hashed id generation (DISC-056)\n", 7)
+}
