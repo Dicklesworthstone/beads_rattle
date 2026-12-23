@@ -1,0 +1,2778 @@
+//! S58: Shell orchestration for `doctor --repair`, `doctor undo`, and `doctor migrate-schema`
+//! (`heal`, `apply`, `recover`, `undo`).
+
+use crate::line::{Key, Line};
+use crate::store::doctor::{
+    DoctorDb, FullRow, RawVal, all_metadata_rows_for_key, col_str, find_table, read_doctor_db,
+};
+use crate::{dbpath, examining, fail, sqlwrite, store, write};
+use beads_rattle::answer::push_quoted;
+use beads_rattle::dates::date;
+use beads_rattle::doctor_writes::{
+    DbOnlyItem, FpMismatch, HealAudit, HealOutcome, OrphanRel, UndoStep, heal_dry_run_audit_err_render,
+    heal_dry_run_render, heal_is_reviewed, heal_live_render, heal_not_needed,
+    heal_refuse_rebuild_reason, refuse_fp_integrity_json, refuse_merge_pending_json,
+    refuse_schema_downgrade_json, undo_report_render, valid_migration_run_id, valid_run_id,
+};
+use beads_rattle::fields::{find, flag_in, text_in};
+use beads_rattle::issues::{kept, kind_of, priority_in, status_in};
+use beads_rattle::json::{parts_of, scan};
+use beads_rattle::record::{after_line, first_line, parts_of_line};
+use beads_rattle::text::{is_blank, is_same, lowered, natural};
+use beads_rattle::{Date, Part, Token};
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write as _};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+
+const DISC_069: &str = "error: the port cannot honestly run this br doctor check without SQLite/git/parser support (DISC-069)\n";
+const DISC_138: &str = "error: br embeds per-process PID or random temp-directory entropy in this doctor write mode (DISC-138)\n";
+
+// ---- Small panic-free, closure-free helpers
+
+#[unconfined]
+#[partial]
+fn write_out_status(bytes: &[u8], status: u8) -> u8 {
+    if !bytes.is_empty() && io::stdout().write_all(bytes).is_err() {
+        return 1;
+    }
+    status
+}
+
+#[unconfined]
+#[partial]
+fn path_str(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+#[unconfined]
+#[partial]
+fn json_str(text: &str) -> String {
+    let mut buf = Vec::new();
+    push_quoted(&mut buf, text.as_bytes());
+    match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(_) => "\"\"".to_string(),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn sidecar_path(db_path: &Path, suf: &str) -> PathBuf {
+    let mut s = path_str(db_path);
+    s.push_str(suf);
+    PathBuf::from(s)
+}
+
+#[unconfined]
+#[partial]
+fn byte_at(s: &[u8], i: usize) -> u8 {
+    match s.get(i) {
+        Some(&b) => b,
+        None => 0,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn u32_be(s: &[u8], at: usize) -> u32 {
+    let mut val = 0u32;
+    let mut i = 0usize;
+    while i < 4 {
+        val = val.wrapping_mul(256).wrapping_add(u32::from(byte_at(s, at.saturating_add(i))));
+        i = i.saturating_add(1);
+    }
+    val
+}
+
+#[unconfined]
+#[partial]
+fn read_prefix_bytes(path: &Path, limit: usize) -> Option<Vec<u8>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let mut f = File::open(path).ok()?;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while buf.len() < limit {
+        let want = (limit - buf.len()).min(chunk.len());
+        let Ok(n) = f.read(&mut chunk[..want]) else {
+            return None;
+        };
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Some(buf)
+}
+
+#[unconfined]
+#[partial]
+fn read_hdr_user_version(db_path: &Path) -> Option<u32> {
+    let bytes = read_prefix_bytes(db_path, 100)?;
+    if bytes.len() < 100 || bytes.get(..16) != Some(b"SQLite format 3\0".as_slice()) {
+        return None;
+    }
+    Some(u32_be(&bytes, 60))
+}
+
+#[unconfined]
+#[partial]
+fn read_hdr_journal_is_wal(db_path: &Path) -> bool {
+    let Some(bytes) = read_prefix_bytes(db_path, 100) else {
+        return false;
+    };
+    if bytes.len() < 20 || bytes.get(..16) != Some(b"SQLite format 3\0".as_slice()) {
+        return false;
+    }
+    byte_at(&bytes, 18) == 2 || byte_at(&bytes, 19) == 2
+}
+
+#[unconfined]
+#[partial]
+fn sha256_hex_string(bytes: &[u8]) -> String {
+    match String::from_utf8(write::sha256(bytes)) {
+        Ok(s) => s,
+        Err(_) => String::new(),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn lock_file_at(path: &Path) -> Option<File> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+    }
+    let f = OpenOptions::new().read(true).write(true).create(true).open(path).ok()?;
+    let _ = f.try_lock();
+    Some(f)
+}
+
+#[unconfined]
+#[partial]
+fn acquire_jsonl_lock(jsonl_path: &Path) -> Option<File> {
+    let parent = jsonl_path.parent()?;
+    let fname = jsonl_path.file_name()?;
+    let canon_parent = fs::canonicalize(parent).ok()?;
+    let mut key = b"beads-rust-jsonl-write-authority-v1\0".to_vec();
+    key.extend_from_slice(canon_parent.as_os_str().as_bytes());
+    key.push(47);
+    key.extend_from_slice(fname.as_bytes());
+    let digest = sha256_hex_string(&key);
+    let short = digest.get(..24)?;
+    let lock_path = canon_parent.join(format!(".br-jsonl-write-{short}.lock"));
+    lock_file_at(&lock_path)
+}
+
+#[unconfined]
+#[partial]
+fn recovery_dir_for_db(beads_dir: &Path, db_path: &Path) -> PathBuf {
+    match db_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(".br_recovery"),
+        _ => beads_dir.join(".br_recovery"),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn sort_strings(items: &mut Vec<String>) {
+    let mut i = 1usize;
+    while i < items.len() {
+        let mut j = i;
+        while j > 0 && j < items.len() {
+            let prev = j.saturating_sub(1);
+            let swap = match (items.get(prev), items.get(j)) {
+                (Some(a), Some(b)) => b < a,
+                _ => false,
+            };
+            if !swap {
+                break;
+            }
+            items.swap(prev, j);
+            j = prev;
+        }
+        i = i.saturating_add(1);
+    }
+}
+
+#[unconfined]
+#[partial]
+fn sort_bytes_vec(items: &mut Vec<Vec<u8>>) {
+    let mut i = 1usize;
+    while i < items.len() {
+        let mut j = i;
+        while j > 0 && j < items.len() {
+            let prev = j.saturating_sub(1);
+            let swap = match (items.get(prev), items.get(j)) {
+                (Some(a), Some(b)) => b < a,
+                _ => false,
+            };
+            if !swap {
+                break;
+            }
+            items.swap(prev, j);
+            j = prev;
+        }
+        i = i.saturating_add(1);
+    }
+}
+
+#[unconfined]
+#[partial]
+fn token_str_of(parts: &[Part], key: &[u8]) -> Option<String> {
+    let toks = find(key, parts);
+    match toks {
+        [Token::Text(b)] => String::from_utf8(b.clone()).ok(),
+        _ => None,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn token_str_array_of(parts: &[Part], key: &[u8]) -> Option<Vec<String>> {
+    let toks = find(key, parts);
+    if toks.is_empty() {
+        return Some(Vec::new());
+    }
+    if toks.len() < 2 {
+        return None;
+    }
+    match (toks.first(), toks.last()) {
+        (Some(Token::Mark(91)), Some(Token::Mark(93))) => {}
+        _ => return None,
+    }
+    let mut out = Vec::new();
+    let mut i = 1usize;
+    let end = toks.len().saturating_sub(1);
+    while i < end {
+        match toks.get(i) {
+            Some(Token::Text(b)) => {
+                let Ok(s) = String::from_utf8(b.clone()) else { return None };
+                out.push(s);
+            }
+            Some(Token::Mark(44)) => {}
+            _ => return None,
+        }
+        i = i.saturating_add(1);
+    }
+    Some(out)
+}
+
+#[unconfined]
+#[partial]
+fn parse_json_obj_parts(bytes: &[u8]) -> Option<Vec<Part>> {
+    let toks = scan(bytes)?;
+    match (toks.first(), toks.last()) {
+        (Some(Token::Mark(123)), Some(Token::Mark(125))) => {}
+        _ => return None,
+    }
+    beads_rattle::json::split(toks)
+}
+
+#[unconfined]
+#[partial]
+fn has_path_traversal(raw: &str) -> Option<&'static str> {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        return Some("absolute");
+    }
+    for comp in p.components() {
+        if matches!(comp, Component::ParentDir | Component::RootDir | Component::Prefix(_)) {
+            return Some("path_traversal");
+        }
+    }
+    None
+}
+
+// ---- Shared Gate 3 (`refuse_doctor_mutation_if_merge_pending`) for `--repair` and live `undo`
+
+#[unconfined]
+#[partial]
+fn mutation_merge_pending_refusal(db_path: &Path) -> Option<(String, String)> {
+    if !db_path.exists() {
+        return None;
+    }
+    let dp = path_str(db_path);
+    let Some(db) = read_doctor_db(db_path) else {
+        let err_s = "Database error: could not open database";
+        let reason = format!("could not prove that no sync merge is pending ({err_s}); doctor mutation fails closed");
+        let ev = format!(
+            "\"gate\":\"sync.merge_pending\",\"finding\":\"sync.merge_pending\",\"pending\":\"unknown\",\"database_path\":{},\"inspection_error\":{},\"remediation\":{},\"schema_user_version\":null,\"schema_expected\":19,\"schema_state\":\"indeterminate\"",
+            json_str(&dp),
+            json_str(err_s),
+            json_str("Restore read-only access to the database family and rerun `br doctor` before attempting repair.")
+        );
+        return Some((reason, ev));
+    };
+    if db.effective_user_version != 19 {
+        let v = db.effective_user_version;
+        let err_s = format!("Schema version mismatch: expected 19, found {v}");
+        let hdr = read_hdr_user_version(db_path);
+        let (is_specific, remed, hint_json) = match hdr {
+            Some(h) if h >= 13 && h <= 18 => (
+                true,
+                format!(
+                    "The checkpointed database header is still at schema {h} while this binary expects 19, so a schema migration is unfinished — read access is not the problem. Run `br doctor migrate-schema plan`, then `br doctor migrate-schema apply --plan-token <token>` using the token that plan prints; `plan` re-reads the effective version and says so if no migration is actually needed. Do not run generic `br doctor --repair` first: it rebuilds from JSONL and cannot finish a migration."
+                ),
+                format!("\"schema_user_version\":{h},\"schema_expected\":19,\"schema_state\":\"migration_unfinished\""),
+            ),
+            Some(h) if h > 0 && h < 13 => (
+                true,
+                format!(
+                    "The database header is at schema {h}, which predates the reviewed migration range (13, 14, 15, 16, 17, 18), so `br doctor migrate-schema` will refuse it. Recreate the workspace from its JSONL export instead: `br init` in a fresh directory, then `br import`."
+                ),
+                format!("\"schema_user_version\":{h},\"schema_expected\":19,\"schema_state\":\"older_than_reviewed_range\""),
+            ),
+            Some(h) if h > 19 => (
+                true,
+                format!(
+                    "The database header is at schema {h}, newer than the 19 this binary supports, so it was written by a newer `br`. Upgrade with `br upgrade` rather than repairing — an older binary must not migrate a newer database."
+                ),
+                format!("\"schema_user_version\":{h},\"schema_expected\":19,\"schema_state\":\"newer_than_binary\""),
+            ),
+            _ => (
+                false,
+                "Restore read-only access to the database family and rerun `br doctor` before attempting repair.".to_string(),
+                "\"schema_user_version\":null,\"schema_expected\":19,\"schema_state\":\"indeterminate\"".to_string(),
+            ),
+        };
+        let reason = if is_specific {
+            format!(
+                "could not prove that no sync merge is pending ({err_s}); doctor mutation fails closed, and this database's schema version says repair is not the command that clears it"
+            )
+        } else {
+            format!(
+                "could not prove that no sync merge is pending ({err_s}); doctor mutation fails closed"
+            )
+        };
+        let ev = format!(
+            "\"gate\":\"sync.merge_pending\",\"finding\":\"sync.merge_pending\",\"pending\":\"unknown\",\"database_path\":{},\"inspection_error\":{},\"remediation\":{},{hint_json}",
+            json_str(&dp),
+            json_str(&err_s),
+            json_str(&remed)
+        );
+        return Some((reason, ev));
+    }
+
+    let current_rows = all_metadata_rows_for_key(&db, "sync_merge_pending_v2");
+    let legacy_rows = all_metadata_rows_for_key(&db, "sync_merge_pending_v1");
+    if current_rows.is_empty() && legacy_rows.is_empty() {
+        return None;
+    }
+    let remed = "Run `br sync --merge`, verify that it clears the pending receipt, then rerun the requested doctor operation.";
+    let (condition, meta_key, diag) = if !legacy_rows.is_empty() && !current_rows.is_empty() {
+        (
+            "malformed",
+            "sync_merge_pending_v1,sync_merge_pending_v2",
+            format!(
+                "Found both legacy ({}) and current ({}) pending sync-merge metadata row(s); competing receipts are ambiguous and automatic mutation is disabled",
+                legacy_rows.len(),
+                current_rows.len()
+            ),
+        )
+    } else if !legacy_rows.is_empty() {
+        if legacy_rows.len() > 1 {
+            (
+                "malformed",
+                "sync_merge_pending_v1",
+                format!(
+                    "Found {} legacy pending sync-merge metadata rows; duplicate receipts are ambiguous and automatic mutation is disabled",
+                    legacy_rows.len()
+                ),
+            )
+        } else {
+            let empty = match legacy_rows.first() {
+                Some(Some(v)) => v.trim().is_empty(),
+                _ => true,
+            };
+            if empty {
+                (
+                    "malformed",
+                    "sync_merge_pending_v1",
+                    "Legacy pending sync-merge metadata is NULL or empty; automatic mutation is disabled".to_string(),
+                )
+            } else {
+                (
+                    "legacy",
+                    "sync_merge_pending_v1",
+                    "Legacy pending sync-merge state requires explicit `br sync --merge` reconciliation (1 metadata row(s))".to_string(),
+                )
+            }
+        }
+    } else if current_rows.len() > 1 {
+        (
+            "malformed",
+            "sync_merge_pending_v2",
+            format!(
+                "Found {} current pending sync-merge metadata rows; duplicate receipts are ambiguous and automatic mutation is disabled",
+                current_rows.len()
+            ),
+        )
+    } else {
+        match current_rows.first() {
+            Some(Some(v)) if !v.trim().is_empty() => {
+                let trim = v.trim();
+                let diag = if trim == "{}" {
+                    "Current pending sync-merge receipt is not valid JSON for schema v2: missing field `schema_version` at line 1 column 2".to_string()
+                } else {
+                    "Current pending sync-merge receipt requires explicit `br sync --merge` reconciliation".to_string()
+                };
+                ("malformed", "sync_merge_pending_v2", diag)
+            }
+            _ => (
+                "malformed",
+                "sync_merge_pending_v2",
+                "Current pending sync-merge metadata is NULL or empty; automatic mutation is disabled".to_string(),
+            ),
+        }
+    };
+    let reason = format!(
+        "{diag}; only `br sync --merge` may reconcile this state before generic doctor mutation"
+    );
+    let ev = format!(
+        "\"gate\":\"sync.merge_pending\",\"finding\":\"sync.merge_pending\",\"pending\":true,\"state\":{{\"condition\":{},\"metadata_key\":{},\"diagnostic\":{}}},\"database_path\":{},\"remediation\":{}",
+        json_str(condition),
+        json_str(meta_key),
+        json_str(&diag),
+        json_str(&dp),
+        json_str(remed)
+    );
+    Some((reason, ev))
+}
+
+// ---- S58.1: `doctor --repair`
+
+#[unconfined]
+#[partial]
+fn scan_fingerprints_dir(recovery_dir: &Path, out: &mut Vec<FpMismatch>) -> Result<(), ()> {
+    let entries = match fs::read_dir(recovery_dir) {
+        Ok(it) => it,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(()),
+    };
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let Ok(e) = entry else { return Err(()) };
+        paths.push(e.path());
+    }
+    for path in &paths {
+        if path.is_dir() {
+            scan_fingerprints_dir(path, out)?;
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".fingerprint.json") {
+            continue;
+        }
+        let Ok(fp_bytes) = fs::read(path) else {
+            return Err(());
+        };
+        let Some(parts) = parse_json_obj_parts(&fp_bytes) else {
+            return Err(());
+        };
+        let Some(target_rel) = token_str_of(&parts, b"artifact") else {
+            continue;
+        };
+        if has_path_traversal(&target_rel).is_some() {
+            out.push(FpMismatch {
+                artifact: target_rel.into_bytes(),
+                fingerprint: path_str(path).into_bytes(),
+                reason: b"fingerprint artifact path must stay inside the recovery directory".to_vec(),
+            });
+            continue;
+        }
+        let expected_sha = match token_str_of(&parts, b"sha256") {
+            Some(s) => s,
+            None => String::new(),
+        };
+        if expected_sha.is_empty() {
+            continue;
+        }
+        let target = recovery_dir.join(&target_rel);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    out.push(FpMismatch {
+                        artifact: path_str(&target).into_bytes(),
+                        fingerprint: path_str(path).into_bytes(),
+                        reason: b"fingerprint artifact with sha256 must be a regular file".to_vec(),
+                    });
+                    continue;
+                }
+            }
+            Err(e) => {
+                let r = format!("could not inspect artifact: {e}");
+                out.push(FpMismatch {
+                    artifact: path_str(&target).into_bytes(),
+                    fingerprint: path_str(path).into_bytes(),
+                    reason: r.into_bytes(),
+                });
+                continue;
+            }
+        }
+        match fs::read(&target) {
+            Ok(bytes) => {
+                let actual = sha256_hex_string(&bytes);
+                if actual != expected_sha {
+                    let r = format!("sha256 mismatch (expected {expected_sha}, found {actual})");
+                    out.push(FpMismatch {
+                        artifact: path_str(&target).into_bytes(),
+                        fingerprint: path_str(path).into_bytes(),
+                        reason: r.into_bytes(),
+                    });
+                }
+            }
+            Err(e) => {
+                let r = format!("could not read artifact: {e}");
+                out.push(FpMismatch {
+                    artifact: path_str(&target).into_bytes(),
+                    fingerprint: path_str(path).into_bytes(),
+                    reason: r.into_bytes(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn has_preservation_marker(beads_dir: &Path, db_path: &Path) -> bool {
+    let rec_dir = recovery_dir_for_db(beads_dir, db_path);
+    let prefix = match db_path.file_name().and_then(|s| s.to_str()) {
+        Some(s) => format!("{s}."),
+        None => "beads.db.".to_string(),
+    };
+    let Ok(entries) = fs::read_dir(&rec_dir) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(e) = entry else { continue };
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with(prefix.as_str()) && name.ends_with(".verification-failed.json") {
+            return true;
+        }
+    }
+    false
+}
+
+#[unconfined]
+#[partial]
+fn ensure_doctor_in_gitignore(repo_root: &Path) -> bool {
+    let gi = repo_root.join(".gitignore");
+    if let Ok(bytes) = fs::read(&gi) {
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            for line in text.lines() {
+                let t = line.trim();
+                if t == ".doctor" || t == ".doctor/" || t == "/.doctor" || t == "/.doctor/" {
+                    return true;
+                }
+            }
+        }
+        let mut out = bytes;
+        if !out.is_empty() && out.last() != Some(&10) {
+            out.push(10);
+        }
+        out.extend_from_slice(b"\n# br doctor per-run artifacts\n.doctor/\n");
+        let Ok(mut f) = OpenOptions::new().write(true).truncate(true).open(&gi) else {
+            return false;
+        };
+        return f.write_all(&out).is_ok();
+    }
+    let Ok(mut f) = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&gi) else {
+        return false;
+    };
+    f.write_all(b"# br doctor per-run artifacts\n.doctor/\n").is_ok()
+}
+
+#[unconfined]
+#[partial]
+pub fn run_doctor_repair(
+    is_json: bool,
+    is_quiet: bool,
+    dry_run: bool,
+    asked_now: Option<write::Moment>,
+    cli_db: Option<&Path>,
+) -> u8 {
+    let Some((beads_dir, _db_name, db_path, _ws_lock, _db_lock)) =
+        examining::prepare_for_migrate_plan(asked_now, cli_db)
+    else {
+        // Distinguish missing workspace (exit 66) from broken config/metadata.
+        if !examining::has_workspace_with_db(cli_db) {
+            let input = beads_rattle::examining::ReportInput {
+                is_json,
+                is_quiet,
+                is_quick: false,
+                no_workspace: true,
+                engine: None,
+                file_anomalies: Vec::new(),
+                checks: Vec::new(),
+            };
+            let ans = beads_rattle::examining::doctor_report(&input);
+            return write_out_status(&ans.text, ans.status);
+        }
+        return fail(DISC_069, 7);
+    };
+
+    // Gate 1: schema_version_downgrade (both live and --dry-run)
+    if let Some(on_disk) = read_hdr_user_version(&db_path) {
+        if on_disk > 19 {
+            if is_json {
+                let out = refuse_schema_downgrade_json(path_str(&db_path).as_bytes(), u64::from(on_disk), 19);
+                return write_out_status(&out, 4);
+            }
+            return fail("error: refusing --repair: database schema version is newer than binary\n", 7);
+        }
+    }
+
+    // Gate 2: recovery_fingerprint_integrity (both live and --dry-run)
+    let rec_dir = recovery_dir_for_db(&beads_dir, &db_path);
+    if rec_dir.exists() {
+        let mut mismatches: Vec<FpMismatch> = Vec::new();
+        if scan_fingerprints_dir(&rec_dir, &mut mismatches).is_err() {
+            return fail(DISC_069, 7);
+        }
+        if !mismatches.is_empty() {
+            if is_json {
+                let out = refuse_fp_integrity_json(path_str(&rec_dir).as_bytes(), &mismatches);
+                return write_out_status(&out, 4);
+            }
+            return fail("error: refusing --repair: recovery backup fingerprint mismatch\n", 7);
+        }
+    }
+
+    // Gate 3: sync.merge_pending (live only, i.e., !dry_run)
+    if !dry_run {
+        if let Some((reason, ev_inner)) = mutation_merge_pending_refusal(&db_path) {
+            if is_json {
+                let out = refuse_merge_pending_json(reason.as_bytes(), ev_inner.as_bytes());
+                return write_out_status(&out, 4);
+            }
+            return fail("error: refusing --repair: sync.merge_pending gate failed\n", 7);
+        }
+    }
+
+    // Gate 4: preservation failure marker (text exits 7 both with and without --allow-repeated-repair)
+    if has_preservation_marker(&beads_dir, &db_path) {
+        if !is_json {
+            return fail("error: previous JSONL rebuild verification failed\n", 7);
+        }
+        return fail(DISC_069, 7);
+    }
+
+    // Gate 5: unwritable .doctor run directory (when .doctor is a non-dir regular file)
+    let repo_root = match beads_dir.parent() {
+        Some(p) => p.to_path_buf(),
+        None => beads_dir.clone(),
+    };
+    if env::var_os("BR_DOCTOR_RUNS_DIR").is_none() {
+        let dot_doctor = repo_root.join(".doctor");
+        if dot_doctor.exists() && !dot_doctor.is_dir() {
+            let _ = ensure_doctor_in_gitignore(&repo_root);
+            return fail("error: cannot create doctor run directory (.doctor is not a directory)\n", 7);
+        }
+    }
+
+    // Post-session --repair creates .doctor/runs/<ts>__<6hex> using PID + repo_root hash.
+    fail(DISC_138, 7)
+}
+
+// ---- S58.2: `doctor undo RUN_ID|latest`
+
+#[derive(Drop)]
+struct StoredAction {
+    path: String,
+    op: String,
+    before_hash: String,
+    backup_path: Option<String>,
+    rename_to: Option<String>,
+    db_snapshots: Vec<String>,
+    db_snapshot_sha256: Vec<String>,
+}
+
+#[unconfined]
+#[partial]
+fn parse_stored_action(line: &[u8]) -> Option<StoredAction> {
+    let parts = parse_json_obj_parts(line)?;
+    let path = token_str_of(&parts, b"path")?;
+    let op = token_str_of(&parts, b"op")?;
+    let before_hash = token_str_of(&parts, b"before_hash")?;
+    let backup_path = token_str_of(&parts, b"backup_path");
+    let rename_to = token_str_of(&parts, b"rename_to");
+    let db_snapshots = token_str_array_of(&parts, b"db_snapshots")?;
+    let db_snapshot_sha256 = token_str_array_of(&parts, b"db_snapshot_sha256")?;
+    Some(StoredAction {
+        path,
+        op,
+        before_hash,
+        backup_path,
+        rename_to,
+        db_snapshots,
+        db_snapshot_sha256,
+    })
+}
+
+#[unconfined]
+#[partial]
+fn latest_run_from_symlink(runs_root: &Path) -> Option<String> {
+    let parent = runs_root.parent().unwrap_or(runs_root);
+    let latest_link = parent.join("latest");
+    let link_target = fs::read_link(&latest_link).ok()?;
+    let target = if link_target.is_absolute() {
+        link_target
+    } else {
+        parent.join(link_target)
+    };
+    let canon_target = fs::canonicalize(&target).ok()?;
+    let canon_root = fs::canonicalize(runs_root).ok()?;
+    if !canon_target.is_dir() || !canon_target.starts_with(&canon_root) {
+        return None;
+    }
+    let name = canon_target.file_name()?.to_str()?;
+    if !valid_run_id(name.as_bytes()) {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+#[unconfined]
+#[partial]
+fn find_latest_run(runs_root: &Path) -> Option<String> {
+    if !runs_root.is_dir() {
+        return None;
+    }
+    let mut best = latest_run_from_symlink(runs_root);
+    let Ok(entries) = fs::read_dir(runs_root) else {
+        return best;
+    };
+    for entry in entries {
+        let Ok(e) = entry else { continue };
+        let Ok(ft) = e.file_type() else { continue };
+        if !ft.is_dir() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !valid_run_id(name.as_bytes()) {
+            continue;
+        }
+        let take = match &best {
+            Some(curr) => name > *curr,
+            None => true,
+        };
+        if take {
+            best = Some(name);
+        }
+    }
+    best
+}
+
+#[unconfined]
+#[partial]
+fn canonicalize_existing_or_parent(path: &Path) -> Option<PathBuf> {
+    if path.exists() {
+        return fs::canonicalize(path).ok();
+    }
+    let mut tail: Vec<String> = Vec::new();
+    let mut cursor = path;
+    loop {
+        if let Some(name) = cursor.file_name() {
+            tail.push(name.to_string_lossy().into_owned());
+        }
+        match cursor.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                if parent.exists() {
+                    let mut canon = fs::canonicalize(parent).ok()?;
+                    let mut i = tail.len();
+                    while i > 0 {
+                        i = i.saturating_sub(1);
+                        if let Some(seg) = tail.get(i) {
+                            canon.push(seg);
+                        }
+                    }
+                    return Some(canon);
+                }
+                cursor = parent;
+            }
+            _ => {
+                let mut canon = fs::canonicalize(Path::new(".")).ok()?;
+                let mut i = tail.len();
+                while i > 0 {
+                    i = i.saturating_sub(1);
+                    if let Some(seg) = tail.get(i) {
+                        canon.push(seg);
+                    }
+                }
+                return Some(canon);
+            }
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn make_step(rec: &StoredAction, status: &str, backup: Option<String>) -> UndoStep {
+    UndoStep {
+        path: rec.path.as_bytes().to_vec(),
+        op: rec.op.as_bytes().to_vec(),
+        status: status.as_bytes().to_vec(),
+        backup_used: backup.map(|s| s.into_bytes()),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn sha256_prefixed(bytes: &[u8]) -> String {
+    format!("sha256:{}", sha256_hex_string(bytes))
+}
+
+#[unconfined]
+#[partial]
+fn read_verified_backup(rec: &StoredAction, backup: &Path) -> Result<Vec<u8>, UndoStep> {
+    if !backup.exists() {
+        return Err(make_step(rec, "failed_no_backup", None));
+    }
+    let backup_bytes = match fs::read(backup) {
+        Ok(b) => b,
+        Err(e) => return Err(make_step(rec, &format!("failed_read_backup:{e}"), Some(path_str(backup)))),
+    };
+    if !rec.before_hash.is_empty() && sha256_prefixed(&backup_bytes) != rec.before_hash {
+        return Err(make_step(rec, "failed_hash_mismatch", Some(path_str(backup))));
+    }
+    Ok(backup_bytes)
+}
+
+#[unconfined]
+#[partial]
+fn plan_db_exec(repo_root: &Path, rec: &StoredAction) -> UndoStep {
+    if rec.db_snapshots.is_empty() {
+        return make_step(rec, "skipped_no_snapshots", None);
+    }
+    let mut joined = String::new();
+    let mut first = true;
+    for s in &rec.db_snapshots {
+        if !first {
+            joined.push(',');
+        }
+        first = false;
+        joined.push_str(s);
+    }
+    if !rec.db_snapshot_sha256.is_empty() && rec.db_snapshot_sha256.len() != rec.db_snapshots.len() {
+        return make_step(rec, "failed_snapshot_sha_count_mismatch", Some(joined));
+    }
+    let mut idx = 0usize;
+    while idx < rec.db_snapshots.len() {
+        let Some(rel_snap) = rec.db_snapshots.get(idx) else { break };
+        if let Some(err) = has_path_traversal(rel_snap) {
+            return make_step(rec, &format!("failed_invalid_snapshot_path:{err}"), Some(rel_snap.clone()));
+        }
+        let snap_path = repo_root.join(rel_snap);
+        if !snap_path.exists() {
+            return make_step(rec, "failed_no_snapshot", Some(path_str(&snap_path)));
+        }
+        if let Some(expected) = rec.db_snapshot_sha256.get(idx) {
+            let bytes = match fs::read(&snap_path) {
+                Ok(b) => b,
+                Err(e) => return make_step(rec, &format!("failed_read_snapshot:{e}"), Some(path_str(&snap_path))),
+            };
+            if sha256_prefixed(&bytes) != *expected {
+                return make_step(rec, &format!("failed_snapshot_sha_mismatch:{rel_snap}"), Some(path_str(&snap_path)));
+            }
+        }
+        idx = idx.saturating_add(1);
+    }
+    make_step(rec, "would_restore", Some(joined))
+}
+
+#[unconfined]
+#[partial]
+fn plan_one(repo_root: &Path, run_dir: &Path, backups_dir: &Path, rec: &StoredAction) -> UndoStep {
+    if let Some(err) = has_path_traversal(&rec.path) {
+        return make_step(rec, &format!("failed_invalid_action_path:{err}"), None);
+    }
+    let target = repo_root.join(&rec.path);
+    let rel_backup = match &rec.backup_path {
+        Some(bp) => bp.as_str(),
+        None => rec.path.as_str(),
+    };
+    if let Some(err) = has_path_traversal(rel_backup) {
+        return make_step(rec, &format!("failed_invalid_backup_path:{err}"), None);
+    }
+    let backup = backups_dir.join(rel_backup);
+
+    if rec.op == "rename" {
+        if let Some(rt) = &rec.rename_to {
+            let backup_bytes = match read_verified_backup(rec, &backup) {
+                Ok(b) => b,
+                Err(step) => return step,
+            };
+            let rt_path = PathBuf::from(rt);
+            let candidate = if rt_path.is_absolute() || rt_path.starts_with(run_dir) {
+                rt_path
+            } else {
+                repo_root.join(rt_path)
+            };
+            let canon_cand = canonicalize_existing_or_parent(&candidate);
+            let canon_run = fs::canonicalize(run_dir).ok();
+            let inside = match (&canon_cand, &canon_run) {
+                (Some(cc), Some(cr)) => cc.starts_with(cr),
+                _ => false,
+            };
+            if !inside {
+                return make_step(
+                    rec,
+                    &format!("failed_invalid_rename_to:outside_run_dir:{}", path_str(&candidate)),
+                    Some(rt.clone()),
+                );
+            }
+            if candidate.exists() {
+                let from_bytes = match fs::read(&candidate) {
+                    Ok(b) => b,
+                    Err(e) => return make_step(rec, &format!("failed_read_rename_to:{e}"), Some(rt.clone())),
+                };
+                if !rec.before_hash.is_empty() && sha256_prefixed(&from_bytes) != rec.before_hash {
+                    return make_step(rec, "failed_hash_mismatch_rename_to", Some(rt.clone()));
+                }
+                return make_step(rec, "would_restore", Some(rt.clone()));
+            }
+            if let Ok(live) = fs::read(&target) {
+                if live == backup_bytes {
+                    return make_step(rec, "skipped_idempotent", Some(path_str(&backup)));
+                }
+            }
+            return make_step(rec, "would_restore", Some(path_str(&backup)));
+        }
+    }
+
+    if rec.op == "db_exec" {
+        return plan_db_exec(repo_root, rec);
+    }
+
+    let backup_bytes = match read_verified_backup(rec, &backup) {
+        Ok(b) => b,
+        Err(step) => return step,
+    };
+    let backup_mode = fs::metadata(&backup).ok().map(|m| m.permissions().mode() & 0o7777);
+    let live_matches = match fs::read(&target) {
+        Ok(live) if live == backup_bytes => match backup_mode {
+            None => true,
+            Some(bm) => match fs::metadata(&target) {
+                Ok(tm) => (tm.permissions().mode() & 0o7777) == bm,
+                Err(_) => false,
+            },
+        },
+        _ => false,
+    };
+    if live_matches {
+        make_step(rec, "skipped_idempotent", Some(path_str(&backup)))
+    } else {
+        make_step(rec, "would_restore", Some(path_str(&backup)))
+    }
+}
+
+#[unconfined]
+#[partial]
+pub fn run_doctor_undo(line: &Line, is_json: bool, dry_run: bool, cli_db: Option<&Path>) -> u8 {
+    let Some(req_id) = line.words.first() else {
+        return fail("usage: br doctor undo <RUN_ID|latest> [--dry-run] [--json]\n", 2);
+    };
+    let Some((beads_dir, _db_name, db_path, _ws_lock, _db_lock)) =
+        examining::prepare_for_migrate_plan(None, cli_db)
+    else {
+        return fail("error: no .beads/ workspace found\n", 7);
+    };
+
+    // Live undo checks pending sync merge BEFORE dispatching execute_undo.
+    if !dry_run {
+        if let Some((reason, ev_inner)) = mutation_merge_pending_refusal(&db_path) {
+            if is_json {
+                let out = refuse_merge_pending_json(reason.as_bytes(), ev_inner.as_bytes());
+                return write_out_status(&out, 4);
+            }
+            return fail("error: refusing doctor undo: sync.merge_pending gate failed\n", 7);
+        }
+    }
+
+    let repo_root = match beads_dir.parent() {
+        Some(p) => p.to_path_buf(),
+        None => beads_dir.clone(),
+    };
+    let runs_root = match env::var("BR_DOCTOR_RUNS_DIR") {
+        Ok(val) if !val.is_empty() => PathBuf::from(val).join("runs"),
+        _ => repo_root.join(".doctor").join("runs"),
+    };
+
+    let run_id = if req_id == "latest" {
+        match find_latest_run(&runs_root) {
+            Some(id) => id,
+            None => return fail("error: no doctor runs found\n", 7),
+        }
+    } else {
+        if !valid_run_id(req_id.as_bytes()) {
+            return fail("error: invalid run_id\n", 7);
+        }
+        req_id.clone()
+    };
+
+    let run_dir = runs_root.join(&run_id);
+    if !run_dir.is_dir() {
+        return fail("error: doctor run directory not found\n", 7);
+    }
+
+    if !dry_run {
+        // Succeeding live undo unconditionally calls create_run_dir with PID + repo_root hash.
+        return fail(DISC_138, 7);
+    }
+
+    let actions_path = run_dir.join("actions.jsonl");
+    let mut actions: Vec<StoredAction> = Vec::new();
+    match fs::read(&actions_path) {
+        Ok(bytes) => {
+            for raw in bytes.split(|&b| b == 10) {
+                if raw.is_empty() {
+                    continue;
+                }
+                match parse_stored_action(raw) {
+                    Some(rec) => actions.push(rec),
+                    None => return fail(DISC_069, 7),
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return fail("error: failed to read actions.jsonl\n", 7),
+    }
+    actions.reverse();
+
+    let backups_dir = run_dir.join("backups");
+    let mut steps: Vec<UndoStep> = Vec::new();
+    for rec in &actions {
+        steps.push(plan_one(&repo_root, &run_dir, &backups_dir, rec));
+    }
+
+    let out = undo_report_render(
+        is_json,
+        run_id.as_bytes(),
+        path_str(&run_dir).as_bytes(),
+        &None,
+        true,
+        &steps,
+    );
+    write_out_status(&out, 0)
+}
+
+// ---- S58.3: `doctor migrate-schema heal`
+
+#[derive(Clone, Drop)]
+struct LegacyDep {
+    issue_id: String,
+    depends_on_id: String,
+    dep_type: String,
+    created_at_rfc: String,
+    created_at_micros: i64,
+    created_by: String,
+    metadata: String,
+    thread_id: String,
+}
+
+#[derive(Clone, Drop)]
+struct LegacyComment {
+    issue_id: String,
+    author: String,
+    text: String,
+    created_at_rfc: String,
+    created_at_micros: i64,
+}
+
+#[derive(Clone, Drop)]
+struct DecodedIssue {
+    id: String,
+    title: String,
+    description: String,
+    design: String,
+    acceptance_criteria: String,
+    prerequisites: String,
+    notes: String,
+    status: String,
+    priority: i64,
+    issue_type: String,
+    assignee: String,
+    owner: String,
+    estimated_minutes: Option<i64>,
+    created_at_rfc: String,
+    created_at_micros: i64,
+    created_by: String,
+    updated_at_rfc: String,
+    updated_at_micros: i64,
+    closed_at_rfc: Option<String>,
+    closed_at_micros: Option<i64>,
+    close_reason: String,
+    closed_by_session: String,
+    due_at_rfc: Option<String>,
+    due_at_micros: Option<i64>,
+    defer_until_rfc: Option<String>,
+    defer_until_micros: Option<i64>,
+    external_ref: String,
+    source_system: String,
+    source_repo: String,
+    agent_context: String,
+    deleted_at_rfc: Option<String>,
+    deleted_at_micros: Option<i64>,
+    deleted_by: String,
+    delete_reason: String,
+    original_type: String,
+    compaction_level: i64,
+    compacted_at_rfc: Option<String>,
+    compacted_at_micros: Option<i64>,
+    compacted_at_commit: String,
+    original_size: Option<i64>,
+    sender: String,
+    ephemeral: bool,
+    pinned: bool,
+    is_template: bool,
+    labels: Vec<String>,
+    dependencies: Vec<LegacyDep>,
+    comments: Vec<LegacyComment>,
+}
+
+const TO_1970_SECS: i64 = 865565 * 86400;
+
+#[unconfined]
+#[partial]
+fn u64_bits_to_i64(bits: u64) -> i64 {
+    match i64::try_from(bits) {
+        Ok(v) => v,
+        Err(_) => match i64::try_from(bits.wrapping_sub(0x8000_0000_0000_0000)) {
+            Ok(v) => v.wrapping_add(i64::MIN),
+            Err(_) => i64::MIN,
+        },
+    }
+}
+
+#[unconfined]
+#[partial]
+fn date_to_micros(d: &Date) -> i64 {
+    let unix_secs = u64_bits_to_i64(d.at).wrapping_sub(TO_1970_SECS);
+    unix_secs.wrapping_mul(1_000_000).wrapping_add(i64::from(d.nanos / 1000))
+}
+
+#[unconfined]
+#[partial]
+fn parse_legacy_ts_text(raw: &str) -> Option<(String, i64)> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let norm = store::date_written(t.as_bytes());
+    if let Some(d) = date(&norm) {
+        let shown = match store::date_shown(&norm) {
+            Some(s) => String::from_utf8(s).ok()?,
+            None => String::from_utf8(d.shown.clone()).ok()?,
+        };
+        return Some((shown, date_to_micros(&d)));
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn parse_legacy_ts_val(v: &RawVal) -> Option<(String, i64)> {
+    match v {
+        RawVal::Text(b) => {
+            let s = std::str::from_utf8(b).ok()?;
+            parse_legacy_ts_text(s)
+        }
+        RawVal::Int(bits) => {
+            if *bits >= 0x8000_0000_0000_0000 {
+                return None;
+            }
+            let mag = *bits;
+            let (secs_u, nanos): (u64, u32) = if mag < 100_000_000_000 {
+                (mag, 0)
+            } else if mag < 100_000_000_000_000 {
+                let r = u32::try_from(mag % 1000).ok()?;
+                (mag / 1000, r.saturating_mul(1_000_000))
+            } else if mag < 100_000_000_000_000_000 {
+                let r = u32::try_from(mag % 1_000_000).ok()?;
+                (mag / 1_000_000, r.saturating_mul(1000))
+            } else {
+                let r = u32::try_from(mag % 1_000_000_000).ok()?;
+                (mag / 1_000_000_000, r)
+            };
+            let secs = i64::try_from(secs_u).ok()?;
+            let rfc = write::clock_of(write::Moment { seconds: secs_u, nanos })?.shown;
+            let rfc_s = String::from_utf8(rfc).ok()?;
+            Some((rfc_s, secs.wrapping_mul(1_000_000).wrapping_add(i64::from(nanos / 1000))))
+        }
+        _ => None,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn columns_from_create_sql(sql: &[u8]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut word: Vec<u8> = Vec::new();
+    let mut depth = 0usize;
+    let mut awaited = false;
+    let mut in_comment = false;
+    let mut in_quote = 0u8;
+    let mut at = 0usize;
+    while at < sql.len() {
+        let one = byte_at(sql, at);
+        let next = byte_at(sql, at.saturating_add(1));
+        at = at.saturating_add(1);
+        if in_comment {
+            if one == 10 {
+                in_comment = false;
+            }
+            continue;
+        }
+        if in_quote != 0 {
+            if one == in_quote {
+                in_quote = 0;
+                if awaited && !word.is_empty() {
+                    if let Ok(s) = String::from_utf8(word.clone()) {
+                        out.push(s);
+                    }
+                    word.clear();
+                    awaited = false;
+                }
+            } else if awaited {
+                word.push(one);
+            }
+            continue;
+        }
+        if one == 45 && next == 45 {
+            in_comment = true;
+            continue;
+        }
+        if one == 34 || one == 96 {
+            in_quote = one;
+            continue;
+        }
+        if one == 91 && awaited && word.is_empty() {
+            in_quote = 93;
+            continue;
+        }
+        if awaited && (one.is_ascii_alphanumeric() || one == 95) {
+            word.push(one);
+            continue;
+        }
+        if awaited && !word.is_empty() {
+            if let Ok(s) = String::from_utf8(word.clone()) {
+                let up = s.to_ascii_uppercase();
+                if up != "PRIMARY" && up != "FOREIGN" && up != "UNIQUE" && up != "CHECK" && up != "CONSTRAINT" {
+                    out.push(s);
+                }
+            }
+            word.clear();
+            awaited = false;
+        }
+        if one == 40 {
+            depth = depth.saturating_add(1);
+            if depth == 1 {
+                awaited = true;
+            }
+        } else if one == 41 {
+            depth = depth.saturating_sub(1);
+        } else if one == 44 && depth == 1 {
+            awaited = true;
+        }
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn table_columns(db: &DoctorDb, table_name: &str) -> Option<Vec<String>> {
+    for entry in &db.schema_rows {
+        if entry.obj_type.as_slice() == b"table" && entry.name.as_slice() == table_name.as_bytes() {
+            let sql = entry.sql.as_ref()?;
+            return Some(columns_from_create_sql(sql));
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn raw_col_val<'a>(cols: &[String], vals: &'a [RawVal], name: &str) -> Option<&'a RawVal> {
+    let mut i = 0usize;
+    while i < cols.len() {
+        if let Some(c) = cols.get(i) {
+            if c == name {
+                return vals.get(i);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn required_nonempty_text(v: Option<&RawVal>, table: &str, col: &str) -> Result<String, String> {
+    match v {
+        Some(RawVal::Text(b)) => match std::str::from_utf8(b) {
+            Ok(s) if !s.trim().is_empty() => Ok(s.to_string()),
+            _ => Err(format!(
+                "Configuration error: legacy {table}.{col} must be nonempty text; refusing a lossy schema heal"
+            )),
+        },
+        _ => Err(format!(
+            "Configuration error: legacy {table}.{col} must be nonempty text; refusing a lossy schema heal"
+        )),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn decode_bool_val(v: &RawVal) -> Option<bool> {
+    match v {
+        RawVal::Int(bits) => Some(*bits != 0),
+        RawVal::Text(b) => {
+            let s = std::str::from_utf8(b).ok()?.trim();
+            if s == "1" || s.eq_ignore_ascii_case("true") {
+                Some(true)
+            } else if s == "0" || s.is_empty() || s.eq_ignore_ascii_case("false") {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn decode_i64_val(v: &RawVal, allow_empty: bool) -> Option<Option<i64>> {
+    match v {
+        RawVal::Null => Some(None),
+        RawVal::Int(bits) => Some(Some(u64_bits_to_i64(*bits))),
+        RawVal::Text(b) => {
+            let s = std::str::from_utf8(b).ok()?.trim();
+            if s.is_empty() {
+                if allow_empty { Some(None) } else { None }
+            } else {
+                Some(Some(s.parse::<i64>().ok()?))
+            }
+        }
+        _ => None,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn is_valid_status(s: &str) -> bool {
+    !s.is_empty()
+}
+
+#[unconfined]
+#[partial]
+fn decode_legacy_issue(
+    cols: &[String],
+    vals: &[RawVal],
+    labels: Vec<String>,
+    dep_rows: &[(Vec<String>, Vec<RawVal>)],
+    cmt_rows: &[(Vec<String>, Vec<RawVal>)],
+) -> Option<DecodedIssue> {
+    let mut id = String::new();
+    let mut title = String::new();
+    let mut description = String::new();
+    let mut design = String::new();
+    let mut acceptance_criteria = String::new();
+    let mut prerequisites = String::new();
+    let mut notes = String::new();
+    let mut status = "open".to_string();
+    let mut priority: i64 = 2;
+    let mut issue_type = "task".to_string();
+    let mut assignee = String::new();
+    let mut owner = String::new();
+    let mut estimated_minutes: Option<i64> = None;
+    let mut created_at: Option<(String, i64)> = None;
+    let mut created_by = String::new();
+    let mut updated_at: Option<(String, i64)> = None;
+    let mut closed_at: Option<(String, i64)> = None;
+    let mut close_reason = String::new();
+    let mut closed_by_session = String::new();
+    let mut due_at: Option<(String, i64)> = None;
+    let mut defer_until: Option<(String, i64)> = None;
+    let mut external_ref = String::new();
+    let mut source_system = String::new();
+    let mut source_repo = ".".to_string();
+    let mut agent_context = String::new();
+    let mut deleted_at: Option<(String, i64)> = None;
+    let mut deleted_by = String::new();
+    let mut delete_reason = String::new();
+    let mut original_type = String::new();
+    let mut compaction_level: i64 = 0;
+    let mut compacted_at: Option<(String, i64)> = None;
+    let mut compacted_at_commit = String::new();
+    let mut original_size: Option<i64> = None;
+    let mut sender = String::new();
+    let mut ephemeral = false;
+    let mut pinned = false;
+    let mut is_template = false;
+
+    let mut i = 0usize;
+    while i < cols.len() && i < vals.len() {
+        let Some(col) = cols.get(i) else { break };
+        let Some(val) = vals.get(i) else { break };
+        i = i.saturating_add(1);
+        if matches!(val, RawVal::Null) {
+            continue;
+        }
+        let name = col.as_str();
+        match name {
+            "created_at" => created_at = Some(parse_legacy_ts_val(val)?),
+            "updated_at" => updated_at = Some(parse_legacy_ts_val(val)?),
+            "closed_at" | "due_at" | "defer_until" | "deleted_at" | "compacted_at" => {
+                let parsed = match parse_legacy_ts_val(val) {
+                    Some(ts) => Some(ts),
+                    None => match val {
+                        RawVal::Text(b) if is_blank(b) => None,
+                        _ => return None,
+                    },
+                };
+                match name {
+                    "closed_at" => closed_at = parsed,
+                    "due_at" => due_at = parsed,
+                    "defer_until" => defer_until = parsed,
+                    "deleted_at" => deleted_at = parsed,
+                    _ => compacted_at = parsed,
+                }
+            }
+            "ephemeral" => ephemeral = decode_bool_val(val)?,
+            "pinned" => pinned = decode_bool_val(val)?,
+            "is_template" => is_template = decode_bool_val(val)?,
+            "bypassed_policy" => { let _ = decode_bool_val(val)?; }
+            "priority" => {
+                let n = decode_i64_val(val, false)??;
+                if n < 0 || n > 4 {
+                    return None;
+                }
+                priority = n;
+            }
+            "estimated_minutes" => estimated_minutes = decode_i64_val(val, true)?,
+            "compaction_level" => {
+                if let Some(n) = decode_i64_val(val, true)? {
+                    compaction_level = n;
+                }
+            }
+            "original_size" => original_size = decode_i64_val(val, true)?,
+            "id" | "title" | "description" | "design" | "acceptance_criteria" | "prerequisites"
+            | "notes" | "status" | "issue_type" | "assignee" | "owner" | "created_by"
+            | "close_reason" | "closed_by_session" | "bypass_reason" | "external_ref"
+            | "source_system" | "source_repo" | "source_repo_path" | "agent_context"
+            | "deleted_by" | "delete_reason" | "original_type" | "compacted_at_commit"
+            | "sender" => {
+                let RawVal::Text(b) = val else { return None };
+                let s = std::str::from_utf8(b).ok()?.to_string();
+                match name {
+                    "id" => id = s,
+                    "title" => title = s,
+                    "description" => description = s,
+                    "design" => design = s,
+                    "acceptance_criteria" => acceptance_criteria = s,
+                    "prerequisites" => prerequisites = s,
+                    "notes" => notes = s,
+                    "status" => if !s.is_empty() { status = s; },
+                    "issue_type" => if !s.is_empty() { issue_type = s; },
+                    "assignee" => assignee = s,
+                    "owner" => owner = s,
+                    "created_by" => created_by = s,
+                    "close_reason" => close_reason = s,
+                    "closed_by_session" => closed_by_session = s,
+                    "external_ref" => external_ref = s,
+                    "source_system" => source_system = s,
+                    "source_repo" => if !s.is_empty() { source_repo = s; },
+                    "agent_context" => agent_context = s,
+                    "deleted_by" => deleted_by = s,
+                    "delete_reason" => delete_reason = s,
+                    "original_type" => original_type = s,
+                    "compacted_at_commit" => compacted_at_commit = s,
+                    "sender" => sender = s,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if id.is_empty() || !is_valid_status(&status) {
+        return None;
+    }
+    let (created_at_rfc, created_at_micros) = created_at?;
+    let (updated_at_rfc, updated_at_micros) = updated_at?;
+
+    let mut deps: Vec<LegacyDep> = Vec::new();
+    for (dcols, dvals) in dep_rows {
+        let Some(RawVal::Text(iid_b)) = raw_col_val(dcols, dvals, "issue_id") else { return None };
+        let Some(RawVal::Text(dep_b)) = raw_col_val(dcols, dvals, "depends_on_id") else { return None };
+        let iid = std::str::from_utf8(iid_b).ok()?.to_string();
+        let dep_id = std::str::from_utf8(dep_b).ok()?.to_string();
+        let dep_type = match raw_col_val(dcols, dvals, "type") {
+            Some(RawVal::Text(tb)) => {
+                let s = std::str::from_utf8(tb).ok()?;
+                if s.is_empty() { "blocks".to_string() } else { s.to_string() }
+            }
+            None | Some(RawVal::Null) => "blocks".to_string(),
+            _ => return None,
+        };
+        let (dc_rfc, dc_micros) = match raw_col_val(dcols, dvals, "created_at") {
+            None | Some(RawVal::Null) => (created_at_rfc.clone(), created_at_micros),
+            Some(RawVal::Text(tb)) if is_blank(tb) => (created_at_rfc.clone(), created_at_micros),
+            Some(other) => parse_legacy_ts_val(other)?,
+        };
+        let created_by = match raw_col_val(dcols, dvals, "created_by") {
+            None | Some(RawVal::Null) => String::new(),
+            Some(RawVal::Text(tb)) => std::str::from_utf8(tb).ok()?.to_string(),
+            _ => return None,
+        };
+        let metadata = match raw_col_val(dcols, dvals, "metadata") {
+            None | Some(RawVal::Null) => "{}".to_string(),
+            Some(RawVal::Text(tb)) => {
+                let s = std::str::from_utf8(tb).ok()?;
+                if s.trim().is_empty() { "{}".to_string() } else { s.to_string() }
+            }
+            _ => return None,
+        };
+        let thread_id = match raw_col_val(dcols, dvals, "thread_id") {
+            None | Some(RawVal::Null) => String::new(),
+            Some(RawVal::Text(tb)) => std::str::from_utf8(tb).ok()?.to_string(),
+            _ => return None,
+        };
+        deps.push(LegacyDep {
+            issue_id: iid,
+            depends_on_id: dep_id,
+            dep_type,
+            created_at_rfc: dc_rfc,
+            created_at_micros: dc_micros,
+            created_by,
+            metadata,
+            thread_id,
+        });
+    }
+
+    let mut cmts: Vec<LegacyComment> = Vec::new();
+    for (ccols, cvals) in cmt_rows {
+        let Some(RawVal::Text(iid_b)) = raw_col_val(ccols, cvals, "issue_id") else { return None };
+        let Some(RawVal::Text(auth_b)) = raw_col_val(ccols, cvals, "author") else { return None };
+        let text_val = match raw_col_val(ccols, cvals, "text") {
+            Some(v) => Some(v),
+            None => raw_col_val(ccols, cvals, "body"),
+        };
+        let Some(RawVal::Text(txt_b)) = text_val else { return None };
+        let (cc_rfc, cc_micros) = match raw_col_val(ccols, cvals, "created_at") {
+            None | Some(RawVal::Null) => (created_at_rfc.clone(), created_at_micros),
+            Some(RawVal::Text(tb)) if is_blank(tb) => (created_at_rfc.clone(), created_at_micros),
+            Some(other) => parse_legacy_ts_val(other)?,
+        };
+        cmts.push(LegacyComment {
+            issue_id: std::str::from_utf8(iid_b).ok()?.to_string(),
+            author: std::str::from_utf8(auth_b).ok()?.to_string(),
+            text: std::str::from_utf8(txt_b).ok()?.to_string(),
+            created_at_rfc: cc_rfc,
+            created_at_micros: cc_micros,
+        });
+    }
+
+    Some(DecodedIssue {
+        id,
+        title,
+        description,
+        design,
+        acceptance_criteria,
+        prerequisites,
+        notes,
+        status,
+        priority,
+        issue_type,
+        assignee,
+        owner,
+        estimated_minutes,
+        created_at_rfc,
+        created_at_micros,
+        created_by,
+        updated_at_rfc,
+        updated_at_micros,
+        closed_at_rfc: closed_at.as_ref().map(|x| x.0.clone()),
+        closed_at_micros: closed_at.map(|x| x.1),
+        close_reason,
+        closed_by_session,
+        due_at_rfc: due_at.as_ref().map(|x| x.0.clone()),
+        due_at_micros: due_at.map(|x| x.1),
+        defer_until_rfc: defer_until.as_ref().map(|x| x.0.clone()),
+        defer_until_micros: defer_until.map(|x| x.1),
+        external_ref,
+        source_system,
+        source_repo,
+        agent_context,
+        deleted_at_rfc: deleted_at.as_ref().map(|x| x.0.clone()),
+        deleted_at_micros: deleted_at.map(|x| x.1),
+        deleted_by,
+        delete_reason,
+        original_type,
+        compaction_level,
+        compacted_at_rfc: compacted_at.as_ref().map(|x| x.0.clone()),
+        compacted_at_micros: compacted_at.map(|x| x.1),
+        compacted_at_commit,
+        original_size,
+        sender,
+        ephemeral,
+        pinned,
+        is_template,
+        labels,
+        dependencies: deps,
+        comments: cmts,
+    })
+}
+
+#[unconfined]
+#[partial]
+fn jsonl_opt_i64(parts: &[Part], key: &[u8]) -> Option<i64> {
+    match find(key, parts) {
+        [Token::Number(b)] => std::str::from_utf8(b).ok()?.parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn jsonl_opt_ts(parts: &[Part], key: &[u8]) -> Option<(String, i64)> {
+    let raw = text_in(key, parts);
+    if raw.is_empty() {
+        return None;
+    }
+    let s = std::str::from_utf8(raw).ok()?;
+    parse_legacy_ts_text(s)
+}
+
+#[unconfined]
+#[partial]
+fn decode_jsonl_issue(line: &[u8]) -> Option<DecodedIssue> {
+    let parts = parse_json_obj_parts(line)?;
+    let id = String::from_utf8(text_in(b"id", &parts).to_vec()).ok()?;
+    let title = String::from_utf8(text_in(b"title", &parts).to_vec()).ok()?;
+    let (created_at_rfc, created_at_micros) = jsonl_opt_ts(&parts, b"created_at")?;
+    let (updated_at_rfc, updated_at_micros) = jsonl_opt_ts(&parts, b"updated_at")?;
+    let status_b = status_in(&parts);
+    let kind_b = kind_of(&parts);
+    let source_repo_b = text_in(b"source_repo", &parts);
+    let source_repo = if source_repo_b.is_empty() {
+        ".".to_string()
+    } else {
+        String::from_utf8(source_repo_b.to_vec()).ok()?
+    };
+
+    let mut labels = Vec::new();
+    if let Some(arr) = token_str_array_of(&parts, b"labels") {
+        labels = arr;
+    }
+
+    let mut deps = Vec::new();
+    let dep_toks = find(b"dependencies", &parts);
+    if dep_toks.len() >= 2 && matches!(dep_toks.first(), Some(Token::Mark(91))) {
+        let mut i = 1usize;
+        let end = dep_toks.len().saturating_sub(1);
+        while i < end {
+            if matches!(dep_toks.get(i), Some(Token::Mark(123))) {
+                let start = i;
+                let mut depth = 0usize;
+                while i < end {
+                    if matches!(dep_toks.get(i), Some(Token::Mark(123))) {
+                        depth = depth.saturating_add(1);
+                    } else if matches!(dep_toks.get(i), Some(Token::Mark(125))) {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            i = i.saturating_add(1);
+                            break;
+                        }
+                    }
+                    i = i.saturating_add(1);
+                }
+                if let Some(obj_toks) = dep_toks.get(start..i) {
+                    let dp = parts_of(obj_toks);
+                    let d_iid = String::from_utf8(text_in(b"issue_id", &dp).to_vec()).unwrap_or_default();
+                    let d_dep = String::from_utf8(text_in(b"depends_on_id", &dp).to_vec()).unwrap_or_default();
+                    let dt_b = text_in(b"type", &dp);
+                    let d_type = if dt_b.is_empty() {
+                        "blocks".to_string()
+                    } else {
+                        match String::from_utf8(dt_b.to_vec()) {
+                            Ok(s) => s,
+                            Err(_) => "blocks".to_string(),
+                        }
+                    };
+                    let (dc_rfc, dc_micros) = match jsonl_opt_ts(&dp, b"created_at") {
+                        Some(ts) => ts,
+                        None => (created_at_rfc.clone(), created_at_micros),
+                    };
+                    let d_by = String::from_utf8(text_in(b"created_by", &dp).to_vec()).unwrap_or_default();
+                    let dm_b = text_in(b"metadata", &dp);
+                    let d_meta = if is_blank(dm_b) {
+                        "{}".to_string()
+                    } else {
+                        match String::from_utf8(dm_b.to_vec()) {
+                            Ok(s) => s,
+                            Err(_) => "{}".to_string(),
+                        }
+                    };
+                    let d_thr = String::from_utf8(text_in(b"thread_id", &dp).to_vec()).unwrap_or_default();
+                    deps.push(LegacyDep {
+                        issue_id: d_iid,
+                        depends_on_id: d_dep,
+                        dep_type: d_type,
+                        created_at_rfc: dc_rfc,
+                        created_at_micros: dc_micros,
+                        created_by: d_by,
+                        metadata: d_meta,
+                        thread_id: d_thr,
+                    });
+                }
+            } else {
+                i = i.saturating_add(1);
+            }
+        }
+    }
+
+    let mut cmts = Vec::new();
+    let cmt_toks = find(b"comments", &parts);
+    if cmt_toks.len() >= 2 && matches!(cmt_toks.first(), Some(Token::Mark(91))) {
+        let mut i = 1usize;
+        let end = cmt_toks.len().saturating_sub(1);
+        while i < end {
+            if matches!(cmt_toks.get(i), Some(Token::Mark(123))) {
+                let start = i;
+                let mut depth = 0usize;
+                while i < end {
+                    if matches!(cmt_toks.get(i), Some(Token::Mark(123))) {
+                        depth = depth.saturating_add(1);
+                    } else if matches!(cmt_toks.get(i), Some(Token::Mark(125))) {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            i = i.saturating_add(1);
+                            break;
+                        }
+                    }
+                    i = i.saturating_add(1);
+                }
+                if let Some(obj_toks) = cmt_toks.get(start..i) {
+                    let cp = parts_of(obj_toks);
+                    let c_iid = String::from_utf8(text_in(b"issue_id", &cp).to_vec()).unwrap_or_default();
+                    let c_auth = String::from_utf8(text_in(b"author", &cp).to_vec()).unwrap_or_default();
+                    let c_txt = String::from_utf8(text_in(b"text", &cp).to_vec()).unwrap_or_default();
+                    let (cc_rfc, cc_micros) = match jsonl_opt_ts(&cp, b"created_at") {
+                        Some(ts) => ts,
+                        None => (created_at_rfc.clone(), created_at_micros),
+                    };
+                    cmts.push(LegacyComment {
+                        issue_id: c_iid,
+                        author: c_auth,
+                        text: c_txt,
+                        created_at_rfc: cc_rfc,
+                        created_at_micros: cc_micros,
+                    });
+                }
+            } else {
+                i = i.saturating_add(1);
+            }
+        }
+    }
+
+    let closed = jsonl_opt_ts(&parts, b"closed_at");
+    let due = jsonl_opt_ts(&parts, b"due_at");
+    let defer = jsonl_opt_ts(&parts, b"defer_until");
+    let deleted = jsonl_opt_ts(&parts, b"deleted_at");
+    let compacted = jsonl_opt_ts(&parts, b"compacted_at");
+
+    Some(DecodedIssue {
+        id,
+        title,
+        description: String::from_utf8(text_in(b"description", &parts).to_vec()).unwrap_or_default(),
+        design: String::from_utf8(text_in(b"design", &parts).to_vec()).unwrap_or_default(),
+        acceptance_criteria: String::from_utf8(text_in(b"acceptance_criteria", &parts).to_vec()).unwrap_or_default(),
+        prerequisites: String::from_utf8(text_in(b"prerequisites", &parts).to_vec()).unwrap_or_default(),
+        notes: String::from_utf8(text_in(b"notes", &parts).to_vec()).unwrap_or_default(),
+        status: match String::from_utf8(status_b) {
+            Ok(s) => s,
+            Err(_) => "open".to_string(),
+        },
+        priority: u64_bits_to_i64(priority_in(&parts)),
+        issue_type: match String::from_utf8(kind_b) {
+            Ok(s) => s,
+            Err(_) => "task".to_string(),
+        },
+        assignee: String::from_utf8(text_in(b"assignee", &parts).to_vec()).unwrap_or_default(),
+        owner: String::from_utf8(text_in(b"owner", &parts).to_vec()).unwrap_or_default(),
+        estimated_minutes: jsonl_opt_i64(&parts, b"estimated_minutes"),
+        created_at_rfc,
+        created_at_micros,
+        created_by: String::from_utf8(text_in(b"created_by", &parts).to_vec()).unwrap_or_default(),
+        updated_at_rfc,
+        updated_at_micros,
+        closed_at_rfc: closed.as_ref().map(|x| x.0.clone()),
+        closed_at_micros: closed.map(|x| x.1),
+        close_reason: String::from_utf8(text_in(b"close_reason", &parts).to_vec()).unwrap_or_default(),
+        closed_by_session: String::from_utf8(text_in(b"closed_by_session", &parts).to_vec()).unwrap_or_default(),
+        due_at_rfc: due.as_ref().map(|x| x.0.clone()),
+        due_at_micros: due.map(|x| x.1),
+        defer_until_rfc: defer.as_ref().map(|x| x.0.clone()),
+        defer_until_micros: defer.map(|x| x.1),
+        external_ref: String::from_utf8(text_in(b"external_ref", &parts).to_vec()).unwrap_or_default(),
+        source_system: String::from_utf8(text_in(b"source_system", &parts).to_vec()).unwrap_or_default(),
+        source_repo,
+        agent_context: String::from_utf8(text_in(b"agent_context", &parts).to_vec()).unwrap_or_default(),
+        deleted_at_rfc: deleted.as_ref().map(|x| x.0.clone()),
+        deleted_at_micros: deleted.map(|x| x.1),
+        deleted_by: String::from_utf8(text_in(b"deleted_by", &parts).to_vec()).unwrap_or_default(),
+        delete_reason: String::from_utf8(text_in(b"delete_reason", &parts).to_vec()).unwrap_or_default(),
+        original_type: String::from_utf8(text_in(b"original_type", &parts).to_vec()).unwrap_or_default(),
+        compaction_level: jsonl_opt_i64(&parts, b"compaction_level").unwrap_or(0),
+        compacted_at_rfc: compacted.as_ref().map(|x| x.0.clone()),
+        compacted_at_micros: compacted.map(|x| x.1),
+        compacted_at_commit: String::from_utf8(text_in(b"compacted_at_commit", &parts).to_vec()).unwrap_or_default(),
+        original_size: jsonl_opt_i64(&parts, b"original_size"),
+        sender: String::from_utf8(text_in(b"sender", &parts).to_vec()).unwrap_or_default(),
+        ephemeral: flag_in(b"ephemeral", &parts),
+        pinned: flag_in(b"pinned", &parts),
+        is_template: flag_in(b"is_template", &parts),
+        labels,
+        dependencies: deps,
+        comments: cmts,
+    })
+}
+
+#[unconfined]
+#[partial]
+fn issues_equivalent(db: &DecodedIssue, jl: &DecodedIssue) -> bool {
+    let scalar_eq = db.id == jl.id
+        && db.title == jl.title
+        && db.description == jl.description
+        && db.design == jl.design
+        && db.acceptance_criteria == jl.acceptance_criteria
+        && db.prerequisites == jl.prerequisites
+        && db.notes == jl.notes
+        && db.status == jl.status
+        && db.priority == jl.priority
+        && db.issue_type == jl.issue_type
+        && db.assignee == jl.assignee
+        && db.owner == jl.owner
+        && db.estimated_minutes == jl.estimated_minutes
+        && db.created_by == jl.created_by
+        && db.close_reason == jl.close_reason
+        && db.closed_by_session == jl.closed_by_session
+        && db.external_ref == jl.external_ref
+        && db.source_system == jl.source_system
+        && db.source_repo == jl.source_repo
+        && db.agent_context == jl.agent_context
+        && db.deleted_by == jl.deleted_by
+        && db.delete_reason == jl.delete_reason
+        && db.original_type == jl.original_type
+        && db.compaction_level == jl.compaction_level
+        && db.compacted_at_commit == jl.compacted_at_commit
+        && db.original_size == jl.original_size
+        && db.sender == jl.sender
+        && db.ephemeral == jl.ephemeral
+        && db.pinned == jl.pinned
+        && db.is_template == jl.is_template
+        && db.created_at_micros == jl.created_at_micros
+        && db.updated_at_micros == jl.updated_at_micros
+        && db.closed_at_micros == jl.closed_at_micros
+        && db.due_at_micros == jl.due_at_micros
+        && db.defer_until_micros == jl.defer_until_micros
+        && db.deleted_at_micros == jl.deleted_at_micros
+        && db.compacted_at_micros == jl.compacted_at_micros;
+    if !scalar_eq {
+        return false;
+    }
+    let mut jl_labels: HashSet<String> = HashSet::new();
+    for l in &jl.labels {
+        jl_labels.insert(l.clone());
+    }
+    for l in &db.labels {
+        if !jl_labels.contains(l) {
+            return false;
+        }
+    }
+    // Dependencies multiset subset
+    let mut dep_counts: HashMap<String, usize> = HashMap::new();
+    for d in &jl.dependencies {
+        let k = format!(
+            "{}\0{}\0{}\0{}\0{}\0{}\0{}",
+            d.issue_id, d.depends_on_id, d.dep_type, d.created_at_micros, d.created_by, d.metadata, d.thread_id
+        );
+        let c = match dep_counts.get(&k) { Some(&n) => n, None => 0 };
+        dep_counts.insert(k, c.saturating_add(1));
+    }
+    for d in &db.dependencies {
+        let k = format!(
+            "{}\0{}\0{}\0{}\0{}\0{}\0{}",
+            d.issue_id, d.depends_on_id, d.dep_type, d.created_at_micros, d.created_by, d.metadata, d.thread_id
+        );
+        match dep_counts.get_mut(&k) {
+            Some(c) if *c > 0 => *c = c.saturating_sub(1),
+            _ => return false,
+        }
+    }
+    // Comments multiset subset
+    let mut cmt_counts: HashMap<String, usize> = HashMap::new();
+    for c in &jl.comments {
+        let k = format!("{}\0{}\0{}\0{}", c.issue_id, c.author, c.text, c.created_at_micros);
+        let cnt = match cmt_counts.get(&k) { Some(&n) => n, None => 0 };
+        cmt_counts.insert(k, cnt.saturating_add(1));
+    }
+    for c in &db.comments {
+        let k = format!("{}\0{}\0{}\0{}", c.issue_id, c.author, c.text, c.created_at_micros);
+        match cmt_counts.get_mut(&k) {
+            Some(cnt) if *cnt > 0 => *cnt = cnt.saturating_sub(1),
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[unconfined]
+#[partial]
+fn encode_decoded_issue_jsonl(d: &DecodedIssue) -> Vec<u8> {
+    let mut out = String::new();
+    out.push_str("{\"id\":");
+    out.push_str(&json_str(&d.id));
+    out.push_str(",\"title\":");
+    out.push_str(&json_str(&d.title));
+    if !d.description.is_empty() {
+        out.push_str(",\"description\":");
+        out.push_str(&json_str(&d.description));
+    }
+    if !d.design.is_empty() {
+        out.push_str(",\"design\":");
+        out.push_str(&json_str(&d.design));
+    }
+    if !d.acceptance_criteria.is_empty() {
+        out.push_str(",\"acceptance_criteria\":");
+        out.push_str(&json_str(&d.acceptance_criteria));
+    }
+    if !d.prerequisites.is_empty() {
+        out.push_str(",\"prerequisites\":");
+        out.push_str(&json_str(&d.prerequisites));
+    }
+    if !d.notes.is_empty() {
+        out.push_str(",\"notes\":");
+        out.push_str(&json_str(&d.notes));
+    }
+    out.push_str(",\"status\":");
+    out.push_str(&json_str(&d.status));
+    out.push_str(&format!(",\"priority\":{}", d.priority));
+    out.push_str(",\"issue_type\":");
+    out.push_str(&json_str(&d.issue_type));
+    if !d.assignee.is_empty() {
+        out.push_str(",\"assignee\":");
+        out.push_str(&json_str(&d.assignee));
+    }
+    if !d.owner.is_empty() {
+        out.push_str(",\"owner\":");
+        out.push_str(&json_str(&d.owner));
+    }
+    if let Some(m) = d.estimated_minutes {
+        out.push_str(&format!(",\"estimated_minutes\":{m}"));
+    }
+    out.push_str(",\"created_at\":");
+    out.push_str(&json_str(&d.created_at_rfc));
+    if !d.created_by.is_empty() {
+        out.push_str(",\"created_by\":");
+        out.push_str(&json_str(&d.created_by));
+    }
+    out.push_str(",\"updated_at\":");
+    out.push_str(&json_str(&d.updated_at_rfc));
+    if let Some(ref ts) = d.closed_at_rfc {
+        out.push_str(",\"closed_at\":");
+        out.push_str(&json_str(ts));
+    }
+    if !d.close_reason.is_empty() {
+        out.push_str(",\"close_reason\":");
+        out.push_str(&json_str(&d.close_reason));
+    }
+    if !d.closed_by_session.is_empty() {
+        out.push_str(",\"closed_by_session\":");
+        out.push_str(&json_str(&d.closed_by_session));
+    }
+    if let Some(ref ts) = d.due_at_rfc {
+        out.push_str(",\"due_at\":");
+        out.push_str(&json_str(ts));
+    }
+    if let Some(ref ts) = d.defer_until_rfc {
+        out.push_str(",\"defer_until\":");
+        out.push_str(&json_str(ts));
+    }
+    if !d.external_ref.is_empty() {
+        out.push_str(",\"external_ref\":");
+        out.push_str(&json_str(&d.external_ref));
+    }
+    if !d.source_system.is_empty() {
+        out.push_str(",\"source_system\":");
+        out.push_str(&json_str(&d.source_system));
+    }
+    out.push_str(",\"source_repo\":");
+    out.push_str(&json_str(&d.source_repo));
+    if !d.agent_context.is_empty() {
+        out.push_str(",\"agent_context\":");
+        out.push_str(&json_str(&d.agent_context));
+    }
+    if let Some(ref ts) = d.deleted_at_rfc {
+        out.push_str(",\"deleted_at\":");
+        out.push_str(&json_str(ts));
+    }
+    if !d.deleted_by.is_empty() {
+        out.push_str(",\"deleted_by\":");
+        out.push_str(&json_str(&d.deleted_by));
+    }
+    if !d.delete_reason.is_empty() {
+        out.push_str(",\"delete_reason\":");
+        out.push_str(&json_str(&d.delete_reason));
+    }
+    if !d.original_type.is_empty() {
+        out.push_str(",\"original_type\":");
+        out.push_str(&json_str(&d.original_type));
+    }
+    if d.compaction_level != 0 {
+        out.push_str(&format!(",\"compaction_level\":{}", d.compaction_level));
+    }
+    if let Some(ref ts) = d.compacted_at_rfc {
+        out.push_str(",\"compacted_at\":");
+        out.push_str(&json_str(ts));
+    }
+    if !d.compacted_at_commit.is_empty() {
+        out.push_str(",\"compacted_at_commit\":");
+        out.push_str(&json_str(&d.compacted_at_commit));
+    }
+    if let Some(sz) = d.original_size {
+        out.push_str(&format!(",\"original_size\":{sz}"));
+    }
+    if !d.sender.is_empty() {
+        out.push_str(",\"sender\":");
+        out.push_str(&json_str(&d.sender));
+    }
+    if d.ephemeral {
+        out.push_str(",\"ephemeral\":true");
+    }
+    if d.pinned {
+        out.push_str(",\"pinned\":true");
+    }
+    if d.is_template {
+        out.push_str(",\"is_template\":true");
+    }
+    if !d.labels.is_empty() {
+        out.push_str(",\"labels\":[");
+        let mut first = true;
+        for l in &d.labels {
+            if !first { out.push(','); }
+            first = false;
+            out.push_str(&json_str(l));
+        }
+        out.push(']');
+    }
+    if !d.dependencies.is_empty() {
+        out.push_str(",\"dependencies\":[");
+        let mut first = true;
+        for dep in &d.dependencies {
+            if !first { out.push(','); }
+            first = false;
+            out.push_str("{\"issue_id\":");
+            out.push_str(&json_str(&dep.issue_id));
+            out.push_str(",\"depends_on_id\":");
+            out.push_str(&json_str(&dep.depends_on_id));
+            out.push_str(",\"type\":");
+            out.push_str(&json_str(&dep.dep_type));
+            out.push_str(",\"created_at\":");
+            out.push_str(&json_str(&dep.created_at_rfc));
+            if !dep.created_by.is_empty() {
+                out.push_str(",\"created_by\":");
+                out.push_str(&json_str(&dep.created_by));
+            }
+            if !dep.metadata.is_empty() && dep.metadata != "{}" {
+                out.push_str(",\"metadata\":");
+                out.push_str(&json_str(&dep.metadata));
+            }
+            if !dep.thread_id.is_empty() {
+                out.push_str(",\"thread_id\":");
+                out.push_str(&json_str(&dep.thread_id));
+            }
+            out.push('}');
+        }
+        out.push(']');
+    }
+    if !d.comments.is_empty() {
+        out.push_str(",\"comments\":[");
+        let mut first = true;
+        let mut cid = 1u64;
+        for c in &d.comments {
+            if !first { out.push(','); }
+            first = false;
+            out.push_str(&format!("{{\"id\":{cid},\"issue_id\":"));
+            out.push_str(&json_str(&c.issue_id));
+            out.push_str(",\"author\":");
+            out.push_str(&json_str(&c.author));
+            out.push_str(",\"text\":");
+            out.push_str(&json_str(&c.text));
+            out.push_str(",\"created_at\":");
+            out.push_str(&json_str(&c.created_at_rfc));
+            out.push('}');
+            cid = cid.saturating_add(1);
+        }
+        out.push(']');
+    }
+    out.push('}');
+    out.into_bytes()
+}
+
+#[unconfined]
+#[partial]
+fn db_schema_is_malformed(db: &DoctorDb) -> bool {
+    let mut tables: HashSet<String> = HashSet::new();
+    for entry in &db.schema_rows {
+        if entry.obj_type.as_slice() == b"table" || entry.obj_type.as_slice() == b"view" {
+            if let Ok(s) = std::str::from_utf8(&entry.name) {
+                tables.insert(s.to_ascii_lowercase());
+            }
+        }
+    }
+    for entry in &db.schema_rows {
+        if entry.obj_type.as_slice() == b"index" || entry.obj_type.as_slice() == b"trigger" {
+            if let Ok(t) = std::str::from_utf8(&entry.tbl_name) {
+                if !tables.contains(&t.to_ascii_lowercase()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[unconfined]
+#[partial]
+fn check_v13_18_migration_refusal(db: &DoctorDb) -> Option<String> {
+    // Check required source tables (`issues`, `dirty_issues`, `export_hashes`)
+    for req in ["issues", "dirty_issues", "export_hashes"] {
+        if find_table(db, req).is_none() {
+            return Some(format!(
+                "Internal error: reviewed {}->19 migration requires table {req}, but it is absent",
+                db.effective_user_version
+            ));
+        }
+    }
+    // Genuine pre-v19 source databases must have the old 2-column dependency primary key
+    // `PRIMARY KEY (issue_id, depends_on_id)` (not the v19 3-column key with `type`), plus 6 indexes.
+    let mut dep_sql_ok = false;
+    let mut dep_idx_count = 0usize;
+    for entry in &db.schema_rows {
+        if entry.obj_type.as_slice() == b"table" && entry.name.as_slice() == b"dependencies" {
+            if let Some(sql) = &entry.sql {
+                if let Ok(s) = std::str::from_utf8(sql) {
+                    if s.contains("PRIMARY KEY (issue_id, depends_on_id)")
+                        && !s.contains("PRIMARY KEY (issue_id, depends_on_id, type)")
+                    {
+                        dep_sql_ok = true;
+                    }
+                }
+            }
+        }
+        if entry.obj_type.as_slice() == b"index" && entry.tbl_name.as_slice() == b"dependencies" {
+            if !entry.name.starts_with(b"sqlite_autoindex_") {
+                dep_idx_count = dep_idx_count.saturating_add(1);
+            }
+        }
+    }
+    if !dep_sql_ok || dep_idx_count != 6 {
+        return Some(
+            "Configuration error: reviewed schema migration refused: unsupported historical shape for core table dependencies; its columns, constraints, or operator indexes require an explicit data/schema decision. Preserve the source database and resolve that table before planning again; no migration token was issued".to_string()
+        );
+    }
+    None
+}
+
+enum AuditOutcome {
+    Ready(HealAudit, Vec<DecodedIssue>),
+    AuditErr(String),
+    Unsupported,
+}
+
+#[unconfined]
+#[partial]
+fn run_stale_audit(db: &DoctorDb, from_ver: u64, jsonl_opt: Option<&[u8]>) -> AuditOutcome {
+    let mut audit = HealAudit {
+        from_version: from_ver,
+        to_version: 19,
+        db_issue_count: 0,
+        jsonl_issue_count: 0,
+        db_only: Vec::new(),
+        orphan_relations: Vec::new(),
+        unprovable: None,
+    };
+
+    let Some(issue_cols) = table_columns(db, "issues") else {
+        audit.unprovable = Some(
+            b"the database has no recognizable beads `issues` table, so its contents cannot be compared with the JSONL".to_vec()
+        );
+        return AuditOutcome::Ready(audit, Vec::new());
+    };
+    let mut has_id = false;
+    let mut has_title = false;
+    let mut has_status = false;
+    let mut has_updated = false;
+    for c in &issue_cols {
+        if c == "id" { has_id = true; }
+        if c == "title" { has_title = true; }
+        if c == "status" { has_status = true; }
+        if c == "updated_at" { has_updated = true; }
+    }
+    if !(has_id && has_title && has_status && has_updated) {
+        audit.unprovable = Some(
+            b"the database has no recognizable beads `issues` table, so its contents cannot be compared with the JSONL".to_vec()
+        );
+        return AuditOutcome::Ready(audit, Vec::new());
+    }
+
+    // Read labels
+    let mut labels_map: HashMap<String, Vec<String>> = HashMap::new();
+    if let (Some(lcols), Some(lrows)) = (table_columns(db, "labels"), find_table(db, "labels")) {
+        for r in lrows {
+            let iid = match required_nonempty_text(raw_col_val(&lcols, &r.values, "issue_id"), "labels", "issue_id") {
+                Ok(s) => s,
+                Err(e) => return AuditOutcome::AuditErr(e),
+            };
+            let lbl = match required_nonempty_text(raw_col_val(&lcols, &r.values, "label"), "labels", "label") {
+                Ok(s) => s,
+                Err(e) => return AuditOutcome::AuditErr(e),
+            };
+            labels_map.entry(iid).or_insert(Vec::new()).push(lbl);
+        }
+    }
+
+    // Read dependencies
+    let mut deps_map: HashMap<String, Vec<(Vec<String>, Vec<RawVal>)>> = HashMap::new();
+    if let (Some(dcols), Some(drows)) = (table_columns(db, "dependencies"), find_table(db, "dependencies")) {
+        for r in drows {
+            let iid = match required_nonempty_text(raw_col_val(&dcols, &r.values, "issue_id"), "dependencies", "issue_id") {
+                Ok(s) => s,
+                Err(e) => return AuditOutcome::AuditErr(e),
+            };
+            for v in &r.values {
+                if matches!(v, RawVal::Blob(_)) {
+                    return AuditOutcome::AuditErr(
+                        "Configuration error: legacy dependencies column cannot be represented in JSON; refusing a lossy schema heal".to_string()
+                    );
+                }
+            }
+            deps_map.entry(iid).or_insert(Vec::new()).push((dcols.clone(), r.values.clone()));
+        }
+    }
+
+    // Read comments
+    let mut cmts_map: HashMap<String, Vec<(Vec<String>, Vec<RawVal>)>> = HashMap::new();
+    if let (Some(ccols), Some(crows)) = (table_columns(db, "comments"), find_table(db, "comments")) {
+        for r in crows {
+            let iid = match required_nonempty_text(raw_col_val(&ccols, &r.values, "issue_id"), "comments", "issue_id") {
+                Ok(s) => s,
+                Err(e) => return AuditOutcome::AuditErr(e),
+            };
+            for v in &r.values {
+                if matches!(v, RawVal::Blob(_)) {
+                    return AuditOutcome::AuditErr(
+                        "Configuration error: legacy comments column cannot be represented in JSON; refusing a lossy schema heal".to_string()
+                    );
+                }
+            }
+            cmts_map.entry(iid).or_insert(Vec::new()).push((ccols.clone(), r.values.clone()));
+        }
+    }
+
+    // Read issues
+    let Some(irows) = find_table(db, "issues") else {
+        return AuditOutcome::Unsupported;
+    };
+    let mut legacy_issues: Vec<(String, Option<DecodedIssue>)> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    for r in irows {
+        let id = match required_nonempty_text(raw_col_val(&issue_cols, &r.values, "id"), "issues", "id") {
+            Ok(s) => s,
+            Err(e) => return AuditOutcome::AuditErr(e),
+        };
+        if !seen_ids.insert(id.clone()) {
+            return AuditOutcome::AuditErr(
+                "Configuration error: duplicate legacy issue ids cannot be preserved by schema healing".to_string()
+            );
+        }
+        let ilabels = labels_map.remove(&id).unwrap_or(Vec::new());
+        let ideps = deps_map.remove(&id).unwrap_or(Vec::new());
+        let icmts = cmts_map.remove(&id).unwrap_or(Vec::new());
+        let decoded = decode_legacy_issue(&issue_cols, &r.values, ilabels, &ideps, &icmts);
+        legacy_issues.push((id, decoded));
+    }
+
+    audit.db_issue_count = legacy_issues.len() as u64;
+    let mut orphan_labels = 0u64;
+    for v in labels_map.values() {
+        orphan_labels = orphan_labels.saturating_add(v.len() as u64);
+    }
+    let mut orphan_deps = 0u64;
+    for v in deps_map.values() {
+        orphan_deps = orphan_deps.saturating_add(v.len() as u64);
+    }
+    let mut orphan_cmts = 0u64;
+    for v in cmts_map.values() {
+        orphan_cmts = orphan_cmts.saturating_add(v.len() as u64);
+    }
+    if orphan_labels > 0 {
+        audit.orphan_relations.push(OrphanRel { table: b"labels".to_vec(), rows: orphan_labels });
+    }
+    if orphan_deps > 0 {
+        audit.orphan_relations.push(OrphanRel { table: b"dependencies".to_vec(), rows: orphan_deps });
+    }
+    if orphan_cmts > 0 {
+        audit.orphan_relations.push(OrphanRel { table: b"comments".to_vec(), rows: orphan_cmts });
+    }
+
+    // Read dirty_issues
+    let dirty: Option<HashSet<String>> = if let (Some(dcols), Some(drows)) =
+        (table_columns(db, "dirty_issues"), find_table(db, "dirty_issues"))
+    {
+        let mut set = HashSet::new();
+        for r in drows {
+            let iid = match required_nonempty_text(raw_col_val(&dcols, &r.values, "issue_id"), "dirty_issues", "issue_id") {
+                Ok(s) => s,
+                Err(e) => return AuditOutcome::AuditErr(e),
+            };
+            set.insert(iid);
+        }
+        Some(set)
+    } else {
+        None
+    };
+
+    // Parse JSONL
+    let mut jsonl_map: HashMap<String, DecodedIssue> = HashMap::new();
+    match jsonl_opt {
+        None if legacy_issues.is_empty() => {}
+        None => {
+            audit.unprovable = Some(
+                format!(
+                    "there is no issues.jsonl to compare the database's {} issue(s) against",
+                    legacy_issues.len()
+                )
+                .into_bytes(),
+            );
+            return AuditOutcome::Ready(audit, Vec::new());
+        }
+        Some(jbytes) => {
+            let mut line_num = 0usize;
+            for raw_line in jbytes.split(|&b| b == 10) {
+                line_num = line_num.saturating_add(1);
+                let trimmed = write::trimmed(raw_line);
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Some(decoded) = decode_jsonl_issue(trimmed) else {
+                    return AuditOutcome::Unsupported;
+                };
+                if decoded.id.trim().is_empty() {
+                    audit.unprovable = Some(
+                        format!(
+                            "issues.jsonl could not be parsed (Configuration error: line {line_num}: empty issue id cannot certify a schema-heal source)"
+                        )
+                        .into_bytes(),
+                    );
+                    return AuditOutcome::Ready(audit, Vec::new());
+                }
+                if jsonl_map.insert(decoded.id.clone(), decoded).is_some() {
+                    audit.unprovable = Some(
+                        format!(
+                            "issues.jsonl could not be parsed (Configuration error: line {line_num}: duplicate issue id cannot certify a schema-heal source)"
+                        )
+                        .into_bytes(),
+                    );
+                    return AuditOutcome::Ready(audit, Vec::new());
+                }
+            }
+        }
+    }
+    audit.jsonl_issue_count = jsonl_map.len() as u64;
+
+    let mut restorable: Vec<DecodedIssue> = Vec::new();
+    for (id, dec_opt) in legacy_issues {
+        let Some(db_issue) = dec_opt else {
+            audit.db_only.push(DbOnlyItem {
+                id: id.into_bytes(),
+                reason_tag: 3,
+                restorable: false,
+            });
+            continue;
+        };
+        let is_dirty = match &dirty {
+            Some(set) => set.contains(&id),
+            None => true,
+        };
+        match jsonl_map.get(&id) {
+            None => {
+                audit.db_only.push(DbOnlyItem {
+                    id: id.into_bytes(),
+                    reason_tag: 0,
+                    restorable: true,
+                });
+                restorable.push(db_issue);
+            }
+            Some(jl_issue) => {
+                if jl_issue.status == "tombstone" || issues_equivalent(&db_issue, jl_issue) {
+                    continue;
+                }
+                let db_newer = db_issue.updated_at_micros > jl_issue.updated_at_micros;
+                if is_dirty {
+                    audit.db_only.push(DbOnlyItem {
+                        id: id.into_bytes(),
+                        reason_tag: 1,
+                        restorable: db_newer,
+                    });
+                    if db_newer {
+                        restorable.push(db_issue);
+                    }
+                } else if db_newer {
+                    audit.db_only.push(DbOnlyItem {
+                        id: id.into_bytes(),
+                        reason_tag: 2,
+                        restorable: true,
+                    });
+                    restorable.push(db_issue);
+                }
+            }
+        }
+    }
+
+    AuditOutcome::Ready(audit, restorable)
+}
+
+#[unconfined]
+#[partial]
+pub fn run_doctor_migrate_heal(
+    is_json: bool,
+    dry_run: bool,
+    discard_db_only: bool,
+    asked_now: Option<write::Moment>,
+    cli_db: Option<&Path>,
+) -> u8 {
+    let Some((beads_dir, db_name, db_path, _ws_lock, _db_lock)) =
+        examining::prepare_for_migrate_plan(asked_now, cli_db)
+    else {
+        return fail("error: no .beads/ workspace found\n", 7);
+    };
+
+    // stale_schema_version check: missing DB or header >= 19 -> NotNeeded
+    if !db_path.is_file() {
+        let out = heal_not_needed(is_json);
+        return write_out_status(&out, 0);
+    }
+    let Some(hdr_ver) = read_hdr_user_version(&db_path) else {
+        let out = heal_not_needed(is_json);
+        return write_out_status(&out, 0);
+    };
+    if hdr_ver >= 19 {
+        let out = heal_not_needed(is_json);
+        return write_out_status(&out, 0);
+    }
+    let Some(db) = read_doctor_db(&db_path) else {
+        return fail("error: cannot open stale database for schema heal\n", 7);
+    };
+    if db_schema_is_malformed(&db) {
+        return fail("error: malformed database schema\n", 7);
+    }
+    let from_ver = u64::from(db.effective_user_version);
+    if from_ver >= 19 {
+        let out = heal_not_needed(is_json);
+        return write_out_status(&out, 0);
+    }
+
+    // For live heal on schema 13..=18, check whether reviewed migration fails -> fallback to rebuild.
+    let mut fallback_reason: Option<Vec<u8>> = None;
+    if !dry_run && heal_is_reviewed(from_ver) {
+        match check_v13_18_migration_refusal(&db) {
+            Some(reason) => fallback_reason = Some(reason.into_bytes()),
+            None => return fail(DISC_138, 7),
+        }
+    }
+
+    // Capture JSONL snapshot & lock (exact lock-file parity with br!)
+    let jsonl_path = beads_dir.join("issues.jsonl");
+    let (_jl_lock, jsonl_bytes) = if jsonl_path.is_file() {
+        let jl_lock = acquire_jsonl_lock(&jsonl_path);
+        match fs::read(&jsonl_path) {
+            Ok(b) => (jl_lock, Some(b)),
+            Err(_) => return fail("error: cannot read issues.jsonl\n", 7),
+        }
+    } else {
+        (None, None)
+    };
+
+    let (audit, restorable) = match run_stale_audit(&db, from_ver, jsonl_bytes.as_deref()) {
+        AuditOutcome::Ready(a, r) => (a, r),
+        AuditOutcome::AuditErr(err_msg) => {
+            if dry_run && heal_is_reviewed(from_ver) {
+                let out = heal_dry_run_audit_err_render(is_json, from_ver, err_msg.as_bytes());
+                return write_out_status(&out, 0);
+            }
+            return fail("error: stale database audit failed\n", 7);
+        }
+        AuditOutcome::Unsupported => return fail(DISC_069, 7),
+    };
+
+    let mut sorted_rest_ids: Vec<Vec<u8>> = Vec::new();
+    for r in &restorable {
+        sorted_rest_ids.push(r.id.as_bytes().to_vec());
+    }
+    sort_bytes_vec(&mut sorted_rest_ids);
+
+    if dry_run {
+        let out = heal_dry_run_render(is_json, &audit, discard_db_only, &sorted_rest_ids);
+        return write_out_status(&out, 0);
+    }
+
+    let Some(orig_jsonl) = jsonl_bytes else {
+        return fail("error: no issues.jsonl to rebuild from\n", 7);
+    };
+    if heal_refuse_rebuild_reason(&audit, discard_db_only, &sorted_rest_ids).is_some() {
+        return fail("error: schema-heal rebuild refused\n", 7);
+    }
+
+    // Build combined JSONL (original JSONL with restorable DB-only issues overlaid) and write DB via sqlwrite.
+    let mut rest_map: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut rest_order: Vec<String> = Vec::new();
+    for r in &restorable {
+        rest_order.push(r.id.clone());
+        rest_map.insert(r.id.clone(), encode_decoded_issue_jsonl(r));
+    }
+    let mut combined = Vec::new();
+    let mut replaced: HashSet<String> = HashSet::new();
+    for raw_line in orig_jsonl.split(|&b| b == 10) {
+        let tr = write::trimmed(raw_line);
+        if tr.is_empty() {
+            continue;
+        }
+        let id_opt = match parse_json_obj_parts(tr) {
+            Some(parts) => token_str_of(&parts, b"id"),
+            None => None,
+        };
+        if let Some(ref iid) = id_opt {
+            if let Some(over) = rest_map.get(iid) {
+                combined.extend_from_slice(over);
+                combined.push(10);
+                replaced.insert(iid.clone());
+                continue;
+            }
+        }
+        combined.extend_from_slice(tr);
+        combined.push(10);
+    }
+    for iid in &rest_order {
+        if !replaced.contains(iid) {
+            if let Some(line_b) = rest_map.get(iid) {
+                combined.extend_from_slice(line_b);
+                combined.push(10);
+            }
+        }
+    }
+
+    let at = write::now(asked_now);
+    let Some(now_db) = write::stamp_of(at) else {
+        return fail("error: the clock doesn't give a date\n", 7);
+    };
+    let repo_root = match beads_dir.parent() {
+        Some(p) => p.to_path_buf(),
+        None => beads_dir.clone(),
+    };
+    let prev_dir = env::current_dir().ok();
+    if env::set_current_dir(&repo_root).is_err() {
+        return fail("error: cannot enter workspace root\n", 7);
+    }
+    let mut fresh = sqlwrite::db_empty();
+    let ok_pop = sqlwrite::populate_from_jsonl(&mut fresh, &combined, &now_db, None, false);
+    let mut ok_save = false;
+    if ok_pop {
+        sqlwrite::db_set_metadata(&mut fresh, b"jsonl_content_hash", &store::file_hash(&orig_jsonl));
+        let mut dirty_rows: Vec<store::Row> = Vec::new();
+        let mut rid = 1u64;
+        for iid in &rest_order {
+            dirty_rows.push(store::Row {
+                number: rid,
+                values: vec![store::Value::Text(iid.as_bytes().to_vec()), store::Value::Text(now_db.clone())],
+            });
+            rid = rid.saturating_add(1);
+        }
+        sqlwrite::db_set_rows(&mut fresh, "dirty_issues", dirty_rows);
+        ok_save = sqlwrite::db_save(&mut fresh, &db_name);
+    }
+    if let Some(pd) = prev_dir {
+        let _ = env::set_current_dir(pd);
+    }
+    if !ok_save {
+        return fail("error: failed to rebuild database\n", 7);
+    }
+
+    let mut restored_db_only: Vec<Vec<u8>> = Vec::new();
+    let mut backup_only_db_only: Vec<Vec<u8>> = Vec::new();
+    for d in &audit.db_only {
+        if d.restorable {
+            restored_db_only.push(d.id.clone());
+        } else {
+            backup_only_db_only.push(d.id.clone());
+        }
+    }
+    let rec_dir = recovery_dir_for_db(&beads_dir, &db_path);
+    let outcome = HealOutcome {
+        from_version: from_ver,
+        to_version: 19,
+        action: b"rebuilt".to_vec(),
+        backup: path_str(&rec_dir).into_bytes(),
+        restored_db_only,
+        backup_only_db_only,
+        backup_only_orphan_relations: audit.orphan_relations,
+        migration_fallback_reason: fallback_reason,
+    };
+    let out = heal_live_render(is_json, &outcome);
+    write_out_status(&out, 0)
+}
+
+// ---- S58.4: `doctor migrate-schema apply`
+
+#[unconfined]
+#[partial]
+pub fn run_doctor_migrate_apply(line: &Line, cli_db: Option<&Path>) -> u8 {
+    let Some((_beads_dir, _db_name, db_path, _ws_lock, _db_lock)) =
+        examining::prepare_for_migrate_plan(None, cli_db)
+    else {
+        return fail("error: no .beads/ workspace found\n", 7);
+    };
+    let mut token = String::new();
+    for one in &line.given {
+        if one.opt.key == Key::Own && one.opt.name == "--plan-token" {
+            token = one.value.clone();
+        }
+    }
+    if token.trim().is_empty() {
+        return fail("error: schema migration apply requires a non-empty --plan-token\n", 7);
+    }
+    if !db_path.is_file() {
+        // br's verify_migration_exchange_support leaks random .br-schema-exchange-<6rand>/ dir.
+        return fail(DISC_138, 7);
+    }
+    let Some(db) = read_doctor_db(&db_path) else {
+        return fail("error: cannot open database for schema migration apply\n", 7);
+    };
+    let v = db.effective_user_version;
+    if v == 19 && db.is_canonical_v19 && db.integrity_clean {
+        return fail("error: schema migration apply refused because no migration is currently eligible\n", 7);
+    }
+    if v < 13 || v > 19 {
+        return fail("error: unsupported source schema version for reviewed migration\n", 7);
+    }
+    if v < 19 {
+        if check_v13_18_migration_refusal(&db).is_some() {
+            return fail("error: reviewed schema migration refused for core table shape\n", 7);
+        }
+    }
+    // Succeeding apply embeds tempdir path in plan_token and PID in run_id.
+    fail(DISC_138, 7)
+}
+
+// ---- S58.5: `doctor migrate-schema recover`
+
+#[unconfined]
+#[partial]
+fn wal_has_frames(wal_bytes: &[u8]) -> bool {
+    if wal_bytes.len() < 32 {
+        return false;
+    }
+    let magic = u32_be(wal_bytes, 0);
+    if magic != 0x377f0682 && magic != 0x377f0683 {
+        return false;
+    }
+    let psize = u32_be(wal_bytes, 8) as usize;
+    if psize < 512 || psize > 65536 || (psize & (psize - 1)) != 0 {
+        return false;
+    }
+    let frame_size = psize.saturating_add(24);
+    wal_bytes.len() >= 32usize.saturating_add(frame_size)
+}
+
+#[unconfined]
+#[partial]
+pub fn run_doctor_migrate_recover(cli_db: Option<&Path>) -> u8 {
+    let Some((_beads_dir, _db_name, db_path, _ws_lock, _db_lock)) =
+        examining::prepare_for_migrate_plan(None, cli_db)
+    else {
+        return fail("error: no .beads/ workspace found\n", 7);
+    };
+    if !db_path.is_file() {
+        return fail("error: database not found for engine recovery\n", 7);
+    }
+    let wal_path = sidecar_path(&db_path, "-wal");
+    if let Ok(wal_bytes) = fs::read(&wal_path) {
+        if wal_has_frames(&wal_bytes) {
+            return fail("error: engine recovery refused: WAL contains frames\n", 7);
+        }
+    } else if read_hdr_journal_is_wal(&db_path) {
+        return fail("error: engine recovery failed: private recovery changed -wal\n", 7);
+    }
+    // Succeeding recovery embeds PID in stdout backup_path.
+    fail(DISC_138, 7)
+}
+
+// ---- S58.6: `doctor migrate-schema undo RUN_ID`
+
+#[unconfined]
+#[partial]
+pub fn run_doctor_migrate_undo(line: &Line, cli_db: Option<&Path>) -> u8 {
+    let Some(run_id) = line.words.first() else {
+        return fail("usage: br doctor migrate-schema undo <RUN_ID> [--dry-run] [--json]\n", 2);
+    };
+    let Some((beads_dir, _db_name, db_path, _ws_lock, _db_lock)) =
+        examining::prepare_for_migrate_plan(None, cli_db)
+    else {
+        return fail("error: no .beads/ workspace found\n", 7);
+    };
+    if !valid_migration_run_id(run_id.as_bytes()) {
+        return fail("error: invalid schema migration run id\n", 7);
+    }
+    let run_dir = beads_dir.join(".br_recovery").join("schema-migrations").join(run_id);
+    let dp_str = path_str(&db_path);
+    let undone_path = run_dir.join("undone.json");
+    if undone_path.exists() {
+        let Ok(bytes) = fs::read(&undone_path) else {
+            return fail("error: unreadable undone.json\n", 7);
+        };
+        let Some(parts) = parse_json_obj_parts(&bytes) else {
+            return fail("error: malformed undone.json\n", 7);
+        };
+        if token_str_of(&parts, b"database_path").as_deref() != Some(dp_str.as_str()) {
+            return fail("error: undone receipt belongs to a different database\n", 7);
+        }
+        return fail(DISC_138, 7);
+    }
+    let applied_path = run_dir.join("applied.json");
+    let Ok(bytes) = fs::read(&applied_path) else {
+        return fail("error: schema migration artifact applied.json does not exist\n", 7);
+    };
+    let Some(parts) = parse_json_obj_parts(&bytes) else {
+        return fail("error: malformed applied.json\n", 7);
+    };
+    if token_str_of(&parts, b"database_path").as_deref() != Some(dp_str.as_str()) {
+        return fail("error: applied receipt belongs to a different database\n", 7);
+    }
+    // Succeeding migrate-schema undo embeds PID in stdout quarantine_path.
+    fail(DISC_138, 7)
+}

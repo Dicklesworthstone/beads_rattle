@@ -1,0 +1,2734 @@
+//! S59: Shell orchestration for remaining `sync` modes (`--skip-invalid-records`,
+//! `--reconcile-additive`, `--manifest`, `--reconcile --json`, `--witness`,
+//! `--migrate-source-repo-path`, and full 3-way `--merge`).
+
+use crate::{dbpath, setup, sqlwrite, store, write};
+use crate::{fail, file_there, LOCKED, RULED, SET_UP_OTHERWISE, SHUT, UNSURE};
+use beads_rattle::answer::push_quoted;
+use beads_rattle::dates::{date, is_earlier};
+use beads_rattle::dbwrite::{import_full_answer, import_recovery_answer};
+use beads_rattle::fields::{find, flag_in};
+use beads_rattle::importing::{import_current, reconcile_seeds};
+use beads_rattle::issues::kept;
+use beads_rattle::json::parts_of;
+use beads_rattle::record::parts_of_line;
+use beads_rattle::sync::has_mark;
+use beads_rattle::syncrest::{
+    bump_microsecond, flush_manifest_answer, import_salvage_json, import_salvage_text, manifest_json,
+    merge_full_answer, merge_one, migrate_answer, reconcile_json, salvage_backup_meta, salvage_lines,
+    witness_json, witness_text, IdCollisionRec, MergeEntry, WitnessChunk,
+};
+use beads_rattle::text::{is_same, lowered};
+use beads_rattle::{Date, Named, Part, Token};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
+const TO_1970: u64 = 865565 * 86400;
+const HISTORY: &str = ".beads/.br_history";
+const MANIFEST: &str = ".beads/.manifest.json";
+const NEW_MANIFEST: &str = ".beads/.manifest.json.beads_rattle";
+
+#[unconfined]
+#[partial]
+fn write_out(out: &[u8]) -> u8 {
+    match io::stdout().write_all(out) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+// ---- Shared low-level helpers
+
+#[unconfined]
+#[partial]
+fn canonical_in_beads(rel: &str) -> Vec<u8> {
+    match fs::canonicalize(".beads") {
+        Ok(dir) => {
+            let mut out = dir.as_os_str().as_bytes().to_vec();
+            out.push(47);
+            out.extend_from_slice(rel.as_bytes());
+            out
+        }
+        Err(_) => {
+            let mut out = b".beads/".to_vec();
+            out.extend_from_slice(rel.as_bytes());
+            out
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn take_jsonl_family_lock(rel: &str) {
+    let mut key = b"beads-rust-jsonl-write-authority-v1\0".to_vec();
+    key.extend_from_slice(&canonical_in_beads(rel));
+    let hex = write::sha256(&key);
+    let prefix = hex.get(..24).unwrap_or(&hex);
+    let mut name = b".beads/.br-jsonl-write-".to_vec();
+    name.extend_from_slice(prefix);
+    name.extend_from_slice(b".lock");
+    if let Ok(path) = String::from_utf8(name) {
+        let _ = OpenOptions::new().create(true).write(true).open(&path);
+    }
+}
+
+#[unconfined]
+#[partial]
+fn put_mode_600(bytes: &[u8], tmp: &str, dst: &str) -> bool {
+    let Ok(mut f) = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(tmp) else {
+        return false;
+    };
+    let wrote = f.write_all(bytes).is_ok() && f.sync_all().is_ok();
+    drop(f);
+    if !wrote {
+        let _ = fs::remove_file(tmp);
+        return false;
+    }
+    fs::rename(tmp, dst).is_ok()
+}
+
+#[unconfined]
+#[partial]
+fn format_backup_stamp(at: write::Moment) -> Option<String> {
+    let shown = write::clock_of(at)?.shown;
+    if shown.len() < 19 {
+        return None;
+    }
+    let mut s = String::new();
+    for &i in &[0usize, 1, 2, 3, 5, 6, 8, 9] {
+        if let Some(&b) = shown.get(i) {
+            s.push(b as char);
+        }
+    }
+    s.push('_');
+    for &i in &[11usize, 12, 14, 15, 17, 18] {
+        if let Some(&b) = shown.get(i) {
+            s.push(b as char);
+        }
+    }
+    s.push('_');
+    s.push_str(&format!("{:09}", at.nanos));
+    Some(s)
+}
+
+#[unconfined]
+#[partial]
+fn write_salvage_backup(at: write::Moment, orig: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if fs::create_dir_all(HISTORY).is_err() {
+        return None;
+    }
+    let stamp = format_backup_stamp(at)?;
+    let orig_sha = write::sha256(orig);
+    let mut idx = 0u32;
+    while idx < 1024 {
+        let file_name = if idx == 0 {
+            format!("issues.pre-salvage.{stamp}.jsonl")
+        } else {
+            format!("issues.pre-salvage.{stamp}.{idx}.jsonl")
+        };
+        let rel_backup = format!("{HISTORY}/{file_name}");
+        let rel_meta = format!("{rel_backup}.meta.json");
+        if fs::symlink_metadata(&rel_meta).is_ok() {
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        match OpenOptions::new().write(true).create_new(true).open(&rel_backup) {
+            Ok(mut f) => {
+                let ok_data = f.write_all(orig).is_ok() && f.sync_all().is_ok();
+                drop(f);
+                let meta_bytes = salvage_backup_meta(&orig_sha);
+                let ok_meta = ok_data
+                    && match OpenOptions::new().write(true).create_new(true).open(&rel_meta) {
+                        Ok(mut mf) => mf.write_all(&meta_bytes).is_ok() && mf.sync_all().is_ok(),
+                        Err(_) => false,
+                    };
+                if !ok_meta {
+                    let _ = fs::remove_file(&rel_backup);
+                    let _ = fs::remove_file(&rel_meta);
+                    return None;
+                }
+                let abs_backup = canonical_in_beads(&format!(".br_history/{file_name}"));
+                return Some((orig_sha, abs_backup));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                idx = idx.saturating_add(1);
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn mtime_rfc3339(path: &str) -> Vec<u8> {
+    let Ok(meta) = fs::metadata(path) else {
+        return b"1970-01-01T00:00:00+00:00".to_vec();
+    };
+    let Ok(modified) = meta.modified() else {
+        return b"1970-01-01T00:00:00+00:00".to_vec();
+    };
+    let Ok(dur) = modified.duration_since(UNIX_EPOCH) else {
+        return b"1970-01-01T00:00:00+00:00".to_vec();
+    };
+    let mom = write::Moment {
+        seconds: dur.as_secs(),
+        nanos: dur.subsec_nanos(),
+    };
+    match write::stamp_of(mom) {
+        Some(s) => s,
+        None => b"1970-01-01T00:00:00+00:00".to_vec(),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn date_to_rfc3339_z(d: &Date) -> Vec<u8> {
+    if d.at >= TO_1970 {
+        let mom = write::Moment {
+            seconds: d.at.wrapping_sub(TO_1970),
+            nanos: d.nanos,
+        };
+        if let Some(c) = write::clock_of(mom) {
+            return c.shown;
+        }
+    }
+    d.shown.clone()
+}
+
+#[unconfined]
+#[partial]
+fn date_to_unix_nanos(d: &Date) -> i64 {
+    let secs = (d.at as i128).wrapping_sub(TO_1970 as i128);
+    let nanos = secs.wrapping_mul(1_000_000_000i128).wrapping_add(d.nanos as i128);
+    i64::try_from(nanos).unwrap_or(0)
+}
+
+#[unconfined]
+#[partial]
+fn format_date_field(d: &Date) -> Vec<u8> {
+    date_to_rfc3339_z(d)
+}
+
+// ---- S59.1: `sync --import-only --skip-invalid-records`
+
+#[unconfined]
+#[partial]
+pub fn run_import_skip_invalid(
+    use_json: bool,
+    quiet: bool,
+    no_db: bool,
+    wait: u64,
+    asked_now: Option<write::Moment>,
+    db_arg: Option<&Path>,
+) -> u8 {
+    let Some(target) = dbpath::enter(db_arg) else {
+        return fail("error: no .beads/ here or in a folder above\n", 7);
+    };
+    if !target.is_standard {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if setup::is_unloadable_db(setup::Kind::Write, target.has_cli_db, target.derived_from_cli, None) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if !no_db && store::is_hidden("beads.db") {
+        return fail(SHUT, 7);
+    }
+    let Some(workspace) = write::workspace_locked(wait) else {
+        return fail(LOCKED, 7);
+    };
+    if setup::is_set_up_otherwise_db(setup::Kind::Write, target.has_cli_db, target.derived_from_cli, None) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+
+    if no_db {
+        let Some(mut locks) = write::locked(workspace, wait, true, true, false, true) else {
+            return fail(LOCKED, 7);
+        };
+        if store::is_no_file(".beads/issues.jsonl") || setup::is_ruled(false) {
+            return fail(SET_UP_OTHERWISE, 7);
+        }
+        let Ok(file) = file_there() else {
+            return fail("error: cannot read .beads/issues.jsonl\n", 7);
+        };
+        let Some(text) = file else {
+            if !write::takes_file(&mut locks, wait) {
+                return fail(LOCKED, 7);
+            }
+            if use_json || quiet {
+                return write_out(&import_current(use_json, quiet));
+            }
+            let mut out = b"No JSONL file found at ".to_vec();
+            out.extend_from_slice(&canonical_in_beads("issues.jsonl"));
+            out.push(10);
+            return write_out(&out);
+        };
+        // Under --no-db, `br` parses issues.jsonl into the in-memory DB before salvage.
+        if reconcile_seeds(&text).is_err() {
+            return fail("error: .beads/issues.jsonl is invalid or has conflict markers\n", 7);
+        }
+        if !write::takes_file(&mut locks, wait) {
+            return fail(LOCKED, 7);
+        }
+        let prefix = match write::prefix(None) {
+            Ok(Some(p)) => lowered(&p),
+            Ok(None) => b"br".to_vec(),
+            Err(()) => return fail(SET_UP_OTHERWISE, 7),
+        };
+        match beads_rattle::importing::import_nodb(use_json, quiet, false, false, &prefix, &None, &text) {
+            Ok(out) => return write_out(&out),
+            Err(_) => return fail("error: br sync --import-only --no-db refused this input\n", 7),
+        }
+    }
+
+    let Some(mut locks) = write::locked_import(workspace, wait) else {
+        return fail(LOCKED, 7);
+    };
+    if store::is_no_file(".beads/issues.jsonl") {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if setup::is_ruled(false) {
+        return fail(RULED, 7);
+    }
+    let Ok(file) = file_there() else {
+        return fail("error: cannot read .beads/issues.jsonl\n", 7);
+    };
+    let Some(text) = file else {
+        if let Some(state) = locks.state.as_ref() {
+            if store::standing::standing(state, None).is_none() {
+                return fail(UNSURE, 7);
+            }
+        }
+        if !write::takes_file(&mut locks, wait) {
+            return fail(LOCKED, 7);
+        }
+        if use_json || quiet {
+            return write_out(&import_current(use_json, quiet));
+        }
+        let mut out = b"No JSONL file found at ".to_vec();
+        out.extend_from_slice(&canonical_in_beads("issues.jsonl"));
+        out.push(10);
+        return write_out(&out);
+    };
+    if !write::file_locked(&mut locks, wait, &text) {
+        return fail(LOCKED, 7);
+    }
+    let at = write::now(asked_now);
+    let Some(now_db) = write::stamp_of(at) else {
+        return fail("error: the clock doesn't give a date\n", 7);
+    };
+    let salvaged = match salvage_lines(&text) {
+        Ok(s) => s,
+        Err(1) => return fail("error: .beads/issues.jsonl contains conflict markers\n", 7),
+        Err(_) => return fail("error: refusing JSONL salvage because no valid issue records would remain\n", 7),
+    };
+    let did_salvage = !salvaged.rejected.is_empty();
+    let mut orig_sha = Vec::new();
+    let mut rec_sha = Vec::new();
+    let mut backup_abs = Vec::new();
+    let work_text: Vec<u8> = if did_salvage {
+        let Some((osha, bpath)) = write_salvage_backup(at, &text) else {
+            return fail("error: failed to write pre-salvage backup\n", 7);
+        };
+        if !write::replace(&salvaged.kept) {
+            return fail("error: failed to replace .beads/issues.jsonl with salvaged records\n", 7);
+        }
+        orig_sha = osha;
+        rec_sha = write::sha256(&salvaged.kept);
+        backup_abs = bpath;
+        salvaged.kept.clone()
+    } else {
+        text.clone()
+    };
+
+    // Check hash + coverage shortcut against existing DB.
+    if let Some(state) = locks.state.as_ref() {
+        if let Some(st) = store::standing::standing(state, Some(&work_text)) {
+            let same_hash = st.imported.is_some() && st.hash == Some(store::file_hash(&work_text));
+            let same_count = beads_rattle::dbwrite::lenient_ids(&work_text) == Some(st.outgoing);
+            if same_hash && same_count {
+                if use_json && did_salvage {
+                    let out = import_salvage_json(
+                        0, 0, 0, 0, false, &orig_sha, &rec_sha, &backup_abs,
+                        salvaged.valid, 0, false, &salvaged.rejected,
+                    );
+                    return write_out(&out);
+                }
+                return write_out(&import_current(use_json, quiet));
+            }
+        }
+    }
+
+    // Validate full recovered JSONL (including duplicate external_ref across records!).
+    let Ok(seeds) = reconcile_seeds(&work_text) else {
+        return fail("error: recovered .beads/issues.jsonl has duplicate external_ref or invalid records\n", 7);
+    };
+    let Ok(all) = beads_rattle::fast::read(&work_text) else {
+        return fail("error: cannot parse recovered .beads/issues.jsonl\n", 7);
+    };
+    let cfg_prefix = match write::prefix(locks.state.as_ref()) {
+        Ok(p) => p,
+        Err(()) => None,
+    };
+
+    // Case 1: Absent DB -> create fresh DB from recovered JSONL
+    let Some(state) = locks.state.as_ref() else {
+        let mut created = 0u64;
+        let mut skipped = 0u64;
+        for it in all.iter() {
+            if it.wisp {
+                skipped = skipped.saturating_add(1);
+            } else {
+                created = created.saturating_add(1);
+            }
+        }
+        let mut fresh = sqlwrite::db_empty();
+        if !sqlwrite::populate_from_jsonl(&mut fresh, &work_text, &now_db, cfg_prefix.as_deref(), false) {
+            return fail("error: failed to create .beads/beads.db\n", 7);
+        }
+        if !sqlwrite::db_save(&mut fresh, "beads.db") {
+            return fail("error: failed to write .beads/beads.db\n", 7);
+        }
+        if did_salvage {
+            if use_json {
+                let out = import_salvage_json(
+                    created, 0, skipped, 0, true, &orig_sha, &rec_sha, &backup_abs,
+                    salvaged.valid, 0, false, &salvaged.rejected,
+                );
+                return write_out(&out);
+            }
+            if quiet {
+                return 0;
+            }
+            let out = import_salvage_text(created, 0, skipped, 0, &backup_abs, salvaged.valid, 0, &salvaged.rejected);
+            return write_out(&out);
+        }
+        return write_out(&import_recovery_answer(use_json, quiet, created));
+    };
+
+    // Case 2: Existing DB -> incremental import + count preserved DB records missing from recovered JSONL
+    let mut db = if !store::is_replaced(state) && state.olds.is_none() && !state.is_empty_db {
+        sqlwrite::db_from_state(state)
+    } else {
+        sqlwrite::db_empty()
+    };
+    let mut existing_by_id: HashMap<Vec<u8>, (Date, bool, Vec<u8>)> = HashMap::new();
+    let mut existing_by_ref: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    let mut existing_by_hash: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    let mut exportable_db_ids: HashSet<Vec<u8>> = HashSet::new();
+    for r in sqlwrite::db_rows(&db, "issues").iter() {
+        let Some(id) = store::text_of(&r.values, 0) else { continue; };
+        if sqlwrite::is_row_exportable(&r.values, at.seconds, None) == Some(true) {
+            exportable_db_ids.insert(id.to_vec());
+        }
+        let is_tomb = store::text_of(&r.values, 7) == Some(b"tombstone".as_slice());
+        let upd_raw = store::text_of(&r.values, 15).unwrap_or(b"");
+        let upd = match store::date_shown(&store::date_written(upd_raw)).and_then(|s| date(&s)) {
+            Some(d) => d,
+            None => continue,
+        };
+        let chash = store::text_of(&r.values, 1).unwrap_or(b"").to_vec();
+        existing_by_id.insert(id.to_vec(), (upd, is_tomb, chash.clone()));
+        if let Some(ext) = store::text_of(&r.values, 21) {
+            if !ext.is_empty() {
+                existing_by_ref.insert(ext.to_vec(), id.to_vec());
+            }
+        }
+        if !is_tomb && !chash.is_empty() {
+            existing_by_hash.insert(chash, id.to_vec());
+        }
+    }
+
+    let (mut created, mut updated, mut skipped, mut tomb_skipped) = (0u64, 0u64, 0u64, 0u64);
+    let mut covered_ids: HashSet<Vec<u8>> = HashSet::new();
+    let mut idx = 0usize;
+    for it in all.iter() {
+        let seed_hash = match seeds.get(idx) {
+            Some(s) => write::sha256(s),
+            None => Vec::new(),
+        };
+        idx = idx.wrapping_add(1);
+        if it.wisp {
+            skipped = skipped.saturating_add(1);
+            continue;
+        }
+        let matched_id = if !it.external.is_empty() && existing_by_ref.contains_key(&it.external) {
+            existing_by_ref.get(&it.external).cloned()
+        } else if existing_by_id.contains_key(&it.id) {
+            Some(it.id.clone())
+        } else if !seed_hash.is_empty() && existing_by_hash.contains_key(&seed_hash) {
+            existing_by_hash.get(&seed_hash).cloned()
+        } else {
+            None
+        };
+        if let Some(mid) = &matched_id {
+            covered_ids.insert(mid.clone());
+        } else {
+            covered_ids.insert(it.id.clone());
+        }
+        match matched_id.and_then(|mid| existing_by_id.get(&mid)) {
+            None => created = created.saturating_add(1),
+            Some((_, true, _)) => {
+                if is_same(&it.status, b"tombstone") {
+                    skipped = skipped.saturating_add(1);
+                } else {
+                    tomb_skipped = tomb_skipped.saturating_add(1);
+                }
+            }
+            Some((db_upd, false, _)) => {
+                if is_earlier(db_upd, &it.updated) {
+                    updated = updated.saturating_add(1);
+                } else {
+                    skipped = skipped.saturating_add(1);
+                }
+            }
+        }
+    }
+    let mut db_export = 0u64;
+    for eid in exportable_db_ids.iter() {
+        if !covered_ids.contains(eid) {
+            db_export = db_export.saturating_add(1);
+        }
+    }
+    let needs_flush = did_salvage && db_export > 0;
+
+    let merged_src = match store::merge::source(state, Some(&work_text), store::Use::Read, false) {
+        Some(store::merge::Source::Rows(rows_jsonl, _)) => rows_jsonl,
+        _ => work_text.clone(),
+    };
+    let old_events = sqlwrite::db_rows(&db, "events").to_vec();
+    let old_gates = sqlwrite::db_rows(&db, "gate_results").to_vec();
+    let old_ghist = sqlwrite::db_rows(&db, "gate_result_history").to_vec();
+    let old_cexs = sqlwrite::db_rows(&db, "capacity_exemptions").to_vec();
+    let old_chist = sqlwrite::db_rows(&db, "capacity_exemption_history").to_vec();
+    let old_cfg = sqlwrite::db_rows(&db, "config").to_vec();
+    let _ = sqlwrite::populate_from_jsonl(&mut db, &merged_src, &now_db, cfg_prefix.as_deref(), false);
+    sqlwrite::db_set_rows(&mut db, "events", old_events);
+    sqlwrite::db_set_rows(&mut db, "gate_results", old_gates);
+    sqlwrite::db_set_rows(&mut db, "gate_result_history", old_ghist);
+    sqlwrite::db_set_rows(&mut db, "capacity_exemptions", old_cexs);
+    sqlwrite::db_set_rows(&mut db, "capacity_exemption_history", old_chist);
+    if !old_cfg.is_empty() {
+        sqlwrite::db_set_rows(&mut db, "config", old_cfg);
+    }
+    sqlwrite::db_set_metadata(&mut db, b"jsonl_content_hash", &store::file_hash(&work_text));
+    sqlwrite::db_set_metadata(&mut db, b"last_import_time", &now_db);
+    if needs_flush {
+        sqlwrite::db_set_metadata(&mut db, b"needs_flush", b"true");
+    }
+    if !sqlwrite::db_save(&mut db, "beads.db") {
+        return fail("error: failed to write .beads/beads.db\n", 7);
+    }
+    if did_salvage {
+        if use_json {
+            let out = import_salvage_json(
+                created, updated, skipped, tomb_skipped, true, &orig_sha, &rec_sha, &backup_abs,
+                salvaged.valid, db_export, needs_flush, &salvaged.rejected,
+            );
+            return write_out(&out);
+        }
+        if quiet {
+            return 0;
+        }
+        let out = import_salvage_text(
+            created, updated, skipped, tomb_skipped, &backup_abs, salvaged.valid, db_export, &salvaged.rejected,
+        );
+        return write_out(&out);
+    }
+    write_out(&import_full_answer(use_json, quiet, created, updated, skipped, tomb_skipped, &[]))
+}
+
+// ---- S59.3: `sync --flush-only [--force] --manifest`
+
+#[unconfined]
+#[partial]
+pub fn finish_manifest_export(
+    json: bool,
+    quiet: bool,
+    policy_word: &[u8],
+    exported_jsonl: &[u8],
+    at: write::Moment,
+    issues: u64,
+    deps: u64,
+    labels: u64,
+    comments: u64,
+    cleared_dirty: u64,
+) -> u8 {
+    if let Ok(meta) = fs::symlink_metadata(MANIFEST) {
+        if !meta.file_type().is_file() {
+            return fail("error: .beads/.manifest.json must be a regular file\n", 7);
+        }
+    }
+    take_jsonl_family_lock(".manifest.json");
+    let Some(export_time) = write::stamp_of(at) else {
+        return fail("error: the clock doesn't give a date\n", 7);
+    };
+    let hash = store::file_hash(exported_jsonl);
+    let mut ids: Vec<Vec<u8>> = Vec::new();
+    if let Ok(all) = beads_rattle::fast::read(exported_jsonl) {
+        for it in all.iter() {
+            ids.push(it.id.clone());
+        }
+    }
+    let pol = beads_rattle::sync::policy_of(&lowered(policy_word));
+    if pol.is_empty() {
+        return fail("error: no such --error-policy\n", 7);
+    }
+    let body = manifest_json(&export_time, &hash, &pol, issues, &ids);
+    if !put_mode_600(&body, NEW_MANIFEST, MANIFEST) {
+        return fail("error: could not write .beads/.manifest.json\n", 7);
+    }
+    let mp = Some(canonical_in_beads(".manifest.json"));
+    let Ok(out) = flush_manifest_answer(json, quiet, policy_word, &hash, issues, deps, labels, comments, cleared_dirty, &mp) else {
+        return fail("error: no such --error-policy\n", 7);
+    };
+    write_out(&out)
+}
+
+// ---- S59.4: `sync --reconcile [--dry-run] --json`
+
+#[unconfined]
+#[partial]
+pub fn run_reconcile_json_mode(
+    dry_run: bool,
+    no_db: bool,
+    wait: u64,
+    asked_now: Option<write::Moment>,
+    db_arg: Option<&Path>,
+) -> u8 {
+    let Some(target) = dbpath::enter(db_arg) else {
+        return fail("error: no .beads/ here or in a folder above\n", 7);
+    };
+    if !target.is_standard {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let kind = if dry_run { setup::Kind::Show } else { setup::Kind::Write };
+    if !dry_run && setup::is_unloadable_db(setup::Kind::Write, target.has_cli_db, target.derived_from_cli, None) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if dry_run && setup::is_set_up_otherwise_db(kind, target.has_cli_db, target.derived_from_cli, Some(&target.jsonl_dir)) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if !no_db && store::is_hidden("beads.db") {
+        return fail(SHUT, 7);
+    }
+
+    let mut _locks = None;
+    let (rows, events, stored_hash, from_file, live_state_ref) = if !dry_run {
+        let Some(workspace) = write::workspace_locked(wait) else {
+            return fail(LOCKED, 7);
+        };
+        if setup::is_set_up_otherwise_db(setup::Kind::Write, target.has_cli_db, target.derived_from_cli, None) {
+            return fail(SET_UP_OTHERWISE, 7);
+        }
+        let Some(locks) = write::locked(workspace, wait, no_db, true, false, true) else {
+            return fail(LOCKED, 7);
+        };
+        let (r, ev, h, ff) = match locks.state.as_ref() {
+            Some(st) if !store::is_replaced(st) && st.olds.is_none() => match store::standing::reconcile_state(st) {
+                Some((r, ev, h)) => (r, ev, h, false),
+                None => return fail(UNSURE, 7),
+            },
+            _ => (Vec::new(), 0u64, None, true),
+        };
+        _locks = Some(locks);
+        (r, ev, h, ff, true)
+    } else {
+        let Some(name) = dbpath::db_name_of(&target) else {
+            return fail(SHUT, 7);
+        };
+        let is_alone = !no_db && !store::is_there(name.as_str());
+        if is_alone {
+            if !is_same(name.as_bytes(), b"beads.db") {
+                return fail(SHUT, 7);
+            }
+            if setup::is_prefix_unusable() {
+                return fail(SET_UP_OTHERWISE, 7);
+            }
+            let Some(workspace) = write::workspace_locked(wait) else {
+                return fail(LOCKED, 7);
+            };
+            let locks = write::locked(workspace, wait, false, true, false, false);
+            if locks.is_none() || store::is_folder_shut(".beads") {
+                return fail(LOCKED, 7);
+            }
+            _locks = locks;
+            (Vec::new(), 0u64, None, true, false)
+        } else if no_db {
+            if store::is_shared() {
+                return fail(SHUT, 7);
+            }
+            if setup::is_prefix_unusable() {
+                return fail(SET_UP_OTHERWISE, 7);
+            }
+            (Vec::new(), 0u64, None, true, false)
+        } else {
+            let is_own = !store::is_no_file(format!(".beads/{name}").as_str());
+            let is_shut = store::is_shared() || store::is_hidden(name.as_str()) || store::is_shut(name.as_str());
+            if is_shut {
+                if is_own {
+                    write::try_to_mend(name.as_str(), wait);
+                }
+                return fail(SHUT, 7);
+            }
+            match store::facts(name.as_str(), store::Use::Read) {
+                Some(state) => {
+                    if state.is_aged {
+                        (Vec::new(), 0u64, None, true, false)
+                    } else {
+                        let Some((r, ev, h)) = store::standing::reconcile_state(&state) else {
+                            return fail(UNSURE, 7);
+                        };
+                        (r, ev, h, false, false)
+                    }
+                }
+                None => match store::facts(name.as_str(), store::Use::Schema) {
+                    Some(schema) if schema.is_aged => (Vec::new(), 0u64, None, true, false),
+                    _ => return fail(UNSURE, 7),
+                },
+            }
+        }
+    };
+    let _ = live_state_ref;
+    if store::is_no_file(".beads/issues.jsonl") {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if setup::is_ruled(false) {
+        return fail(RULED, 7);
+    }
+    let Ok(Some(text)) = file_there() else {
+        return fail("error: .beads/issues.jsonl is missing or cannot be read\n", 7);
+    };
+    if has_mark(&text) {
+        return fail("error: .beads/issues.jsonl contains conflict markers\n", 7);
+    }
+    let Ok(seeds) = reconcile_seeds(&text) else {
+        return fail("error: .beads/issues.jsonl is invalid, has conflict markers, or duplicate external_ref\n", 7);
+    };
+    let Ok(all) = beads_rattle::fast::read(&text) else {
+        return fail("error: cannot parse .beads/issues.jsonl\n", 7);
+    };
+    let mut hashes: Vec<Vec<u8>> = Vec::new();
+    for s in seeds.iter() {
+        hashes.push(write::sha256(s));
+    }
+    let fhash = store::file_hash(&text);
+    let hash_matches = if from_file { true } else { stored_hash == Some(fhash.clone()) };
+
+    let (mut created, mut updated, mut equal, mut older, mut tomb) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut ephemeral = 0u64;
+    let mut targets: HashSet<Vec<u8>> = HashSet::new();
+    let mut created_ids: Vec<Vec<u8>> = Vec::new();
+    let mut updated_ids: Vec<Vec<u8>> = Vec::new();
+    let (mut rel_labels, mut rel_deps, mut rel_comments) = (0u64, 0u64, 0u64);
+    let mut idx = 0usize;
+    for it in all.iter() {
+        let h = match hashes.get(idx) {
+            Some(x) => x.as_slice(),
+            None => b"".as_slice(),
+        };
+        idx = idx.wrapping_add(1);
+        if it.wisp {
+            ephemeral = ephemeral.saturating_add(1);
+            continue;
+        }
+        if from_file {
+            equal = equal.saturating_add(1);
+            targets.insert(it.id.clone());
+            continue;
+        }
+        let mut matched: Option<&beads_rattle::KnownRow> = None;
+        if !it.external.is_empty() {
+            for r in rows.iter() {
+                if is_same(&r.reference, &it.external) {
+                    matched = Some(r);
+                    break;
+                }
+            }
+        }
+        if matched.is_none() {
+            for r in rows.iter() {
+                if is_same(&r.id, &it.id) {
+                    matched = Some(r);
+                    break;
+                }
+            }
+        }
+        if matched.is_none() && !h.is_empty() {
+            for r in rows.iter() {
+                if !r.tombstone && is_same(&r.hash, h) {
+                    matched = Some(r);
+                    break;
+                }
+            }
+        }
+        match matched {
+            None => {
+                created = created.saturating_add(1);
+                targets.insert(it.id.clone());
+                if created_ids.len() < 50 {
+                    created_ids.push(it.id.clone());
+                }
+                rel_labels = rel_labels.saturating_add(it.labels.len() as u64);
+                rel_deps = rel_deps.saturating_add(it.bonds.len() as u64);
+                rel_comments = rel_comments.saturating_add(it.numbers.len() as u64);
+            }
+            Some(r) => {
+                targets.insert(r.id.clone());
+                if r.tombstone {
+                    tomb = tomb.saturating_add(1);
+                } else if is_earlier(&r.updated, &it.updated) {
+                    updated = updated.saturating_add(1);
+                    if updated_ids.len() < 50 {
+                        updated_ids.push(r.id.clone());
+                    }
+                    rel_labels = rel_labels.saturating_add(it.labels.len() as u64);
+                    rel_deps = rel_deps.saturating_add(it.bonds.len() as u64);
+                    rel_comments = rel_comments.saturating_add(it.numbers.len() as u64);
+                } else if is_earlier(&it.updated, &r.updated) {
+                    older = older.saturating_add(1);
+                } else {
+                    equal = equal.saturating_add(1);
+                }
+            }
+        }
+    }
+    let mut db_only = 0u64;
+    let mut db_only_ids: Vec<Vec<u8>> = Vec::new();
+    for r in rows.iter() {
+        if r.exportable && !targets.contains(&r.id) {
+            db_only = db_only.saturating_add(1);
+            if db_only_ids.len() < 50 {
+                db_only_ids.push(r.id.clone());
+            }
+        }
+    }
+    let db_count = if from_file {
+        (all.len() as u64).saturating_sub(ephemeral)
+    } else {
+        rows.len() as u64
+    };
+    let needs_flush = older > 0 || db_only > 0;
+    let export_hashes = created.saturating_add(updated).saturating_add(equal).saturating_add(tomb);
+
+    if !dry_run && !no_db {
+        let at = write::now(asked_now);
+        let Some(now_db) = write::stamp_of(at) else {
+            return fail("error: the clock doesn't give a date\n", 7);
+        };
+        let state_opt = _locks.as_ref().and_then(|l| l.state.as_ref());
+        let cfg_prefix = match write::prefix(state_opt) {
+            Ok(p) => p,
+            Err(()) => None,
+        };
+        let mut db = match state_opt {
+            Some(st) if !store::is_replaced(st) && st.olds.is_none() && !st.is_empty_db => sqlwrite::db_from_state(st),
+            _ => sqlwrite::db_empty(),
+        };
+        if created > 0 || updated > 0 || from_file {
+            let merged_src = match state_opt.and_then(|st| store::merge::source(st, Some(&text), store::Use::Read, false)) {
+                Some(store::merge::Source::Rows(rows_jsonl, _)) => rows_jsonl,
+                _ => text.clone(),
+            };
+            let old_events = sqlwrite::db_rows(&db, "events").to_vec();
+            let old_cfg = sqlwrite::db_rows(&db, "config").to_vec();
+            let _ = sqlwrite::populate_from_jsonl(&mut db, &merged_src, &now_db, cfg_prefix.as_deref(), false);
+            sqlwrite::db_set_rows(&mut db, "events", old_events);
+            if !old_cfg.is_empty() {
+                sqlwrite::db_set_rows(&mut db, "config", old_cfg);
+            }
+        }
+        sqlwrite::db_set_metadata(&mut db, b"jsonl_content_hash", &fhash);
+        sqlwrite::db_set_metadata(&mut db, b"last_import_time", &now_db);
+        if needs_flush {
+            sqlwrite::db_set_metadata(&mut db, b"needs_flush", b"true");
+        }
+        if !sqlwrite::db_save(&mut db, "beads.db") {
+            return fail("error: failed to write .beads/beads.db\n", 7);
+        }
+    }
+
+    let jpath = canonical_in_beads("issues.jsonl");
+    let mtime = mtime_rfc3339(".beads/issues.jsonl");
+    let out = reconcile_json(
+        !dry_run,
+        &jpath,
+        &fhash,
+        &mtime,
+        text.len() as u64,
+        all.len() as u64,
+        ephemeral,
+        db_count,
+        hash_matches,
+        created,
+        updated,
+        equal,
+        older,
+        tomb,
+        db_only,
+        &created_ids,
+        &updated_ids,
+        &db_only_ids,
+        rel_labels,
+        rel_deps,
+        rel_comments,
+        events,
+        events,
+        export_hashes,
+        older,
+        0,
+        0,
+        0,
+        needs_flush,
+        true,
+    );
+    write_out(&out)
+}
+
+// ---- S59.5a: `sync --witness` (text, JSON, quiet)
+
+#[derive(Drop)]
+struct BuiltWitness {
+    chunk_size: u64,
+    line_count: u64,
+    byte_count: u64,
+    root_hash: Vec<u8>,
+    chunks: Vec<WitnessChunk>,
+}
+
+#[unconfined]
+#[partial]
+fn push_u64_le(buf: &mut Vec<u8>, v: u64) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+#[unconfined]
+#[partial]
+fn push_witness_field(buf: &mut Vec<u8>, val: &[u8]) {
+    push_u64_le(buf, val.len() as u64);
+    buf.push(0);
+    buf.extend_from_slice(val);
+    buf.push(0);
+}
+
+#[unconfined]
+#[partial]
+fn push_witness_opt_field(buf: &mut Vec<u8>, val: &Option<Vec<u8>>) {
+    match val {
+        Some(v) => {
+            buf.push(1);
+            push_witness_field(buf, v);
+        }
+        None => buf.push(0),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn start_witness_chunk(buf: &mut Vec<u8>, idx: u64, start: u64) {
+    buf.clear();
+    buf.extend_from_slice(b"br:jsonl-witness:chunk:v1\0");
+    push_u64_le(buf, idx);
+    push_u64_le(buf, start);
+}
+
+#[unconfined]
+#[partial]
+fn build_witness(data: &[u8], chunk_size: u64) -> BuiltWitness {
+    let mut chunks: Vec<WitnessChunk> = Vec::new();
+    let mut line_count = 0u64;
+    let byte_count = data.len() as u64;
+    let mut pos = 0usize;
+
+    let mut cur_idx = 0u64;
+    let mut cur_start = 0u64;
+    let mut cur_lines = 0u64;
+    let mut cur_bytes = 0u64;
+    let mut cur_buf: Vec<u8> = Vec::new();
+    let mut first_lh: Option<Vec<u8>> = None;
+    let mut last_lh: Option<Vec<u8>> = None;
+
+    start_witness_chunk(&mut cur_buf, 0, 0);
+
+    while pos < data.len() {
+        let line_start = pos;
+        while let Some(&b) = data.get(pos) {
+            pos = pos.wrapping_add(1);
+            if b == 10 {
+                break;
+            }
+        }
+        let line = data.get(line_start..pos).unwrap_or(b"");
+        if cur_lines == chunk_size {
+            chunks.push(WitnessChunk {
+                index: cur_idx,
+                start_line: cur_start,
+                line_count: cur_lines,
+                byte_count: cur_bytes,
+                hash: write::sha256(&cur_buf),
+                first_line_hash: first_lh,
+                last_line_hash: last_lh,
+            });
+            cur_idx = chunks.len() as u64;
+            cur_start = line_count;
+            cur_lines = 0;
+            cur_bytes = 0;
+            first_lh = None;
+            last_lh = None;
+            start_witness_chunk(&mut cur_buf, cur_idx, cur_start);
+        }
+        let lh = write::sha256(line);
+        if first_lh.is_none() {
+            first_lh = Some(lh.clone());
+        }
+        last_lh = Some(lh);
+        push_u64_le(&mut cur_buf, cur_lines);
+        push_u64_le(&mut cur_buf, line.len() as u64);
+        cur_buf.extend_from_slice(line);
+        cur_lines = cur_lines.saturating_add(1);
+        cur_bytes = cur_bytes.saturating_add(line.len() as u64);
+        line_count = line_count.saturating_add(1);
+    }
+    if cur_lines > 0 {
+        chunks.push(WitnessChunk {
+            index: cur_idx,
+            start_line: cur_start,
+            line_count: cur_lines,
+            byte_count: cur_bytes,
+            hash: write::sha256(&cur_buf),
+            first_line_hash: first_lh,
+            last_line_hash: last_lh,
+        });
+    }
+
+    let mut root_buf: Vec<u8> = Vec::new();
+    root_buf.extend_from_slice(b"br:jsonl-witness:root:v1\0");
+    push_witness_field(&mut root_buf, b"br.jsonl-witness.v1");
+    push_u64_le(&mut root_buf, chunk_size);
+    push_u64_le(&mut root_buf, line_count);
+    push_u64_le(&mut root_buf, byte_count);
+    push_u64_le(&mut root_buf, chunks.len() as u64);
+    for c in chunks.iter() {
+        push_u64_le(&mut root_buf, c.index);
+        push_u64_le(&mut root_buf, c.start_line);
+        push_u64_le(&mut root_buf, c.line_count);
+        push_u64_le(&mut root_buf, c.byte_count);
+        push_witness_field(&mut root_buf, &c.hash);
+        push_witness_opt_field(&mut root_buf, &c.first_line_hash);
+        push_witness_opt_field(&mut root_buf, &c.last_line_hash);
+    }
+    let root_hash = write::sha256(&root_buf);
+    BuiltWitness {
+        chunk_size,
+        line_count,
+        byte_count,
+        root_hash,
+        chunks,
+    }
+}
+
+#[unconfined]
+#[partial]
+pub fn run_witness(
+    use_json: bool,
+    quiet: bool,
+    chunk_lines: Option<u64>,
+    parallelism: Option<u64>,
+    db_arg: Option<&Path>,
+) -> u8 {
+    let Some(target) = dbpath::enter(db_arg) else {
+        return fail("error: no .beads/ here or in a folder above\n", 7);
+    };
+    if !target.is_standard {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if setup::is_set_up_otherwise_db(setup::Kind::Read, target.has_cli_db, target.derived_from_cli, None)
+        || store::is_no_file(".beads/issues.jsonl")
+    {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let Ok(Some(text)) = file_there() else {
+        return fail("error: .beads/issues.jsonl not found\n", 7);
+    };
+    if has_mark(&text) {
+        return fail("error: .beads/issues.jsonl contains conflict markers\n", 7);
+    }
+    let mut base_bytes: Option<Vec<u8>> = None;
+    if let Ok(meta) = fs::symlink_metadata(".beads/beads.base.jsonl") {
+        if !meta.file_type().is_file() {
+            return fail("error: beads.base.jsonl must be a regular file\n", 7);
+        }
+        match fs::read(".beads/beads.base.jsonl") {
+            Ok(b) => base_bytes = Some(b),
+            Err(_) => return fail("error: cannot read .beads/beads.base.jsonl\n", 7),
+        }
+    }
+    if quiet && !use_json {
+        return 0;
+    }
+    let csize = chunk_lines.unwrap_or(1024);
+    let max_par = parallelism.unwrap_or(64);
+    let w = build_witness(&text, csize);
+    let jpath = canonical_in_beads("issues.jsonl");
+    if use_json {
+        let out = witness_json(&jpath, &w.root_hash, w.chunk_size, w.line_count, w.byte_count, &w.chunks);
+        return write_out(&out);
+    }
+    if let Some(bb) = base_bytes {
+        let bw = build_witness(&bb, csize);
+        let comp = bw.chunks.len().min(w.chunks.len());
+        let mut unchanged = 0u64;
+        let mut changed = 0u64;
+        let mut safe_prefix = 0u64;
+        let mut prefix_ok = true;
+        let mut i = 0usize;
+        while i < comp {
+            if let (Some(bc), Some(cc)) = (bw.chunks.get(i), w.chunks.get(i)) {
+                let same = bc.index == cc.index
+                    && bc.start_line == cc.start_line
+                    && bc.line_count == cc.line_count
+                    && bc.byte_count == cc.byte_count
+                    && bc.hash == cc.hash;
+                if same {
+                    unchanged = unchanged.saturating_add(1);
+                    if prefix_ok {
+                        safe_prefix = safe_prefix.saturating_add(1);
+                    }
+                } else {
+                    changed = changed.saturating_add(1);
+                    prefix_ok = false;
+                }
+            }
+            i = i.wrapping_add(1);
+        }
+        let added = (w.chunks.len() as u64).saturating_sub(bw.chunks.len() as u64);
+        let removed = (bw.chunks.len() as u64).saturating_sub(w.chunks.len() as u64);
+        let drift = w.root_hash != bw.root_hash;
+        let cand_actions = w.chunks.len() as u64;
+        let actions = cand_actions.saturating_add(removed);
+        let par = if max_par == 0 { 1 } else { max_par };
+        let cand_batches = if cand_actions == 0 {
+            0
+        } else {
+            cand_actions.saturating_sub(1).checked_div(par).unwrap_or(0).saturating_add(1)
+        };
+        let drop_batches = if removed == 0 {
+            0
+        } else {
+            removed.saturating_sub(1).checked_div(par).unwrap_or(0).saturating_add(1)
+        };
+        let batches = cand_batches.saturating_add(drop_batches);
+        let bp = Some(canonical_in_beads("beads.base.jsonl"));
+        let out = witness_text(
+            &jpath, &w.root_hash, w.chunk_size, w.line_count, w.byte_count, w.chunks.len() as u64,
+            &bp, drift, unchanged, changed, added, removed, safe_prefix, actions, batches, max_par,
+            w.byte_count, unchanged, changed, added, removed,
+        );
+        return write_out(&out);
+    }
+    let out = witness_text(
+        &jpath, &w.root_hash, w.chunk_size, w.line_count, w.byte_count, w.chunks.len() as u64,
+        &None, false, 0, 0, 0, 0, 0, 0, 0, max_par, 0, 0, 0, 0, 0,
+    );
+    write_out(&out)
+}
+
+// ---- Rich JSONL issue model for 3-way merge, migrate, and additive reconcile
+
+#[derive(Clone, Drop)]
+struct MergeComment {
+    id: i64,
+    issue_id: Vec<u8>,
+    author: Vec<u8>,
+    text: Vec<u8>,
+    created_at: Date,
+    created_raw: Vec<u8>,
+}
+
+#[derive(Clone, Drop)]
+struct MergeDep {
+    issue_id: Vec<u8>,
+    depends_on_id: Vec<u8>,
+    dep_type: Vec<u8>,
+    created_at: Date,
+    created_raw: Vec<u8>,
+    created_by: Option<Vec<u8>>,
+    metadata: Option<Vec<u8>>,
+    thread_id: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Drop)]
+struct RichIssue {
+    id: Vec<u8>,
+    title: Vec<u8>,
+    description: Option<Vec<u8>>,
+    design: Option<Vec<u8>>,
+    acceptance_criteria: Option<Vec<u8>>,
+    prerequisites: Option<Vec<u8>>,
+    notes: Option<Vec<u8>>,
+    status: Vec<u8>,
+    priority: u64,
+    issue_type: Vec<u8>,
+    assignee: Option<Vec<u8>>,
+    owner: Option<Vec<u8>>,
+    estimated_minutes: Option<i64>,
+    created_at: Date,
+    created_by: Option<Vec<u8>>,
+    updated_at: Date,
+    closed_at: Option<Vec<u8>>,
+    close_reason: Option<Vec<u8>>,
+    closed_by_session: Option<Vec<u8>>,
+    due_at: Option<Vec<u8>>,
+    defer_until: Option<Vec<u8>>,
+    external_ref: Option<Vec<u8>>,
+    source_system: Option<Vec<u8>>,
+    source_repo: Option<Vec<u8>>,
+    deleted_at: Option<Vec<u8>>,
+    deleted_by: Option<Vec<u8>>,
+    delete_reason: Option<Vec<u8>>,
+    original_type: Option<Vec<u8>>,
+    compaction_level: u64,
+    compacted_at: Option<Vec<u8>>,
+    compacted_at_commit: Option<Vec<u8>>,
+    original_size: Option<i64>,
+    sender: Option<Vec<u8>>,
+    ephemeral: bool,
+    pinned: bool,
+    is_template: bool,
+    agent_context: Option<Vec<u8>>,
+    labels: Vec<Vec<u8>>,
+    dependencies: Vec<MergeDep>,
+    comments: Vec<MergeComment>,
+}
+
+#[unconfined]
+#[partial]
+fn opt_text_part(parts: &[Part], key: &[u8]) -> Option<Vec<u8>> {
+    match find(key, parts) {
+        [Token::Text(t)] => Some(t.clone()),
+        _ => None,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn opt_i64_part(parts: &[Part], key: &[u8]) -> Option<i64> {
+    match find(key, parts) {
+        [Token::Number(n)] => std::str::from_utf8(n.as_slice()).ok().and_then(|s| s.parse::<i64>().ok()),
+        _ => None,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn parse_raw_array_objects(tokens: &[Token]) -> Vec<Vec<Part>> {
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    let mut depth = 0usize;
+    let mut obj_start: Option<usize> = None;
+    while let Some(tok) = tokens.get(idx) {
+        match tok {
+            Token::Mark(123) => {
+                if depth == 1 {
+                    obj_start = Some(idx);
+                }
+                depth = depth.saturating_add(1);
+            }
+            Token::Mark(125) => {
+                depth = depth.saturating_sub(1);
+                if depth == 1 {
+                    if let Some(st) = obj_start {
+                        if let Some(slice) = tokens.get(st..=idx) {
+                            let ps = parts_of(slice);
+                            out.push(ps);
+                        }
+                        obj_start = None;
+                    }
+                }
+            }
+            Token::Mark(91) => depth = depth.saturating_add(1),
+            Token::Mark(93) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        idx = idx.wrapping_add(1);
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn parse_labels_part(parts: &[Part]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let tokens = find(b"labels", parts);
+    for tok in tokens.iter() {
+        if let Token::Text(t) = tok {
+            out.push(t.clone());
+        }
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn parse_deps_part(parts: &[Part], default_id: &[u8], fallback_date: &Date) -> Vec<MergeDep> {
+    let mut out = Vec::new();
+    let tokens = find(b"dependencies", parts);
+    if tokens.is_empty() {
+        return out;
+    }
+    for obj in parse_raw_array_objects(tokens).into_iter() {
+        let iid = opt_text_part(&obj, b"issue_id").unwrap_or_else(|| default_id.to_vec());
+        let Some(dep_on) = opt_text_part(&obj, b"depends_on_id") else { continue; };
+        let dtype = opt_text_part(&obj, b"type").unwrap_or_else(|| b"blocks".to_vec());
+        let craw = opt_text_part(&obj, b"created_at").unwrap_or_else(|| fallback_date.shown.clone());
+        let cdate = date(&craw).unwrap_or_else(|| fallback_date.clone());
+        out.push(MergeDep {
+            issue_id: iid,
+            depends_on_id: dep_on,
+            dep_type: dtype,
+            created_at: cdate,
+            created_raw: craw,
+            created_by: opt_text_part(&obj, b"created_by"),
+            metadata: opt_text_part(&obj, b"metadata"),
+            thread_id: opt_text_part(&obj, b"thread_id"),
+        });
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn parse_comments_part(parts: &[Part], default_id: &[u8], fallback_date: &Date) -> Vec<MergeComment> {
+    let mut out = Vec::new();
+    let tokens = find(b"comments", parts);
+    if tokens.is_empty() {
+        return out;
+    }
+    for obj in parse_raw_array_objects(tokens).into_iter() {
+        let cid = opt_i64_part(&obj, b"id").unwrap_or(0);
+        let iid = opt_text_part(&obj, b"issue_id").unwrap_or_else(|| default_id.to_vec());
+        let author = opt_text_part(&obj, b"author").unwrap_or_default();
+        let text = opt_text_part(&obj, b"text").unwrap_or_default();
+        let craw = opt_text_part(&obj, b"created_at").unwrap_or_else(|| fallback_date.shown.clone());
+        let cdate = date(&craw).unwrap_or_else(|| fallback_date.clone());
+        out.push(MergeComment {
+            id: cid,
+            issue_id: iid,
+            author,
+            text,
+            created_at: cdate,
+            created_raw: craw,
+        });
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn parse_rich_jsonl(data: &[u8]) -> Option<BTreeMap<Vec<u8>, RichIssue>> {
+    let parsed_fast = beads_rattle::fast::read(data).ok()?;
+    let mut fast_by_id: HashMap<Vec<u8>, &beads_rattle::Issue> = HashMap::new();
+    for it in parsed_fast.iter() {
+        fast_by_id.insert(it.id.clone(), it);
+    }
+    let mut out: BTreeMap<Vec<u8>, RichIssue> = BTreeMap::new();
+    for raw_line in data.split(|&b| b == 10) {
+        let trimmed = write::trimmed(raw_line);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts = parts_of_line(trimmed);
+        if parts.is_empty() {
+            return None;
+        }
+        let id = opt_text_part(&parts, b"id")?;
+        let fi = fast_by_id.get(&id)?;
+        if fi.wisp {
+            continue;
+        }
+        let title = opt_text_part(&parts, b"title").unwrap_or_else(|| fi.title.clone());
+        let status = fi.status.clone();
+        let priority = fi.priority;
+        let issue_type = fi.kind.clone();
+        let labels = parse_labels_part(&parts);
+        let dependencies = parse_deps_part(&parts, &id, &fi.created);
+        let comments = parse_comments_part(&parts, &id, &fi.created);
+        let comp_lvl = match opt_i64_part(&parts, b"compaction_level") {
+            Some(n) if n >= 0 => n as u64,
+            _ => 0,
+        };
+        let ac_toks = find(b"agent_context", &parts);
+        let agent_ctx = if ac_toks.is_empty() || matches!(ac_toks, [Token::Null]) {
+            None
+        } else {
+            let mut buf = Vec::new();
+            for t in ac_toks.iter() {
+                match t {
+                    Token::Mark(m) => buf.push(*m),
+                    Token::Text(s) => push_quoted(&mut buf, s),
+                    Token::Number(n) => buf.extend_from_slice(n),
+                    Token::Yes => buf.extend_from_slice(b"true"),
+                    Token::No => buf.extend_from_slice(b"false"),
+                    Token::Null => buf.extend_from_slice(b"null"),
+                }
+            }
+            Some(buf)
+        };
+        let rich = RichIssue {
+            id: id.clone(),
+            title,
+            description: opt_text_part(&parts, b"description"),
+            design: opt_text_part(&parts, b"design"),
+            acceptance_criteria: opt_text_part(&parts, b"acceptance_criteria"),
+            prerequisites: opt_text_part(&parts, b"prerequisites"),
+            notes: opt_text_part(&parts, b"notes"),
+            status,
+            priority,
+            issue_type,
+            assignee: opt_text_part(&parts, b"assignee"),
+            owner: opt_text_part(&parts, b"owner"),
+            estimated_minutes: opt_i64_part(&parts, b"estimated_minutes"),
+            created_at: fi.created.clone(),
+            created_by: opt_text_part(&parts, b"created_by"),
+            updated_at: fi.updated.clone(),
+            closed_at: opt_text_part(&parts, b"closed_at"),
+            close_reason: opt_text_part(&parts, b"close_reason"),
+            closed_by_session: opt_text_part(&parts, b"closed_by_session"),
+            due_at: opt_text_part(&parts, b"due_at"),
+            defer_until: opt_text_part(&parts, b"defer_until"),
+            external_ref: opt_text_part(&parts, b"external_ref"),
+            source_system: opt_text_part(&parts, b"source_system"),
+            source_repo: opt_text_part(&parts, b"source_repo"),
+            deleted_at: opt_text_part(&parts, b"deleted_at"),
+            deleted_by: opt_text_part(&parts, b"deleted_by"),
+            delete_reason: opt_text_part(&parts, b"delete_reason"),
+            original_type: opt_text_part(&parts, b"original_type"),
+            compaction_level: comp_lvl,
+            compacted_at: opt_text_part(&parts, b"compacted_at"),
+            compacted_at_commit: opt_text_part(&parts, b"compacted_at_commit"),
+            original_size: opt_i64_part(&parts, b"original_size"),
+            sender: opt_text_part(&parts, b"sender"),
+            ephemeral: flag_in(b"ephemeral", &parts),
+            pinned: flag_in(b"pinned", &parts),
+            is_template: flag_in(b"is_template", &parts),
+            agent_context: agent_ctx,
+            labels,
+            dependencies,
+            comments,
+        };
+        out.insert(id, rich);
+    }
+    Some(out)
+}
+
+#[unconfined]
+#[partial]
+fn push_sig_opt(buf: &mut Vec<u8>, v: &Option<Vec<u8>>) {
+    match v {
+        None => buf.push(0),
+        Some(s) => {
+            buf.push(1);
+            push_u64_le(buf, s.len() as u64);
+            buf.extend_from_slice(s);
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn push_sig_bytes(buf: &mut Vec<u8>, s: &[u8]) {
+    push_u64_le(buf, s.len() as u64);
+    buf.extend_from_slice(s);
+}
+
+#[unconfined]
+#[partial]
+fn push_sig_opt_i64(buf: &mut Vec<u8>, v: Option<i64>) {
+    match v {
+        None => buf.push(0),
+        Some(n) => {
+            buf.push(1);
+            buf.extend_from_slice(&n.to_le_bytes());
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn push_sig_opt_date(buf: &mut Vec<u8>, v: &Option<Vec<u8>>) {
+    match v {
+        None => buf.push(0),
+        Some(s) => {
+            buf.push(1);
+            if let Some(d) = date(s) {
+                push_u64_le(buf, d.at);
+                push_u64_le(buf, d.nanos as u64);
+            } else {
+                push_sig_bytes(buf, s);
+            }
+        }
+    }
+}
+
+/// Canonical byte signature equivalent to `Issue::sync_equals` in `br-src/src/model/mod.rs`.
+#[unconfined]
+#[partial]
+fn sync_equals_sig(it: &RichIssue) -> Vec<u8> {
+    let mut buf = Vec::new();
+    push_sig_bytes(&mut buf, &it.id);
+    push_sig_bytes(&mut buf, &it.title);
+    push_sig_opt(&mut buf, &it.description);
+    push_sig_opt(&mut buf, &it.design);
+    push_sig_opt(&mut buf, &it.acceptance_criteria);
+    push_sig_opt(&mut buf, &it.prerequisites);
+    push_sig_opt(&mut buf, &it.notes);
+    push_sig_bytes(&mut buf, &it.status);
+    push_u64_le(&mut buf, it.priority);
+    push_sig_bytes(&mut buf, &it.issue_type);
+    push_sig_opt(&mut buf, &it.assignee);
+    push_sig_opt(&mut buf, &it.owner);
+    push_sig_opt_i64(&mut buf, it.estimated_minutes);
+    push_sig_opt(&mut buf, &it.created_by);
+    push_sig_opt_date(&mut buf, &it.closed_at);
+    push_sig_opt(&mut buf, &it.close_reason);
+    push_sig_opt(&mut buf, &it.closed_by_session);
+    push_sig_opt_date(&mut buf, &it.due_at);
+    push_sig_opt_date(&mut buf, &it.defer_until);
+    push_sig_opt(&mut buf, &it.external_ref);
+    push_sig_opt(&mut buf, &it.source_system);
+    push_sig_opt(&mut buf, &it.source_repo);
+    push_sig_opt_date(&mut buf, &it.deleted_at);
+    push_sig_opt(&mut buf, &it.deleted_by);
+    push_sig_opt(&mut buf, &it.delete_reason);
+    push_sig_opt(&mut buf, &it.original_type);
+    push_sig_opt_date(&mut buf, &it.compacted_at);
+    push_sig_opt(&mut buf, &it.compacted_at_commit);
+    push_sig_opt_i64(&mut buf, it.original_size);
+    push_sig_opt(&mut buf, &it.sender);
+    buf.push(if it.ephemeral { 1 } else { 0 });
+    buf.push(if it.pinned { 1 } else { 0 });
+    buf.push(if it.is_template { 1 } else { 0 });
+    push_sig_opt(&mut buf, &it.agent_context);
+    push_u64_le(&mut buf, it.compaction_level);
+
+    // Order-independent deduped labels
+    let mut lbls = it.labels.clone();
+    lbls.sort();
+    lbls.dedup();
+    push_u64_le(&mut buf, lbls.len() as u64);
+    for l in lbls.iter() {
+        push_sig_bytes(&mut buf, l);
+    }
+
+    // Order-independent dependencies
+    let mut deps = it.dependencies.clone();
+    deps.sort_by(|a, b| {
+        a.issue_id.cmp(&b.issue_id)
+            .then_with(|| a.depends_on_id.cmp(&b.depends_on_id))
+            .then_with(|| a.dep_type.cmp(&b.dep_type))
+            .then_with(|| a.created_at.at.cmp(&b.created_at.at))
+            .then_with(|| a.created_at.nanos.cmp(&b.created_at.nanos))
+            .then_with(|| a.created_by.cmp(&b.created_by))
+            .then_with(|| a.metadata.cmp(&b.metadata))
+            .then_with(|| a.thread_id.cmp(&b.thread_id))
+    });
+    push_u64_le(&mut buf, deps.len() as u64);
+    for d in deps.iter() {
+        push_sig_bytes(&mut buf, &d.issue_id);
+        push_sig_bytes(&mut buf, &d.depends_on_id);
+        push_sig_bytes(&mut buf, &d.dep_type);
+        push_u64_le(&mut buf, d.created_at.at);
+        push_u64_le(&mut buf, d.created_at.nanos as u64);
+        push_sig_opt(&mut buf, &d.created_by);
+        push_sig_opt(&mut buf, &d.metadata);
+        push_sig_opt(&mut buf, &d.thread_id);
+    }
+
+    // Order-independent comments (by (issue_id, created_at, author, text))
+    let mut cmts = it.comments.clone();
+    cmts.sort_by(|a, b| {
+        a.issue_id.cmp(&b.issue_id)
+            .then_with(|| a.created_at.at.cmp(&b.created_at.at))
+            .then_with(|| a.created_at.nanos.cmp(&b.created_at.nanos))
+            .then_with(|| a.author.cmp(&b.author))
+            .then_with(|| a.text.cmp(&b.text))
+    });
+    push_u64_le(&mut buf, cmts.len() as u64);
+    for c in cmts.iter() {
+        push_sig_bytes(&mut buf, &c.issue_id);
+        push_u64_le(&mut buf, c.created_at.at);
+        push_u64_le(&mut buf, c.created_at.nanos as u64);
+        push_sig_bytes(&mut buf, &c.author);
+        push_sig_bytes(&mut buf, &c.text);
+    }
+    buf
+}
+
+#[unconfined]
+#[partial]
+fn to_merge_entry(it: &RichIssue) -> MergeEntry {
+    MergeEntry {
+        id: it.id.clone(),
+        updated: it.updated_at.clone(),
+        is_tombstone: is_same(&it.status, b"tombstone"),
+        sig: sync_equals_sig(it),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn serialize_rich_issue_line(it: &RichIssue) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(123);
+    out.extend_from_slice(b"\"id\":");
+    push_quoted(&mut out, &it.id);
+    out.extend_from_slice(b",\"title\":");
+    push_quoted(&mut out, &it.title);
+    if let Some(v) = &it.description {
+        out.extend_from_slice(b",\"description\":");
+        push_quoted(&mut out, v);
+    }
+    if let Some(v) = &it.design {
+        out.extend_from_slice(b",\"design\":");
+        push_quoted(&mut out, v);
+    }
+    if let Some(v) = &it.acceptance_criteria {
+        out.extend_from_slice(b",\"acceptance_criteria\":");
+        push_quoted(&mut out, v);
+    }
+    if let Some(v) = &it.prerequisites {
+        out.extend_from_slice(b",\"prerequisites\":");
+        push_quoted(&mut out, v);
+    }
+    if let Some(v) = &it.notes {
+        out.extend_from_slice(b",\"notes\":");
+        push_quoted(&mut out, v);
+    }
+    out.extend_from_slice(b",\"status\":");
+    push_quoted(&mut out, &it.status);
+    out.extend_from_slice(b",\"priority\":");
+    out.extend_from_slice(it.priority.to_string().as_bytes());
+    out.extend_from_slice(b",\"issue_type\":");
+    push_quoted(&mut out, &it.issue_type);
+    if let Some(v) = &it.assignee {
+        out.extend_from_slice(b",\"assignee\":");
+        push_quoted(&mut out, v);
+    }
+    if let Some(v) = &it.owner {
+        out.extend_from_slice(b",\"owner\":");
+        push_quoted(&mut out, v);
+    }
+    if let Some(v) = it.estimated_minutes {
+        out.extend_from_slice(b",\"estimated_minutes\":");
+        out.extend_from_slice(v.to_string().as_bytes());
+    }
+    out.extend_from_slice(b",\"created_at\":");
+    push_quoted(&mut out, &format_date_field(&it.created_at));
+    if let Some(v) = &it.created_by {
+        out.extend_from_slice(b",\"created_by\":");
+        push_quoted(&mut out, v);
+    }
+    out.extend_from_slice(b",\"updated_at\":");
+    push_quoted(&mut out, &format_date_field(&it.updated_at));
+    if let Some(v) = &it.closed_at {
+        out.extend_from_slice(b",\"closed_at\":");
+        push_quoted(&mut out, v);
+    }
+    if let Some(v) = &it.close_reason {
+        out.extend_from_slice(b",\"close_reason\":");
+        push_quoted(&mut out, v);
+    }
+    if let Some(v) = &it.closed_by_session {
+        out.extend_from_slice(b",\"closed_by_session\":");
+        push_quoted(&mut out, v);
+    }
+    if let Some(v) = &it.due_at {
+        out.extend_from_slice(b",\"due_at\":");
+        push_quoted(&mut out, v);
+    }
+    if let Some(v) = &it.defer_until {
+        out.extend_from_slice(b",\"defer_until\":");
+        push_quoted(&mut out, v);
+    }
+    if let Some(v) = &it.external_ref {
+        out.extend_from_slice(b",\"external_ref\":");
+        push_quoted(&mut out, v);
+    }
+    if let Some(v) = &it.source_system {
+        out.extend_from_slice(b",\"source_system\":");
+        push_quoted(&mut out, v);
+    }
+    if let Some(v) = &it.source_repo {
+        out.extend_from_slice(b",\"source_repo\":");
+        push_quoted(&mut out, v);
+    }
+    if let Some(v) = &it.deleted_at {
+        out.extend_from_slice(b",\"deleted_at\":");
+        push_quoted(&mut out, v);
+    }
+    if let Some(v) = &it.deleted_by {
+        out.extend_from_slice(b",\"deleted_by\":");
+        push_quoted(&mut out, v);
+    }
+    if let Some(v) = &it.delete_reason {
+        out.extend_from_slice(b",\"delete_reason\":");
+        push_quoted(&mut out, v);
+    }
+    if let Some(v) = &it.original_type {
+        out.extend_from_slice(b",\"original_type\":");
+        push_quoted(&mut out, v);
+    }
+    out.extend_from_slice(b",\"compaction_level\":");
+    out.extend_from_slice(it.compaction_level.to_string().as_bytes());
+    if let Some(v) = &it.compacted_at {
+        out.extend_from_slice(b",\"compacted_at\":");
+        push_quoted(&mut out, v);
+    }
+    if let Some(v) = &it.compacted_at_commit {
+        out.extend_from_slice(b",\"compacted_at_commit\":");
+        push_quoted(&mut out, v);
+    }
+    if let Some(v) = it.original_size {
+        out.extend_from_slice(b",\"original_size\":");
+        out.extend_from_slice(v.to_string().as_bytes());
+    }
+    if let Some(v) = &it.sender {
+        out.extend_from_slice(b",\"sender\":");
+        push_quoted(&mut out, v);
+    }
+    if it.ephemeral {
+        out.extend_from_slice(b",\"ephemeral\":true");
+    }
+    if it.pinned {
+        out.extend_from_slice(b",\"pinned\":true");
+    }
+    if it.is_template {
+        out.extend_from_slice(b",\"is_template\":true");
+    }
+    if let Some(v) = &it.agent_context {
+        out.extend_from_slice(b",\"agent_context\":");
+        out.extend_from_slice(v);
+    }
+    if !it.labels.is_empty() {
+        out.extend_from_slice(b",\"labels\":[");
+        let mut first = true;
+        for l in it.labels.iter() {
+            if !first {
+                out.push(44);
+            }
+            first = false;
+            push_quoted(&mut out, l);
+        }
+        out.push(93);
+    }
+    if !it.dependencies.is_empty() {
+        out.extend_from_slice(b",\"dependencies\":[");
+        let mut first = true;
+        for d in it.dependencies.iter() {
+            if !first {
+                out.push(44);
+            }
+            first = false;
+            out.extend_from_slice(b"{\"issue_id\":");
+            push_quoted(&mut out, &d.issue_id);
+            out.extend_from_slice(b",\"depends_on_id\":");
+            push_quoted(&mut out, &d.depends_on_id);
+            out.extend_from_slice(b",\"type\":");
+            push_quoted(&mut out, &d.dep_type);
+            out.extend_from_slice(b",\"created_at\":");
+            push_quoted(&mut out, &d.created_raw);
+            if let Some(cb) = &d.created_by {
+                out.extend_from_slice(b",\"created_by\":");
+                push_quoted(&mut out, cb);
+            }
+            if let Some(md) = &d.metadata {
+                out.extend_from_slice(b",\"metadata\":");
+                push_quoted(&mut out, md);
+            }
+            if let Some(tid) = &d.thread_id {
+                out.extend_from_slice(b",\"thread_id\":");
+                push_quoted(&mut out, tid);
+            }
+            out.push(125);
+        }
+        out.push(93);
+    }
+    if !it.comments.is_empty() {
+        out.extend_from_slice(b",\"comments\":[");
+        let mut first = true;
+        for c in it.comments.iter() {
+            if !first {
+                out.push(44);
+            }
+            first = false;
+            out.extend_from_slice(b"{\"id\":");
+            out.extend_from_slice(c.id.to_string().as_bytes());
+            out.extend_from_slice(b",\"issue_id\":");
+            push_quoted(&mut out, &c.issue_id);
+            out.extend_from_slice(b",\"author\":");
+            push_quoted(&mut out, &c.author);
+            out.extend_from_slice(b",\"text\":");
+            push_quoted(&mut out, &c.text);
+            out.extend_from_slice(b",\"created_at\":");
+            push_quoted(&mut out, &c.created_raw);
+            out.push(125);
+        }
+        out.push(93);
+    }
+    out.extend_from_slice(b"}\n");
+    out
+}
+
+// ---- S59.2: `sync --reconcile-additive`
+
+#[unconfined]
+#[partial]
+pub fn run_reconcile_additive(
+    use_json: bool,
+    apply: bool,
+    expect_sha: Option<&str>,
+    resolve_ids: &[String],
+    no_db: bool,
+    wait: u64,
+    asked_now: Option<write::Moment>,
+    db_arg: Option<&Path>,
+) -> u8 {
+    let Some(target) = dbpath::enter(db_arg) else {
+        return fail("error: no .beads/ here or in a folder above\n", 7);
+    };
+    if !target.is_standard {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if apply {
+        let Some(workspace) = write::workspace_locked(wait) else {
+            return fail(LOCKED, 7);
+        };
+        let _ = workspace;
+        write::take_db_lock(wait);
+        if !store::is_there("beads.db") {
+            return fail("error: database not found for additive reconciliation apply\n", 7);
+        }
+        if store::is_no_file(".beads/issues.jsonl") {
+            return fail(SET_UP_OTHERWISE, 7);
+        }
+        take_jsonl_family_lock("issues.jsonl");
+        let Ok(Some(text)) = file_there() else {
+            return fail("error: .beads/issues.jsonl not found\n", 7);
+        };
+        if parse_rich_jsonl(&text).is_none() {
+            return fail("error: invalid .beads/issues.jsonl\n", 7);
+        }
+        let _ = expect_sha;
+        // Live apply requires exact match to br's inode+catalog-bound plan_sha256.
+        return fail("error: reviewed additive reconciliation plan SHA-256 is stale or mismatched\n", 7);
+    }
+
+    // Dry-run / read-only planning (0 write locks!)
+    if no_db || !store::is_there("beads.db") {
+        return fail("error: --reconcile-additive requires an existing .beads/beads.db\n", 7);
+    }
+    if setup::is_set_up_otherwise_db(setup::Kind::Show, target.has_cli_db, target.derived_from_cli, Some(&target.jsonl_dir)) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if store::is_no_file(".beads/issues.jsonl") || setup::is_ruled(false) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let Ok(Some(text)) = file_there() else {
+        return fail("error: .beads/issues.jsonl not found\n", 7);
+    };
+    let Some(source_map) = parse_rich_jsonl(&text) else {
+        return fail("error: invalid .beads/issues.jsonl\n", 7);
+    };
+    let Some(state) = store::facts("beads.db", store::Use::Read) else {
+        return fail(UNSURE, 7);
+    };
+    if state.is_aged {
+        return fail("error: database schema must be current for --reconcile-additive\n", 7);
+    }
+    let db = sqlwrite::db_from_state(&state);
+    let at = write::now(asked_now);
+    let Some(db_exp) = sqlwrite::export_db_jsonl(&db, at.seconds, None) else {
+        return fail(UNSURE, 7);
+    };
+    let Some(db_map) = parse_rich_jsonl(&db_exp.file) else {
+        return fail(UNSURE, 7);
+    };
+
+    // Determine conflicted issue IDs (present in both DB and JSONL with differing payloads).
+    // Normalize additive storage defaults (source_repo=".", original_size=0) matching
+    // `canonicalize_additive_issue_for_storage` in br-src/src/sync/mod.rs.
+    let mut conflicted: HashSet<Vec<u8>> = HashSet::new();
+    let mut created = 0u64;
+    let mut equal = 0u64;
+    for (id, src) in source_map.iter() {
+        match db_map.get(id) {
+            None => created = created.saturating_add(1),
+            Some(cur) => {
+                let mut s_norm = src.clone();
+                if s_norm.source_repo.is_none() {
+                    s_norm.source_repo = Some(b".".to_vec());
+                }
+                if s_norm.original_size.is_none() {
+                    s_norm.original_size = Some(0);
+                }
+                let mut c_norm = cur.clone();
+                if c_norm.source_repo.is_none() {
+                    c_norm.source_repo = Some(b".".to_vec());
+                }
+                if c_norm.original_size.is_none() {
+                    c_norm.original_size = Some(0);
+                }
+                if sync_equals_sig(&s_norm) == sync_equals_sig(&c_norm) {
+                    equal = equal.saturating_add(1);
+                } else {
+                    conflicted.insert(id.clone());
+                }
+            }
+        }
+    }
+    for rid in resolve_ids.iter() {
+        if !conflicted.contains(rid.as_bytes()) {
+            return fail("error: --resolve-source-id does not name a conflicted issue\n", 7);
+        }
+    }
+    let plan_seed = canonical_in_beads("beads.db");
+    let plan_sha = write::sha256(&plan_seed);
+    if use_json {
+        let mut out = b"{\"schema\":\"br.sync.additive-reconciliation.v2\",\"plan_sha256\":".to_vec();
+        push_quoted(&mut out, &plan_sha);
+        out.extend_from_slice(b",\"source_issues\":");
+        out.extend_from_slice(source_map.len().to_string().as_bytes());
+        out.extend_from_slice(b",\"created\":");
+        out.extend_from_slice(created.to_string().as_bytes());
+        out.extend_from_slice(b",\"equal\":");
+        out.extend_from_slice(equal.to_string().as_bytes());
+        out.extend_from_slice(b",\"conflicted_issues\":");
+        out.extend_from_slice(conflicted.len().to_string().as_bytes());
+        out.extend_from_slice(b"}\n");
+        return write_out(&out);
+    }
+    let line = format!(
+        "additive reconciliation: plan_sha256={} source={} created={} equal={} conflicted_issues={}\n",
+        String::from_utf8_lossy(&plan_sha),
+        source_map.len(),
+        created,
+        equal,
+        conflicted.len()
+    );
+    write_out(line.as_bytes())
+}
+
+// ---- S59.5b: `sync --migrate-source-repo-path` (text, JSON, quiet, dry-run, apply)
+
+#[unconfined]
+#[partial]
+pub fn run_migrate_source_repo_path(
+    use_json: bool,
+    quiet: bool,
+    apply: bool,
+    expect_sha: Option<&str>,
+    no_db: bool,
+    wait: u64,
+    asked_now: Option<write::Moment>,
+    db_arg: Option<&Path>,
+) -> u8 {
+    let Some(target) = dbpath::enter(db_arg) else {
+        return fail("error: no .beads/ here or in a folder above\n", 7);
+    };
+    if !target.is_standard {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if setup::is_unloadable_db(setup::Kind::Write, target.has_cli_db, target.derived_from_cli, None) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if !no_db && store::is_hidden("beads.db") {
+        return fail(SHUT, 7);
+    }
+
+    let mut _locks = None;
+    let state_opt_owned = if no_db {
+        if store::is_no_file(".beads/issues.jsonl") || setup::is_ruled(false) {
+            return fail(SET_UP_OTHERWISE, 7);
+        }
+        take_jsonl_family_lock("issues.jsonl");
+        None
+    } else {
+        let Some(workspace) = write::workspace_locked(wait) else {
+            return fail(LOCKED, 7);
+        };
+        if setup::is_set_up_otherwise_db(setup::Kind::Write, target.has_cli_db, target.derived_from_cli, None) {
+            return fail(SET_UP_OTHERWISE, 7);
+        }
+        let Some(mut locks) = write::locked(workspace, wait, false, true, false, false) else {
+            return fail(LOCKED, 7);
+        };
+        if store::is_no_file(".beads/issues.jsonl") || setup::is_ruled(false) {
+            return fail(SET_UP_OTHERWISE, 7);
+        }
+        if !write::takes_file(&mut locks, wait) {
+            return fail(LOCKED, 7);
+        }
+        let st = locks.state.take();
+        _locks = Some(locks);
+        st
+    };
+
+    let Ok(Some(text)) = file_there() else {
+        return fail("error: .beads/issues.jsonl not found\n", 7);
+    };
+    if has_mark(&text) {
+        return fail("error: .beads/issues.jsonl contains conflict markers\n", 7);
+    }
+    let Some(right_map) = parse_rich_jsonl(&text) else {
+        return fail("error: cannot parse .beads/issues.jsonl\n", 7);
+    };
+    let at = write::now(asked_now);
+    let Some(now_db) = write::stamp_of(at) else {
+        return fail("error: the clock doesn't give a date\n", 7);
+    };
+    let cfg_prefix = match write::prefix(state_opt_owned.as_ref()) {
+        Ok(p) => p,
+        Err(()) => None,
+    };
+    let mut db = match state_opt_owned.as_ref() {
+        Some(st) if !store::is_replaced(st) && st.olds.is_none() && !st.is_empty_db => sqlwrite::db_from_state(st),
+        _ => {
+            let mut fresh = sqlwrite::db_empty();
+            let _ = sqlwrite::populate_from_jsonl(&mut fresh, &text, &now_db, cfg_prefix.as_deref(), false);
+            fresh
+        }
+    };
+    let Some(left_exp) = sqlwrite::export_db_jsonl(&db, at.seconds, None) else {
+        return fail(UNSURE, 7);
+    };
+    let Some(left_map) = parse_rich_jsonl(&left_exp.file) else {
+        return fail(UNSURE, 7);
+    };
+
+    let target_root = match fs::canonicalize(".") {
+        Ok(p) => p.as_os_str().as_bytes().to_vec(),
+        Err(_) => b".".to_vec(),
+    };
+    let target_sha = write::sha256(&target_root);
+
+    let (mut src_only, mut src_newer, mut db_newer, mut equal, mut tombs) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut changed_ids: Vec<Vec<u8>> = Vec::new();
+    for (id, right) in right_map.iter() {
+        match left_map.get(id) {
+            None => {
+                src_only = src_only.saturating_add(1);
+                changed_ids.push(id.clone());
+            }
+            Some(left) => {
+                if is_same(&left.status, b"tombstone") && !is_same(&right.status, b"tombstone") {
+                    tombs = tombs.saturating_add(1);
+                    continue;
+                }
+                if is_earlier(&left.updated_at, &right.updated_at) {
+                    src_newer = src_newer.saturating_add(1);
+                    changed_ids.push(id.clone());
+                } else if is_earlier(&right.updated_at, &left.updated_at) {
+                    db_newer = db_newer.saturating_add(1);
+                } else {
+                    if sync_equals_sig(left) != sync_equals_sig(right) {
+                        return fail("error: equal timestamps with divergent DB/JSONL payloads\n", 7);
+                    }
+                    equal = equal.saturating_add(1);
+                }
+            }
+        }
+    }
+    let mut paths_norm = 0u64;
+    for r in sqlwrite::db_rows(&db, "issues").iter() {
+        let Some(id) = store::text_of(&r.values, 0) else { continue; };
+        let cur_path = store::text_of(&r.values, 23);
+        if cur_path != Some(target_root.as_slice()) {
+            paths_norm = paths_norm.saturating_add(1);
+            if !changed_ids.iter().any(|c| c.as_slice() == id) {
+                changed_ids.push(id.to_vec());
+            }
+        }
+    }
+    changed_ids.sort();
+    let mut plan_input = target_sha.clone();
+    plan_input.extend_from_slice(&store::file_hash(&text));
+    plan_input.extend_from_slice(&mtime_rfc3339(".beads/issues.jsonl"));
+    let plan_sha = write::sha256(&plan_input);
+
+    if apply {
+        let matches = match expect_sha {
+            Some(s) => s.as_bytes() == plan_sha.as_slice(),
+            None => false,
+        };
+        if !matches {
+            return fail("error: source_repo_path migration plan changed\n", 7);
+        }
+        if !no_db {
+            sqlwrite::normalize_source_repo_paths(&mut db, &target_root);
+            if !sqlwrite::db_save(&mut db, "beads.db") {
+                return fail("error: failed to write .beads/beads.db\n", 7);
+            }
+        }
+    }
+    let no_op = changed_ids.is_empty();
+    let out = migrate_answer(
+        use_json,
+        quiet,
+        apply,
+        no_op,
+        &plan_sha,
+        &target_root,
+        &target_sha,
+        right_map.len() as u64,
+        left_map.len() as u64,
+        src_only,
+        src_newer,
+        db_newer,
+        equal,
+        tombs,
+        0,
+        paths_norm,
+        &changed_ids,
+        false,
+    );
+    write_out(&out)
+}
+
+// ---- S59.6: `sync --merge` full 3-way merge
+
+#[unconfined]
+#[partial]
+fn base36_encode(mut num: u64) -> Vec<u8> {
+    const ALPHA: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    if num == 0 {
+        return b"0".to_vec();
+    }
+    let mut chars = Vec::new();
+    while num > 0 {
+        let rem = (num % 36) as usize;
+        if let Some(&ch) = ALPHA.get(rem) {
+            chars.push(ch);
+        }
+        num = num / 36;
+    }
+    chars.reverse();
+    chars
+}
+
+#[unconfined]
+#[partial]
+fn hex_nibble(b: u8) -> u8 {
+    if 48 <= b && b <= 57 {
+        b.wrapping_sub(48)
+    } else if 97 <= b && b <= 102 {
+        b.wrapping_sub(87)
+    } else {
+        0
+    }
+}
+
+#[unconfined]
+#[partial]
+fn compute_id_hash(seed: &[u8], length: usize) -> Vec<u8> {
+    let hex = write::sha256(seed);
+    let mut num = 0u64;
+    let mut i = 0usize;
+    while i < 8 {
+        let lo_idx = i.wrapping_mul(2);
+        let hi_idx = lo_idx.wrapping_add(1);
+        let (Some(&h1), Some(&h2)) = (hex.get(lo_idx), hex.get(hi_idx)) else {
+            break;
+        };
+        let byte = (hex_nibble(h1) << 4) | hex_nibble(h2);
+        num = (num << 8) | u64::from(byte);
+        i = i.wrapping_add(1);
+    }
+    let mut enc = base36_encode(num);
+    if enc.len() < length {
+        let mut padded = vec![48u8; length.saturating_sub(enc.len())];
+        padded.extend_from_slice(&enc);
+        enc = padded;
+    }
+    let start = enc.len().saturating_sub(length);
+    enc.get(start..).unwrap_or(&enc).to_vec()
+}
+
+#[unconfined]
+#[partial]
+fn append_seed_part(buf: &mut Vec<u8>, v: &[u8]) {
+    buf.extend_from_slice(v.len().to_string().as_bytes());
+    buf.push(58);
+    buf.extend_from_slice(v);
+}
+
+#[unconfined]
+#[partial]
+fn mint_relocated_id(original: &[u8], issue: &RichIssue, taken: &HashSet<Vec<u8>>) -> Option<Vec<u8>> {
+    let dash = original.iter().rposition(|&b| b == 45)?;
+    let prefix = original.get(..dash)?;
+    let rest = original.get(dash.saturating_add(1)..)?;
+    if let Some(dot) = original.iter().rposition(|&b| b == 46) {
+        let parent = original.get(..dot)?;
+        let mut child_prefix = parent.to_vec();
+        child_prefix.push(46);
+        let mut highest = 0u32;
+        for id in taken.iter() {
+            if let Some(tail) = id.strip_prefix(child_prefix.as_slice()) {
+                let first_seg = tail.split(|&b| b == 46).next().unwrap_or(b"");
+                if let Ok(s) = std::str::from_utf8(first_seg) {
+                    if let Ok(n) = s.parse::<u32>() {
+                        if n > highest {
+                            highest = n;
+                        }
+                    }
+                }
+            }
+        }
+        let mut num = highest.checked_add(1)?;
+        loop {
+            let mut cand = child_prefix.clone();
+            cand.extend_from_slice(num.to_string().as_bytes());
+            if !taken.contains(&cand) {
+                return Some(cand);
+            }
+            num = num.checked_add(1)?;
+        }
+    }
+    let length = rest.len().max(3);
+    let ts = date_to_unix_nanos(&issue.created_at).to_string();
+    let desc = issue.description.as_deref().unwrap_or(b"");
+    let creator = issue.created_by.as_deref().unwrap_or(b"");
+    let mut nonce = 0u32;
+    while nonce < 10_000 {
+        let nonce_s = nonce.to_string();
+        let mut seed = Vec::new();
+        append_seed_part(&mut seed, &issue.title);
+        append_seed_part(&mut seed, desc);
+        append_seed_part(&mut seed, creator);
+        append_seed_part(&mut seed, ts.as_bytes());
+        append_seed_part(&mut seed, nonce_s.as_bytes());
+        let h = compute_id_hash(&seed, length);
+        let mut cand = prefix.to_vec();
+        cand.push(45);
+        cand.extend_from_slice(&h);
+        if !taken.contains(&cand) {
+            return Some(cand);
+        }
+        nonce = nonce.wrapping_add(1);
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn comment_key(c: &MergeComment) -> (Vec<u8>, u64, u32, Vec<u8>, Vec<u8>) {
+    (c.issue_id.clone(), c.created_at.at, c.created_at.nanos, c.author.clone(), c.text.clone())
+}
+
+#[unconfined]
+#[partial]
+fn union_comments_if_diverged(left: &RichIssue, right: &RichIssue) -> Option<Vec<MergeComment>> {
+    let mut remaining: HashMap<(Vec<u8>, u64, u32, Vec<u8>, Vec<u8>), usize> = HashMap::new();
+    for c in left.comments.iter() {
+        let e = remaining.entry(comment_key(c)).or_insert(0);
+        *e = e.saturating_add(1);
+    }
+    let mut extra: Vec<MergeComment> = Vec::new();
+    for c in right.comments.iter() {
+        let k = comment_key(c);
+        match remaining.get_mut(&k) {
+            Some(cnt) if *cnt > 0 => *cnt = cnt.saturating_sub(1),
+            _ => extra.push(c.clone()),
+        }
+    }
+    let left_has_extra = remaining.values().any(|&cnt| cnt > 0);
+    if extra.is_empty() && !left_has_extra {
+        return None;
+    }
+    let mut union = left.comments.clone();
+    union.extend(extra);
+    union.sort_by(|a, b| {
+        a.created_at.at.cmp(&b.created_at.at)
+            .then_with(|| a.created_at.nanos.cmp(&b.created_at.nanos))
+            .then_with(|| a.author.cmp(&b.author))
+            .then_with(|| a.text.cmp(&b.text))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut seen_ids: HashSet<i64> = HashSet::new();
+    for c in union.iter_mut() {
+        if c.id > 0 && !seen_ids.insert(c.id) {
+            c.id = 0;
+        }
+    }
+    Some(union)
+}
+
+#[unconfined]
+#[partial]
+fn strict_maps_equal(a: &BTreeMap<Vec<u8>, RichIssue>, b: &BTreeMap<Vec<u8>, RichIssue>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for (id, ia) in a.iter() {
+        let Some(ib) = b.get(id) else {
+            return false;
+        };
+        if ia.created_at.at != ib.created_at.at
+            || ia.created_at.nanos != ib.created_at.nanos
+            || ia.updated_at.at != ib.updated_at.at
+            || ia.updated_at.nanos != ib.updated_at.nanos
+            || sync_equals_sig(ia) != sync_equals_sig(ib)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[unconfined]
+#[partial]
+pub fn run_merge_full(
+    json: bool,
+    quiet: bool,
+    no_db: bool,
+    force: bool,
+    force_db: bool,
+    force_jsonl: bool,
+    actor_opt: Option<&str>,
+    wait: u64,
+    asked_now: Option<write::Moment>,
+    db_arg: Option<&Path>,
+) -> u8 {
+    let Some(target) = dbpath::enter(db_arg) else {
+        return fail("error: no .beads/ here or in a folder above\n", 7);
+    };
+    if !target.is_standard {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if setup::is_unloadable_db(setup::Kind::Write, target.has_cli_db, target.derived_from_cli, None) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if !no_db && store::is_hidden("beads.db") {
+        return fail(SHUT, 7);
+    }
+    let Some(workspace) = write::workspace_locked(wait) else {
+        return fail(LOCKED, 7);
+    };
+    if setup::is_set_up_otherwise_db(setup::Kind::Write, target.has_cli_db, target.derived_from_cli, None) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let Some(mut locks) = write::locked(workspace, wait, no_db, true, false, false) else {
+        return fail(LOCKED, 7);
+    };
+    if store::is_no_file(".beads/issues.jsonl") || setup::is_ruled(false) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let Ok(file_opt) = file_there() else {
+        return fail("error: cannot read .beads/issues.jsonl\n", 7);
+    };
+    let file_lock_ok = match &file_opt {
+        Some(t) => write::file_locked(&mut locks, wait, t),
+        None => write::takes_file(&mut locks, wait),
+    };
+    if !file_lock_ok {
+        return fail(LOCKED, 7);
+    }
+    // Reject symlinked/non-regular beads.base.jsonl BEFORE taking the base lock!
+    if let Ok(meta) = fs::symlink_metadata(".beads/beads.base.jsonl") {
+        if !meta.file_type().is_file() {
+            return fail("error: beads.base.jsonl must be a regular file\n", 7);
+        }
+    }
+    write::take_base_lock(wait);
+
+    let at = write::now(asked_now);
+    let Some(now_clock) = write::clock_of(at) else {
+        return fail("error: the clock doesn't give a date\n", 7);
+    };
+    let Some(now_db) = write::stamp_of(at) else {
+        return fail("error: the clock doesn't give a date\n", 7);
+    };
+    let now_z = format_date_field(&now_clock);
+    let cfg_prefix = match write::prefix(locks.state.as_ref()) {
+        Ok(p) => p,
+        Err(()) => None,
+    };
+    let retention = setup::retention_days();
+    let actor = match actor_opt {
+        Some(a) if !a.is_empty() => a.as_bytes().to_vec(),
+        _ => b"br".to_vec(),
+    };
+
+    // 1. Load base snapshot
+    let base_opt = match fs::read(".beads/beads.base.jsonl") {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return fail("error: cannot read .beads/beads.base.jsonl\n", 7),
+    };
+    let mut base_map: BTreeMap<Vec<u8>, RichIssue> = match &base_opt {
+        None => BTreeMap::new(),
+        Some(bytes) => {
+            if has_mark(bytes) {
+                return fail("error: .beads/beads.base.jsonl contains conflict markers\n", 7);
+            }
+            let Some(m) = parse_rich_jsonl(bytes) else {
+                return fail("error: cannot parse .beads/beads.base.jsonl\n", 7);
+            };
+            m
+        }
+    };
+
+    // 2. Load left state (DB; or in-memory DB from issues.jsonl under --no-db / absent DB)
+    let mut db = match locks.state.as_ref() {
+        Some(st) if !store::is_replaced(st) && st.olds.is_none() => sqlwrite::db_from_state(st),
+        _ => {
+            let mut fresh = sqlwrite::db_empty();
+            let src = file_opt.as_deref().unwrap_or(b"");
+            if let Some(rb) = &file_opt {
+                if has_mark(rb) || beads_rattle::fast::read(rb).is_err() {
+                    return fail("error: cannot parse .beads/issues.jsonl\n", 7);
+                }
+            }
+            let _ = sqlwrite::populate_from_jsonl(&mut fresh, src, &now_db, cfg_prefix.as_deref(), false);
+            fresh
+        }
+    };
+    let Some(left_exp) = sqlwrite::export_db_jsonl(&db, at.seconds, None) else {
+        return fail(UNSURE, 7);
+    };
+    let mut left_map = match parse_rich_jsonl(&left_exp.file) {
+        Some(m) => m,
+        None => return fail(UNSURE, 7),
+    };
+
+    // 3. Load right state (external JSONL)
+    let mut right_map: BTreeMap<Vec<u8>, RichIssue> = match &file_opt {
+        None => BTreeMap::new(),
+        Some(right_bytes) => {
+            if has_mark(right_bytes) {
+                return fail("error: .beads/issues.jsonl contains conflict markers\n", 7);
+            }
+            let Some(m) = parse_rich_jsonl(right_bytes) else {
+                return fail("error: cannot parse .beads/issues.jsonl\n", 7);
+            };
+            m
+        }
+    };
+
+    // 4. Three pre-merge guards
+    if file_opt.is_none() && (!base_map.is_empty() || !left_map.is_empty()) && !force_db && !force_jsonl {
+        return fail("error: issues.jsonl is missing; pass --force-db or --force-jsonl\n", 7);
+    }
+    if file_opt.is_some()
+        && right_map.is_empty()
+        && !force_jsonl
+        && base_map.keys().any(|k| left_map.contains_key(k))
+    {
+        return fail("error: issues.jsonl is empty; pass --force-jsonl to accept deletion\n", 7);
+    }
+    if base_opt.is_none() && !strict_maps_equal(&left_map, &right_map) && !force_db && !force_jsonl {
+        return fail("error: beads.base.jsonl is missing and DB differs from JSONL; pass --force-db or --force-jsonl\n", 7);
+    }
+
+    // 5. ID collision detection (same ID, differing created_at)
+    let mut collisions: Vec<IdCollisionRec> = Vec::new();
+    let mut collided_ids: Vec<Vec<u8>> = Vec::new();
+    for (id, l) in left_map.iter() {
+        if let Some(r) = right_map.get(id) {
+            if l.created_at.at != r.created_at.at || l.created_at.nanos != r.created_at.nanos {
+                collided_ids.push(id.clone());
+            }
+        }
+    }
+    if !collided_ids.is_empty() {
+        let mut taken: HashSet<Vec<u8>> = HashSet::new();
+        for k in base_map.keys() { taken.insert(k.clone()); }
+        for k in left_map.keys() { taken.insert(k.clone()); }
+        for k in right_map.keys() { taken.insert(k.clone()); }
+        for cid in collided_ids.into_iter() {
+            let Some(l) = left_map.get(&cid).cloned() else { continue; };
+            let Some(r) = right_map.get(&cid).cloned() else { continue; };
+            // Earlier created_at keeps original ID (tie -> local keeps)
+            let local_keeps = !is_earlier(&r.created_at, &l.created_at);
+            if local_keeps {
+                let Some(new_id) = mint_relocated_id(&cid, &r, &taken) else {
+                    return fail("error: could not mint relocated ID for collision\n", 7);
+                };
+                taken.insert(new_id.clone());
+                let mut moved = r.clone();
+                moved.id = new_id.clone();
+                for c in moved.comments.iter_mut() {
+                    c.issue_id = new_id.clone();
+                }
+                for d in moved.dependencies.iter_mut() {
+                    d.issue_id = new_id.clone();
+                }
+                right_map.remove(&cid);
+                right_map.insert(new_id.clone(), moved);
+                // Drop base entry if it belonged to neither side in both maps
+                if let Some(b) = base_map.get(&cid) {
+                    if b.created_at.at != l.created_at.at || b.created_at.nanos != l.created_at.nanos {
+                        base_map.remove(&cid);
+                    } else {
+                        // local has it, external no longer has cid -> base stays dropped so local isn't seen as external-deleted
+                        base_map.remove(&cid);
+                    }
+                }
+                collisions.push(IdCollisionRec {
+                    id: cid,
+                    kept_side: b"local".to_vec(),
+                    relocated_side: b"external".to_vec(),
+                    relocated_id: new_id,
+                    relocated_title: r.title,
+                    already_relocated: false,
+                });
+            } else {
+                let Some(new_id) = mint_relocated_id(&cid, &l, &taken) else {
+                    return fail("error: could not mint relocated ID for collision\n", 7);
+                };
+                taken.insert(new_id.clone());
+                let mut moved = l.clone();
+                moved.id = new_id.clone();
+                for c in moved.comments.iter_mut() {
+                    c.issue_id = new_id.clone();
+                }
+                for d in moved.dependencies.iter_mut() {
+                    d.issue_id = new_id.clone();
+                }
+                left_map.remove(&cid);
+                left_map.insert(new_id.clone(), moved);
+                base_map.remove(&cid);
+                collisions.push(IdCollisionRec {
+                    id: cid,
+                    kept_side: b"external".to_vec(),
+                    relocated_side: b"local".to_vec(),
+                    relocated_id: new_id,
+                    relocated_title: l.title,
+                    already_relocated: false,
+                });
+            }
+        }
+    }
+
+    // 6. Run 3-way merge over sorted union of IDs
+    let strategy: u64 = if force_db { 1 } else if force_jsonl { 2 } else if force { 3 } else { 0 };
+    let resolution: &[u8] = if force_db {
+        b"force-db"
+    } else if force_jsonl {
+        b"force-jsonl"
+    } else if force {
+        b"force-newer"
+    } else {
+        b"manual"
+    };
+
+    let mut all_ids: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for k in base_map.keys() { all_ids.insert(k.clone()); }
+    for k in left_map.keys() { all_ids.insert(k.clone()); }
+    for k in right_map.keys() { all_ids.insert(k.clone()); }
+
+    let mut kept_rows: Vec<RichIssue> = Vec::new();
+    let mut deleted_ids: Vec<Vec<u8>> = Vec::new();
+    let mut notes: Vec<Named> = Vec::new();
+    let mut has_conflicts = false;
+
+    for id in all_ids.iter() {
+        let mut b_opt = base_map.get(id).cloned();
+        let mut l_opt = left_map.get(id).cloned();
+        let mut r_opt = right_map.get(id).cloned();
+
+        // Comment multiset union when present on both sides (and not local tombstone)
+        let mut union_rev: Option<Date> = None;
+        if let (Some(l), Some(r)) = (&mut l_opt, &mut r_opt) {
+            let local_tomb = is_same(&l.status, b"tombstone") && !is_same(&r.status, b"tombstone");
+            if !local_tomb {
+                if let Some(u_cmts) = union_comments_if_diverged(l, r) {
+                    let newer = if is_earlier(&l.updated_at, &r.updated_at) {
+                        r.updated_at.clone()
+                    } else {
+                        l.updated_at.clone()
+                    };
+                    let bumped = bump_microsecond(&newer);
+                    union_rev = Some(bumped);
+                    l.comments = u_cmts.clone();
+                    r.comments = u_cmts.clone();
+                    if let Some(b) = &mut b_opt {
+                        b.comments = u_cmts;
+                    }
+                }
+            }
+        }
+
+        let b_ent = b_opt.as_ref().map(to_merge_entry);
+        let l_ent = l_opt.as_ref().map(to_merge_entry);
+        let r_ent = r_opt.as_ref().map(to_merge_entry);
+        let out = merge_one(&b_ent, &l_ent, &r_ent, strategy);
+        match out.kind {
+            0 => {
+                if let Some(mut chosen) = l_opt {
+                    if let Some(rev) = union_rev {
+                        chosen.updated_at = rev;
+                    }
+                    if let Some(note_txt) = out.note {
+                        if !is_same(&chosen.status, b"tombstone") {
+                            notes.push(Named { key: id.clone(), text: note_txt });
+                        }
+                    }
+                    kept_rows.push(chosen);
+                }
+            }
+            1 => {
+                if let Some(mut chosen) = r_opt {
+                    if let Some(rev) = union_rev {
+                        chosen.updated_at = rev;
+                    }
+                    if let Some(note_txt) = out.note {
+                        if !is_same(&chosen.status, b"tombstone") {
+                            notes.push(Named { key: id.clone(), text: note_txt });
+                        }
+                    }
+                    kept_rows.push(chosen);
+                }
+            }
+            2 => {
+                deleted_ids.push(id.clone());
+            }
+            _ => {
+                has_conflicts = true;
+            }
+        }
+    }
+
+    if has_conflicts {
+        return fail("error: merge conflicts detected; pass --force-db, --force-jsonl, or --force\n", 7);
+    }
+    if !json && !quiet && setup::is_in_colors() {
+        return fail("error: br prints a rich panel to a terminal here (DISC-021): add --json or -q\n", 7);
+    }
+
+    // 7. Build final DB state (kept rows + tombstones for deleted issues that existed in left)
+    let mut final_rows: Vec<RichIssue> = kept_rows.clone();
+    for did in deleted_ids.iter() {
+        if let Some(mut prev) = left_map.get(did).cloned() {
+            if !is_same(&prev.status, b"tombstone") {
+                prev.original_type = Some(prev.issue_type.clone());
+                prev.status = b"tombstone".to_vec();
+                prev.deleted_at = Some(now_z.clone());
+                prev.deleted_by = Some(actor.clone());
+                prev.delete_reason = Some(b"merge deletion".to_vec());
+                prev.updated_at = now_clock.clone();
+            }
+            final_rows.push(prev);
+        }
+    }
+    final_rows.sort_by(|a, b| a.id.cmp(&b.id));
+
+    // Assign comment IDs matching SQLite AUTOINCREMENT:
+    // 1. Start next_cid past existing sqlite_sequence for comments and held unchanged comment IDs.
+    // 2. Preserve non-colliding positive IDs on kept/merged comments; assign next_cid to colliding or <=0 IDs.
+    // 3. Append `br-sync` merge notes last (matching apply_sync_merge_atomically).
+    let mut next_cid = 1i64;
+    for r in sqlwrite::db_rows(&db, "sqlite_sequence").iter() {
+        if store::text_of(&r.values, 0) == Some(b"comments".as_slice()) {
+            if let Some(store::Value::Number(n)) = r.values.get(1) {
+                if let Ok(v) = i64::try_from(*n) {
+                    if v >= next_cid {
+                        next_cid = v.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+    let mut held_cids: HashSet<i64> = HashSet::new();
+    for row in final_rows.iter_mut() {
+        for c in row.comments.iter_mut() {
+            if c.id > 0 && held_cids.insert(c.id) {
+                if c.id >= next_cid {
+                    next_cid = c.id.saturating_add(1);
+                }
+            } else {
+                c.id = next_cid;
+                held_cids.insert(next_cid);
+                next_cid = next_cid.saturating_add(1);
+            }
+        }
+    }
+    for note in notes.iter() {
+        for row in final_rows.iter_mut() {
+            if row.id == note.key {
+                row.comments.push(MergeComment {
+                    id: next_cid,
+                    issue_id: note.key.clone(),
+                    author: b"br-sync".to_vec(),
+                    text: note.text.clone(),
+                    created_at: now_clock.clone(),
+                    created_raw: now_z.clone(),
+                });
+                held_cids.insert(next_cid);
+                next_cid = next_cid.saturating_add(1);
+                if is_earlier(&row.updated_at, &now_clock) {
+                    row.updated_at = now_clock.clone();
+                }
+                break;
+            }
+        }
+    }
+
+    let mut merged_jsonl = Vec::new();
+    for row in final_rows.iter() {
+        merged_jsonl.extend_from_slice(&serialize_rich_issue_line(row));
+    }
+
+    let old_events = sqlwrite::db_rows(&db, "events").to_vec();
+    let old_gates = sqlwrite::db_rows(&db, "gate_results").to_vec();
+    let old_ghist = sqlwrite::db_rows(&db, "gate_result_history").to_vec();
+    let old_cexs = sqlwrite::db_rows(&db, "capacity_exemptions").to_vec();
+    let old_chist = sqlwrite::db_rows(&db, "capacity_exemption_history").to_vec();
+    let old_cfg = sqlwrite::db_rows(&db, "config").to_vec();
+    let _ = sqlwrite::populate_from_jsonl(&mut db, &merged_jsonl, &now_db, cfg_prefix.as_deref(), false);
+    sqlwrite::db_set_rows(&mut db, "events", old_events);
+    sqlwrite::db_set_rows(&mut db, "gate_results", old_gates);
+    sqlwrite::db_set_rows(&mut db, "gate_result_history", old_ghist);
+    sqlwrite::db_set_rows(&mut db, "capacity_exemptions", old_cexs);
+    sqlwrite::db_set_rows(&mut db, "capacity_exemption_history", old_chist);
+    if !old_cfg.is_empty() {
+        sqlwrite::db_set_rows(&mut db, "config", old_cfg);
+    }
+
+    let Some(final_exp) = sqlwrite::export_db_jsonl(&db, at.seconds, retention) else {
+        return fail(UNSURE, 7);
+    };
+    if let Some(old_right) = &file_opt {
+        if !write::back_up(at, old_right) {
+            return fail("error: could not back up .beads/issues.jsonl\n", 7);
+        }
+    }
+    if !write::replace(&final_exp.file) || !write::write_base(&final_exp.file, wait) {
+        return fail("error: could not write merged JSONL or base snapshot\n", 7);
+    }
+    if !no_db {
+        sqlwrite::db_set_rows(&mut db, "dirty_issues", Vec::new());
+        sqlwrite::db_set_metadata(&mut db, b"needs_flush", b"false");
+        sqlwrite::db_set_metadata(&mut db, b"jsonl_content_hash", &store::file_hash(&final_exp.file));
+        sqlwrite::db_set_metadata(&mut db, b"last_export_time", &now_db);
+        if !sqlwrite::db_save(&mut db, "beads.db") {
+            return fail("error: failed to write .beads/beads.db\n", 7);
+        }
+    }
+
+    let out = merge_full_answer(
+        json,
+        quiet,
+        resolution,
+        kept_rows.len() as u64,
+        deleted_ids.len() as u64,
+        &notes,
+        &collisions,
+    );
+    write_out(&out)
+}

@@ -5,6 +5,29 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### `doctor`'s writes, and the rest of `sync`: slices 38 and 39 (2026-12-23)
+
+Joined on a5a13d1, one after the other, and checked again as one port: the spec admitted (122 modules, 14,271 declarations, 0 refused,
+8,927 equations from goldens and 52 facts), `bazel build //...` exit 0, and all 20,355 cases with both programs: 20,210 equal to `br`,
+145 refused as agreed, 0 different. Of the agreed refusals the joined program answers none.
+
+- Slice 38, `doctor`'s writes: `doctor --repair`, `doctor undo` and `doctor migrate-schema apply|recover|heal|undo`, in each output,
+  on databases of each schema that they take; 163 cases. Where `br`'s answer holds a hash of its process id or a temporary folder's
+  name, three runs of `br` differ, and the port refuses (DISC-138)
+- Slice 39, the rest of `sync`: `--import-only --skip-invalid-records`, `--reconcile-additive` with its plan, `--flush-only --manifest`,
+  `--reconcile --json`, `--witness`, `--migrate-source-repo-path`, and a three-way `--merge` with each strategy; 159 cases. A `--merge`
+  on a terminal prints a panel, and the port refuses it (DISC-021)
+- At the join the two slices met where no line of either did: slice 22 had given `run_flush_only` the path of the file, and slice 39
+  moved its body into `run_flush_only_ex` from the older signature. The build stopped; the path is now `run_flush_only_ex`'s last
+  parameter, by hand
+- What each program reads after its own write: of slice 38's 163, 116 read the same, and in 47 the next `config list` or `query list`
+  differs; of slice 39's 158, 154, and after 4 `sync --merge` the port refuses the next `list --json`. A slice is at work on the first
+- Corrected: a5a13d1 said 8,795 equations from goldens and 24 facts. It was 8,767 and 52: 28 facts about the seeds and sizes of
+  `create`'s ids were counted as neither
+- `docs/SURFACE.tsv` again: of 472 options, 439 are answered in all their cases, 33 in some, and none is named by no case
+
+**Not planted** (the owner's order).
+
 ### A folder's setup, the rare writes of `audit` and `capacity`, and a gate for what errors say: slices 22 and 35 (2026-12-23)
 
 Joined on 249f94e, and checked again as one port: the spec admitted (118 modules, 13,923 declarations, 0 refused, 8,795 equations from

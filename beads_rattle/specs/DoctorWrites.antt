@@ -1,0 +1,545 @@
+-- S58: `doctor --repair`, `doctor undo`, and `doctor migrate-schema` (`heal`, `apply`, `recover`, `undo`).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.beads_rattle.specs.Answer use of_natural, quoted, truth
+from Rattle.beads_rattle.specs.Importing use add_up
+from Rattle.beads_rattle.specs.Issues use no
+from Rattle.beads_rattle.specs.Text use is_same
+from Rattle.beads_rattle.types use
+    doctor_writes-DbOnlyItem as DbOnlyItem,
+    doctor_writes-FpMismatch as FpMismatch,
+    doctor_writes-HealAudit as HealAudit,
+    doctor_writes-HealOutcome as HealOutcome,
+    doctor_writes-OrphanRel as OrphanRel,
+    doctor_writes-UndoStep as UndoStep
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from text.TextBytes use bytes
+
+-- ---- Small helpers
+
+abbrev pub opt_quoted : Option (List ℕ) → List ℕ
+opt_quoted None = bytes "null"
+opt_quoted (Some s) = quoted s
+
+abbrev pub is_empty_list : {A : Type 0} → List A → Bool
+is_empty_list [] = true
+is_empty_list (_ ∷ _) = false
+
+abbrev pub pretty_str_items : Bool → List (List ℕ) → List ℕ
+pretty_str_items _ [] = []
+pretty_str_items first (s ∷ rest) =
+    cond first [] (bytes ",\n") ++ bytes "    " ++ quoted s ++ pretty_str_items false rest
+
+abbrev pub pretty_str_arr : List (List ℕ) → List ℕ
+pretty_str_arr [] = bytes "[]"
+pretty_str_arr xs = bytes "[\n" ++ pretty_str_items true xs ++ bytes "\n  ]"
+
+-- ---- S58.1: `doctor --repair` / live `doctor undo` refuse-unsafe JSON envelopes
+
+abbrev pub refuse_envelope_json : List ℕ → List ℕ → List ℕ → List ℕ
+refuse_envelope_json message gate evidence_inner =
+    bytes "{\"ok\":false,\"exit_code\":4,\"code\":\"refused_unsafe\",\"message\":"
+      ++ quoted message ++ bytes ",\"gate\":" ++ quoted gate ++ bytes ",\"evidence\":{"
+      ++ evidence_inner ++ bytes "},\"recovery_audit\":{\"phase\":\"doctor.refuse_gate\",\"action\":"
+      ++ quoted (bytes "gate:" ++ gate) ++ bytes ",\"outcome\":\"refused\",\"reason\":"
+      ++ quoted message ++ bytes "}}\n"
+
+abbrev pub schema_downgrade_reason : ℕ → ℕ → List ℕ
+schema_downgrade_reason db_ver bin_ver =
+    bytes "doctor: database schema_version=" ++ of_natural db_ver
+      ++ bytes " > binary schema_version=" ++ of_natural bin_ver
+      ++ bytes " (running an older br against a newer db is unsafe; upgrade br first)"
+
+abbrev pub refuse_schema_downgrade_json : List ℕ → ℕ → ℕ → List ℕ
+refuse_schema_downgrade_json db_path db_ver bin_ver =
+    let reason = schema_downgrade_reason db_ver bin_ver in
+    let evidence =
+      bytes "\"gate\":\"schema_version_downgrade\",\"db_path\":" ++ quoted db_path
+        ++ bytes ",\"db_schema_version\":" ++ of_natural db_ver
+        ++ bytes ",\"binary_schema_version\":" ++ of_natural bin_ver
+    in
+    refuse_envelope_json reason (bytes "schema_version_downgrade") evidence
+
+abbrev pub fp_mismatch_item_a : FpMismatch → List ℕ
+fp_mismatch_item_a m =
+    bytes "{\"artifact\":" ++ quoted m.artifact
+      ++ bytes ",\"fingerprint\":" ++ quoted m.fingerprint
+
+abbrev pub fp_mismatch_item_b : FpMismatch → List ℕ
+fp_mismatch_item_b m =
+    bytes ",\"reason\":" ++ quoted m.reason ++ bytes "}"
+
+abbrev pub fp_mismatch_item : FpMismatch → List ℕ
+fp_mismatch_item m = fp_mismatch_item_a m ++ fp_mismatch_item_b m
+
+abbrev pub fp_mismatch_items : Bool → List FpMismatch → List ℕ
+fp_mismatch_items _ [] = []
+fp_mismatch_items first (m ∷ rest) =
+    cond first [] [ 44 ] ++ fp_mismatch_item m ++ fp_mismatch_items false rest
+
+abbrev pub refuse_fp_integrity_json : List ℕ → List FpMismatch → List ℕ
+refuse_fp_integrity_json recovery_dir mismatches =
+    let reason =
+      bytes "doctor: " ++ of_natural (length mismatches)
+        ++ bytes " recovery backup(s) diverged from recorded fingerprints; refusing --repair"
+    in
+    let evidence =
+      bytes "\"gate\":\"recovery_fingerprint_integrity\",\"recovery_dir\":" ++ quoted recovery_dir
+        ++ bytes ",\"mismatched_artifacts\":[" ++ fp_mismatch_items true mismatches ++ bytes "]"
+    in
+    refuse_envelope_json reason (bytes "recovery_fingerprint_integrity") evidence
+
+abbrev pub refuse_merge_pending_json : List ℕ → List ℕ → List ℕ
+refuse_merge_pending_json message evidence_inner =
+    refuse_envelope_json message (bytes "sync.merge_pending") evidence_inner
+
+-- ---- S58.2: `doctor undo` validation, tallying, and rendering
+
+abbrev pub is_run_id_char : ℕ → Bool
+is_run_id_char c =
+    (ltb 47 c && ltb c 58)
+      || (ltb 64 c && ltb c 91)
+      || (ltb 96 c && ltb c 123)
+      || eqb c 95 || eqb c 45
+
+abbrev pub all_run_id_chars : List ℕ → Bool
+all_run_id_chars [] = true
+all_run_id_chars (c ∷ rest) = is_run_id_char c && all_run_id_chars rest
+
+abbrev pub valid_run_id : List ℕ → Bool
+valid_run_id [] = false
+valid_run_id (c ∷ rest) = is_run_id_char c && all_run_id_chars rest
+
+abbrev pub has_slash_or_bslash : List ℕ → Bool
+has_slash_or_bslash [] = false
+has_slash_or_bslash (c ∷ rest) = eqb c 47 || eqb c 92 || has_slash_or_bslash rest
+
+abbrev pub valid_migration_run_id : List ℕ → Bool
+valid_migration_run_id s =
+    no (is_empty_list s)
+      && no (is_same s (bytes "."))
+      && no (is_same s (bytes ".."))
+      && no (has_slash_or_bslash s)
+
+-- 0 = restored, 1 = skipped, 2 = failed (including skipped_no_snapshots!)
+abbrev pub undo_step_kind : List ℕ → ℕ
+undo_step_kind status =
+    cond (is_same status (bytes "restored") || is_same status (bytes "would_restore")) 0
+      (cond (is_same status (bytes "skipped_idempotent") || is_same status (bytes "skipped_no_op")) 1 2)
+
+abbrev pub undo_count_kind : ℕ → List UndoStep → ℕ
+undo_count_kind _ [] = 0
+undo_count_kind k (s ∷ rest) =
+    cond (eqb (undo_step_kind s.status) k) (1 + undo_count_kind k rest) (undo_count_kind k rest)
+
+abbrev pub undo_step_json_a : UndoStep → List ℕ
+undo_step_json_a s =
+    bytes "    {\n      \"path\": " ++ quoted s.path
+      ++ bytes ",\n      \"op\": " ++ quoted s.op
+
+abbrev pub undo_step_json_b : UndoStep → List ℕ
+undo_step_json_b s =
+    bytes ",\n      \"status\": " ++ quoted s.status
+      ++ bytes ",\n      \"backup_used\": " ++ opt_quoted s.backup_used
+      ++ bytes "\n    }"
+
+abbrev pub undo_step_json : Bool → UndoStep → List ℕ
+undo_step_json first s =
+    cond first [] (bytes ",\n") ++ undo_step_json_a s ++ undo_step_json_b s
+
+abbrev pub undo_steps_walk : Bool → List UndoStep → List ℕ
+undo_steps_walk _ [] = []
+undo_steps_walk first (s ∷ rest) = undo_step_json first s ++ undo_steps_walk false rest
+
+abbrev pub undo_steps_block : List UndoStep → List ℕ
+undo_steps_block [] = bytes "[]"
+undo_steps_block steps = bytes "[\n" ++ undo_steps_walk true steps ++ bytes "\n  ]"
+
+abbrev pub undo_json_head_a : List ℕ → List ℕ → List ℕ
+undo_json_head_a run_id run_dir =
+    bytes "{\n  \"schema_version\": \"br.doctor.undo.v1\",\n  \"run_id\": " ++ quoted run_id
+      ++ bytes ",\n  \"run_dir\": " ++ quoted run_dir
+
+abbrev pub undo_json_head_b : Option (List ℕ) → Bool → List ℕ
+undo_json_head_b undo_run_id dry_run =
+    bytes ",\n  \"undo_run_id\": " ++ opt_quoted undo_run_id
+      ++ bytes ",\n  \"dry_run\": " ++ truth dry_run
+      ++ bytes ",\n  \"steps\": "
+
+abbrev pub undo_json_head : List ℕ → List ℕ → Option (List ℕ) → Bool → List ℕ
+undo_json_head run_id run_dir undo_run_id dry_run =
+    undo_json_head_a run_id run_dir ++ undo_json_head_b undo_run_id dry_run
+
+abbrev pub undo_json_tail : ℕ → ℕ → ℕ → List ℕ
+undo_json_tail restored skipped failed =
+    bytes ",\n  \"restored\": " ++ of_natural restored
+      ++ bytes ",\n  \"skipped\": " ++ of_natural skipped
+      ++ bytes ",\n  \"failed\": " ++ of_natural failed
+      ++ bytes "\n}\n"
+
+abbrev pub undo_text_line : List ℕ → ℕ → ℕ → ℕ → List ℕ
+undo_text_line run_id restored skipped failed =
+    bytes "doctor undo " ++ run_id
+      ++ bytes ": restored=" ++ of_natural restored
+      ++ bytes " skipped=" ++ of_natural skipped
+      ++ bytes " failed=" ++ of_natural failed ++ [ 10 ]
+
+abbrev pub undo_report_render : Bool → List ℕ → List ℕ → Option (List ℕ) → Bool → List UndoStep → List ℕ
+undo_report_render is_json run_id run_dir undo_run_id dry_run steps =
+    let restored = undo_count_kind 0 steps in
+    let skipped = undo_count_kind 1 steps in
+    let failed = undo_count_kind 2 steps in
+    cond is_json
+      (undo_json_head run_id run_dir undo_run_id dry_run ++ undo_steps_block steps ++ undo_json_tail restored skipped failed)
+      (undo_text_line run_id restored skipped failed)
+
+-- ---- S58.3: `doctor migrate-schema heal`
+
+abbrev pub heal_not_needed : Bool → List ℕ
+heal_not_needed is_json =
+    cond is_json
+      (bytes "{\n  \"heal_needed\": false,\n  \"schema_version\": 19\n}\n")
+      (bytes "Database is not on an older schema; nothing to heal.\n")
+
+abbrev pub heal_is_reviewed : ℕ → Bool
+heal_is_reviewed v = ltb 12 v && ltb v 19
+
+abbrev pub db_only_reason_key : ℕ → List ℕ
+db_only_reason_key tag =
+    cond (eqb tag 0) (bytes "absent_from_jsonl")
+      (cond (eqb tag 1) (bytes "unflushed_edit")
+        (cond (eqb tag 2) (bytes "newer_than_jsonl") (bytes "unreadable")))
+
+abbrev pub db_only_reason_desc : ℕ → List ℕ
+db_only_reason_desc tag =
+    cond (eqb tag 0) (bytes "absent from JSONL")
+      (cond (eqb tag 1) (bytes "unflushed edit")
+        (cond (eqb tag 2) (bytes "newer than JSONL") (bytes "unreadable row")))
+
+abbrev pub heal_has_unreadable : List DbOnlyItem → Bool
+heal_has_unreadable [] = false
+heal_has_unreadable (d ∷ rest) = eqb d.reason_tag 3 || heal_has_unreadable rest
+
+abbrev pub heal_count_restorable : List DbOnlyItem → ℕ
+heal_count_restorable [] = 0
+heal_count_restorable (d ∷ rest) =
+    cond d.restorable (1 + heal_count_restorable rest) (heal_count_restorable rest)
+
+abbrev pub is_none_bytes : Option (List ℕ) → Bool
+is_none_bytes None = true
+is_none_bytes (Some _) = false
+
+abbrev pub heal_auto_rebuild_allowed : HealAudit → Bool
+heal_auto_rebuild_allowed a =
+    is_none_bytes a.unprovable && is_empty_list a.db_only && is_empty_list a.orphan_relations
+
+abbrev pub heal_auto_heal_allowed : HealAudit → Bool
+heal_auto_heal_allowed a = heal_is_reviewed a.from_version || heal_auto_rebuild_allowed a
+
+abbrev pub orphan_summary_walk : Bool → List OrphanRel → List ℕ
+orphan_summary_walk _ [] = []
+orphan_summary_walk first (o ∷ rest) =
+    cond first [] (bytes ", ")
+      ++ of_natural o.rows ++ bytes " " ++ o.table ++ bytes " row(s)"
+      ++ orphan_summary_walk false rest
+
+abbrev pub orphan_total_rows : ℕ → List OrphanRel → ℕ
+orphan_total_rows acc [] = acc
+orphan_total_rows acc (o ∷ rest) = orphan_total_rows (add_up acc o.rows) rest
+
+abbrev pub db_only_summary_walk : Bool → ℕ → List DbOnlyItem → List ℕ
+db_only_summary_walk _ _ [] = []
+db_only_summary_walk _ zero _ = []
+db_only_summary_walk first (suc left) (d ∷ rest) =
+    cond first [] (bytes ", ")
+      ++ d.id ++ bytes " (" ++ db_only_reason_desc d.reason_tag ++ bytes ")"
+      ++ db_only_summary_walk false left rest
+
+abbrev pub db_only_summary : List DbOnlyItem → List ℕ
+db_only_summary ds =
+    db_only_summary_walk true 10 ds
+      ++ cond (ltb 10 (length ds)) (bytes ", and " ++ of_natural (length ds - 10) ++ bytes " more") []
+
+abbrev pub join_ids_limit : Bool → ℕ → List (List ℕ) → List ℕ
+join_ids_limit _ _ [] = []
+join_ids_limit _ zero _ = []
+join_ids_limit first (suc left) (id ∷ rest) =
+    cond first [] (bytes ", ") ++ id ++ join_ids_limit false left rest
+
+abbrev pub heal_restoration_notice : List (List ℕ) → List ℕ
+heal_restoration_notice [] = bytes "No recoverable database-only issues were found to re-add"
+heal_restoration_notice ids =
+    of_natural (length ids) ++ bytes " recoverable database-only issue(s) ("
+      ++ join_ids_limit true 10 ids
+      ++ cond (ltb 10 (length ids)) (bytes ", and " ++ of_natural (length ids - 10) ++ bytes " more") []
+      ++ bytes ") will still be re-added as unflushed changes, including with --discard-db-only"
+
+abbrev pub heal_refuse_rebuild_reason_unprov : HealAudit → Bool → List (List ℕ) → Option (List ℕ) → Option (List ℕ)
+heal_refuse_rebuild_reason_unprov _ _ _ (Some reason) =
+    Some (bytes "Configuration error: cannot certify a schema-heal rebuild: " ++ reason
+      ++ bytes "; the rebuild was not started")
+heal_refuse_rebuild_reason_unprov a discard_db_only sorted_restorable None =
+    cond (no discard_db_only && heal_has_unreadable a.db_only)
+      (Some (bytes "Configuration error: schema-heal rebuild refused: unreadable database-only payloads cannot be restored ("
+        ++ db_only_summary a.db_only
+        ++ bytes "). The rebuild was not started. Repair the original payloads first; `br doctor migrate-schema heal --discard-db-only` is an explicit choice to keep unreadable payloads and orphan relations only in the retained backup, not in the rebuilt tracker. "
+        ++ heal_restoration_notice sorted_restorable))
+      (cond (no discard_db_only && no (is_empty_list a.orphan_relations))
+        (Some (bytes "Configuration error: schema-heal rebuild refused: the database holds relation rows without an owning issue ("
+          ++ orphan_summary_walk true a.orphan_relations
+          ++ bytes "), which a rebuild from issues.jsonl cannot carry. The rebuild was not started. `br doctor migrate-schema heal --discard-db-only` is an explicit choice to keep them only in the retained backup, not in the rebuilt tracker. "
+          ++ heal_restoration_notice sorted_restorable))
+        None)
+
+abbrev pub heal_refuse_rebuild_reason : HealAudit → Bool → List (List ℕ) → Option (List ℕ)
+heal_refuse_rebuild_reason a discard_db_only sorted_restorable =
+    heal_refuse_rebuild_reason_unprov a discard_db_only sorted_restorable a.unprovable
+
+abbrev pub heal_reviewed_action : ℕ → ℕ → List ℕ
+heal_reviewed_action from_ver to_ver =
+    bytes "reviewed in-place migration " ++ of_natural from_ver ++ bytes " -> " ++ of_natural to_ver
+      ++ bytes " (subject to the reviewed migration's schema, integrity and raw-row preservation checks; recovery bundle and undo command retained)"
+
+abbrev pub heal_rebuild_tail : List DbOnlyItem → List ℕ
+heal_rebuild_tail [] = []
+heal_rebuild_tail ds =
+    let restorable = heal_count_restorable ds in
+    let total = length ds in
+    bytes "; re-add " ++ of_natural restorable ++ bytes " database-only issue(s) as unflushed changes"
+      ++ cond (ltb restorable total)
+        (bytes "; " ++ of_natural (total - restorable) ++ bytes " unreadable or superseded database-only issue(s) kept only in the backup")
+        []
+
+abbrev pub heal_rebuild_orphans : List OrphanRel → List ℕ
+heal_rebuild_orphans [] = []
+heal_rebuild_orphans os =
+    bytes "; " ++ orphan_summary_walk true os ++ bytes " without an owning issue kept only in the backup"
+
+abbrev pub heal_planned_action_rebuild : HealAudit → Option (List ℕ) → List ℕ
+heal_planned_action_rebuild _ (Some err) = bytes "refuse rebuild: " ++ err
+heal_planned_action_rebuild a None =
+    bytes "rebuild schema " ++ of_natural a.from_version ++ bytes " -> " ++ of_natural a.to_version
+      ++ bytes " from issues.jsonl, old database family moved to .beads/.br_recovery"
+      ++ heal_rebuild_tail a.db_only ++ heal_rebuild_orphans a.orphan_relations
+
+abbrev pub heal_planned_action : HealAudit → Bool → List (List ℕ) → List ℕ
+heal_planned_action a discard_db_only sorted_restorable =
+    cond (heal_is_reviewed a.from_version)
+      (heal_reviewed_action a.from_version a.to_version)
+      (heal_planned_action_rebuild a (heal_refuse_rebuild_reason a discard_db_only sorted_restorable))
+
+-- Dry-run JSON formatting
+abbrev pub db_only_json_walk : Bool → List DbOnlyItem → List ℕ
+db_only_json_walk _ [] = []
+db_only_json_walk first (d ∷ rest) =
+    cond first [] (bytes ",\n")
+      ++ bytes "      {\n        \"id\": " ++ quoted d.id
+      ++ bytes ",\n        \"reason\": " ++ quoted (db_only_reason_key d.reason_tag)
+      ++ bytes ",\n        \"restorable\": " ++ truth d.restorable
+      ++ bytes "\n      }" ++ db_only_json_walk false rest
+
+abbrev pub db_only_json_block : List DbOnlyItem → List ℕ
+db_only_json_block [] = bytes "[]"
+db_only_json_block ds = bytes "[\n" ++ db_only_json_walk true ds ++ bytes "\n    ]"
+
+abbrev pub orphan_json_item_a : List ℕ → OrphanRel → List ℕ
+orphan_json_item_a ind o =
+    ind ++ bytes "{\n" ++ ind ++ bytes "  \"table\": " ++ quoted o.table
+
+abbrev pub orphan_json_item_b : List ℕ → OrphanRel → List ℕ
+orphan_json_item_b ind o =
+    bytes ",\n" ++ ind ++ bytes "  \"rows\": " ++ of_natural o.rows
+
+abbrev pub orphan_json_item_c : List ℕ → List ℕ
+orphan_json_item_c ind = bytes "\n" ++ ind ++ bytes "}"
+
+abbrev pub orphan_json_item : List ℕ → OrphanRel → List ℕ
+orphan_json_item ind o =
+    orphan_json_item_a ind o ++ orphan_json_item_b ind o ++ orphan_json_item_c ind
+
+abbrev pub orphan_json_walk : List ℕ → Bool → List OrphanRel → List ℕ
+orphan_json_walk _ _ [] = []
+orphan_json_walk ind first (o ∷ rest) =
+    cond first [] (bytes ",\n") ++ orphan_json_item ind o ++ orphan_json_walk ind false rest
+
+abbrev pub orphan_json_block : List ℕ → List ℕ → List OrphanRel → List ℕ
+orphan_json_block _ _ [] = bytes "[]"
+orphan_json_block item_ind close_ind os =
+    bytes "[\n" ++ orphan_json_walk item_ind true os ++ bytes "\n" ++ close_ind ++ bytes "]"
+
+abbrev pub heal_dry_json_head : HealAudit → List ℕ
+heal_dry_json_head a =
+    bytes "{\n  \"dry_run\": true,\n  \"audit\": {\n    \"from_version\": " ++ of_natural a.from_version
+      ++ bytes ",\n    \"to_version\": " ++ of_natural a.to_version
+      ++ bytes ",\n    \"db_issue_count\": " ++ of_natural a.db_issue_count
+      ++ bytes ",\n    \"jsonl_issue_count\": " ++ of_natural a.jsonl_issue_count
+      ++ bytes ",\n    \"db_only\": "
+
+abbrev pub heal_dry_json : HealAudit → List ℕ → List ℕ
+heal_dry_json a action =
+    heal_dry_json_head a
+      ++ db_only_json_block a.db_only
+      ++ bytes ",\n    \"orphan_relations\": " ++ orphan_json_block (bytes "      ") (bytes "    ") a.orphan_relations
+      ++ bytes ",\n    \"unprovable\": " ++ opt_quoted a.unprovable
+      ++ bytes "\n  },\n  \"automatic_heal_allowed\": " ++ truth (heal_auto_heal_allowed a)
+      ++ bytes ",\n  \"automatic_rebuild_allowed\": " ++ truth (heal_auto_rebuild_allowed a)
+      ++ bytes ",\n  \"planned_action\": " ++ quoted action ++ bytes "\n}\n"
+
+-- Dry-run text formatting
+abbrev pub db_only_text_lines : List DbOnlyItem → List ℕ
+db_only_text_lines [] = []
+db_only_text_lines (d ∷ rest) =
+    bytes "  " ++ d.id ++ bytes " (" ++ db_only_reason_desc d.reason_tag ++ bytes ")\n"
+      ++ db_only_text_lines rest
+
+abbrev pub orphan_text_line : List OrphanRel → List ℕ
+orphan_text_line [] = []
+orphan_text_line os = bytes "Relation rows without an owning issue: " ++ orphan_summary_walk true os ++ bytes ".\n"
+
+abbrev pub heal_dry_text_body_opt : HealAudit → Option (List ℕ) → List ℕ
+heal_dry_text_body_opt _ (Some reason) = bytes "Audit incomplete: " ++ reason ++ bytes ".\n"
+heal_dry_text_body_opt a None =
+    cond (is_empty_list a.db_only)
+      (orphan_text_line a.orphan_relations
+        ++ cond (heal_auto_heal_allowed a)
+          (bytes "Nothing exists only in the database; ordinary commands heal it automatically.\n")
+          (bytes "No issue exists only in the database, but a rebuild would drop those relation rows, so ordinary commands refuse.\n"))
+      (of_natural (length a.db_only) ++ bytes " issue(s) exist only in the database:\n"
+        ++ db_only_text_lines a.db_only ++ orphan_text_line a.orphan_relations)
+
+abbrev pub heal_dry_text_body : HealAudit → List ℕ
+heal_dry_text_body a = heal_dry_text_body_opt a a.unprovable
+
+abbrev pub heal_dry_text : HealAudit → List ℕ → List ℕ
+heal_dry_text a action =
+    bytes "Database schema " ++ of_natural a.from_version ++ bytes " (this br uses " ++ of_natural a.to_version
+      ++ bytes "); " ++ of_natural a.db_issue_count ++ bytes " issue(s) in the database, "
+      ++ of_natural a.jsonl_issue_count ++ bytes " in the JSONL.\n"
+      ++ heal_dry_text_body a
+      ++ bytes "Heal would: " ++ action ++ bytes ".\n"
+      ++ cond (heal_is_reviewed a.from_version)
+        (bytes "The reviewed migration is attempted before this JSONL audit. If it fails, automatic rebuilding is allowed only when that audit is clean and no orphan relations would be lost.\n")
+        []
+
+abbrev pub heal_dry_run_render : Bool → HealAudit → Bool → List (List ℕ) → List ℕ
+heal_dry_run_render is_json a discard_db_only sorted_restorable =
+    let action = heal_planned_action a discard_db_only sorted_restorable in
+    cond is_json (heal_dry_json a action) (heal_dry_text a action)
+
+-- Dry-run when audit fails on schema 13..18 (`emit_migration_dry_run_without_audit`)
+abbrev pub heal_audit_err_note : List ℕ
+heal_audit_err_note =
+    bytes "No migration was run. The JSONL rebuild audit failed; a reviewed migration can still be attempted without it. Rebuilding remains refused until a fresh audit proves it safe. Use `br doctor migrate-schema plan` to inspect the migration's own checks."
+
+abbrev pub heal_dry_run_audit_err_render : Bool → ℕ → List ℕ → List ℕ
+heal_dry_run_audit_err_render is_json from_ver err =
+    let action = heal_reviewed_action from_ver 19 in
+    cond is_json
+      (bytes "{\n  \"dry_run\": true,\n  \"audit\": null,\n  \"audit_error\": " ++ quoted err
+        ++ bytes ",\n  \"from_version\": " ++ of_natural from_ver
+        ++ bytes ",\n  \"to_version\": 19,\n  \"automatic_heal_allowed\": true,\n  \"automatic_rebuild_allowed\": false,\n  \"planned_action\": "
+        ++ quoted action ++ bytes ",\n  \"note\": " ++ quoted heal_audit_err_note ++ bytes "\n}\n")
+      (bytes "JSONL rebuild audit failed: " ++ err ++ bytes "\nHeal would attempt: " ++ action
+        ++ bytes ".\n" ++ heal_audit_err_note ++ [ 10 ])
+
+-- Live heal output (`HealOutcome`)
+abbrev pub heal_live_json_head_a : HealOutcome → List ℕ
+heal_live_json_head_a o =
+    bytes "{\n  \"from_version\": " ++ of_natural o.from_version
+      ++ bytes ",\n  \"to_version\": " ++ of_natural o.to_version
+
+abbrev pub heal_live_json_head_b : HealOutcome → List ℕ
+heal_live_json_head_b o =
+    bytes ",\n  \"action\": " ++ quoted o.action
+      ++ bytes ",\n  \"backup\": " ++ quoted o.backup
+
+abbrev pub heal_live_json_head_c : HealOutcome → List ℕ
+heal_live_json_head_c o =
+    bytes ",\n  \"restored_db_only\": " ++ pretty_str_arr o.restored_db_only
+      ++ bytes ",\n  \"backup_only_db_only\": " ++ pretty_str_arr o.backup_only_db_only
+
+abbrev pub heal_live_json_head : HealOutcome → List ℕ
+heal_live_json_head o =
+    heal_live_json_head_a o ++ heal_live_json_head_b o ++ heal_live_json_head_c o
+
+abbrev pub heal_live_json_opt_orphans : List OrphanRel → List ℕ
+heal_live_json_opt_orphans [] = []
+heal_live_json_opt_orphans os =
+    bytes ",\n  \"backup_only_orphan_relations\": " ++ orphan_json_block (bytes "    ") (bytes "  ") os
+
+abbrev pub heal_live_json_opt_fallback : Option (List ℕ) → List ℕ
+heal_live_json_opt_fallback None = []
+heal_live_json_opt_fallback (Some reason) = bytes ",\n  \"migration_fallback_reason\": " ++ quoted reason
+
+abbrev pub heal_live_json : HealOutcome → List ℕ
+heal_live_json o =
+    heal_live_json_head o
+      ++ heal_live_json_opt_orphans o.backup_only_orphan_relations
+      ++ heal_live_json_opt_fallback o.migration_fallback_reason
+      ++ bytes "\n}\n"
+
+abbrev pub heal_prefixed_lines : List ℕ → List (List ℕ) → List ℕ
+heal_prefixed_lines _ [] = []
+heal_prefixed_lines pref (id ∷ rest) = pref ++ id ++ [ 10 ] ++ heal_prefixed_lines pref rest
+
+abbrev pub heal_live_notice_a : HealOutcome → List ℕ
+heal_live_notice_a o =
+    bytes "tracker database was on schema " ++ of_natural o.from_version
+      ++ bytes " (this br uses " ++ of_natural o.to_version ++ bytes "); "
+
+abbrev pub heal_live_notice_b : HealOutcome → List ℕ
+heal_live_notice_b o =
+    cond (is_same o.action (bytes "migrated")) (bytes "migrated it in place") (bytes "rebuilt it from the JSONL")
+      ++ bytes " — backup at " ++ o.backup
+
+abbrev pub heal_live_notice_restored : List (List ℕ) → List ℕ
+heal_live_notice_restored [] = []
+heal_live_notice_restored xs =
+    bytes "; re-added " ++ of_natural (length xs) ++ bytes " database-only issue(s) as unflushed changes"
+
+abbrev pub heal_live_notice_backup_only : List (List ℕ) → List ℕ
+heal_live_notice_backup_only [] = []
+heal_live_notice_backup_only xs =
+    bytes "; " ++ of_natural (length xs) ++ bytes " database-only issue(s) not restored; kept only in the backup"
+
+abbrev pub heal_live_notice_orphans : List OrphanRel → List ℕ
+heal_live_notice_orphans [] = []
+heal_live_notice_orphans os =
+    bytes "; " ++ of_natural (orphan_total_rows 0 os) ++ bytes " relation row(s) without an owning issue kept only in the backup"
+
+abbrev pub heal_live_notice_head : HealOutcome → List ℕ
+heal_live_notice_head o = heal_live_notice_a o ++ heal_live_notice_b o
+
+abbrev pub heal_live_notice_mid : HealOutcome → List ℕ
+heal_live_notice_mid o =
+    heal_live_notice_restored o.restored_db_only ++ heal_live_notice_backup_only o.backup_only_db_only
+
+abbrev pub heal_live_notice_tail : HealOutcome → List ℕ
+heal_live_notice_tail o = heal_live_notice_orphans o.backup_only_orphan_relations ++ [ 10 ]
+
+abbrev pub heal_live_notice : HealOutcome → List ℕ
+heal_live_notice o =
+    heal_live_notice_head o ++ heal_live_notice_mid o ++ heal_live_notice_tail o
+
+abbrev pub heal_fallback_line : Option (List ℕ) → List ℕ
+heal_fallback_line None = []
+heal_fallback_line (Some reason) = bytes "(reviewed migration was not possible: " ++ reason ++ bytes ")\n"
+
+abbrev pub heal_live_footer : List (List ℕ) → List ℕ
+heal_live_footer [] = []
+heal_live_footer _ = bytes "Run `br sync --flush-only` to export the re-added issues.\n"
+
+abbrev pub heal_live_text : HealOutcome → List ℕ
+heal_live_text o =
+    heal_live_notice o
+      ++ heal_fallback_line o.migration_fallback_reason
+      ++ heal_prefixed_lines (bytes "  re-added ") o.restored_db_only
+      ++ heal_prefixed_lines (bytes "  kept only in backup: ") o.backup_only_db_only
+      ++ heal_live_footer o.restored_db_only
+
+abbrev pub heal_live_render : Bool → HealOutcome → List ℕ
+heal_live_render is_json o = cond is_json (heal_live_json o) (heal_live_text o)
