@@ -537,6 +537,8 @@ def synced(name, arguments, text):
     if len(files.get("issues.jsonl", b"")) > LIMIT:
         return None
     words = [word for word in arguments if not word.startswith("@")]
+    if {"--help", "-h", "--version", "-V"} & set(words):
+        return None  # the shell prints the help or the version, and asks the core nothing (DISC-023 until slice 17)
     is_json, is_quiet = bool({"--json", "--robot"} & set(words)), "-q" in words
     if "--flush-only" in words:
         word, _ = option(words, "--error-policy")
@@ -622,6 +624,18 @@ def database_second(at):
     return (math.floor(day) - 2440588) * 86400 + min(thousandths // 1000, 86399)
 
 
+def slices():
+    """The generators of the later commands, slices/NAME/vectors.py. Each has all names from here, and says which cases are its own (PREFIXES),
+    its module in proofs/ (MODULE, such as VectorsGate), the lines before the equations (HEAD), and
+    equation(name, arguments, text, case, is_agreed_refusal): the statement, or None where the core isn't asked or the text is too long."""
+    found = []
+    for path in sorted((HERE / "slices").glob("*/vectors.py")):
+        space = {**globals(), "__name__": path.parent.name, "__file__": str(path), "lines": []}
+        exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), space)
+        found.append(space)
+    return found
+
+
 def main():
     differences = {
         line.split("\t")[0] for line in (HERE / "differences.tsv").read_text().splitlines() if line and line[0] != "#"
@@ -631,10 +645,22 @@ def main():
     head = HEAD + f"-- from goldens.json sha256 {hashlib.sha256(goldens).hexdigest()}\n"
     text_of, lines, left, pending, stale = inputs(), [head], [], 0, []
     asked, same = {}, 0
+    more = slices()
     for name, case in json.loads(goldens)["cases"].items():
+        if name not in text_of:
+            stale.append(name)
+            continue
         arguments, text = text_of[name]
         if arguments != case["arguments"] or hashlib.sha256(text).hexdigest() != case["stdin_sha256"]:
             stale.append(name)  # the case changed after its capture: conform.sh calls it UNCLEAR
+            continue
+        own = next((one for one in more if name.startswith(tuple(one["PREFIXES"]))), None)
+        if own:
+            made = own["equation"](name, arguments, text, case, name in differences)
+            if made is None:
+                left.append(name)
+            else:
+                own["lines"].append(f"pub {name} : {made}\n{name} = refl\n")
             continue
         if PENDING and name.startswith(PENDING):
             pending += 1
@@ -741,6 +767,10 @@ def main():
         else:
             lines.append(f"pub {name} : is_refused ({answer}) ≡ true\n{name} = refl\n")
     (HERE / "beads_rattle/proofs/Vectors.antt").write_text("\n".join(lines))
+    for own in more:
+        begin = "-- Goldens of the original, as computations of the spec. vectors.py writes this: don't edit.\n\n" + own["HEAD"].strip("\n") + "\n"
+        (HERE / f"beads_rattle/proofs/{own['MODULE']}.antt").write_text("\n".join([begin, *own["lines"]]))
+        print(len(own["lines"]), "equations in", own["MODULE"])
     print(len(lines) - 1, "vectors; of `sync` the same as another:", same, "; pending:", pending, "; changed since they were captured:", " ".join(stale) or "none",
           "; left to the running program:", " ".join(left))
 

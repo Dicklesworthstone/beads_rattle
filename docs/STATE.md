@@ -1,7 +1,23 @@
 # State of the port of beads_rattle
 
-Phase: 6 of the ninth slice (`dep add`, `dep remove`, `reopen`, and `update` for labels and checklists: PARITY, rounds 34 and 35). The eight
-slices before it are at phase 6 too.
+Phase: the join of eleven slices of a fleet (`slices/01` to `09`, `12`, `17`: text output, the options of the reads, settings, gates, links,
+figures, lint, labels, the modes of `sync`, help), at phase 4: all cases pass. Their planted wrong versions were stopped on the owner's order
+and only partly run (CHANGELOG). Slices 10, 11, 13 to 16 are still being written.
+
+Gates of the join, on the build host, on the code of the commit that wrote these lines:
+
+```
+cases:               16583, of which the slices' new ones captured again in the joined tree, each 3 times with equal results
+check-spec:          ADMITTED, 72 modules, 9285 declarations, 0 refused; 6637 equations from goldens, and 5 facts about DISC-068
+build:               bazel build //...  exit 0 (345 s)
+conform (beads):     {"verdict": "PASS", "passed": 14719, "refused_as_agreed": 1864, "failed": 0, "unclear": 0, "pending": 0, "cases": 16583}
+conform (beads.o3):  the same
+plant-bugs:          wrong specs of each slice, all caught, but 07 and 09 have none run; wrong cores and shells of 01, 02, 04, 05 and
+                     17 in part, all caught; the rest not run, and the older lists not run again on the joined code
+corpus_check (text): slice 01's own program on 462 real trackers: 17,441 questions, 0 wrong, 2 refused without a number
+```
+
+The lines below are those of e52763c, the version before the join, and were not run again on it.
 Date: 2026-12-22. Ported: `ready`, `blocked`, `show`, `list`, `comments`, `comments list`, `dep cycles`, `search`, with `--json`;
 `comments add`, `create`, `update`, `close`, `reopen`, `dep add` and `dep remove`, which write; `sync --status`, and `sync --flush-only` where nothing is to be written; with `br`'s
 command line as clap reads it. `docs/SURFACE.tsv` has what is left of `br`: 72 of 101 commands (13 more are groups of others), and 379

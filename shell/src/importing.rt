@@ -1,0 +1,731 @@
+//! S32: the other modes of `br sync` (`--import-only`, `--reconcile --dry-run`, `--flush-only --force`, and validation/refusals).
+
+use crate::line::{self, Level, Line};
+use crate::{amount, fail, file_there, setup, store, write, LOCKED, RULED, SET_UP_OTHERWISE, SHUT, UNSURE};
+use beads_rattle::fields::find;
+use beads_rattle::record::parts_of_line;
+use beads_rattle::text::{is_same, lowered};
+use beads_rattle::{Exported, KnownRow, Token};
+use std::collections::HashSet;
+use std::env;
+use std::fs;
+use std::io::{self, Write as _};
+
+#[derive(Drop)]
+struct SyncFlags {
+    db: bool,
+    jsonl: bool,
+    json: bool,
+    robot: bool,
+    quiet: bool,
+    no_db: bool,
+    lock_timeout: Option<u64>,
+    now: Option<write::Moment>,
+    flush_only: bool,
+    import_only: bool,
+    merge: bool,
+    reconcile: bool,
+    reconcile_additive: bool,
+    migrate_source_repo_path: bool,
+    status: bool,
+    witness: bool,
+    skip_invalid_records: bool,
+    dry_run: bool,
+    apply: bool,
+    expect_plan_sha256: Option<String>,
+    resolve_source_ids: Vec<String>,
+    witness_chunk_lines: Option<u64>,
+    witness_parallelism: Option<u64>,
+    export_parallelism: Option<u64>,
+    force: bool,
+    force_db: bool,
+    force_jsonl: bool,
+    manifest: bool,
+    error_policy: Option<String>,
+    orphans: Option<String>,
+    rename_prefix: bool,
+    rebuild: bool,
+}
+
+fn parse_flags(line: &Line) -> SyncFlags {
+    let mut flags = SyncFlags {
+        db: false,
+        jsonl: false,
+        json: false,
+        robot: false,
+        quiet: false,
+        no_db: false,
+        lock_timeout: None,
+        now: None,
+        flush_only: false,
+        import_only: false,
+        merge: false,
+        reconcile: false,
+        reconcile_additive: false,
+        migrate_source_repo_path: false,
+        status: false,
+        witness: false,
+        skip_invalid_records: false,
+        dry_run: false,
+        apply: false,
+        expect_plan_sha256: None,
+        resolve_source_ids: Vec::new(),
+        witness_chunk_lines: None,
+        witness_parallelism: None,
+        export_parallelism: None,
+        force: false,
+        force_db: false,
+        force_jsonl: false,
+        manifest: false,
+        error_policy: None,
+        orphans: None,
+        rename_prefix: false,
+        rebuild: false,
+    };
+    let mut at = 0usize;
+    while let Some(one) = line.given.get(at) {
+        at += 1;
+        let value = one.value.clone();
+        match one.opt.name {
+            "--db" => flags.db = true,
+            "--jsonl" => flags.jsonl = true,
+            "--json" => flags.json = true,
+            "--robot" => flags.robot = true,
+            "--quiet" => flags.quiet = true,
+            "--no-db" => flags.no_db = true,
+            "--lock-timeout" => flags.lock_timeout = Some(amount(value.as_str())),
+            "--now" => {
+                if let Some((seconds, nanos)) = line::moment_in(value.as_str()) {
+                    flags.now = Some(write::Moment { seconds, nanos });
+                }
+            }
+            "--flush-only" => flags.flush_only = true,
+            "--import-only" => flags.import_only = true,
+            "--merge" => flags.merge = true,
+            "--reconcile" => flags.reconcile = true,
+            "--reconcile-additive" => flags.reconcile_additive = true,
+            "--migrate-source-repo-path" => flags.migrate_source_repo_path = true,
+            "--status" => flags.status = true,
+            "--witness" => flags.witness = true,
+            "--skip-invalid-records" => flags.skip_invalid_records = true,
+            "--dry-run" => flags.dry_run = true,
+            "--apply" => flags.apply = true,
+            "--expect-plan-sha256" => flags.expect_plan_sha256 = Some(value),
+            "--resolve-source-id" => flags.resolve_source_ids.push(value),
+            "--witness-chunk-lines" => flags.witness_chunk_lines = Some(amount(value.as_str())),
+            "--witness-parallelism" => flags.witness_parallelism = Some(amount(value.as_str())),
+            "--export-parallelism" => flags.export_parallelism = Some(amount(value.as_str())),
+            "--force" => flags.force = true,
+            "--force-db" => flags.force_db = true,
+            "--force-jsonl" => flags.force_jsonl = true,
+            "--manifest" => flags.manifest = true,
+            "--error-policy" => flags.error_policy = Some(value),
+            "--orphans" => flags.orphans = Some(value),
+            "--rename-prefix" => flags.rename_prefix = true,
+            "--rebuild" => flags.rebuild = true,
+            _ => {}
+        }
+    }
+    flags
+}
+
+fn is_lower_sha256(text: &[u8]) -> bool {
+    if text.len() != 64 {
+        return false;
+    }
+    for &b in text {
+        let ok = (48 <= b && b <= 57) || (97 <= b && b <= 102);
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Exact mode-argument validation (`validate_sync_mode_args`, src/cli/commands/sync.rs), run before `.beads/` discovery.
+fn validate_sync_mode_args(flags: &SyncFlags) -> bool {
+    if flags.skip_invalid_records && (flags.force || flags.rebuild || flags.rename_prefix) {
+        return false;
+    }
+    if flags.dry_run && !(flags.reconcile || flags.reconcile_additive || flags.migrate_source_repo_path) {
+        return false;
+    }
+    if flags.apply && !(flags.reconcile_additive || flags.migrate_source_repo_path) {
+        return false;
+    }
+    if flags.apply {
+        let Some(sha) = &flags.expect_plan_sha256 else {
+            return false;
+        };
+        if !is_lower_sha256(sha.as_bytes()) {
+            return false;
+        }
+    }
+    if flags.reconcile_additive {
+        if flags.export_parallelism.is_some()
+            || flags.force
+            || flags.force_db
+            || flags.force_jsonl
+            || flags.manifest
+            || flags.error_policy.is_some()
+            || flags.orphans.is_some()
+            || flags.rename_prefix
+            || flags.rebuild
+            || flags.witness_parallelism.is_some()
+            || flags.witness_chunk_lines.is_some()
+        {
+            return false;
+        }
+        let mut seen: HashSet<Vec<u8>> = HashSet::new();
+        for id in flags.resolve_source_ids.iter() {
+            let raw = id.as_bytes();
+            let clean = write::trimmed(raw);
+            if clean.is_empty() || clean.len() != raw.len() || !seen.insert(raw.to_vec()) {
+                return false;
+            }
+        }
+    }
+    if flags.migrate_source_repo_path {
+        if flags.force
+            || flags.force_db
+            || flags.force_jsonl
+            || flags.manifest
+            || flags.error_policy.is_some()
+            || flags.orphans.is_some()
+            || flags.rename_prefix
+            || flags.rebuild
+            || flags.skip_invalid_records
+            || !flags.resolve_source_ids.is_empty()
+        {
+            return false;
+        }
+    }
+    let modes = u8::from(flags.flush_only)
+        + u8::from(flags.import_only)
+        + u8::from(flags.merge)
+        + u8::from(flags.reconcile)
+        + u8::from(flags.reconcile_additive)
+        + u8::from(flags.migrate_source_repo_path)
+        + u8::from(flags.status)
+        + u8::from(flags.witness);
+    if modes != 1 {
+        return false;
+    }
+    if flags.reconcile && (flags.force || flags.rename_prefix || flags.orphans.is_some()) {
+        return false;
+    }
+    if flags.witness && flags.witness_chunk_lines == Some(0) {
+        return false;
+    }
+    if flags.witness_parallelism == Some(0) || flags.export_parallelism == Some(0) {
+        return false;
+    }
+    if flags.rebuild && !flags.import_only {
+        return false;
+    }
+    if (flags.force_db || flags.force_jsonl) && !flags.merge {
+        return false;
+    }
+    if flags.force_db && flags.force_jsonl {
+        return false;
+    }
+    if flags.force && (flags.force_db || flags.force_jsonl) {
+        return false;
+    }
+    true
+}
+
+/// Whether `BR_OUTPUT_FORMAT` or `TOON_DEFAULT_FORMAT` selects JSON output for `sync`.
+fn format_env_kind(name: &str) -> u8 {
+    let Ok(value) = env::var(name) else {
+        return 0;
+    };
+    let lower = lowered(write::trimmed(value.as_bytes()));
+    if is_same(&lower, b"json") {
+        2
+    } else if is_same(&lower, b"text") || is_same(&lower, b"plain") || is_same(&lower, b"csv") || is_same(&lower, b"toon") {
+        1
+    } else {
+        0
+    }
+}
+
+fn is_json_env() -> bool {
+    let first = format_env_kind("BR_OUTPUT_FORMAT");
+    first == 2 || (first == 0 && format_env_kind("TOON_DEFAULT_FORMAT") == 2)
+}
+
+/// Unique string `"id"` values across non-empty JSONL lines (`jsonl_unique_id_count`, src/cli/commands/sync.rs).
+fn jsonl_unique_id_count(text: &[u8]) -> Option<u64> {
+    let mut ids: HashSet<Vec<u8>> = HashSet::new();
+    for raw in text.split(|&b| b == 10) {
+        let line = write::trimmed(raw);
+        if line.is_empty() {
+            continue;
+        }
+        let parts = parts_of_line(line);
+        match find(b"id", &parts) {
+            [Token::Text(id)] => {
+                ids.insert(id.clone());
+            }
+            _ => return None,
+        }
+    }
+    u64::try_from(ids.len()).ok()
+}
+
+#[unconfined]
+#[partial]
+fn missing_jsonl_text() -> Vec<u8> {
+    let path = match fs::canonicalize(".beads") {
+        Ok(dir) => format!("{}/issues.jsonl", dir.to_string_lossy()),
+        Err(_) => ".beads/issues.jsonl".to_string(),
+    };
+    format!("No JSONL file found at {path}\n").into_bytes()
+}
+
+#[unconfined]
+#[partial]
+fn write_out(out: &[u8]) -> u8 {
+    match io::stdout().write_all(out) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+/// `sync --import-only` (S32.2 to S32.5).
+#[unconfined]
+#[partial]
+fn run_import_only<C, N, S>(
+    flags: &SyncFlags,
+    use_json: bool,
+    import_current: C,
+    import_nodb: N,
+    reconcile_seeds: S,
+) -> u8
+where
+    C: Fn(bool, bool) -> Vec<u8> + Drop,
+    N: Fn(bool, bool, bool, bool, &[u8], &Option<Vec<u8>>, &[u8]) -> Result<Vec<u8>, usize> + Drop,
+    S: Fn(&[u8]) -> Result<Vec<Vec<u8>>, usize> + Drop,
+    requires current_any { (arguments : _) → C-Fn.pre import_current arguments }
+    requires nodb_any { (arguments : _) → N-Fn.pre import_nodb arguments }
+    requires seeds_any { (arguments : _) → S-Fn.pre reconcile_seeds arguments }
+{
+    if setup::go_to_tracker().is_none() {
+        return fail("error: no .beads/ here or in a folder above\n", 7);
+    }
+    if setup::is_unloadable(setup::Kind::Write) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if !flags.no_db && store::is_hidden("beads.db") {
+        return fail(SHUT, 7);
+    }
+    let wait = flags.lock_timeout.unwrap_or(30000);
+    let Some(workspace) = write::workspace_locked(wait) else {
+        return fail(LOCKED, 7);
+    };
+    if setup::is_set_up_otherwise(setup::Kind::Write) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if flags.no_db {
+        // Check any existing DB under two locks first, before validating JSONL and taking the third lock.
+        let Some(mut locks) = write::locked(workspace, wait, true, true, false, true) else {
+            return fail(LOCKED, 7);
+        };
+        if store::is_no_file(".beads/issues.jsonl") {
+            return fail(SET_UP_OTHERWISE, 7);
+        }
+        if setup::is_ruled(false) {
+            return fail(RULED, 7);
+        }
+        if setup::is_prefix_unusable() {
+            return fail(SET_UP_OTHERWISE, 7);
+        }
+        let Ok(file) = file_there() else {
+            return fail("error: cannot read .beads/issues.jsonl\n", 7);
+        };
+        let Some(text) = file else {
+            if !write::takes_file(&mut locks, wait) {
+                return fail(LOCKED, 7);
+            }
+            if use_json || flags.quiet {
+                return write_out(&import_current(use_json, flags.quiet));
+            }
+            return write_out(&missing_jsonl_text());
+        };
+        if flags.skip_invalid_records {
+            return fail("error: --skip-invalid-records writes a recovery file (DISC-059)\n", 7);
+        }
+        // Validate JSONL under two locks (conflict markers, parse, duplicate id / external_ref).
+        if reconcile_seeds(&text).is_err() {
+            return fail("error: .beads/issues.jsonl is invalid or has conflict markers or duplicate external_ref\n", 7);
+        }
+        if !write::takes_file(&mut locks, wait) {
+            return fail(LOCKED, 7);
+        }
+        if flags.rebuild && flags.rename_prefix {
+            return fail("error: --import-only --rebuild --rename-prefix is not ported (DISC-060)\n", 7);
+        }
+        let prefix = match write::prefix(None) {
+            Ok(Some(p)) => lowered(&p),
+            Ok(None) => b"br".to_vec(),
+            Err(()) => return fail(SET_UP_OTHERWISE, 7),
+        };
+        let orphans = flags.orphans.as_ref().map(|s| s.as_bytes().to_vec());
+        match import_nodb(use_json, flags.quiet, flags.force, flags.rebuild, &prefix, &orphans, &text) {
+            Ok(out) => {
+                // On the non-shortcut path, `br` prints a rich box to a terminal (DISC-021).
+                let is_shortcut = is_same(&out, &import_current(use_json, flags.quiet));
+                if !is_shortcut && !use_json && !flags.quiet && setup::is_in_colors() {
+                    return fail("error: br prints a rich panel to a terminal here (DISC-021): add --json or -q\n", 7);
+                }
+                write_out(&out)
+            }
+            Err(_) => fail("error: br sync --import-only --no-db refused this input\n", 7),
+        }
+    } else {
+        let Some(mut locks) = write::locked(workspace, wait, false, true, false, false) else {
+            return fail(LOCKED, 7);
+        };
+        if store::is_no_file(".beads/issues.jsonl") {
+            return fail(SET_UP_OTHERWISE, 7);
+        }
+        if setup::is_ruled(false) {
+            return fail(RULED, 7);
+        }
+        let Ok(file) = file_there() else {
+            return fail("error: cannot read .beads/issues.jsonl\n", 7);
+        };
+        if locks.state.is_none() {
+            return fail("error: br would create beads.db here, and the port has no database (DISC-059)\n", 7);
+        }
+        let Some(text) = file else {
+            let ok = match locks.state.as_ref() {
+                Some(state) => store::standing::standing(state, None).is_some(),
+                None => false,
+            };
+            if !ok {
+                return fail(UNSURE, 7);
+            }
+            if !write::takes_file(&mut locks, wait) {
+                return fail(LOCKED, 7);
+            }
+            if use_json || flags.quiet {
+                return write_out(&import_current(use_json, flags.quiet));
+            }
+            return write_out(&missing_jsonl_text());
+        };
+        if flags.force || flags.rebuild || flags.skip_invalid_records {
+            return fail("error: br would update beads.db here, and the port has no database (DISC-059)\n", 7);
+        }
+        let st_opt = match locks.state.as_ref() {
+            Some(state) => store::standing::standing(state, Some(&text)),
+            None => None,
+        };
+        let Some(st) = st_opt else {
+            return fail("error: br would inspect or rebuild beads.db here (DISC-059)\n", 7);
+        };
+        if !write::file_locked(&mut locks, wait, &text) {
+            return fail(LOCKED, 7);
+        }
+        if flags.rename_prefix {
+            if setup::is_prefix_unusable() {
+                return fail(SET_UP_OTHERWISE, 7);
+            }
+            match write::prefix(locks.state.as_ref()) {
+                Ok(Some(_)) => {}
+                _ => return fail("error: br --rename-prefix would write issue_prefix to beads.db (DISC-059)\n", 7),
+            }
+        }
+        let same_hash = st.imported.is_some() && st.hash == Some(store::file_hash(&text));
+        let same_count = jsonl_unique_id_count(&text) == Some(st.outgoing);
+        if same_hash && same_count {
+            return write_out(&import_current(use_json, flags.quiet));
+        }
+        fail("error: br would import .beads/issues.jsonl into beads.db here (DISC-059)\n", 7)
+    }
+}
+
+/// `sync --reconcile` (S32.6, S32.7).
+#[unconfined]
+#[partial]
+fn run_reconcile<S, R>(flags: &SyncFlags, use_json: bool, reconcile_seeds: S, reconcile_dry_run: R) -> u8
+where
+    S: Fn(&[u8]) -> Result<Vec<Vec<u8>>, usize> + Drop,
+    R: Fn(bool, u64, bool, bool, &[KnownRow], &[Vec<u8>], &[u8]) -> Result<Vec<u8>, usize> + Drop,
+    requires seeds_any { (arguments : _) → S-Fn.pre reconcile_seeds arguments }
+    requires reconcile_any { (arguments : _) → R-Fn.pre reconcile_dry_run arguments }
+{
+    if !flags.dry_run {
+        return fail("error: br sync --reconcile without --dry-run mutates beads.db (DISC-059)\n", 7);
+    }
+    if use_json {
+        return fail("error: br sync --reconcile --dry-run in JSON is not ported (DISC-060)\n", 7);
+    }
+    if setup::go_to_tracker().is_none() {
+        return fail("error: no .beads/ here or in a folder above\n", 7);
+    }
+    if setup::is_set_up_otherwise(setup::Kind::Show) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if store::is_no_file(".beads/issues.jsonl") {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if setup::is_ruled(false) {
+        return fail(RULED, 7);
+    }
+    let Some(name) = setup::database_name() else {
+        return fail(SHUT, 7);
+    };
+    let wait = flags.lock_timeout.unwrap_or(30000);
+    let is_alone = !flags.no_db && !store::is_there(name.as_str());
+    let mut _locks = None;
+    let (rows, events, stored_hash, from_file) = if is_alone {
+        if !is_same(name.as_bytes(), b"beads.db") {
+            return fail(SHUT, 7);
+        }
+        if setup::is_prefix_unusable() {
+            return fail(SET_UP_OTHERWISE, 7);
+        }
+        let Some(workspace) = write::workspace_locked(wait) else {
+            return fail(LOCKED, 7);
+        };
+        let locks = write::locked(workspace, wait, false, true, false, false);
+        if locks.is_none() || store::is_folder_shut(".beads") {
+            return fail(LOCKED, 7);
+        }
+        _locks = locks;
+        (Vec::new(), 0u64, None, true)
+    } else if flags.no_db {
+        if store::is_shared() {
+            return fail(SHUT, 7);
+        }
+        if setup::is_prefix_unusable() {
+            return fail(SET_UP_OTHERWISE, 7);
+        }
+        (Vec::new(), 0u64, None, true)
+    } else {
+        let is_own = !store::is_no_file(format!(".beads/{name}").as_str());
+        let is_shut = store::is_shared() || store::is_hidden(name.as_str()) || store::is_shut(name.as_str());
+        if is_shut {
+            if is_own {
+                write::try_to_mend(name.as_str(), wait);
+            }
+            return fail(SHUT, 7);
+        }
+        match store::facts(name.as_str(), store::Use::Read) {
+            Some(state) => {
+                if state.is_aged {
+                    (Vec::new(), 0u64, None, true)
+                } else {
+                    let Some((rows, events, hash)) = store::standing::reconcile_state(&state) else {
+                        return fail(UNSURE, 7);
+                    };
+                    (rows, events, hash, false)
+                }
+            }
+            None => match store::facts(name.as_str(), store::Use::Schema) {
+                Some(schema) if schema.is_aged => (Vec::new(), 0u64, None, true),
+                _ => return fail(UNSURE, 7),
+            },
+        }
+    };
+    let Ok(Some(text)) = file_there() else {
+        return fail("error: .beads/issues.jsonl is missing or cannot be read\n", 7);
+    };
+    let Ok(seeds) = reconcile_seeds(&text) else {
+        return fail("error: .beads/issues.jsonl is invalid, has conflict markers, or duplicate external_ref\n", 7);
+    };
+    let mut hashes: Vec<Vec<u8>> = Vec::new();
+    for seed in seeds.iter() {
+        hashes.push(write::sha256(seed));
+    }
+    let hash_matches = if from_file { true } else { stored_hash == Some(store::file_hash(&text)) };
+    match reconcile_dry_run(flags.quiet, events, hash_matches, from_file, &rows, &hashes, &text) {
+        Ok(out) => write_out(&out),
+        Err(line) => fail(&format!("error: line {line} of .beads/issues.jsonl is refused\n"), 7),
+    }
+}
+
+/// `sync --flush-only --force` (S32.8).
+#[unconfined]
+#[partial]
+fn run_flush_force<E, A>(flags: &SyncFlags, use_json: bool, export_file: E, export_answer: A) -> u8
+where
+    E: Fn(&[u8]) -> Result<Exported, usize> + Drop,
+    A: Fn(bool, bool, &[u8], &[u8], u64, u64, u64, u64) -> Result<Vec<u8>, usize> + Drop,
+    requires export_any { (arguments : _) → E-Fn.pre export_file arguments }
+    requires answer_any { (arguments : _) → A-Fn.pre export_answer arguments }
+{
+    if flags.manifest {
+        return fail("error: --flush-only --force --manifest is not ported (DISC-060)\n", 7);
+    }
+    if setup::go_to_tracker().is_none() {
+        return fail("error: no .beads/ here or in a folder above\n", 7);
+    }
+    if setup::is_unloadable(setup::Kind::Write) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if !flags.no_db && store::is_hidden("beads.db") {
+        return fail(SHUT, 7);
+    }
+    if !use_json && !flags.quiet && setup::is_in_colors() {
+        return fail("error: br prints a rich panel to a terminal here (DISC-021): add --json or -q\n", 7);
+    }
+    let wait = flags.lock_timeout.unwrap_or(30000);
+    let Some(workspace) = write::workspace_locked(wait) else {
+        return fail(LOCKED, 7);
+    };
+    if setup::is_set_up_otherwise(setup::Kind::Write) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let Some(mut locks) = write::locked(workspace, wait, flags.no_db, true, true, false) else {
+        return fail(LOCKED, 7);
+    };
+    if store::is_no_file(".beads/issues.jsonl") {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if setup::is_ruled(false) {
+        return fail(RULED, 7);
+    }
+    if locks.state.is_none() && setup::is_prefix_unusable() {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let word = match &flags.error_policy {
+        Some(word) => word.as_bytes(),
+        None => b"strict".as_slice(),
+    };
+    if export_answer(use_json, flags.quiet, word, b"", 0, 0, 0, 0).is_err() {
+        return fail("error: no such --error-policy\n", 7);
+    }
+    let Ok(file_opt) = file_there() else {
+        return fail("error: cannot read .beads/issues.jsonl\n", 7);
+    };
+    let has_state = locks.state.is_some();
+    let is_ok = if has_state {
+        match &file_opt {
+            Some(text) => {
+                if !write::file_locked(&mut locks, wait, text) {
+                    return fail(LOCKED, 7);
+                }
+                match locks.state.as_ref() {
+                    Some(state) => {
+                        store::standing::is_settled(state, text, !setup::has_retention())
+                            && !store::is_ahead(state, text, store::Use::Write, true)
+                    }
+                    None => false,
+                }
+            }
+            None => false,
+        }
+    } else {
+        if !write::takes_file(&mut locks, wait) {
+            return fail(LOCKED, 7);
+        }
+        true
+    };
+    if !is_ok {
+        return fail("error: br would export database-only changes here (DISC-059)\n", 7);
+    }
+    let src = match &file_opt {
+        Some(text) => text.as_slice(),
+        None => b"".as_slice(),
+    };
+    let exported = match export_file(src) {
+        Ok(exported) => exported,
+        Err(line) => return fail(&format!("error: line {line} of .beads/issues.jsonl is refused\n"), 7),
+    };
+    let hash = store::file_hash(&exported.file);
+    let Ok(out) = export_answer(
+        use_json,
+        flags.quiet,
+        word,
+        &hash,
+        exported.issues,
+        exported.dependencies,
+        exported.labels,
+        exported.comments,
+    ) else {
+        return fail("error: no such --error-policy\n", 7);
+    };
+    if let Some(old) = &file_opt {
+        if !write::back_up(write::now(flags.now), old) {
+            return fail("error: could not back up .beads/issues.jsonl\n", 7);
+        }
+    }
+    if !write::replace(&exported.file) {
+        return fail("error: could not write .beads/issues.jsonl\n", 7);
+    }
+    if !write::write_base(&exported.file, wait) {
+        return fail("error: could not write .beads/beads.base.jsonl\n", 7);
+    }
+    write_out(&out)
+}
+
+/// `None` if the line asks for another command, or for `--status` or non-`--force` `--flush-only` (handled by S15).
+#[unconfined]
+#[partial]
+pub fn run<C, N, S, R, E, A>(
+    line: &Line,
+    import_current: C,
+    import_nodb: N,
+    reconcile_seeds: S,
+    reconcile_dry_run: R,
+    export_file: E,
+    export_answer: A,
+) -> Option<u8>
+where
+    C: Fn(bool, bool) -> Vec<u8> + Drop,
+    N: Fn(bool, bool, bool, bool, &[u8], &Option<Vec<u8>>, &[u8]) -> Result<Vec<u8>, usize> + Drop,
+    S: Fn(&[u8]) -> Result<Vec<Vec<u8>>, usize> + Drop,
+    R: Fn(bool, u64, bool, bool, &[KnownRow], &[Vec<u8>], &[u8]) -> Result<Vec<u8>, usize> + Drop,
+    E: Fn(&[u8]) -> Result<Exported, usize> + Drop,
+    A: Fn(bool, bool, &[u8], &[u8], u64, u64, u64, u64) -> Result<Vec<u8>, usize> + Drop,
+    requires current_any { (arguments : _) → C-Fn.pre import_current arguments }
+    requires nodb_any { (arguments : _) → N-Fn.pre import_nodb arguments }
+    requires seeds_any { (arguments : _) → S-Fn.pre reconcile_seeds arguments }
+    requires reconcile_any { (arguments : _) → R-Fn.pre reconcile_dry_run arguments }
+    requires export_any { (arguments : _) → E-Fn.pre export_file arguments }
+    requires answer_any { (arguments : _) → A-Fn.pre export_answer arguments }
+{
+    if line.level != Level::Sync {
+        return None;
+    }
+    let flags = parse_flags(line);
+    if flags.db || flags.jsonl {
+        return None;
+    }
+    if !validate_sync_mode_args(&flags) {
+        return Some(fail("error: invalid combination of br sync mode flags\n", 7));
+    }
+    // Leave `--status` and no-op `--flush-only` to S15 (`shell::run`).
+    if flags.status || (flags.flush_only && !flags.force) {
+        return None;
+    }
+    let use_json = flags.json || flags.robot || is_json_env();
+    if flags.import_only {
+        return Some(run_import_only(&flags, use_json, import_current, import_nodb, reconcile_seeds));
+    }
+    if flags.reconcile {
+        return Some(run_reconcile(&flags, use_json, reconcile_seeds, reconcile_dry_run));
+    }
+    if flags.flush_only && flags.force {
+        return Some(run_flush_force(&flags, use_json, export_file, export_answer));
+    }
+    // Refused modes (`--merge`, `--reconcile-additive`, `--witness`, `--migrate-source-repo-path`), DISC-060.
+    // Match `br`'s lock acquisition before failing on cases where `br` itself exits 7 (`--merge`, `--reconcile-additive --apply`).
+    let wait = flags.lock_timeout.unwrap_or(30000);
+    if flags.merge && setup::go_to_tracker().is_some() {
+        if let Some(workspace) = write::workspace_locked(wait) {
+            if let Some(mut locks) = write::locked(workspace, wait, flags.no_db, true, false, false) {
+                let _ = write::takes_file(&mut locks, wait);
+                write::take_base_lock(wait);
+            }
+        }
+    } else if flags.reconcile_additive && flags.apply && setup::go_to_tracker().is_some() {
+        if let Some(_workspace) = write::workspace_locked(wait) {
+            write::take_db_lock(wait);
+        }
+    }
+    Some(fail("error: this mode of br sync is not ported (DISC-060)\n", 7))
+}

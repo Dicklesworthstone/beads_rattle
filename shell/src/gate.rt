@@ -1,0 +1,138 @@
+//! `br gate report` (S25.1, refused under DISC-043) and `br gate list` (S25.2 to S25.4).
+
+use crate::line::{Key, Level, Line, More};
+use crate::store::merge::Source;
+use crate::{RULED, SET_UP_OTHERWISE, SHUT, UNSURE, USAGE, asked, fail, file_there, is_database_shut, setup, store, write};
+use beads_rattle::gate::{GateListed, GateRecord, LegacyGate};
+use std::io::{self, Write as _};
+
+fn has_no_color(line: &Line) -> bool {
+    line.given.iter().any(|one| one.opt.key == Key::NoColor)
+}
+
+#[unconfined]
+#[partial]
+fn read_with_gates(
+    file: Option<&[u8]>, no_import: bool, is_fixed: bool,
+) -> Result<(Vec<u8>, Vec<GateRecord>, Vec<LegacyGate>), &'static str> {
+    let name = setup::database_name().ok_or(UNSURE)?;
+    if !store::is_there(name.as_str()) {
+        return Ok((file.unwrap_or(b"").to_vec(), Vec::new(), Vec::new()));
+    }
+    if is_fixed && store::is_unindexed(name.as_str()) {
+        return Err(SHUT);
+    }
+    let mut state = store::facts(name.as_str(), store::Use::Read).ok_or(UNSURE)?;
+    let is_loose = store::is_loose(name.as_str());
+    if state.is_aged && (is_loose || write::is_fixed(name.as_str())) {
+        return Err(SHUT);
+    }
+    if state.olds.is_some() && write::is_unrenewable(name.as_str()) {
+        return Err(UNSURE);
+    }
+    let no_import = no_import || is_loose;
+    if let Some(file) = file {
+        store::compare(&mut state, file);
+        if store::merge::is_importing(&state, no_import) && write::is_shut_to_an_import(name.as_str()) {
+            return Err(SHUT);
+        }
+    }
+    let (history, legacy) = store::gate_rows(&state).ok_or(UNSURE)?;
+    let text = match store::merge::source(&state, file, store::Use::Read, no_import).ok_or(UNSURE)? {
+        Source::File(_) => file.unwrap_or(b"").to_vec(),
+        Source::Rows(text, _) => text,
+    };
+    Ok((text, history, legacy))
+}
+
+/// `None` if the line asks for another command.
+#[unconfined]
+#[partial]
+pub fn run<G>(line: &Line, gate_list: G) -> Option<u8>
+where
+    G: Fn(bool, &[u8], &[GateRecord], &[LegacyGate], &[u8]) -> Result<GateListed, usize> + Drop,
+    requires lists_any { (arguments : _) → G-Fn.pre gate_list arguments }
+{
+    if line.level == Level::More(More::GateReport) {
+        let it = match asked(line) {
+            Ok(it) => it,
+            Err(status) => return Some(status),
+        };
+        if it.path.is_some() {
+            return Some(fail(USAGE, 2));
+        }
+        // Take the workspace and storage locks as `br` does before refusing, so lock files left on a refusal match `br`.
+        let wait = it.lock_timeout.unwrap_or(30000);
+        if setup::go_to_tracker().is_some() && !setup::is_unloadable(setup::Kind::Write) {
+            if let Some(workspace) = write::workspace_locked(wait) {
+                let _ = write::locked(workspace, wait, it.no_db, it.no_import, false, false);
+            }
+        }
+        // DISC-043: gate results live only in br's SQLite database, never in issues.jsonl.
+        return Some(fail(
+            "error: br gate report writes only to br's database, never to .beads/issues.jsonl, and the port has no database \
+             writer (DISC-043)\n",
+            7,
+        ));
+    }
+    if line.level != Level::More(More::GateList) {
+        return None;
+    }
+    let it = match asked(line) {
+        Ok(it) => it,
+        Err(status) => return Some(status),
+    };
+    if it.path.is_some() {
+        return Some(fail(USAGE, 2));
+    }
+    // DISC-044: `br` prints JSON/TOON when an env format asks for it, and colors to a terminal without `--no-color`.
+    if !it.json && !it.quiet && (setup::is_in_another_format() || (setup::is_in_colors() && !has_no_color(line))) {
+        return Some(fail(
+            "error: br would print this as BR_OUTPUT_FORMAT or TOON_DEFAULT_FORMAT says, or in colors to a terminal, and the \
+             port prints plain text: add --json or --quiet\n",
+            7,
+        ));
+    }
+    if setup::go_to_tracker().is_none() {
+        return Some(fail("error: no .beads/ here or in a folder above\n", 7));
+    }
+    if setup::is_set_up_otherwise(setup::Kind::Read) || setup::is_prefix_unusable() || store::is_no_file(".beads/issues.jsonl") {
+        return Some(fail(SET_UP_OTHERWISE, 7));
+    }
+    if setup::is_ruled(false) {
+        return Some(fail(RULED, 7));
+    }
+    if store::is_shared() || (!it.no_db && is_database_shut()) {
+        return Some(fail(SHUT, 7));
+    }
+    let Ok(file) = file_there() else {
+        return Some(fail("error: cannot read .beads/issues.jsonl\n", 7));
+    };
+    let (text, history, legacy) = if it.no_db {
+        (file.unwrap_or(Vec::new()), Vec::new(), Vec::new())
+    } else {
+        match read_with_gates(file.as_deref(), it.no_import, it.is_fixed && it.no_flush) {
+            Ok(found) => found,
+            Err(why) => return Some(fail(why, 7)),
+        }
+    };
+    let Some(id) = it.ids.first() else {
+        return Some(fail(USAGE, 2));
+    };
+    Some(match gate_list(it.json, id, &history, &legacy, &text) {
+        Ok(_) if it.quiet && !it.json => 0,
+        Ok(listed) => {
+            if listed.warned {
+                let _ = io::stderr().write_all(
+                    b"Warning: Legacy unscoped gate results follow; they are audit-only and cannot satisfy a transition.\n",
+                );
+            }
+            match io::stdout().write_all(&listed.out) {
+                Ok(()) => 0,
+                Err(_) => 1,
+            }
+        }
+        Err(0) => fail("error: there is no such issue, or the id isn't whole\n", 7),
+        Err(at) => fail(&format!("error: line {at} of .beads/issues.jsonl is refused\n"), 7),
+    })
+}

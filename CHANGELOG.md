@@ -5,6 +5,37 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Text output, the options of the reads, settings, gates, links, figures, lint, labels, the modes of `sync`, and help: eleven slices of a fleet (2026-12-22)
+
+Eleven slices, written by a fleet of agents, each from cases to proved code in a tree of its own (`slices/`), then joined and checked again
+as one port: the spec admitted (72 modules, 9,285 declarations, 0 refused; 6,637 equations from goldens), `bazel build //...` exit 0, and
+all 16,583 cases with both programs: 14,719 equal to `br`, 1,864 refused as agreed, 0 different. The slices' own cases were captured
+again in the joined tree, each three times with equal results.
+
+- **Text and CSV**, which the port refused for all reads (DISC-024): `show`, `comments`, `comments list` and `dep cycles` (slice 01), and
+  `list`, `ready`, `search` and `blocked` (02), with `--long`, `--pretty`, the width of wrapped text and the format variables
+- The options of those reads (03): `--assignee`, `--unassigned`, `--sort`, `--label`, `--title-contains`, `--fields` and the others
+- Where the tracker is and its settings (04): `where`, `config get`, `config list`, `config set`, `info`, `version`
+- `gate report`, `gate list`, `epic status` (05)
+- `dep list`, `dep tree` (also `--format mermaid`), `dep import`, `graph` (also `--dot`) (06)
+- `stats`, `count`, `status`, `stale`, with the `--by-…` options (07), where they need no other program
+- `lint`, whose status for findings is an answer, and `vcs-status`, `changelog`, `orphans` where they need no other program (08). Five
+  facts in `VectorsLint.antt` are about the port's own refusal of a date without a zone outside UTC (DISC-068), and are no goldens
+- `label add`, `label remove`, `label list`, `delete`, `q`, `defer`, `undefer` (09)
+- The modes of `sync` that were refused: `--import-only`, `--merge`, `--dry-run`, `--force`, `--reconcile-additive` (12)
+- `--help`, `-h`, `help …`, `--version` and `-V` for every command (17), which was DISC-023
+- New differences, proposed and not yet agreed, in `docs/DISCREPANCIES.md`: DISC-035 to DISC-045, DISC-047 to DISC-052, DISC-059,
+  DISC-060 and DISC-104
+
+The join's gates found two faults, mended in the join: slice 02 refused `list --json --fields` ahead of slice 03, which answers it; and
+slices 08 and 09 each declared the module `zone`.
+
+**Not all planted.** On the owner's order the fleet stopped planting wrong versions, to port the rest at once. Wrong specs, all caught:
+01 36, 02 45, 03 43, 04 40, 05 42, 06 29, 08 42, 12 16, 17 21; 07 and 09 none. Wrong cores and shells were planted only by 01 (8 and 11),
+02 (8 cores), 04 (8 cores), 05 (18 shells) and 17 (7 cores), all caught. The other lists are written and not run. Until they are, a hole
+in those slices' code or shells is ruled out by the proofs and the cases alone. The wrong versions of the slices before were not run again
+on the joined code either.
+
 ### `dep add`, `dep remove`, `reopen`, and `update` for labels and checklists (2026-12-22)
 
 Three answers of the version before were wrong, and are mended:

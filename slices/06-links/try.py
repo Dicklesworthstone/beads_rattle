@@ -1,0 +1,8 @@
+# Batch 6: dep import with existing DBs (imported_two, rich)
+EDGES = jsonl({"issue_id": "a-1", "depends_on_id": "a-2", "type": "blocks"})
+case("di_imp2_json", stored("imported_two", None, **{"edges.jsonl": EDGES}), ["@bundle", "dep", "import", ".beads/edges.jsonl", "--json"])
+case("di_imp2_text", stored("imported_two", None, **{"edges.jsonl": EDGES}), ["@bundle", "dep", "import", ".beads/edges.jsonl"])
+case("di_imp2_no_flush", stored("imported_two", None, **{"edges.jsonl": EDGES}), ["@bundle", "dep", "import", ".beads/edges.jsonl", "--json", "--no-auto-flush"])
+case("di_rich_json", stored("rich", None, **{"edges.jsonl": jsonl({"issue_id": "a-1", "depends_on_id": "a-3", "type": "related"})}), ["@bundle", "dep", "import", ".beads/edges.jsonl", "--json"])
+case("di_rich_two_par_a3", stored("rich", None, **{"edges.jsonl": jsonl({"issue_id": "a-7", "depends_on_id": "a-3", "type": "parent-child"})}), ["@bundle", "dep", "import", ".beads/edges.jsonl", "--json"])
+case("di_rich_two_par_a4", stored("rich", None, **{"edges.jsonl": jsonl({"issue_id": "a-7", "depends_on_id": "a-4", "type": "parent-child"})}), ["@bundle", "dep", "import", ".beads/edges.jsonl", "--json"])

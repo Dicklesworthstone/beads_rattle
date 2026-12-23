@@ -1,0 +1,1834 @@
+//! Thin shell for slice 04: `where`, `info`, `version`, and `config` (`path`, `schema`, `list`, `get`, `set`, `delete`/`unset`, `edit`).
+//! All formatting, parsing, YAML mutation, and key resolution live in proved `beads_rattle::setting`.
+
+use crate::fail;
+use crate::line::{self, Key, Level, Line, More};
+use crate::store::inspect::{self, InspectOutcome};
+use crate::write::{self, Moment, sha256};
+use beads_rattle::fields::{find, text_in};
+use beads_rattle::json::{scan, split};
+use beads_rattle::setting::{
+    self, ConfigLayer, DeleteResult, EngineEntry, InfoData, LeaseInfo, PathData, SetResult,
+};
+use beads_rattle::text::{is_blank, is_same, lowered, natural};
+use beads_rattle::{Named, Part, Token};
+use std::env;
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, IsTerminal, Write as _};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, UNIX_EPOCH};
+
+const DISC_041: &str = "error: br would print TOON or colored terminal output here, and the port doesn't (DISC-041): add --json or --no-color\n";
+const DISC_042: &str = "error: this command invokes an external process or network check, which the port refuses (DISC-042)\n";
+const DISC_104: &str = "error: the port refuses this non-plain YAML, database mutation, or unreadable database here (DISC-104)\n";
+
+const SIDECAR_SUFFIXES: [&str; 8] = [
+    "-wal",
+    "-shm",
+    "-wal-cert",
+    "-wal-cert-head",
+    "-ns",
+    "-journal",
+    "-fsqlite-ns-gate",
+    "-fsqlite-ns-use",
+];
+
+const EXCLUDED_JSONL_FILES: [&str; 6] = [
+    "deletions.jsonl",
+    "interactions.jsonl",
+    "beads.base.jsonl",
+    "beads.left.jsonl",
+    "beads.right.jsonl",
+    "sync_base.jsonl",
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum EnvFmt {
+    None,
+    Text,
+    Json,
+    Toon,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum OutMode {
+    Json,
+    Quiet,
+    Toon,
+    Rich,
+    Plain,
+}
+
+#[derive(Drop)]
+struct Opts {
+    json: bool,
+    quiet: bool,
+    no_color: bool,
+    no_db: bool,
+    no_daemon: bool,
+    no_flush: bool,
+    no_import: bool,
+    db: Option<PathBuf>,
+    actor: Option<String>,
+    lock_timeout: Option<u64>,
+    now: Option<Moment>,
+    // Own options
+    short: bool,
+    check: bool,
+    schema: bool,
+    projections: bool,
+    whats_new: bool,
+    thanks: bool,
+    project_only: bool,
+    user_only: bool,
+    schema_format: Option<String>,
+}
+
+fn amount(value: &str) -> u64 {
+    match value.strip_prefix('+') {
+        Some(digits) => natural(digits.as_bytes()),
+        None => natural(value.as_bytes()),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn parse_opts(line: &Line) -> Result<Opts, u8> {
+    let mut o = Opts {
+        json: false,
+        quiet: false,
+        no_color: false,
+        no_db: false,
+        no_daemon: false,
+        no_flush: false,
+        no_import: false,
+        db: None,
+        actor: None,
+        lock_timeout: None,
+        now: None,
+        short: false,
+        check: false,
+        schema: false,
+        projections: false,
+        whats_new: false,
+        thanks: false,
+        project_only: false,
+        user_only: false,
+        schema_format: None,
+    };
+    for one in &line.given {
+        let name = one.opt.name;
+        let val = one.value.as_str();
+        match one.opt.key {
+            Key::Json => o.json = true,
+            Key::Quiet => o.quiet = true,
+            Key::NoColor => o.no_color = true,
+            Key::NoDb => o.no_db = true,
+            Key::NoDaemon => o.no_daemon = true,
+            Key::NoFlush => o.no_flush = true,
+            Key::NoImport => o.no_import = true,
+            Key::Stale | Key::Verbose | Key::Help | Key::Shown => {}
+            Key::Actor => o.actor = Some(one.value.clone()),
+            Key::LockTimeout => o.lock_timeout = Some(amount(val)),
+            Key::Now => {
+                if let Some((seconds, nanos)) = line::moment_in(val) {
+                    o.now = Some(Moment { seconds, nanos });
+                }
+            }
+            Key::Jsonl => return Err(fail("error: --jsonl is not supported on this command\n", 2)),
+            Key::Format => o.schema_format = Some(one.value.clone()),
+            Key::Own => match name {
+                "--short" => o.short = true,
+                "--check" => o.check = true,
+                "--schema" => o.schema = true,
+                "--projections" => o.projections = true,
+                "--whats-new" => o.whats_new = true,
+                "--thanks" => o.thanks = true,
+                "--project" => o.project_only = true,
+                "--user" => o.user_only = true,
+                _ => return Err(fail(&format!("error: unsupported option {name}\n"), 7)),
+            },
+            Key::Refused if name == "--db" => {
+                if val.contains('\0') {
+                    return Err(fail("error: --db path is not valid UTF-8\n", 7));
+                }
+                o.db = Some(PathBuf::from(val));
+            }
+            _ => return Err(fail(&format!("error: the port doesn't take {name} here\n"), 7)),
+        }
+    }
+    Ok(o)
+}
+
+#[unconfined]
+#[partial]
+fn env_fmt_of(name: &str) -> EnvFmt {
+    let Ok(raw) = env::var(name) else {
+        return EnvFmt::None;
+    };
+    let low = lowered(write::trimmed(raw.as_bytes()));
+    if low == b"json" {
+        EnvFmt::Json
+    } else if low == b"toon" {
+        EnvFmt::Toon
+    } else if low == b"text" || low == b"plain" || low == b"csv" {
+        EnvFmt::Text
+    } else {
+        EnvFmt::None
+    }
+}
+
+#[unconfined]
+#[partial]
+fn detect_env_fmt() -> EnvFmt {
+    let first = env_fmt_of("BR_OUTPUT_FORMAT");
+    if first != EnvFmt::None {
+        return first;
+    }
+    env_fmt_of("TOON_DEFAULT_FORMAT")
+}
+
+#[unconfined]
+#[partial]
+fn is_tty_color(no_color: bool) -> bool {
+    if no_color || !io::stdout().is_terminal() {
+        return false;
+    }
+    if let Some(v) = env::var_os("NO_COLOR") {
+        if !v.as_bytes().is_empty() {
+            return false;
+        }
+    }
+    if let Ok(term) = env::var("TERM") {
+        if lowered(term.as_bytes()) == b"dumb" {
+            return false;
+        }
+    }
+    true
+}
+
+#[unconfined]
+#[partial]
+fn detect_mode(opts: &Opts) -> OutMode {
+    if opts.json {
+        return OutMode::Json;
+    }
+    if opts.quiet {
+        return OutMode::Quiet;
+    }
+    match detect_env_fmt() {
+        EnvFmt::Json => OutMode::Json,
+        EnvFmt::Toon => OutMode::Toon,
+        EnvFmt::Text => OutMode::Plain,
+        EnvFmt::None => {
+            if is_tty_color(opts.no_color) {
+                OutMode::Rich
+            } else {
+                OutMode::Plain
+            }
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn write_stdout(out: &[u8]) -> u8 {
+    match io::stdout().write_all(out) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+// ---- Environment, YAML, and path helpers
+
+#[unconfined]
+#[partial]
+fn collect_env_pairs() -> Result<Vec<Named>, u8> {
+    let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for (k, v) in env::vars_os() {
+        let kb = k.as_bytes();
+        let vb = v.as_bytes();
+        if std::str::from_utf8(kb).is_err() || std::str::from_utf8(vb).is_err() {
+            return Err(fail("error: non-UTF-8 environment variable\n", 7));
+        }
+        pairs.push((kb.to_vec(), vb.to_vec()));
+    }
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = Vec::new();
+    for (k, v) in pairs {
+        out.push(Named { key: k, text: v });
+    }
+    Ok(out)
+}
+
+fn cli_pairs(opts: &Opts) -> Vec<Named> {
+    let mut out = Vec::new();
+    if let Some(ref db) = opts.db {
+        out.push(Named { key: b"db".to_vec(), text: db.as_os_str().as_bytes().to_vec() });
+    }
+    if let Some(ref actor) = opts.actor {
+        out.push(Named { key: b"actor".to_vec(), text: actor.as_bytes().to_vec() });
+    }
+    if opts.json {
+        out.push(Named { key: b"json".to_vec(), text: b"true".to_vec() });
+    }
+    if opts.no_color {
+        out.push(Named { key: b"display.color".to_vec(), text: b"false".to_vec() });
+    }
+    if opts.no_db {
+        out.push(Named { key: b"no-db".to_vec(), text: b"true".to_vec() });
+    }
+    if opts.no_daemon {
+        out.push(Named { key: b"no-daemon".to_vec(), text: b"true".to_vec() });
+    }
+    if opts.no_flush {
+        out.push(Named { key: b"sync.auto_flush".to_vec(), text: b"false".to_vec() });
+    }
+    if opts.no_import {
+        out.push(Named { key: b"sync.auto_import".to_vec(), text: b"false".to_vec() });
+    }
+    if let Some(lt) = opts.lock_timeout {
+        out.push(Named { key: b"lock-timeout".to_vec(), text: lt.to_string().into_bytes() });
+    }
+    out
+}
+
+fn is_beads_dir_name(name: &OsStr) -> bool {
+    let b = name.as_bytes();
+    b == b".beads" || b == b"_beads"
+}
+
+#[unconfined]
+#[partial]
+fn canonicalize_lossy(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[unconfined]
+#[partial]
+fn normalize_db_override_path(path: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(path) {
+        return c;
+    }
+    let Some(parent) = path.parent() else {
+        return path.to_path_buf();
+    };
+    let Some(fname) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    if parent.as_os_str().is_empty() {
+        return path.to_path_buf();
+    }
+    match fs::canonicalize(parent) {
+        Ok(cp) => cp.join(fname),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn beads_dir_from_db_path(db_path: &Path) -> Option<PathBuf> {
+    let mut cur = db_path.to_path_buf();
+    if cur.file_name().is_some_and(is_beads_dir_name) {
+        return Some(cur);
+    }
+    if cur.is_file() {
+        cur.pop();
+        if cur.file_name().is_some_and(is_beads_dir_name) {
+            return Some(cur);
+        }
+    }
+    for anc in db_path.ancestors() {
+        if anc.file_name().is_some_and(is_beads_dir_name) {
+            return Some(anc.to_path_buf());
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn startup_db_override_from_env() -> Option<PathBuf> {
+    for key in ["BD_DB", "BD_DATABASE", "BEADS_DB"] {
+        if let Some(val) = env::var_os(key) {
+            if !val.as_bytes().is_empty() {
+                return Some(PathBuf::from(val));
+            }
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn beads_dir_override_from_env() -> Option<PathBuf> {
+    let val = env::var("BEADS_DIR").ok()?;
+    if val.trim().is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(val))
+    }
+}
+
+#[unconfined]
+#[partial]
+fn resolve_cache_dir(beads_dir: &Path) -> PathBuf {
+    if let Ok(cache_dir) = env::var("BEADS_CACHE_DIR") {
+        if !cache_dir.is_empty() {
+            return PathBuf::from(cache_dir);
+        }
+    }
+    beads_dir.to_path_buf()
+}
+
+#[unconfined]
+#[partial]
+fn workspace_has_local_database(beads_dir: &Path) -> bool {
+    let mut db_name = "beads.db".to_string();
+    if let Ok(text) = fs::read(beads_dir.join("metadata.json")) {
+        if let Some(tokens) = scan(&text) {
+            if let Some(parts) = split(tokens) {
+                if let [Token::Text(v)] = find(b"database", &parts) {
+                    if let Ok(s) = std::str::from_utf8(v) {
+                        db_name = s.to_string();
+                    }
+                }
+            }
+        }
+    }
+    beads_dir.join(db_name).is_file()
+}
+
+#[unconfined]
+#[partial]
+fn primary_beads_dir_from_git_file(git_file: &Path) -> Option<PathBuf> {
+    let contents = fs::read_to_string(git_file).ok()?;
+    let mut gitdir = "";
+    for line in contents.lines() {
+        if let Some(rest) = line.strip_prefix("gitdir:") {
+            gitdir = rest.trim();
+            break;
+        }
+    }
+    if gitdir.is_empty() {
+        return None;
+    }
+    let raw = Path::new(gitdir);
+    let gitdir_path = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        git_file.parent()?.join(raw)
+    };
+    let common_git_dir = match fs::read_to_string(gitdir_path.join("commondir")) {
+        Ok(pointer) if !pointer.trim().is_empty() => {
+            let p = Path::new(pointer.trim());
+            if p.is_absolute() { p.to_path_buf() } else { gitdir_path.join(p) }
+        }
+        _ => {
+            let worktrees = gitdir_path.parent()?;
+            if worktrees.file_name()? == OsStr::new("worktrees") {
+                worktrees.parent()?.to_path_buf()
+            } else {
+                return None;
+            }
+        }
+    };
+    let common_git_dir = canonicalize_lossy(&common_git_dir);
+    if common_git_dir.file_name()? != OsStr::new(".git") {
+        return None;
+    }
+    let primary = common_git_dir.parent()?.join(".beads");
+    if primary.is_dir() { Some(primary) } else { None }
+}
+
+#[unconfined]
+#[partial]
+fn linked_worktree_primary_beads_dir(workspace_root: &Path, candidate: &Path) -> Option<PathBuf> {
+    let git_file = workspace_root.join(".git");
+    if !git_file.is_file() {
+        return None;
+    }
+    if candidate.join("redirect").is_file() {
+        return None;
+    }
+    if workspace_has_local_database(candidate) {
+        return None;
+    }
+    let primary = primary_beads_dir_from_git_file(&git_file)?;
+    let same = match (fs::canonicalize(&primary), fs::canonicalize(candidate)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => primary == *candidate,
+    };
+    if same { None } else { Some(primary) }
+}
+
+#[unconfined]
+#[partial]
+fn discover_candidate(cli_db: Option<&Path>, optional: bool) -> Result<Option<PathBuf>, u8> {
+    if let Some(db_path) = cli_db {
+        if let Some(dir) = beads_dir_from_db_path(db_path) {
+            if !dir.is_dir() {
+                return Err(fail("error: database override .beads directory not found\n", 7));
+            }
+            return Ok(Some(dir));
+        }
+    }
+    let env_db = startup_db_override_from_env();
+    if let Some(ref db_path) = env_db {
+        if let Some(dir) = beads_dir_from_db_path(db_path) {
+            if !dir.is_dir() {
+                return Err(fail("error: database override .beads directory not found\n", 7));
+            }
+            return Ok(Some(dir));
+        }
+    }
+    if let Some(dir) = beads_dir_override_from_env() {
+        if !dir.is_dir() {
+            return Err(fail("error: BEADS_DIR not found or not a directory\n", 7));
+        }
+        return Ok(Some(dir));
+    }
+
+    let Ok(mut current) = env::current_dir() else {
+        return Err(fail("error: cannot read current directory\n", 7));
+    };
+    let mut linked_git_file: Option<PathBuf> = None;
+    loop {
+        let candidate = current.join(".beads");
+        if candidate.is_dir() {
+            if let Some(primary) = linked_worktree_primary_beads_dir(&current, &candidate) {
+                return Ok(Some(primary));
+            }
+            return Ok(Some(candidate));
+        }
+        let candidate_under = current.join("_beads");
+        if candidate_under.is_dir() {
+            return Ok(Some(candidate_under));
+        }
+        if linked_git_file.is_none() {
+            let gp = current.join(".git");
+            if gp.is_file() {
+                linked_git_file = Some(gp);
+            }
+        }
+        if !current.pop() {
+            break;
+        }
+    }
+    if let Some(ref gf) = linked_git_file {
+        if let Some(primary) = primary_beads_dir_from_git_file(gf) {
+            return Ok(Some(primary));
+        }
+    }
+    if optional && cli_db.is_none() && env_db.is_none() {
+        return Ok(None);
+    }
+    Err(fail("error: not initialized: no .beads directory found\n", 7))
+}
+
+#[unconfined]
+#[partial]
+fn read_redirect(beads_dir: &Path) -> Result<Option<PathBuf>, u8> {
+    let path = beads_dir.join("redirect");
+    if fs::symlink_metadata(&path).is_err() {
+        return Ok(None);
+    }
+    let Ok(bytes) = fs::read(&path) else {
+        return Err(fail("error: cannot read redirect file\n", 7));
+    };
+    if bytes.len() > 4096 {
+        return Err(fail("error: redirect file too large\n", 7));
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Err(fail("error: redirect file is not valid UTF-8\n", 7));
+    };
+    let target = text.trim();
+    if target.is_empty() {
+        return Ok(None);
+    }
+    let raw = Path::new(target);
+    if raw.is_absolute() {
+        Ok(Some(raw.to_path_buf()))
+    } else {
+        Ok(Some(beads_dir.join(raw)))
+    }
+}
+
+#[unconfined]
+#[partial]
+fn follow_redirects(start: &Path) -> Result<PathBuf, u8> {
+    let mut current = canonicalize_lossy(start);
+    let mut visited: Vec<PathBuf> = vec![current.clone()];
+    let mut depth = 0usize;
+    while let Some(next_raw) = read_redirect(&current)? {
+        if depth >= 10 {
+            return Err(fail("error: redirect chain exceeds max depth\n", 7));
+        }
+        let next = canonicalize_lossy(&next_raw);
+        if next == current {
+            break;
+        }
+        if visited.iter().any(|p| p == &next) {
+            return Err(fail("error: redirect loop detected\n", 7));
+        }
+        visited.push(next.clone());
+        current = next;
+        depth += 1;
+    }
+    if !current.is_dir() {
+        return Err(fail("error: redirect target not found\n", 7));
+    }
+    if !current.file_name().is_some_and(is_beads_dir_name) {
+        return Err(fail("error: redirect target must be a .beads or _beads directory\n", 7));
+    }
+    Ok(current)
+}
+
+#[unconfined]
+#[partial]
+fn discover_beads_dir(cli_db: Option<&Path>, optional: bool) -> Result<Option<PathBuf>, u8> {
+    let Some(cand) = discover_candidate(cli_db, optional)? else {
+        return Ok(None);
+    };
+    Ok(Some(follow_redirects(&cand)?))
+}
+
+fn count_part(key: &[u8], parts: &[Part]) -> usize {
+    let mut c = 0usize;
+    for p in parts {
+        if is_same(&p.key, key) {
+            c = c.saturating_add(1);
+        }
+    }
+    c
+}
+
+fn is_text_or_none(val: &[Token], allow_null: bool) -> bool {
+    match val {
+        [] | [Token::Text(_)] => true,
+        [Token::Null] => allow_null,
+        _ => false,
+    }
+}
+
+fn is_u64_or_none(val: &[Token]) -> bool {
+    match val {
+        [] | [Token::Null] => true,
+        [Token::Number(digits)] => {
+            !digits.is_empty() && digits.len() <= 19 && digits.iter().all(|&b| 48 <= b && b <= 57)
+        }
+        _ => false,
+    }
+}
+
+/// Load and validate `metadata.json`, returning `(database, jsonl_export)`.
+#[unconfined]
+#[partial]
+fn load_metadata(beads_dir: &Path) -> Result<(String, String), u8> {
+    let path = beads_dir.join("metadata.json");
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(("beads.db".to_string(), "issues.jsonl".to_string()));
+        }
+        Err(_) => return Err(fail("error: cannot read metadata.json\n", 7)),
+    };
+    if std::str::from_utf8(&bytes).is_err() {
+        return Err(fail("error: metadata.json is not valid UTF-8\n", 7));
+    }
+    let Some(tokens) = scan(&bytes) else {
+        return Err(fail("error: invalid metadata.json\n", 7));
+    };
+    if tokens.first().is_none() {
+        return Err(fail("error: invalid metadata.json\n", 7));
+    }
+    match tokens.as_slice() {
+        [Token::Mark(123), ..] => {}
+        _ => return Err(fail("error: metadata.json is not a JSON object\n", 7)),
+    }
+    let Some(parts) = split(tokens) else {
+        return Err(fail("error: invalid metadata.json\n", 7));
+    };
+    for key in ["database", "jsonl_export", "backend", "deletions_retention_days"] {
+        if count_part(key.as_bytes(), &parts) > 1 {
+            return Err(fail("error: duplicate field in metadata.json\n", 7));
+        }
+    }
+    if !is_text_or_none(find(b"database", &parts), false)
+        || !is_text_or_none(find(b"jsonl_export", &parts), false)
+        || !is_text_or_none(find(b"backend", &parts), true)
+        || !is_u64_or_none(find(b"deletions_retention_days", &parts))
+    {
+        return Err(fail("error: invalid field type in metadata.json\n", 7));
+    }
+    let db = match find(b"database", &parts) {
+        [Token::Text(v)] => {
+            let s = String::from_utf8(v.clone()).unwrap_or_default();
+            if s.trim().is_empty() { "beads.db".to_string() } else { s }
+        }
+        _ => "beads.db".to_string(),
+    };
+    let jsonl = match find(b"jsonl_export", &parts) {
+        [Token::Text(v)] => {
+            let s = String::from_utf8(v.clone()).unwrap_or_default();
+            if s.trim().is_empty() { "issues.jsonl".to_string() } else { s }
+        }
+        _ => "issues.jsonl".to_string(),
+    };
+    Ok((db, jsonl))
+}
+
+fn is_excluded_jsonl(filename: &str) -> bool {
+    Path::new(filename)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|base| EXCLUDED_JSONL_FILES.contains(&base))
+}
+
+#[unconfined]
+#[partial]
+fn discover_jsonl(dir: &Path) -> Option<PathBuf> {
+    let issues = dir.join("issues.jsonl");
+    if issues.is_file() {
+        return Some(issues);
+    }
+    let legacy = dir.join("beads.jsonl");
+    if legacy.is_file() {
+        return Some(legacy);
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn resolve_paths(beads_dir: &Path, db_override: Option<&Path>) -> Result<(PathBuf, PathBuf), u8> {
+    let (meta_db, meta_jsonl) = load_metadata(beads_dir)?;
+    let norm_override = db_override.map(normalize_db_override_path);
+    let db_path = match &norm_override {
+        Some(ov) => ov.clone(),
+        None => {
+            let cand = PathBuf::from(&meta_db);
+            if cand.is_absolute() { cand } else { resolve_cache_dir(beads_dir).join(cand) }
+        }
+    };
+    let jsonl_path = if let Ok(env_jsonl) = env::var("BEADS_JSONL") {
+        if !env_jsonl.trim().is_empty() {
+            PathBuf::from(env_jsonl)
+        } else {
+            resolve_jsonl_no_env(beads_dir, &meta_jsonl, norm_override.as_deref())
+        }
+    } else {
+        resolve_jsonl_no_env(beads_dir, &meta_jsonl, norm_override.as_deref())
+    };
+    Ok((db_path, jsonl_path))
+}
+
+#[unconfined]
+#[partial]
+fn resolve_jsonl_no_env(beads_dir: &Path, meta_jsonl: &str, db_override: Option<&Path>) -> PathBuf {
+    if meta_jsonl != "issues.jsonl" && !is_excluded_jsonl(meta_jsonl) {
+        let cand = PathBuf::from(meta_jsonl);
+        return if cand.is_absolute() { cand } else { beads_dir.join(cand) };
+    }
+    if let Some(ov) = db_override {
+        return match ov.parent() {
+            Some(parent) => discover_jsonl(parent).unwrap_or_else(|| parent.join("issues.jsonl")),
+            None => beads_dir.join("issues.jsonl"),
+        };
+    }
+    discover_jsonl(beads_dir).unwrap_or_else(|| beads_dir.join("issues.jsonl"))
+}
+
+#[unconfined]
+#[partial]
+fn get_user_config_path() -> Option<PathBuf> {
+    let home = env::var("HOME").ok()?;
+    let root = PathBuf::from(home).join(".config");
+    let beads_p = root.join("beads").join("config.yaml");
+    if beads_p.exists() {
+        return Some(beads_p);
+    }
+    let bd_p = root.join("bd").join("config.yaml");
+    if bd_p.exists() {
+        return Some(bd_p);
+    }
+    Some(beads_p)
+}
+
+#[unconfined]
+#[partial]
+fn get_legacy_user_config_path() -> Option<PathBuf> {
+    let home = env::var("HOME").ok()?;
+    Some(PathBuf::from(home).join(".beads").join("config.yaml"))
+}
+
+#[unconfined]
+#[partial]
+fn read_opt_file(path: Option<&Path>) -> Result<Option<Vec<u8>>, u8> {
+    let Some(p) = path else {
+        return Ok(None);
+    };
+    match fs::read(p) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(fail("error: cannot read config file\n", 7)),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn read_opt_jsonl(path: &Path) -> Option<Vec<u8>> {
+    if !path.is_file() {
+        return None;
+    }
+    fs::read(path).ok()
+}
+
+#[unconfined]
+#[partial]
+fn db_override_from_layer(beads_dir: &Path, layer: &ConfigLayer) -> Option<PathBuf> {
+    for it in &layer.startup {
+        if it.key.as_slice() == b"db" {
+            if let Ok(s) = std::str::from_utf8(&it.text) {
+                let t = s.trim();
+                if !t.is_empty() {
+                    let p = PathBuf::from(t);
+                    return Some(if p.is_absolute() { p } else { resolve_cache_dir(beads_dir).join(p) });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn layer_no_db(layer: &ConfigLayer) -> bool {
+    for it in &layer.startup {
+        if it.key.as_slice() == b"no_db" {
+            let low = lowered(write::trimmed(&it.text));
+            return low == b"true" || low == b"1" || low == b"yes";
+        }
+    }
+    false
+}
+
+#[unconfined]
+#[partial]
+fn resolve_startup_paths(
+    beads_dir: &Path,
+    cli_db: Option<&Path>,
+    startup: &ConfigLayer,
+) -> Result<(PathBuf, PathBuf), u8> {
+    let effective_ov = match cli_db {
+        Some(p) => Some(p.to_path_buf()),
+        None => db_override_from_layer(beads_dir, startup),
+    };
+    resolve_paths(beads_dir, effective_ov.as_deref())
+}
+
+// ---- Locks & atomic YAML writes
+
+#[unconfined]
+#[partial]
+fn lock_regular(path: &Path, wait_ms: u64) -> Option<File> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.file_type().is_file() {
+            return None;
+        }
+    }
+    let file = OpenOptions::new().read(true).write(true).create(true).open(path).ok()?;
+    let mut waited = 0u64;
+    loop {
+        if file.try_lock().is_ok() {
+            return Some(file);
+        }
+        if wait_ms <= waited {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(10));
+        waited = waited.saturating_add(10);
+    }
+}
+
+#[unconfined]
+#[partial]
+fn db_authority_lock_path(tag: &[u8], prefix: &str, db_path: &Path) -> Option<PathBuf> {
+    let parent = db_path.parent()?;
+    let fname = db_path.file_name()?;
+    let canon_parent = fs::canonicalize(parent).ok()?;
+    let mut key = tag.to_vec();
+    key.extend_from_slice(canon_parent.as_os_str().as_bytes());
+    key.push(47);
+    key.extend_from_slice(fname.as_bytes());
+    let hex = String::from_utf8(sha256(&key).get(..24)?.to_vec()).ok()?;
+    Some(canon_parent.join(format!("{prefix}{hex}.lock")))
+}
+
+#[unconfined]
+#[partial]
+fn acquire_write_locks(beads_dir: &Path, db_path: &Path, wait_ms: u64) -> Result<(File, File), u8> {
+    let ws_lock = lock_regular(&beads_dir.join(".write.lock"), wait_ms)
+        .ok_or_else(|| fail("error: cannot acquire workspace write lock\n", 7))?;
+    let db_lock_path = db_authority_lock_path(
+        b"beads-rust-database-write-authority-v1\0",
+        ".br-db-write-",
+        db_path,
+    )
+    .ok_or_else(|| fail("error: cannot resolve database write lock path\n", 7))?;
+    let db_lock = lock_regular(&db_lock_path, wait_ms)
+        .ok_or_else(|| fail("error: cannot acquire database write lock\n", 7))?;
+    Ok((ws_lock, db_lock))
+}
+
+#[unconfined]
+#[partial]
+fn touch_opener_lease(db_path: &Path) -> Result<(), u8> {
+    let Some(lease_path) = db_authority_lock_path(
+        b"beads-rust-database-openers-v1\0",
+        ".br-db-openers-",
+        db_path,
+    ) else {
+        return Err(fail("error: cannot resolve opener lease path\n", 7));
+    };
+    let Some(file) = lock_regular(&lease_path, 0) else {
+        return Err(fail("error: cannot acquire opener lease\n", 7));
+    };
+    drop(file);
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn validate_edit_target(path: &Path) -> Result<Option<fs::Permissions>, u8> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(fail("error: refusing to edit symlink or non-regular config file\n", 7));
+            }
+            Ok(Some(meta.permissions()))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(fail("error: cannot stat config file\n", 7)),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn write_config_atomically(path: &Path, content: &[u8]) -> Result<(), u8> {
+    let perms = validate_edit_target(path)?;
+    if let Some(parent) = path.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return Err(fail("error: cannot create config directory\n", 7));
+        }
+    }
+    let pid = std::process::id();
+    let mut temp_path: Option<PathBuf> = None;
+    let mut temp_file: Option<File> = None;
+    for attempt in 0..64u32 {
+        let ext = if attempt == 0 {
+            format!("yaml.{pid}.tmp")
+        } else {
+            format!("yaml.{pid}.{attempt}.tmp")
+        };
+        let cand = path.with_extension(ext);
+        match OpenOptions::new().write(true).create_new(true).open(&cand) {
+            Ok(f) => {
+                temp_path = Some(cand);
+                temp_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(fail("error: cannot create temp config file\n", 7)),
+        }
+    }
+    let (Some(tp), Some(mut tf)) = (temp_path, temp_file) else {
+        return Err(fail("error: cannot allocate temp config file\n", 7));
+    };
+    if let Some(p) = perms {
+        let _ = tf.set_permissions(p);
+    }
+    let ok = tf.write_all(content).is_ok() && tf.sync_all().is_ok();
+    drop(tf);
+    if !ok || fs::rename(&tp, path).is_err() {
+        let _ = fs::remove_file(&tp);
+        return Err(fail("error: failed to write config file\n", 7));
+    }
+    Ok(())
+}
+
+// ---- `info` engine block helpers
+
+#[unconfined]
+#[partial]
+fn age_seconds(meta: &fs::Metadata, now_secs: u64) -> Option<u64> {
+    let modified = meta.modified().ok()?;
+    let mtime = modified.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    if now_secs >= mtime { Some(now_secs - mtime) } else { None }
+}
+
+#[unconfined]
+#[partial]
+fn engine_entry_of(path: &Path, now_secs: u64) -> Option<EngineEntry> {
+    let meta = fs::metadata(path).ok()?;
+    let file = path.as_os_str().as_bytes().to_vec();
+    let name = path.file_name().map(|n| n.as_bytes().to_vec()).unwrap_or_default();
+    Some(EngineEntry {
+        file,
+        name,
+        size: meta.len(),
+        age_s: age_seconds(&meta, now_secs),
+    })
+}
+
+#[unconfined]
+#[partial]
+fn probe_lease_held(path: &Path) -> Option<bool> {
+    let file = File::open(path).ok()?;
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            Some(false)
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Some(true),
+        Err(_) => None,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn collect_opener_lease(db_path: &Path, now_secs: u64) -> Option<LeaseInfo> {
+    let parent = db_path.parent()?;
+    let entries = fs::read_dir(parent).ok()?;
+    let mut leases: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else { continue; };
+        let p = entry.path();
+        let ext_ok = p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("lock"));
+        let name_ok = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(".br-db-openers-"));
+        if ext_ok && name_ok {
+            leases.push(p);
+        }
+    }
+    leases.sort();
+    let first = leases.into_iter().next()?;
+    let age_s = fs::metadata(&first).ok().and_then(|m| age_seconds(&m, now_secs));
+    Some(LeaseInfo {
+        file: first.as_os_str().as_bytes().to_vec(),
+        age_s,
+        held: probe_lease_held(&first),
+    })
+}
+
+#[unconfined]
+#[partial]
+fn collect_recovery(beads_dir: &Path, now_secs: u64) -> (Vec<EngineEntry>, bool) {
+    let root = beads_dir.join(".br_recovery");
+    let Ok(entries) = fs::read_dir(&root) else {
+        return (Vec::new(), false);
+    };
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else { continue; };
+        let p = entry.path();
+        if p.is_dir() {
+            match fs::read_dir(&p) {
+                Ok(inner) => {
+                    for child in inner {
+                        if let Ok(child) = child {
+                            paths.push(child.path());
+                        }
+                    }
+                }
+                Err(_) => paths.push(p),
+            }
+        } else {
+            paths.push(p);
+        }
+    }
+    paths.sort();
+    let truncated = paths.len() > 50;
+    if paths.len() > 50 {
+        paths.truncate(50);
+    }
+    let mut out = Vec::new();
+    for p in &paths {
+        if let Some(e) = engine_entry_of(p, now_secs) {
+            out.push(e);
+        }
+    }
+    (out, truncated)
+}
+
+// ---- Command handlers
+
+#[unconfined]
+#[partial]
+fn run_version(opts: &Opts) -> u8 {
+    if opts.short {
+        let out = setting::version_page(true, false, opts.quiet);
+        return write_stdout(&out);
+    }
+    if opts.check {
+        return fail(DISC_042, 7);
+    }
+    let mode = detect_mode(opts);
+    match mode {
+        OutMode::Toon | OutMode::Rich => fail(DISC_041, 7),
+        OutMode::Json => write_stdout(&setting::version_page(false, true, false)),
+        OutMode::Quiet => 0,
+        OutMode::Plain => write_stdout(&setting::version_page(false, false, false)),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn run_where(opts: &Opts) -> u8 {
+    let mode = detect_mode(opts);
+    if mode == OutMode::Toon || mode == OutMode::Rich {
+        return fail(DISC_041, 7);
+    }
+    let env_pairs = match collect_env_pairs() {
+        Ok(p) => p,
+        Err(st) => return st,
+    };
+    let Some(source_dir) = (match discover_candidate(opts.db.as_deref(), true) {
+        Ok(c) => c,
+        Err(st) => return st,
+    }) else {
+        return fail("error: not initialized: no .beads directory found\n", 7);
+    };
+    let final_dir = match follow_redirects(&source_dir) {
+        Ok(d) => d,
+        Err(st) => return st,
+    };
+    let legacy_yaml = match read_opt_file(get_legacy_user_config_path().as_deref()) {
+        Ok(y) => y,
+        Err(st) => return st,
+    };
+    let user_yaml = match read_opt_file(get_user_config_path().as_deref()) {
+        Ok(y) => y,
+        Err(st) => return st,
+    };
+    let project_yaml = match read_opt_file(Some(&final_dir.join("config.yaml"))) {
+        Ok(y) => y,
+        Err(st) => return st,
+    };
+    let startup = match setting::build_startup_layer(&legacy_yaml, &user_yaml, &project_yaml, &env_pairs) {
+        Ok(l) => l,
+        Err(_) => return fail(DISC_104, 7),
+    };
+    let (db_path, jsonl_path) = match resolve_startup_paths(&final_dir, opts.db.as_deref(), &startup) {
+        Ok(p) => p,
+        Err(st) => return st,
+    };
+    let no_db = opts.no_db || layer_no_db(&startup);
+    let _locks = if !no_db {
+        match acquire_write_locks(&final_dir, &db_path, opts.lock_timeout.unwrap_or(30000)) {
+            Ok(l) => Some(l),
+            Err(st) => return st,
+        }
+    } else {
+        None
+    };
+
+    let canon_final = canonicalize_lossy(&final_dir);
+    let canon_db = canonicalize_lossy(&db_path);
+    let canon_jsonl = canonicalize_lossy(&jsonl_path);
+    let redirected_from = if final_dir == source_dir {
+        None
+    } else {
+        Some(canonicalize_lossy(&source_dir).as_os_str().as_bytes().to_vec())
+    };
+
+    let now_secs = write::now(opts.now).seconds;
+    let (db_cfg_prefix, db_first_id) = match inspect::inspect_db(&db_path, now_secs, false) {
+        InspectOutcome::Missing => (None, None),
+        InspectOutcome::Unreadable => return fail(DISC_104, 7),
+        InspectOutcome::Ok(info) => {
+            if !no_db && info.has_pending_merge {
+                // Pending merge is fine for read-only `where` unless we can't verify
+            }
+            (info.db_config_prefix, info.first_id_rowid)
+        }
+    };
+    let jsonl = read_opt_jsonl(&jsonl_path);
+    let is_json = mode == OutMode::Json;
+    let out = match setting::where_run(
+        is_json,
+        canon_final.as_os_str().as_bytes(),
+        &redirected_from,
+        canon_db.as_os_str().as_bytes(),
+        canon_jsonl.as_os_str().as_bytes(),
+        &legacy_yaml,
+        &user_yaml,
+        &project_yaml,
+        &env_pairs,
+        &db_cfg_prefix,
+        &db_first_id,
+        &jsonl,
+    ) {
+        Ok(b) => b,
+        Err(_) => return fail(DISC_104, 7),
+    };
+    if mode == OutMode::Quiet {
+        return 0;
+    }
+    write_stdout(&out)
+}
+
+#[unconfined]
+#[partial]
+fn run_info(opts: &Opts) -> u8 {
+    let mode = detect_mode(opts);
+    if opts.whats_new || opts.thanks {
+        return match mode {
+            OutMode::Toon | OutMode::Rich => fail(DISC_041, 7),
+            OutMode::Json => write_stdout(&setting::info_message(opts.whats_new, true, false)),
+            OutMode::Quiet => 0,
+            OutMode::Plain => write_stdout(&setting::info_message(opts.whats_new, false, false)),
+        };
+    }
+    if mode == OutMode::Toon || mode == OutMode::Rich {
+        return fail(DISC_041, 7);
+    }
+    let env_pairs = match collect_env_pairs() {
+        Ok(p) => p,
+        Err(st) => return st,
+    };
+    let Some(beads_dir) = (match discover_beads_dir(opts.db.as_deref(), false) {
+        Ok(d) => d,
+        Err(st) => return st,
+    }) else {
+        return fail("error: not initialized: no .beads directory found\n", 7);
+    };
+    let legacy_yaml = match read_opt_file(get_legacy_user_config_path().as_deref()) {
+        Ok(y) => y,
+        Err(st) => return st,
+    };
+    let user_yaml = match read_opt_file(get_user_config_path().as_deref()) {
+        Ok(y) => y,
+        Err(st) => return st,
+    };
+    let project_yaml = match read_opt_file(Some(&beads_dir.join("config.yaml"))) {
+        Ok(y) => y,
+        Err(st) => return st,
+    };
+    let startup = match setting::build_startup_layer(&legacy_yaml, &user_yaml, &project_yaml, &env_pairs) {
+        Ok(l) => l,
+        Err(_) => return fail(DISC_104, 7),
+    };
+    let (db_path, jsonl_path) = match resolve_startup_paths(&beads_dir, opts.db.as_deref(), &startup) {
+        Ok(p) => p,
+        Err(st) => return st,
+    };
+    let no_db = opts.no_db || layer_no_db(&startup);
+    let _locks = if !no_db {
+        match acquire_write_locks(&beads_dir, &db_path, opts.lock_timeout.unwrap_or(30000)) {
+            Ok(l) => {
+                if db_path.is_file() {
+                    if let Err(st) = touch_opener_lease(&db_path) {
+                        return st;
+                    }
+                }
+                Some(l)
+            }
+            Err(st) => return st,
+        }
+    } else {
+        None
+    };
+
+    let now_secs = write::now(opts.now).seconds;
+    let inspected = match inspect::inspect_db(&db_path, now_secs, opts.projections) {
+        InspectOutcome::Missing => None,
+        InspectOutcome::Unreadable => return fail(DISC_104, 7),
+        InspectOutcome::Ok(d) => Some(d),
+    };
+    let is_json = mode == OutMode::Json;
+    if is_json {
+        if let Some(ref d) = inspected {
+            if d.config.len() >= 2 {
+                // HashMap iteration order in br is random when >= 2 rows exist in DB `config` table
+                return fail(DISC_104, 7);
+            }
+        }
+    }
+
+    let db_str = db_path.to_string_lossy().into_owned();
+    let mut sidecars = Vec::new();
+    for suffix in SIDECAR_SUFFIXES {
+        let sp = PathBuf::from(format!("{db_str}{suffix}"));
+        if let Some(entry) = engine_entry_of(&sp, now_secs) {
+            sidecars.push(entry);
+        }
+    }
+    let lease = collect_opener_lease(&db_path, now_secs);
+    let (recovery, recovery_truncated) = collect_recovery(&beads_dir, now_secs);
+    let db_size = fs::metadata(&db_path).ok().map(|m| m.len());
+    let jsonl_size = fs::metadata(&jsonl_path).ok().map(|m| m.len());
+    let jsonl = read_opt_jsonl(&jsonl_path);
+
+    let (issue_count, config_vec, schema_data, proj_data, db_detected_prefix) = match inspected {
+        None => (None, Vec::new(), None, None, None),
+        Some(d) => {
+            let sd = if opts.schema { Some(inspect::into_schema(&d)) } else { None };
+            (d.issue_count, d.config, sd, d.projections, d.detected_prefix)
+        }
+    };
+
+    let info_data = InfoData {
+        database_path: canonicalize_lossy(&db_path).as_os_str().as_bytes().to_vec(),
+        engine_database: db_path.as_os_str().as_bytes().to_vec(),
+        beads_dir: canonicalize_lossy(&beads_dir).as_os_str().as_bytes().to_vec(),
+        sidecars,
+        lease,
+        recovery,
+        recovery_truncated,
+        issue_count,
+        config: config_vec,
+        schema: schema_data,
+        projections: proj_data,
+        db_size,
+        jsonl_path: canonicalize_lossy(&jsonl_path).as_os_str().as_bytes().to_vec(),
+        jsonl_size,
+        startup_runtime: startup.runtime,
+        db_detected_prefix,
+        jsonl,
+    };
+
+    let out = setting::info_page(is_json, &info_data);
+    if mode == OutMode::Quiet {
+        return 0;
+    }
+    write_stdout(&out)
+}
+
+#[unconfined]
+#[partial]
+fn run_config_path(opts: &Opts) -> u8 {
+    let mode = detect_mode(opts);
+    let beads_dir = match discover_beads_dir(opts.db.as_deref(), true) {
+        Ok(d) => d,
+        Err(st) => return st,
+    };
+    if let Some(ref dir) = beads_dir {
+        if let Err(st) = resolve_paths(dir, opts.db.as_deref()) {
+            return st;
+        }
+    }
+    let user_p = get_user_config_path();
+    let legacy_p = get_legacy_user_config_path();
+    let project_p = beads_dir.map(|d| d.join("config.yaml"));
+    let pd = PathData {
+        user_exists: user_p.as_ref().is_some_and(|p| p.exists()),
+        user_config: user_p.map(|p| p.as_os_str().as_bytes().to_vec()),
+        legacy_exists: legacy_p.as_ref().is_some_and(|p| p.exists()),
+        legacy_user_config: legacy_p.map(|p| p.as_os_str().as_bytes().to_vec()),
+        project_exists: project_p.as_ref().is_some_and(|p| p.exists()),
+        project_config: project_p.map(|p| p.as_os_str().as_bytes().to_vec()),
+    };
+    if mode == OutMode::Quiet {
+        return 0;
+    }
+    let is_json = mode == OutMode::Json;
+    write_stdout(&setting::config_path_page(is_json, &pd))
+}
+
+#[unconfined]
+#[partial]
+fn run_config_schema(opts: &Opts) -> u8 {
+    let fmt = opts.schema_format.as_deref().unwrap_or("text");
+    let env_fmt = detect_env_fmt();
+    let outer_json = opts.json || (!opts.quiet && env_fmt == EnvFmt::Json);
+    if outer_json || fmt == "json" {
+        return write_stdout(&setting::config_schema_page(true));
+    }
+    if fmt == "toon" {
+        return fail(DISC_041, 7);
+    }
+    write_stdout(&setting::config_schema_page(false))
+}
+
+#[unconfined]
+#[partial]
+fn run_config_list(opts: &Opts) -> u8 {
+    let mode = detect_mode(opts);
+    if mode == OutMode::Rich {
+        return fail(DISC_041, 7);
+    }
+    let env_pairs = match collect_env_pairs() {
+        Ok(p) => p,
+        Err(st) => return st,
+    };
+    let beads_dir = match discover_beads_dir(opts.db.as_deref(), true) {
+        Ok(d) => d,
+        Err(st) => return st,
+    };
+    let legacy_yaml = match read_opt_file(get_legacy_user_config_path().as_deref()) {
+        Ok(y) => y,
+        Err(st) => return st,
+    };
+    let user_yaml = match read_opt_file(get_user_config_path().as_deref()) {
+        Ok(y) => y,
+        Err(st) => return st,
+    };
+    let project_yaml = match beads_dir.as_ref() {
+        Some(dir) => match read_opt_file(Some(&dir.join("config.yaml"))) {
+            Ok(y) => y,
+            Err(st) => return st,
+        },
+        None => None,
+    };
+
+    // Startup lock check + resolved paths if workspace exists
+    let mut resolved_ws_paths: Option<(PathBuf, PathBuf)> = None;
+    let _locks = if let Some(ref dir) = beads_dir {
+        let startup = match setting::build_startup_layer(&legacy_yaml, &user_yaml, &project_yaml, &env_pairs) {
+            Ok(l) => l,
+            Err(_) => return fail(DISC_104, 7),
+        };
+        let (startup_db, startup_jsonl) = match resolve_startup_paths(dir, opts.db.as_deref(), &startup) {
+            Ok(p) => p,
+            Err(st) => return st,
+        };
+        resolved_ws_paths = Some((startup_db.clone(), startup_jsonl));
+        let no_db = opts.no_db || layer_no_db(&startup);
+        if !no_db {
+            match acquire_write_locks(dir, &startup_db, opts.lock_timeout.unwrap_or(30000)) {
+                Ok(l) => Some(l),
+                Err(st) => return st,
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let is_json = mode == OutMode::Json;
+    let out = if opts.project_only {
+        if beads_dir.is_none() {
+            setting::config_list_no_project(is_json)
+        } else {
+            match setting::config_list_single_run(is_json, b"Project", &project_yaml) {
+                Ok(b) => b,
+                Err(_) => return fail(DISC_104, 7),
+            }
+        }
+    } else if opts.user_only {
+        match setting::config_list_single_run(is_json, b"User", &user_yaml) {
+            Ok(b) => b,
+            Err(_) => return fail(DISC_104, 7),
+        }
+    } else {
+        let (jsonl, db_pairs) = if let Some((ref db_p, ref jsonl_p)) = resolved_ws_paths {
+            let now_secs = write::now(opts.now).seconds;
+            let db_cfg = match inspect::inspect_db(db_p, now_secs, false) {
+                InspectOutcome::Missing => Vec::new(),
+                InspectOutcome::Unreadable => return fail(DISC_104, 7),
+                InspectOutcome::Ok(d) => d.config,
+            };
+            (read_opt_jsonl(jsonl_p), db_cfg)
+        } else {
+            (None, Vec::new())
+        };
+        let c_pairs = cli_pairs(opts);
+        let env_user = env::var("USER").ok().map(|s| s.into_bytes());
+        match setting::config_list_merged_run(
+            is_json,
+            &jsonl,
+            &db_pairs,
+            &legacy_yaml,
+            &user_yaml,
+            &project_yaml,
+            &env_pairs,
+            &c_pairs,
+            &env_user,
+        ) {
+            Ok(b) => b,
+            Err(_) => return fail(DISC_104, 7),
+        }
+    };
+    if mode == OutMode::Quiet {
+        return 0;
+    }
+    write_stdout(&out)
+}
+
+#[unconfined]
+#[partial]
+fn run_config_get(opts: &Opts, raw_key: &str) -> u8 {
+    let mode = detect_mode(opts);
+    if mode == OutMode::Rich {
+        return fail(DISC_041, 7);
+    }
+    let env_pairs = match collect_env_pairs() {
+        Ok(p) => p,
+        Err(st) => return st,
+    };
+    let beads_dir = match discover_beads_dir(opts.db.as_deref(), true) {
+        Ok(d) => d,
+        Err(st) => return st,
+    };
+    let legacy_yaml = match read_opt_file(get_legacy_user_config_path().as_deref()) {
+        Ok(y) => y,
+        Err(st) => return st,
+    };
+    let user_yaml = match read_opt_file(get_user_config_path().as_deref()) {
+        Ok(y) => y,
+        Err(st) => return st,
+    };
+    let project_yaml = match beads_dir.as_ref() {
+        Some(dir) => match read_opt_file(Some(&dir.join("config.yaml"))) {
+            Ok(y) => y,
+            Err(st) => return st,
+        },
+        None => None,
+    };
+
+    let mut resolved_ws_paths: Option<(PathBuf, PathBuf)> = None;
+    let _locks = if let Some(ref dir) = beads_dir {
+        let startup = match setting::build_startup_layer(&legacy_yaml, &user_yaml, &project_yaml, &env_pairs) {
+            Ok(l) => l,
+            Err(_) => return fail(DISC_104, 7),
+        };
+        let (startup_db, startup_jsonl) = match resolve_startup_paths(dir, opts.db.as_deref(), &startup) {
+            Ok(p) => p,
+            Err(st) => return st,
+        };
+        resolved_ws_paths = Some((startup_db.clone(), startup_jsonl));
+        let no_db = opts.no_db || layer_no_db(&startup);
+        if !no_db {
+            match acquire_write_locks(dir, &startup_db, opts.lock_timeout.unwrap_or(30000)) {
+                Ok(l) => Some(l),
+                Err(st) => return st,
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let (jsonl, db_pairs, eff_db, db_exists) = if let Some((ref db_p, ref jsonl_p)) = resolved_ws_paths {
+        let now_secs = write::now(opts.now).seconds;
+        let db_cfg = match inspect::inspect_db(db_p, now_secs, false) {
+            InspectOutcome::Missing => Vec::new(),
+            InspectOutcome::Unreadable => return fail(DISC_104, 7),
+            InspectOutcome::Ok(d) => d.config,
+        };
+        let exists = db_p.exists();
+        let eff = Some(db_p.as_os_str().as_bytes().to_vec());
+        (read_opt_jsonl(jsonl_p), db_cfg, eff, exists)
+    } else {
+        (None, Vec::new(), None, false)
+    };
+    let c_pairs = cli_pairs(opts);
+    let is_json = mode == OutMode::Json;
+    let out = match setting::config_get_run(
+        is_json,
+        raw_key.as_bytes(),
+        &jsonl,
+        &db_pairs,
+        &legacy_yaml,
+        &user_yaml,
+        &project_yaml,
+        &env_pairs,
+        &c_pairs,
+        &eff_db,
+        db_exists,
+    ) {
+        Ok(b) => b,
+        Err(_) => return fail(&format!("error: config key not found: {raw_key}\n"), 7),
+    };
+    if mode == OutMode::Quiet {
+        return 0;
+    }
+    write_stdout(&out)
+}
+
+#[unconfined]
+#[partial]
+fn run_config_set(opts: &Opts, words: &[String]) -> u8 {
+    let mode = detect_mode(opts);
+    if mode == OutMode::Rich {
+        return fail(DISC_041, 7);
+    }
+    let env_pairs = match collect_env_pairs() {
+        Ok(p) => p,
+        Err(st) => return st,
+    };
+    let beads_dir = match discover_beads_dir(opts.db.as_deref(), true) {
+        Ok(d) => d,
+        Err(st) => return st,
+    };
+
+    // `main.rs` takes write locks BEFORE argument errors whenever a workspace exists (even with `--no-db`!)
+    let _locks = if let Some(ref dir) = beads_dir {
+        let legacy_yaml = match read_opt_file(get_legacy_user_config_path().as_deref()) {
+            Ok(y) => y,
+            Err(st) => return st,
+        };
+        let user_yaml = match read_opt_file(get_user_config_path().as_deref()) {
+            Ok(y) => y,
+            Err(st) => return st,
+        };
+        let project_yaml = match read_opt_file(Some(&dir.join("config.yaml"))) {
+            Ok(y) => y,
+            Err(st) => return st,
+        };
+        let startup = match setting::build_startup_layer(&legacy_yaml, &user_yaml, &project_yaml, &env_pairs) {
+            Ok(l) => l,
+            Err(_) => return fail(DISC_104, 7),
+        };
+        let (startup_db, _) = match resolve_startup_paths(dir, opts.db.as_deref(), &startup) {
+            Ok(p) => p,
+            Err(st) => return st,
+        };
+        match acquire_write_locks(dir, &startup_db, opts.lock_timeout.unwrap_or(30000)) {
+            Ok(l) => {
+                // Pending merge gate
+                let now_secs = write::now(opts.now).seconds;
+                match inspect::inspect_db(&startup_db, now_secs, false) {
+                    InspectOutcome::Ok(d) if d.has_pending_merge => {
+                        return fail("error: pending sync merge in progress\n", 7);
+                    }
+                    InspectOutcome::Unreadable => return fail(DISC_104, 7),
+                    _ => {}
+                }
+                Some(l)
+            }
+            Err(st) => return st,
+        }
+    } else {
+        None
+    };
+
+    let (key, val): (&str, &str) = match words {
+        [one] => match one.split_once('=') {
+            Some(pair) => pair,
+            None => return fail("error: invalid format; use key=value or key value\n", 7),
+        },
+        [k, v] => (k.as_str(), v.as_str()),
+        _ => return fail("error: invalid number of arguments\n", 7),
+    };
+
+    let (target_path, is_project) = match &beads_dir {
+        Some(dir) => (dir.join("config.yaml"), true),
+        None => match get_user_config_path() {
+            Some(p) => (p, false),
+            None => return fail("error: HOME environment variable not set\n", 7),
+        },
+    };
+    if let Err(st) = validate_edit_target(&target_path) {
+        return st;
+    }
+    let existing = match fs::read(&target_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return fail("error: cannot read config file\n", 7),
+    };
+    let is_json = mode == OutMode::Json;
+    let SetResult { out, file } = match setting::config_set(
+        is_json,
+        is_project,
+        key.as_bytes(),
+        val.as_bytes(),
+        target_path.as_os_str().as_bytes(),
+        &existing,
+    ) {
+        Ok(r) => r,
+        Err(_) => return fail(DISC_104, 7),
+    };
+    if let Some(warn) = setting::unknown_key_warning(key.as_bytes()) {
+        let _ = io::stderr().write_all(b"warning: ");
+        let _ = io::stderr().write_all(&warn);
+        let _ = io::stderr().write_all(b"\n");
+    }
+    if let Err(st) = write_config_atomically(&target_path, &file) {
+        return st;
+    }
+    if mode == OutMode::Quiet {
+        return 0;
+    }
+    write_stdout(&out)
+}
+
+#[unconfined]
+#[partial]
+fn prepare_yaml_del(path: &Path, key: &[u8]) -> Result<Option<(PathBuf, Vec<u8>)>, u8> {
+    if fs::symlink_metadata(path).is_err() {
+        return Ok(None);
+    }
+    validate_edit_target(path)?;
+    let existing = match fs::read(path) {
+        Ok(b) => b,
+        Err(_) => return Err(fail("error: cannot read config file\n", 7)),
+    };
+    let DeleteResult { changed, file } = match setting::config_delete_file(key, &existing) {
+        Ok(r) => r,
+        Err(_) => return Err(fail(DISC_104, 7)),
+    };
+    if changed { Ok(Some((path.to_path_buf(), file))) } else { Ok(None) }
+}
+
+#[unconfined]
+#[partial]
+fn run_config_delete(opts: &Opts, key: &str) -> u8 {
+    let mode = detect_mode(opts);
+    if mode == OutMode::Rich {
+        return fail(DISC_041, 7);
+    }
+    let env_pairs = match collect_env_pairs() {
+        Ok(p) => p,
+        Err(st) => return st,
+    };
+    let beads_dir = match discover_beads_dir(opts.db.as_deref(), true) {
+        Ok(d) => d,
+        Err(st) => return st,
+    };
+    if beads_dir.is_some() && !opts.no_db {
+        // Without --no-db inside a workspace, br opens and mutates SQLite config table (DISC-104)
+        return fail(DISC_104, 7);
+    }
+
+    // Take write locks inside workspace (matches main.rs pending-merge gate even with --no-db)
+    let _locks = if let Some(ref dir) = beads_dir {
+        let legacy_yaml = match read_opt_file(get_legacy_user_config_path().as_deref()) {
+            Ok(y) => y,
+            Err(st) => return st,
+        };
+        let user_yaml = match read_opt_file(get_user_config_path().as_deref()) {
+            Ok(y) => y,
+            Err(st) => return st,
+        };
+        let project_yaml = match read_opt_file(Some(&dir.join("config.yaml"))) {
+            Ok(y) => y,
+            Err(st) => return st,
+        };
+        let startup = match setting::build_startup_layer(&legacy_yaml, &user_yaml, &project_yaml, &env_pairs) {
+            Ok(l) => l,
+            Err(_) => return fail(DISC_104, 7),
+        };
+        let (startup_db, _) = match resolve_startup_paths(dir, opts.db.as_deref(), &startup) {
+            Ok(p) => p,
+            Err(st) => return st,
+        };
+        match acquire_write_locks(dir, &startup_db, opts.lock_timeout.unwrap_or(30000)) {
+            Ok(l) => {
+                let now_secs = write::now(opts.now).seconds;
+                match inspect::inspect_db(&startup_db, now_secs, false) {
+                    InspectOutcome::Ok(d) if d.has_pending_merge => {
+                        return fail("error: pending sync merge in progress\n", 7);
+                    }
+                    InspectOutcome::Unreadable => return fail(DISC_104, 7),
+                    _ => {}
+                }
+                Some(l)
+            }
+            Err(st) => return st,
+        }
+    } else {
+        None
+    };
+
+    let prep_proj = match &beads_dir {
+        Some(dir) => match prepare_yaml_del(&dir.join("config.yaml"), key.as_bytes()) {
+            Ok(p) => p,
+            Err(st) => return st,
+        },
+        None => None,
+    };
+    let prep_user = match get_user_config_path() {
+        Some(p) => match prepare_yaml_del(&p, key.as_bytes()) {
+            Ok(r) => r,
+            Err(st) => return st,
+        },
+        None => None,
+    };
+    let prep_legacy = match get_legacy_user_config_path() {
+        Some(p) => match prepare_yaml_del(&p, key.as_bytes()) {
+            Ok(r) => r,
+            Err(st) => return st,
+        },
+        None => None,
+    };
+
+    let mut from_proj = false;
+    if let Some((path, bytes)) = prep_proj {
+        if let Err(st) = write_config_atomically(&path, &bytes) {
+            return st;
+        }
+        from_proj = true;
+    }
+    let mut from_user = false;
+    if let Some((path, bytes)) = prep_user {
+        if let Err(st) = write_config_atomically(&path, &bytes) {
+            return st;
+        }
+        from_user = true;
+    }
+    if let Some((path, bytes)) = prep_legacy {
+        if let Err(st) = write_config_atomically(&path, &bytes) {
+            return st;
+        }
+        from_user = true;
+    }
+
+    if mode == OutMode::Quiet {
+        return 0;
+    }
+    let is_json = mode == OutMode::Json;
+    let out = setting::config_delete_page(is_json, false, from_proj, from_user, key.as_bytes());
+    write_stdout(&out)
+}
+
+/// Entry point for slice 04 commands. Returns `None` if `line` asks for another command.
+#[unconfined]
+#[partial]
+pub fn run(line: &Line) -> Option<u8> {
+    let Level::More(cmd) = line.level else {
+        return None;
+    };
+    let is_ours = matches!(
+        cmd,
+        More::Where
+            | More::Info
+            | More::Version
+            | More::ConfigList
+            | More::ConfigGet
+            | More::ConfigSchema
+            | More::ConfigSet
+            | More::ConfigDelete
+            | More::ConfigEdit
+            | More::ConfigPath
+    );
+    if !is_ours {
+        return None;
+    }
+    let opts = match parse_opts(line) {
+        Ok(o) => o,
+        Err(st) => return Some(st),
+    };
+    Some(match cmd {
+        More::Version => run_version(&opts),
+        More::Where => run_where(&opts),
+        More::Info => run_info(&opts),
+        More::ConfigPath => run_config_path(&opts),
+        More::ConfigSchema => run_config_schema(&opts),
+        More::ConfigList => run_config_list(&opts),
+        More::ConfigGet => match line.words.first() {
+            Some(k) => run_config_get(&opts, k.as_str()),
+            None => fail("error: missing key\n", 2),
+        },
+        More::ConfigSet => run_config_set(&opts, &line.words),
+        More::ConfigDelete => match line.words.first() {
+            Some(k) => run_config_delete(&opts, k.as_str()),
+            None => fail("error: missing key\n", 2),
+        },
+        More::ConfigEdit => fail(DISC_042, 7),
+        _ => return None,
+    })
+}

@@ -45,6 +45,10 @@ A wrong command line stays status 2, also without its text. `br` has status 2 fo
 it reports an error, as JSON or on standard error. That is a refusal. Status 5 of `dep cycles` is an answer in each
 format: there are cycles. It is also the status of a file that is refused, and then `br` reports an error, too.
 Status 3 of `close` is an answer where it closed some of the issues and skipped the others. Where it closed none, it is a refusal.
+Of the commands that aren't in SETTLED each status from 1 to 99 but 2 is an answer, if `br` reports no error: `lint` has one for
+findings. In their answers the folder's path shows as `<folder>`, its name as `<name>`, and the home folder as `<home>`.
+
+With ORACLE_SAY in the environment this prints what the program says on standard error, for a person who looks at one case.
 
 ORACLE_WS names the folder for all this. Calls of `ready` and `blocked` share its folder `shared`, and wait for each other.
 Both programs look for `.beads` upwards from where they run, so a tracker above the call's folder could answer for a case that
@@ -67,8 +71,15 @@ import tempfile
 NOW = "1790000000"  # 2026-09-21T14:13:20Z
 WITHOUT_DATABASE = ("ready", "blocked")
 WRITES = (("comments", "add"), ("update",), ("close",), ("reopen",), ("create",), ("q",), ("dep", "add"), ("dep", "remove"),
-          ("label", "add"), ("label", "remove"), ("sync",), ("delete",), ("defer",), ("undefer",))
+          ("label", "add"), ("label", "remove"), ("sync",), ("delete",), ("defer",), ("undefer",), ("label", "rename"), ("dep", "import"),
+          ("epic", "close-eligible"), ("gate", "report"), ("init",), ("agents",), ("history", "restore"), ("history", "prune"),
+          ("audit", "record"), ("audit", "label"), ("capacity", "exempt"), ("capacity", "renew"), ("capacity", "revoke"),
+          ("config", "set"), ("config", "delete"), ("config", "edit"), ("query", "save"), ("query", "delete"), ("doctor",), ("completions",),
+          ("upgrade",), ("changelog",))
 OLD = 978307200  # 2001-01-01
+# The commands whose nonzero status was looked at one by one, below. Of the others each status without an error is an answer.
+SETTLED = ("ready", "blocked", "show", "list", "comments", "search", "sync", "update", "close", "reopen", "create")
+SETTLED_DEP = ("cycles", "add", "remove")
 ENVIRONMENT = re.compile(r"USER|LOGNAME|USERNAME|NO_COLOR|TERM|TOON_DEFAULT_FORMAT|FSQLITE_TRUSTED_UNIX_(DATABASE|GID)|"
                          r"(BD|BEADS|BR)_[A-Za-z0-9_.-]*")
 DATABASE = re.compile(r"\.beads/(beads\.db.*|\.br_recovery(/.*)?|\.br-db-openers-[0-9a-f]{24}(\.transition)?\.lock|\.sync\.lock)")
@@ -120,6 +131,11 @@ def command_words(args):
 def writes(args):
     found = command_words(args)
     return any(found[:len(words)] == words for words in WRITES)
+
+
+def is_settled(args):
+    found = command_words(args)
+    return found[:1] == ("dep",) and found[1:2] and found[1] in SETTLED_DEP or found[:1] and found[0] in SETTLED
 
 
 def named(place, key, usual):
@@ -391,11 +407,15 @@ def main():
         run = terminal(command, start, env) if tty else subprocess.run(
             command, cwd=start, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
             **({"stdin": subprocess.DEVNULL} if given is None else {"input": given}))
+        if os.environ.get("ORACLE_SAY"):
+            sys.stderr.buffer.write(run.stderr)
         after = b"\x1e" + json.dumps(files_in(place), ensure_ascii=False).encode() + b"\n" if writes(args) else b""
-        # A new issue has the folder's name, and the answer to `create` its path too. Each run has another one.
-        if command_words(args)[:1] == ("create",):
+        # A new issue has the folder's name, and the answers to `create`, `where`, `info` and others its path. Each run has another one.
+        if command_words(args)[:1] == ("create",) or not is_settled(args):
             for real, shown in ((os.path.realpath(place), b"<folder>"), (place, b"<folder>"), (os.path.basename(place), b"<name>")):
                 run.stdout, after = run.stdout.replace(real.encode(), shown), after.replace(real.encode(), shown)
+            if not is_settled(args):
+                run.stdout, after = run.stdout.replace(home.encode(), b"<home>"), after.replace(home.encode(), b"<home>")
     if run.returncode < 0 and not (clock and run.returncode == -signal.SIGABRT):
         sys.exit(f"oracle: {os.path.basename(program)} died of signal {-run.returncode}")
     if clock is None:
@@ -412,6 +432,12 @@ def main():
         sys.stdout.buffer.write(run.stdout + after)
         sys.stdout.flush()
         sys.exit(3)
+    # The commands that came later: a status such as that of `lint` with findings is an answer, if `br` reports no error. 2 is clap's, and
+    # one from 100 on a panic's.
+    if 0 < run.returncode < 100 and run.returncode != 2 and not is_settled(args) and not reports_error(run):
+        sys.stdout.buffer.write(run.stdout + after)
+        sys.stdout.flush()
+        sys.exit(run.returncode)
     if run.returncode:
         sys.stdout.buffer.write(after)
         sys.stdout.flush()

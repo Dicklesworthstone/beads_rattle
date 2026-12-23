@@ -1,0 +1,1 @@
+| DISC-034 | `label list-all` where `BR_OUTPUT_FORMAT` or `TOON_DEFAULT_FORMAT` asks for TOON, or beside a terminal | `br` prints TOON, or colors | The port refuses with 7, and `--json` always works | Of 510,875 calls in 30 days none asked for either |

@@ -4322,6 +4322,11 @@ for name, files in (("clean", stored("clean", ONE)), ("dirty", stored("dirty", O
     for how, words in (("label_add", ["--add-label", "x"]), ("label_set_none", ["--set-labels", ""]), ("tick_add", ["--add-acceptance", "x"])):
         update(f"{how}_db_{name}", files, "a-1", *words, "--json", before=["@bundle"])
 
+# The later commands have their cases beside them, in slices/NAME/cases.py: a block that runs here, with all names from above, and that
+# leaves none of its own to the next.
+for block in sorted((pathlib.Path(__file__).parent / "slices").glob("*/cases.py")):
+    exec(compile(block.read_text(encoding="utf-8"), str(block), "exec"), {**globals(), "__file__": str(block)})
+
 print("# name\targuments\tstandard input. Written by cases.py. Don't edit this file, edit that one.")
 for name, args, text in CASES:
     data = "hex:" + text.hex() if isinstance(text, bytes) else json.dumps(text)

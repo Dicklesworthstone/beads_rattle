@@ -2,7 +2,9 @@
 """The commands that read, on real trackers, against `br` with a database that has just read the file: on the file alone, and
 again with the files that stand beside it in .beads/ and change what `br` does.
 
-    CORPUS=LIST python3 -I corpus_check.py BR PORT [JOBS]
+    CORPUS=LIST [ASKS=json,text] python3 -I corpus_check.py BR PORT [JOBS]
+
+ASKS says which questions (ASKED, below): `json` alone if it isn't there.
 
 CORPUS names a file that lists the trackers, one on a line. They are private, so this prints only counts, and the
 numbers of the files where something differs, with the name of the first field that does. compare_random.py isn't used
@@ -67,6 +69,33 @@ def questions(path, rng):
         at = rng.randrange(len(words))
         text = rng.choice([words[at], words[at].upper(), words[at][1:5], " ".join(words[at:at + 2])]).lstrip("-")
         yield ["search", text or "a", "--json", *rng.choice([[], ["--all"], ["--limit", "0"], ["--all", "--limit", "3"]])]
+
+
+def text_questions(path, rng):
+    """The same as people read them. Long lines, other scripts and old dates show here, which the printing decides."""
+    rows = [json.loads(line) for line in path.read_bytes().split(b"\n") if line.strip()]
+    for words in ([], ["--all", "--limit", "0"], ["--long", "--limit", "20"], ["--pretty", "--all"], ["--tree", "--all", "--limit", "0"], ["--status", "closed", "--limit", "5"],
+                  ["--format", "csv", "--all", "--limit", "0"], ["--format", "csv", "--fields", "id,notes,closed_at,description"]):
+        yield ["list", *words]
+    for words in ([], ["--limit", "5"], ["--limit", "0", "--sort", "oldest"]):
+        yield ["ready", *words]
+    for words in ([], ["--detailed", "--limit", "0"], ["--detailed", "--wrap", "--limit", "0"]):
+        yield ["blocked", *words]
+    yield ["dep", "cycles"]
+    yield ["dep", "cycles", "--include-closed", "--blocking-only"]
+    said = [row for row in rows if row.get("comments")]
+    for kind, count in ((rows, 5), (said, 2), ([row for row in rows if row.get("defer_until") or row.get("due_at") or row.get("estimated_minutes")], 1),
+                        ([row for row in rows if not json.dumps(row, ensure_ascii=False).isascii()], 3)):
+        for _ in range(count if kind else 0):
+            yield ["show", *(row["id"] for row in rng.sample(kind, min(len(kind), SHOWN // 4))), *rng.choice([[], [], ["--no-wrap"]])]
+    for row in rng.sample(said, min(len(said), SHOWN // 5)):
+        yield ["comments", *rng.choice([[], ["list"]]), row["id"]]
+    for row in rng.sample(rows, min(len(rows), SHOWN // 10)):
+        words = [word for word in row["title"].split() if word.isascii() and not word.startswith("-")] or ["a"]
+        yield ["search", rng.choice(words), *rng.choice([[], ["--all"], ["--limit", "3"], ["--all", "--format", "csv"]])]
+
+
+ASKED = {"json": questions, "text": text_questions}
 
 
 def few_questions(path, rng):
@@ -139,12 +168,19 @@ def by_br_query(place, words, br, env, ours):
         "issues", "hidden_closed_count", "limit", "offset", "has_more"]
 
 
+def is_known_search(place, words, br, port, env):
+    """Whether a search differs as JSON too, and is one of DISC-017 there."""
+    theirs, ours = (subprocess.run([program, *words], cwd=place, env=env, capture_output=True, check=False) for program in (br, port))
+    return ours.returncode == 0 and ours.stdout != theirs.stdout and by_br_query(place, words, br, env, ours.stdout)
+
+
 def check(job):
     """The questions on the file alone, which test the core on every tracker, and a few with the files beside it."""
     number, path, br, port = job
-    found = asked(number, path, br, port, questions(path, random.Random(number)), ())
+    asks = os.environ.get("ASKS", "json").split(",")
+    found = asked(number, path, br, port, (words for kind in asks for words in ASKED[kind](path, random.Random(number))), ())
     beside = [name for name in BESIDE if (path.parent / name).is_file()]
-    if beside:
+    if beside and "json" in asks:
         found["files beside the issues: trackers"] += 1
         found += asked(number, path, br, port, few_questions(path, random.Random(number)), beside)
     return found
@@ -162,14 +198,19 @@ def asked(number, path, br, port, words_of_each, beside):
         for words in words_of_each:
             theirs = subprocess.run([br, *words], cwd=place, env=env, capture_output=True, check=False)
             ours = subprocess.run([port, *words], cwd=place, env=env, capture_output=True, check=False)
-            name = words[0] + (", beside" if beside else "")
-            answered = theirs.returncode == 0 or (theirs.returncode == 5 and theirs.stdout.startswith(b'{"cycles":'))
+            is_text = "--json" not in words
+            name = words[0] + (" as text" if is_text else "") + (", beside" if beside else "")
+            answered = theirs.returncode == 0 or (theirs.returncode == 5 and theirs.stdout.startswith((b'{"cycles":', b"  1. ")))
             if answered and ours.returncode == 7 and ours.stderr.startswith(b"error: br follows rules here") and (
                     "policy.yaml" in beside or "routes.jsonl" in beside):
                 found[name + ": only the port refuses, the project's rules (DISC-025)"] += 1
             elif answered and ours.returncode == 7 and ours.stderr.startswith(b"error: br would read something here") and (
                     "config.yaml" in beside or "metadata.json" in beside):
                 found[name + ": only the port refuses, the folder's setup (DISC-015, DISC-020)"] += 1
+            elif answered and ours.returncode == 7 and is_text and ours.stderr.startswith(b"error: br prints text, TOON or CSV here"):
+                found[name + ": only the port refuses, not as JSON (DISC-024)"] += 1
+            elif answered and ours.returncode == 7 and ours.stderr.startswith(b"error: the port doesn't take "):
+                found[name + ": only the port refuses, an option that it doesn't take (DISC-024)"] += 1
             elif not answered:
                 found[name + ": both refuse" if ours.returncode == 7 else name + ": ONLY BR REFUSES"] += 1
             elif ours.returncode == 7 and words[0] == "search" and not words[1].isascii():
@@ -180,6 +221,8 @@ def asked(number, path, br, port, words_of_each, beside):
                 found[name + ": equal"] += 1
             elif words[0] == "search" and ours.returncode == 0 and by_br_query(place, words, br, env, ours.stdout):
                 found["search: br's engine misses what its own query finds by SQLite (DISC-017)"] += 1
+            elif is_text and words[0] == "search" and ours.returncode == 0 and is_known_search(place, [*words, "--json"], br, port, env):
+                found["search as text: the same search as JSON is one that br's engine gets wrong (DISC-017)"] += 1
             else:
                 found[name + ": DIFFERS"] += 1
                 found[f"file {number}, {name}: {first_difference(theirs.stdout, ours.stdout) if ours.returncode == 0 else ours.returncode}"] += 1

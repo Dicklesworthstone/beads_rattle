@@ -1,0 +1,328 @@
+//! Plain-text and env-format output of `show`, `comments`, `comments list`, and `dep cycles` (S21).
+
+use crate::line::{Key, Level, Line};
+use crate::{asked, fail, issues, setup, store, write};
+use beads_rattle::text::is_same;
+use beads_rattle::{Answer, Date};
+use std::env;
+use std::fs;
+use std::io::{self, IsTerminal as _, Write as _};
+use std::os::unix::ffi::OsStrExt as _;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Text,
+    Json,
+    Toon,
+    Quiet,
+}
+
+#[unconfined]
+#[partial]
+fn format_var(name: &str) -> Option<Mode> {
+    let Ok(value) = env::var(name) else {
+        return None;
+    };
+    let mut lower = Vec::new();
+    for &one in write::trimmed(value.as_bytes()) {
+        lower.push(if 65 <= one && one <= 90 { one + 32 } else { one });
+    }
+    if is_same(&lower, b"text") || is_same(&lower, b"plain") || is_same(&lower, b"csv") {
+        Some(Mode::Text)
+    } else if is_same(&lower, b"json") {
+        Some(Mode::Json)
+    } else if is_same(&lower, b"toon") {
+        Some(Mode::Toon)
+    } else {
+        None
+    }
+}
+
+#[unconfined]
+#[partial]
+fn env_format() -> Option<Mode> {
+    match format_var("BR_OUTPUT_FORMAT") {
+        Some(mode) => Some(mode),
+        None => format_var("TOON_DEFAULT_FORMAT"),
+    }
+}
+
+/// `br`'s `should_use_color` for `show` (src/cli/commands/show.rs): `--no-color`, non-empty `NO_COLOR`,
+/// case-sensitive `TERM == "dumb"`, then `display.color` / `BD_DISPLAY_COLOR` or TTY stdout (DISC-035).
+#[unconfined]
+#[partial]
+fn show_is_colored(no_color: bool, in_folder: bool) -> bool {
+    if no_color {
+        return false;
+    }
+    if let Some(value) = env::var_os("NO_COLOR") {
+        if value.as_bytes().len() != 0 {
+            return false;
+        }
+    }
+    if let Ok(term) = env::var("TERM") {
+        if term.as_str() == "dumb" {
+            return false;
+        }
+    }
+    io::stdout().is_terminal() || setup::has_display_color(in_folder)
+}
+
+/// `$COLUMNS` when trimmed decimal >= 20, else 100 (`compact_wrap_width` in `br` show.rs).
+#[unconfined]
+#[partial]
+fn columns_width() -> usize {
+    let Ok(raw) = env::var("COLUMNS") else {
+        return 100;
+    };
+    let s = write::trimmed(raw.as_bytes());
+    let digits = match s.strip_prefix(b"+") {
+        Some(rest) => rest,
+        None => s,
+    };
+    if digits.len() == 0 {
+        return 100;
+    }
+    let mut n = 0usize;
+    for &b in digits {
+        if b < 48 || 57 < b {
+            return 100;
+        }
+        let d = (b - 48) as usize;
+        if (usize::MAX - d) / 10 < n {
+            return 100;
+        }
+        n = n * 10 + d;
+    }
+    if 20 <= n { n } else { 100 }
+}
+
+#[derive(Clone, Copy)]
+struct Flags {
+    cli_json: bool,
+    cli_quiet: bool,
+    no_color: bool,
+    no_wrap: bool,
+    cli_format: Option<Mode>,
+}
+
+#[unconfined]
+#[partial]
+fn read_flags(line: &Line) -> Flags {
+    let mut flags = Flags {
+        cli_json: false,
+        cli_quiet: false,
+        no_color: false,
+        no_wrap: false,
+        cli_format: None,
+    };
+    for one in &line.given {
+        match one.opt.key {
+            Key::Json | Key::Robot => flags.cli_json = true,
+            Key::Quiet => flags.cli_quiet = true,
+            Key::NoColor => flags.no_color = true,
+            Key::Format => {
+                flags.cli_format = match one.value.as_str() {
+                    "json" => Some(Mode::Json),
+                    "toon" => Some(Mode::Toon),
+                    _ => Some(Mode::Text),
+                };
+            }
+            Key::Shown if one.opt.name == "--no-wrap" => flags.no_wrap = true,
+            _ => {}
+        }
+    }
+    flags
+}
+
+#[unconfined]
+#[partial]
+fn count_lines(text: &[u8]) -> usize {
+    let mut count = 0usize;
+    for &b in text {
+        if b == 10 {
+            count = count.saturating_add(1);
+        }
+    }
+    count
+}
+
+/// `None` if the line asks for another command or for CLI-requested JSON with explicit ids.
+#[unconfined]
+#[partial]
+pub fn run<ST, CT, YT, SJ, CJ, YJ>(
+    line: &Line,
+    show_text: ST,
+    comments_plain: CT,
+    cycles_plain: YT,
+    show_json: SJ,
+    comments_json: CJ,
+    cycles_json: YJ,
+) -> Option<u8>
+where
+    ST: Fn(&Date, usize, &[u8], &[u64], &[Vec<u8>], &[u8]) -> Result<Vec<u8>, usize> + Drop,
+    CT: Fn(&[u64], &[u8], &[u8]) -> Result<Vec<u8>, usize> + Drop,
+    YT: Fn(bool, bool, &[u8]) -> Result<Answer, usize> + Drop,
+    SJ: Fn(&[u64], &[Vec<u8>], &[u8]) -> Result<Vec<u8>, usize> + Drop,
+    CJ: Fn(&[u64], &[u8], &[u8]) -> Result<Vec<u8>, usize> + Drop,
+    YJ: Fn(bool, bool, &[u8]) -> Result<Answer, usize> + Drop,
+    requires show_text_any { (arguments : _) → ST-Fn.pre show_text arguments }
+    requires comments_plain_any { (arguments : _) → CT-Fn.pre comments_plain arguments }
+    requires cycles_plain_any { (arguments : _) → YT-Fn.pre cycles_plain arguments }
+    requires show_json_any { (arguments : _) → SJ-Fn.pre show_json arguments }
+    requires comments_json_any { (arguments : _) → CJ-Fn.pre comments_json arguments }
+    requires cycles_json_any { (arguments : _) → YJ-Fn.pre cycles_json arguments }
+{
+    let is_show = line.level == Level::Show;
+    let is_comments = line.level == Level::Comments || line.level == Level::Said;
+    let is_cycles = line.level == Level::Cycles;
+    if !is_show && !is_comments && !is_cycles {
+        return None;
+    }
+
+    let flags = read_flags(line);
+
+    // Leave explicit CLI JSON calls (except `show` with no ids, which reads last-touched) to `shell::run`.
+    if (flags.cli_json || flags.cli_format == Some(Mode::Json)) && !(is_show && line.words.len() == 0) {
+        return None;
+    }
+
+    let mut it = match asked(line) {
+        Ok(it) => it,
+        Err(status) => return Some(status),
+    };
+
+    let outer = if flags.cli_json {
+        Mode::Json
+    } else if flags.cli_quiet {
+        Mode::Quiet
+    } else {
+        match env_format() {
+            Some(Mode::Json) => Mode::Json,
+            Some(Mode::Toon) => Mode::Toon,
+            _ => Mode::Text,
+        }
+    };
+    let mode = if is_show {
+        if outer == Mode::Json {
+            Mode::Json
+        } else if let Some(explicit) = flags.cli_format {
+            if explicit == Mode::Text && flags.cli_quiet { Mode::Quiet } else { explicit }
+        } else {
+            outer
+        }
+    } else {
+        outer
+    };
+
+    if mode == Mode::Toon {
+        return Some(fail("error: br would print TOON here, and the port doesn't: add --json or --format text\n", 7));
+    }
+    if is_show && it.no_db {
+        return Some(fail(
+            "error: br show --no-db prints other fields than br show, which the port prints: leave out --no-db\n",
+            7,
+        ));
+    }
+
+    let in_folder = it.path.is_none();
+    let path_shown = match &it.path {
+        Some(path) => path.clone(),
+        None => ".beads/issues.jsonl".to_string(),
+    };
+    let (text, own) = if in_folder {
+        let kind = if is_show { setup::Kind::Show } else { setup::Kind::Read };
+        let how = if is_show { store::Use::Show } else { store::Use::Read };
+        match issues(&it, kind, how, is_show || is_comments) {
+            Ok(found) => found,
+            Err(status) => return Some(status),
+        }
+    } else {
+        match fs::read(path_shown.as_str()) {
+            Ok(bytes) => (bytes, Vec::new()),
+            Err(_) => return Some(fail(&format!("error: cannot read {path_shown}\n"), 3)),
+        }
+    };
+
+    if mode == Mode::Text {
+        let colored = if is_show {
+            show_is_colored(flags.no_color, in_folder)
+        } else {
+            !flags.no_color && setup::is_in_colors()
+        };
+        if colored {
+            return Some(fail(
+                "error: br would print colors or a rich panel here, and the port prints plain text: pass --no-color or --json\n",
+                7,
+            ));
+        }
+    }
+
+    if is_show {
+        if it.ids.len() == 0 && in_folder {
+            if let Some(id) = write::last_id(None) {
+                it.ids.push(id);
+            }
+        }
+        let answer = if mode == Mode::Json {
+            show_json(&own, &it.ids, &text)
+        } else {
+            let Some(now) = write::clock_of(write::now(it.now)) else {
+                return Some(fail("error: the clock is before 2014 or after 2106\n", 7));
+            };
+            let user = match env::var("USER") {
+                Ok(value) => value.into_bytes(),
+                Err(_) => b"unknown".to_vec(),
+            };
+            let width = if flags.no_wrap || mode == Mode::Quiet { 0 } else { columns_width() };
+            show_text(&now, width, &user, &own, &it.ids, &text)
+        };
+        return Some(match answer {
+            Ok(_) if mode == Mode::Quiet => 0,
+            Ok(out) => match io::stdout().write_all(&out) {
+                Ok(()) => 0,
+                Err(_) => 1,
+            },
+            Err(0) => fail("error: there is no such issue, or the text needs Unicode width rules the port doesn't have\n", 7),
+            Err(at) => fail(&format!("error: line {at} of {path_shown} is refused\n"), 7),
+        });
+    }
+
+    if is_comments {
+        let answer = match it.ids.first() {
+            Some(id) if mode == Mode::Json => comments_json(&own, id, &text),
+            Some(id) => comments_plain(&own, id, &text),
+            None => Err(0),
+        };
+        return Some(match answer {
+            Ok(_) if mode == Mode::Quiet => 0,
+            Ok(out) => match io::stdout().write_all(&out) {
+                Ok(()) => 0,
+                Err(_) => 1,
+            },
+            Err(0) => fail("error: there is no such issue; ids have to be whole\n", 7),
+            Err(at) => fail(&format!("error: line {at} of {path_shown} is refused\n"), 7),
+        });
+    }
+
+    let answer = if mode == Mode::Json {
+        cycles_json(it.blocking, it.over_too, &text)
+    } else {
+        cycles_plain(it.blocking, it.over_too, &text)
+    };
+    Some(match answer {
+        Ok(ans) if mode == Mode::Quiet => ans.status,
+        Ok(ans) => {
+            if mode == Mode::Text && ans.text.first() == Some(&32) {
+                let count = count_lines(&ans.text);
+                let scope = if it.blocking { "blocking dependency" } else { "dependency" };
+                let _ = io::stderr().write_all(format!("Warning: Found {count} {scope} cycle(s):\n").as_bytes());
+            }
+            match io::stdout().write_all(&ans.text) {
+                Ok(()) => ans.status,
+                Err(_) => 1,
+            }
+        }
+        Err(at) => fail(&format!("error: line {at} of {path_shown} is refused\n"), 7),
+    })
+}

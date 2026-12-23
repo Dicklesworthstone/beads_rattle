@@ -1,0 +1,869 @@
+//! Read-only SQLite + WAL inspector for `where`, `info`, and `config` (S24).
+//! Reuses `store.rt`'s page/WAL/B-tree primitives without writing any file or modifying any database.
+
+use super::{Frames, Pages, Row, Value, checksum, contents, four, frames, is_sqlite, page, pages, text_of, whole};
+use beads_rattle::dates::date;
+use beads_rattle::json::scan;
+use beads_rattle::setting::{ProjData, SchemaData, configured_prefix, parse_id_prefix};
+use beads_rattle::text::{contains, lowered};
+use beads_rattle::{Named, Token};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+/// `Date.at` counts seconds from 1 March of the year -400. 1970 begins this many seconds later.
+const TO_1970: u64 = 865565 * 86400;
+
+/// What read-only inspection extracts from a SQLite database (any schema version).
+#[derive(Drop)]
+pub struct DbInspect {
+    pub schema_version: Vec<u8>,
+    pub tables: Vec<Vec<u8>>,
+    pub issue_count: Option<u64>,
+    pub config: Vec<Named>,
+    pub db_config_prefix: Option<Vec<u8>>,
+    pub first_id_rowid: Option<Vec<u8>>,
+    pub detected_prefix: Option<Vec<u8>>,
+    pub sample_ids: Vec<Vec<u8>>,
+    pub projections: Option<ProjData>,
+    pub has_pending_merge: bool,
+}
+
+#[derive(Drop)]
+pub enum InspectOutcome {
+    Missing,
+    Unreadable,
+    Ok(DbInspect),
+}
+
+#[derive(Drop)]
+struct TableDef {
+    name: Vec<u8>,
+    root: usize,
+    sql: Vec<u8>,
+}
+
+#[derive(Drop)]
+struct IssueRow {
+    id: Vec<u8>,
+    status: Vec<u8>,
+    issue_type: Vec<u8>,
+    is_template: bool,
+    ephemeral: bool,
+    pinned: bool,
+    defer_until: Option<Vec<u8>>,
+}
+
+/// Scan a WAL without a `-shm` index: walk valid frames from offset 32 up to the last commit frame.
+#[partial]
+fn scan_wal_without_index(wal: &[u8]) -> Option<Frames> {
+    let mut places: Vec<(usize, usize)> = Vec::new();
+    if wal.len() < 32 {
+        return Some(Frames { places, count: 0, size: 0 });
+    }
+    let magic = four(wal, 0)?;
+    let big = magic == 0x377f0683;
+    let size = four(wal, 8)? as usize;
+    if (magic != 0x377f0682 && !big) || four(wal, 4)? != 3007000 || size < 512 || size > 65536 || size & size.wrapping_sub(1) != 0 {
+        return None;
+    }
+    let mut sum = (four(wal, 24)?, four(wal, 28)?);
+    if checksum(wal.get(..24)?, big, (0, 0))? != sum {
+        return None;
+    }
+    let salt = wal.get(16..24)?;
+    let frame_size = 24usize.saturating_add(size);
+    let mut at = 32usize;
+    let mut pending: Vec<(usize, usize)> = Vec::new();
+    let mut committed_count = 0usize;
+    while at.saturating_add(frame_size) <= wal.len() {
+        let number = four(wal, at)? as usize;
+        let db_size = four(wal, at.saturating_add(4))? as usize;
+        if number == 0 || wal.get(at.saturating_add(8)..at.saturating_add(16)) != Some(salt) {
+            break;
+        }
+        let Some(s1) = checksum(wal.get(at..at.saturating_add(8))?, big, sum) else {
+            break;
+        };
+        let data = at.saturating_add(24);
+        let Some(s2) = checksum(wal.get(data..data.saturating_add(size))?, big, s1) else {
+            break;
+        };
+        if (four(wal, at.saturating_add(16))?, four(wal, at.saturating_add(20))?) != s2 {
+            break;
+        }
+        sum = s2;
+        pending.push((number, data));
+        if db_size != 0 {
+            places.extend_from_slice(&pending);
+            pending.clear();
+            committed_count = db_size;
+        }
+        at = at.saturating_add(frame_size);
+    }
+    Some(Frames { places, count: committed_count, size })
+}
+
+#[partial]
+fn int_of(values: &[Value], i: usize) -> Option<i64> {
+    match values.get(i) {
+        Some(Value::Number(n)) => i64::try_from(*n).ok(),
+        Some(Value::Below(n)) => {
+            if *n == 9223372036854775808 {
+                Some(i64::MIN)
+            } else {
+                match i64::try_from(*n) {
+                    Ok(v) => Some(-v),
+                    Err(_) => None,
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+fn flag_of(values: &[Value], i: usize) -> bool {
+    match values.get(i) {
+        Some(Value::Number(n)) => *n != 0,
+        Some(Value::Below(_)) => true,
+        _ => false,
+    }
+}
+
+/// Skip SQL whitespace and `-- ...` line comments.
+#[partial]
+fn skip_sql_ws(sql: &[u8], mut at: usize) -> usize {
+    while let Some(&b) = sql.get(at) {
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            at = at.saturating_add(1);
+        } else if b == 45 && sql.get(at.saturating_add(1)) == Some(&45) {
+            at = at.saturating_add(2);
+            while let Some(&c) = sql.get(at) {
+                if c == 10 {
+                    break;
+                }
+                at = at.saturating_add(1);
+            }
+        } else {
+            break;
+        }
+    }
+    at
+}
+
+/// Find the column index of `col_name` (lowercase ASCII) in a `CREATE TABLE ... (...)` SQL statement.
+#[partial]
+fn col_index(sql: &[u8], col_name: &[u8]) -> Option<usize> {
+    let mut at = 0usize;
+    let mut quote = 0u8;
+    while let Some(&b) = sql.get(at) {
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+            at = at.saturating_add(1);
+        } else if b == 45 && sql.get(at.saturating_add(1)) == Some(&45) {
+            at = at.saturating_add(2);
+            while let Some(&c) = sql.get(at) {
+                if c == 10 {
+                    break;
+                }
+                at = at.saturating_add(1);
+            }
+        } else if b == 39 || b == 34 || b == 96 {
+            quote = b;
+            at = at.saturating_add(1);
+        } else if b == 40 {
+            at = at.saturating_add(1);
+            break;
+        } else {
+            at = at.saturating_add(1);
+        }
+    }
+    let mut col = 0usize;
+    loop {
+        at = skip_sql_ws(sql, at);
+        let Some(&b) = sql.get(at) else {
+            return None;
+        };
+        if b == 41 {
+            return None;
+        }
+        let mut ident = Vec::new();
+        if b == 34 || b == 96 || b == 91 {
+            let close = if b == 91 { 93 } else { b };
+            at = at.saturating_add(1);
+            while let Some(&c) = sql.get(at) {
+                if c == close {
+                    break;
+                }
+                ident.push(c);
+                at = at.saturating_add(1);
+            }
+            if at < sql.len() {
+                at = at.saturating_add(1);
+            }
+        } else {
+            while let Some(&c) = sql.get(at) {
+                if c.is_ascii_alphanumeric() || c == 95 {
+                    ident.push(c);
+                    at = at.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+        }
+        let low = lowered(&ident);
+        let is_constraint = low == b"primary"
+            || low == b"unique"
+            || low == b"check"
+            || low == b"foreign"
+            || low == b"constraint";
+        if !ident.is_empty() && !is_constraint {
+            if low.as_slice() == col_name {
+                return Some(col);
+            }
+            col = col.saturating_add(1);
+        }
+        // Advance to next top-level `,` or closing `)`
+        let mut depth = 0usize;
+        let mut q = 0u8;
+        while let Some(&c) = sql.get(at) {
+            if q != 0 {
+                if c == q {
+                    q = 0;
+                }
+                at = at.saturating_add(1);
+            } else if c == 45 && sql.get(at.saturating_add(1)) == Some(&45) {
+                at = at.saturating_add(2);
+                while let Some(&d) = sql.get(at) {
+                    if d == 10 {
+                        break;
+                    }
+                    at = at.saturating_add(1);
+                }
+            } else if c == 39 || c == 34 || c == 96 {
+                q = c;
+                at = at.saturating_add(1);
+            } else if c == 40 {
+                depth = depth.saturating_add(1);
+                at = at.saturating_add(1);
+            } else if c == 41 {
+                if depth == 0 {
+                    return None;
+                }
+                depth = depth.saturating_sub(1);
+                at = at.saturating_add(1);
+            } else if c == 44 && depth == 0 {
+                at = at.saturating_add(1);
+                break;
+            } else {
+                at = at.saturating_add(1);
+            }
+        }
+    }
+}
+
+fn find_table<'a>(defs: &'a [TableDef], name: &[u8]) -> Option<&'a TableDef> {
+    for d in defs {
+        if d.name.as_slice() == name {
+            return Some(d);
+        }
+    }
+    None
+}
+
+fn read_table_rows(pages: &Pages, def: &TableDef) -> Option<Vec<Row>> {
+    let mut used = vec![false; pages.count.saturating_add(1)];
+    whole(pages, def.root, false, &mut used)
+}
+
+/// Parse a JSON array of strings from `blocked_issues_cache.blocked_by`.
+#[partial]
+fn parse_string_array(raw: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let tokens = scan(raw)?;
+    let [Token::Mark(91), inner @ .., Token::Mark(93)] = tokens.as_slice() else {
+        return None;
+    };
+    let mut out = Vec::new();
+    if inner.is_empty() {
+        return Some(out);
+    }
+    let mut expect_val = true;
+    for tok in inner {
+        if expect_val {
+            match tok {
+                Token::Text(s) => out.push(s.clone()),
+                _ => return None,
+            }
+            expect_val = false;
+        } else {
+            match tok {
+                Token::Mark(44) => expect_val = true,
+                _ => return None,
+            }
+        }
+    }
+    if expect_val {
+        return None;
+    }
+    Some(out)
+}
+
+/// Parse an ISO-8601 / SQLite datetime string to Unix seconds (UTC), matching SQLite `datetime(...)`.
+#[partial]
+fn parse_datetime_secs(raw: &[u8]) -> Option<u64> {
+    let mut buf = raw.to_vec();
+    if buf.len() >= 19 {
+        if let Some(slot) = buf.get_mut(10) {
+            if *slot == 32 {
+                *slot = 84; // ' ' -> 'T'
+            }
+        }
+    }
+    let has_tz = buf.last() == Some(&90)
+        || buf.last() == Some(&122)
+        || (buf.len() >= 6
+            && (buf.get(buf.len().saturating_sub(6)) == Some(&43) || buf.get(buf.len().saturating_sub(6)) == Some(&45))
+            && buf.get(buf.len().saturating_sub(3)) == Some(&58));
+    if !has_tz {
+        buf.push(90); // 'Z'
+    }
+    let d = date(&buf)?;
+    if d.at < TO_1970 {
+        return None;
+    }
+    Some(d.at.saturating_sub(TO_1970))
+}
+
+fn is_wisp_id(id: &[u8]) -> bool {
+    let low = lowered(id);
+    contains(b"-wisp-", &low)
+}
+
+/// Inspect a SQLite database read-only, supporting any schema version.
+#[unconfined]
+#[partial]
+pub fn inspect_db(db_path: &Path, now_secs: u64, want_projections: bool) -> InspectOutcome {
+    if !db_path.is_file() {
+        return InspectOutcome::Missing;
+    }
+    let Some(db_str) = db_path.to_str() else {
+        return InspectOutcome::Unreadable;
+    };
+    let main = match contents(db_str) {
+        Some(Some(bytes)) => bytes,
+        Some(None) => return InspectOutcome::Missing,
+        None => return InspectOutcome::Unreadable,
+    };
+    if !is_sqlite(&main) {
+        return InspectOutcome::Unreadable;
+    }
+    let wal_path = format!("{db_str}-wal");
+    let shm_path = format!("{db_str}-shm");
+    let wal = match contents(wal_path.as_str()) {
+        Some(Some(bytes)) => bytes,
+        Some(None) => Vec::new(),
+        None => return InspectOutcome::Unreadable,
+    };
+    let shm = match contents(shm_path.as_str()) {
+        Some(opt) => opt,
+        None => return InspectOutcome::Unreadable,
+    };
+    let wal_frames = match frames(shm.as_deref(), &wal, false) {
+        Some(f) => f,
+        None => {
+            if shm.is_none() && wal.len() >= 32 {
+                match scan_wal_without_index(&wal) {
+                    Some(f) => f,
+                    None => return InspectOutcome::Unreadable,
+                }
+            } else {
+                return InspectOutcome::Unreadable;
+            }
+        }
+    };
+    let Some(pg) = pages(&main, &wal, &wal_frames) else {
+        return InspectOutcome::Unreadable;
+    };
+    let Some(first_page) = page(&pg, 1) else {
+        return InspectOutcome::Unreadable;
+    };
+    let Some(user_ver) = four(first_page, 60) else {
+        return InspectOutcome::Unreadable;
+    };
+    let schema_version = user_ver.to_string().into_bytes();
+
+    let mut used = vec![false; pg.count.saturating_add(1)];
+    let Some(master_rows) = whole(&pg, 1, false, &mut used) else {
+        return InspectOutcome::Unreadable;
+    };
+
+    let mut table_defs: Vec<TableDef> = Vec::new();
+    let mut tables: Vec<Vec<u8>> = Vec::new();
+    for row in &master_rows {
+        if text_of(&row.values, 0) != Some(b"table".as_slice()) {
+            continue;
+        }
+        let Some(name) = text_of(&row.values, 1) else {
+            continue;
+        };
+        let root = match int_of(&row.values, 3) {
+            Some(v) => match usize::try_from(v) {
+                Ok(r) => r,
+                Err(_) => continue,
+            },
+            None => continue,
+        };
+        let sql = text_of(&row.values, 4).unwrap_or(b"").to_vec();
+        if !name.starts_with(b"sqlite_") {
+            tables.push(name.to_vec());
+        }
+        table_defs.push(TableDef { name: name.to_vec(), root, sql });
+    }
+    tables.sort();
+
+    // Config table
+    let mut config_vec: Vec<Named> = Vec::new();
+    if let Some(def) = find_table(&table_defs, b"config") {
+        let Some(rows) = read_table_rows(&pg, def) else {
+            return InspectOutcome::Unreadable;
+        };
+        let key_c = col_index(&def.sql, b"key").unwrap_or(0);
+        let val_c = col_index(&def.sql, b"value").unwrap_or(1);
+        for row in &rows {
+            if let (Some(k), Some(v)) = (text_of(&row.values, key_c), text_of(&row.values, val_c)) {
+                let mut replaced = false;
+                for existing in config_vec.iter_mut() {
+                    if existing.key.as_slice() == k {
+                        existing.text = v.to_vec();
+                        replaced = true;
+                        break;
+                    }
+                }
+                if !replaced {
+                    config_vec.push(Named { key: k.to_vec(), text: v.to_vec() });
+                }
+            }
+        }
+    }
+    let db_config_prefix = configured_prefix(&config_vec);
+
+    // Metadata table
+    let mut blocked_cache_state: Vec<u8> = Vec::new();
+    let mut blocked_cache_rowid: u64 = 0;
+    let mut seen_bcs = false;
+    let mut has_pending_merge = false;
+    if let Some(def) = find_table(&table_defs, b"metadata") {
+        let Some(rows) = read_table_rows(&pg, def) else {
+            return InspectOutcome::Unreadable;
+        };
+        let key_c = col_index(&def.sql, b"key").unwrap_or(0);
+        let val_c = col_index(&def.sql, b"value").unwrap_or(1);
+        for row in &rows {
+            if let Some(k) = text_of(&row.values, key_c) {
+                if k == b"sync_merge_pending_v1" || k == b"sync_merge_pending_v2" {
+                    has_pending_merge = true;
+                }
+                if k == b"blocked_cache_state" {
+                    if let Some(v) = text_of(&row.values, val_c) {
+                        if !seen_bcs || row.number >= blocked_cache_rowid {
+                            blocked_cache_state = v.to_vec();
+                            blocked_cache_rowid = row.number;
+                            seen_bcs = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Issues table
+    let mut issue_count: Option<u64> = None;
+    let mut first_id_rowid: Option<Vec<u8>> = None;
+    let mut all_ids: Vec<Vec<u8>> = Vec::new();
+    let mut issue_rows: Vec<IssueRow> = Vec::new();
+    let has_issues = find_table(&table_defs, b"issues").is_some();
+    if let Some(def) = find_table(&table_defs, b"issues") {
+        let Some(rows) = read_table_rows(&pg, def) else {
+            return InspectOutcome::Unreadable;
+        };
+        issue_count = Some(rows.len() as u64);
+        let id_c = col_index(&def.sql, b"id").unwrap_or(0);
+        let status_c = col_index(&def.sql, b"status").unwrap_or(7);
+        let type_c = col_index(&def.sql, b"issue_type").unwrap_or(9);
+        let defer_c = col_index(&def.sql, b"defer_until");
+        let eph_c = col_index(&def.sql, b"ephemeral");
+        let pin_c = col_index(&def.sql, b"pinned");
+        let tmpl_c = col_index(&def.sql, b"is_template");
+        for row in &rows {
+            if let Some(id) = text_of(&row.values, id_c) {
+                if first_id_rowid.is_none() {
+                    first_id_rowid = Some(id.to_vec());
+                }
+                all_ids.push(id.to_vec());
+                if want_projections {
+                    let status = text_of(&row.values, status_c).unwrap_or(b"open").to_vec();
+                    let issue_type = text_of(&row.values, type_c).unwrap_or(b"task").to_vec();
+                    let is_template = match tmpl_c {
+                        Some(c) => flag_of(&row.values, c),
+                        None => false,
+                    };
+                    let ephemeral = match eph_c {
+                        Some(c) => flag_of(&row.values, c),
+                        None => false,
+                    };
+                    let pinned = match pin_c {
+                        Some(c) => flag_of(&row.values, c),
+                        None => false,
+                    };
+                    let defer_until = match defer_c {
+                        Some(c) => match text_of(&row.values, c) {
+                            Some(s) => Some(s.to_vec()),
+                            None => None,
+                        },
+                        None => None,
+                    };
+                    issue_rows.push(IssueRow {
+                        id: id.to_vec(),
+                        status,
+                        issue_type,
+                        is_template,
+                        ephemeral,
+                        pinned,
+                        defer_until,
+                    });
+                }
+            }
+        }
+    }
+    all_ids.sort();
+    let sample_ids: Vec<Vec<u8>> = all_ids.iter().take(3).cloned().collect();
+    let detected_prefix = match &db_config_prefix {
+        Some(p) => Some(p.clone()),
+        None => match all_ids.first() {
+            Some(id) => parse_id_prefix(id),
+            None => None,
+        },
+    };
+
+    // Projections (only when `--projections` is requested)
+    let projections = if want_projections {
+        let dep_def = find_table(&table_defs, b"dependencies");
+        let bic_def = find_table(&table_defs, b"blocked_issues_cache");
+        let cc_def = find_table(&table_defs, b"child_counters");
+
+        let dep_rows = match dep_def {
+            Some(def) => match read_table_rows(&pg, def) {
+                Some(r) => Some((def, r)),
+                None => return InspectOutcome::Unreadable,
+            },
+            None => None,
+        };
+        let bic_rows = match bic_def {
+            Some(def) => match read_table_rows(&pg, def) {
+                Some(r) => Some((def, r)),
+                None => return InspectOutcome::Unreadable,
+            },
+            None => None,
+        };
+        let cc_count = match cc_def {
+            Some(def) => match read_table_rows(&pg, def) {
+                Some(r) => Some(r.len() as u64),
+                None => return InspectOutcome::Unreadable,
+            },
+            None => None,
+        };
+
+        let dependency_rows = match &dep_rows {
+            Some((_, r)) => Some(r.len() as u64),
+            None => None,
+        };
+        let cached_blocked_rows = match &bic_rows {
+            Some((_, r)) => Some(r.len() as u64),
+            None => None,
+        };
+
+        // Compute direct_map if both issues and dependencies tables exist
+        let direct_map: Option<HashMap<Vec<u8>, Vec<Vec<u8>>>> = if has_issues {
+            if let Some((ddef, drows)) = &dep_rows {
+                let iss_c = col_index(&ddef.sql, b"issue_id").unwrap_or(0);
+                let dep_c = col_index(&ddef.sql, b"depends_on_id").unwrap_or(1);
+                let typ_c = col_index(&ddef.sql, b"type").unwrap_or(2);
+                let mut by_id: HashMap<&[u8], &IssueRow> = HashMap::new();
+                for ir in &issue_rows {
+                    by_id.insert(ir.id.as_slice(), ir);
+                }
+                let mut bmap: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
+                let mut children_by_parent: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
+                let mut open_child_blockers: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
+
+                for row in drows {
+                    let Some(iid) = text_of(&row.values, iss_c) else { continue; };
+                    let Some(did) = text_of(&row.values, dep_c) else { continue; };
+                    let dtype = text_of(&row.values, typ_c).unwrap_or(b"blocks");
+                    if dtype == b"blocks" || dtype == b"conditional-blocks" || dtype == b"waits-for" {
+                        if did.starts_with(b"external:") {
+                            continue;
+                        }
+                        let (include, status_bytes): (bool, &[u8]) = match by_id.get(did) {
+                            None => (true, b"unknown"),
+                            Some(dst) => {
+                                let closed = dst.status.as_slice() == b"closed" || dst.status.as_slice() == b"tombstone";
+                                (!closed && !dst.is_template, dst.status.as_slice())
+                            }
+                        };
+                        if include && !iid.is_empty() {
+                            let mut marker = did.to_vec();
+                            marker.push(58);
+                            marker.extend_from_slice(status_bytes);
+                            bmap.entry(iid.to_vec()).or_default().push(marker);
+                        }
+                    } else if dtype == b"parent-child" {
+                        if iid.starts_with(b"external:") || did.starts_with(b"external:") {
+                            continue;
+                        }
+                        children_by_parent.entry(did.to_vec()).or_default().push(iid.to_vec());
+                        if let (Some(child), Some(parent)) = (by_id.get(iid), by_id.get(did)) {
+                            let closed = child.status.as_slice() == b"closed" || child.status.as_slice() == b"tombstone";
+                            if parent.issue_type.as_slice() == b"epic" && !closed && !child.is_template {
+                                let mut marker = iid.to_vec();
+                                marker.extend_from_slice(b":child-open");
+                                open_child_blockers.entry(did.to_vec()).or_default().push(marker);
+                            }
+                        }
+                    }
+                }
+
+                // 1. Propagate blocked parents -> children
+                if !children_by_parent.is_empty() && !bmap.is_empty() {
+                    let mut queue: Vec<Vec<u8>> = bmap.keys().cloned().collect();
+                    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+                    while let Some(pid) = queue.pop() {
+                        if !seen.insert(pid.clone()) {
+                            continue;
+                        }
+                        if let Some(children) = children_by_parent.get(&pid) {
+                            let mut marker = pid.clone();
+                            marker.extend_from_slice(b":parent-blocked");
+                            for cid in children {
+                                let entry = bmap.entry(cid.clone()).or_default();
+                                let mut has_marker = false;
+                                for existing in entry.iter() {
+                                    if existing == &marker {
+                                        has_marker = true;
+                                        break;
+                                    }
+                                }
+                                if !has_marker {
+                                    entry.push(marker.clone());
+                                    queue.push(cid.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. Add epic open-child blockers after propagation
+                for (pid, mut blockers) in open_child_blockers {
+                    bmap.entry(pid).or_default().append(&mut blockers);
+                }
+
+                // Sort, dedup, retain non-empty
+                let mut clean_map: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
+                for (k, mut v) in bmap {
+                    v.sort();
+                    v.dedup();
+                    if !v.is_empty() {
+                        clean_map.insert(k, v);
+                    }
+                }
+                Some(clean_map)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Load cached blocked map if blocked_issues_cache exists
+        let cached_map: Option<HashMap<Vec<u8>, Vec<Vec<u8>>>> = match &bic_rows {
+            Some((bdef, brows)) => {
+                let iss_c = col_index(&bdef.sql, b"issue_id").unwrap_or(0);
+                let by_c = col_index(&bdef.sql, b"blocked_by").unwrap_or(1);
+                let mut cmap: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
+                let mut ok = true;
+                for row in brows {
+                    let Some(iid) = text_of(&row.values, iss_c) else { continue; };
+                    let Some(raw) = text_of(&row.values, by_c) else {
+                        ok = false;
+                        break;
+                    };
+                    let Some(mut blockers) = parse_string_array(raw) else {
+                        ok = false;
+                        break;
+                    };
+                    blockers.sort();
+                    blockers.dedup();
+                    cmap.insert(iid.to_vec(), blockers);
+                }
+                if ok { Some(cmap) } else { None }
+            }
+            None => None,
+        };
+
+        let direct_blocked_rows = match &direct_map {
+            Some(m) => Some(m.len() as u64),
+            None => None,
+        };
+        let (blocked_available, cached_missing_rows, cached_extra_rows, cached_mismatched_rows) =
+            match (&cached_map, &direct_map) {
+                (Some(c), Some(d)) => {
+                    let mut missing = 0u64;
+                    let mut extra = 0u64;
+                    let mut mismatched = 0u64;
+                    for (k, dv) in d {
+                        match c.get(k) {
+                            None => missing = missing.saturating_add(1),
+                            Some(cv) => {
+                                if cv != dv {
+                                    mismatched = mismatched.saturating_add(1);
+                                }
+                            }
+                        }
+                    }
+                    for k in c.keys() {
+                        if !d.contains_key(k) {
+                            extra = extra.saturating_add(1);
+                        }
+                    }
+                    (true, Some(missing), Some(extra), Some(mismatched))
+                }
+                _ => (false, None, None, None),
+            };
+
+        // Ready candidates
+        let mut ready_candidates: Vec<Vec<u8>> = Vec::new();
+        if has_issues {
+            for ir in &issue_rows {
+                if ir.status.as_slice() != b"open" || ir.pinned || ir.ephemeral || ir.is_template || is_wisp_id(&ir.id) {
+                    continue;
+                }
+                if let Some(ref du) = ir.defer_until {
+                    match parse_datetime_secs(du) {
+                        Some(ts) if ts <= now_secs => {}
+                        _ => continue,
+                    }
+                }
+                ready_candidates.push(ir.id.clone());
+            }
+        }
+
+        let cached_ready: Option<HashSet<Vec<u8>>> = if has_issues && bic_rows.is_some() {
+            let mut bic_ids: HashSet<Vec<u8>> = HashSet::new();
+            if let Some((bdef, brows)) = &bic_rows {
+                let iss_c = col_index(&bdef.sql, b"issue_id").unwrap_or(0);
+                for row in brows {
+                    if let Some(iid) = text_of(&row.values, iss_c) {
+                        bic_ids.insert(iid.to_vec());
+                    }
+                }
+            }
+            let mut set = HashSet::new();
+            for id in &ready_candidates {
+                if !bic_ids.contains(id) {
+                    set.insert(id.clone());
+                }
+            }
+            Some(set)
+        } else {
+            None
+        };
+
+        let direct_ready: Option<HashSet<Vec<u8>>> = match &direct_map {
+            Some(dmap) => {
+                let mut set = HashSet::new();
+                for id in &ready_candidates {
+                    if !dmap.contains_key(id) {
+                        set.insert(id.clone());
+                    }
+                }
+                Some(set)
+            }
+            None => None,
+        };
+
+        let cached_ready_rows = match &cached_ready {
+            Some(s) => Some(s.len() as u64),
+            None => None,
+        };
+        let direct_ready_rows = match &direct_ready {
+            Some(s) => Some(s.len() as u64),
+            None => None,
+        };
+        let (ready_available, cached_ready_missing_rows, cached_ready_extra_rows) = match (&cached_ready, &direct_ready) {
+            (Some(c), Some(d)) => {
+                let mut missing = 0u64;
+                let mut extra = 0u64;
+                for id in d {
+                    if !c.contains(id) {
+                        missing = missing.saturating_add(1);
+                    }
+                }
+                for id in c {
+                    if !d.contains(id) {
+                        extra = extra.saturating_add(1);
+                    }
+                }
+                (true, Some(missing), Some(extra))
+            }
+            _ => (false, None, None),
+        };
+
+        Some(ProjData {
+            blocked_cache_state,
+            issue_rows: issue_count,
+            dependency_rows,
+            cached_blocked_rows,
+            direct_blocked_rows,
+            cached_missing_rows,
+            cached_extra_rows,
+            cached_mismatched_rows,
+            cached_ready_rows,
+            direct_ready_rows,
+            cached_ready_missing_rows,
+            cached_ready_extra_rows,
+            child_counter_rows: cc_count,
+            blocked_available,
+            ready_available,
+        })
+    } else {
+        None
+    };
+
+    InspectOutcome::Ok(DbInspect {
+        schema_version,
+        tables,
+        issue_count,
+        config: config_vec,
+        db_config_prefix,
+        first_id_rowid,
+        detected_prefix,
+        sample_ids,
+        projections,
+        has_pending_merge,
+    })
+}
+
+pub fn into_schema(d: &DbInspect) -> SchemaData {
+    let mut cfg = Vec::new();
+    for it in &d.config {
+        cfg.push(Named { key: it.key.clone(), text: it.text.clone() });
+    }
+    SchemaData {
+        tables: d.tables.clone(),
+        schema_version: d.schema_version.clone(),
+        config: cfg,
+        sample_ids: d.sample_ids.clone(),
+        detected_prefix: d.detected_prefix.clone(),
+    }
+}
