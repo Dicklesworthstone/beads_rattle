@@ -4,7 +4,8 @@ the count to ask for:
 python3 -I field_cases.py
 
 With WRITES=1 in the environment the two questions are a comment, with the database and without, whose answer has the whole file as
-it is afterwards. Then both programs run in legacy/oracle.py, and compare_random.py needs --state-after 1e.
+it is afterwards. With WRITES=links they are three: a new link, one taken away, and a `reopen`, where the issue has a link and two
+others stand behind it. Then both programs run in legacy/oracle.py, and compare_random.py needs --state-after 1e.
 """
 import itertools
 import json
@@ -14,6 +15,9 @@ T = "2026-01-02T03:04:05Z"
 QUESTIONS = [["ready", "--json"], ["show", "a-1", "--json"], ["list", "--json", "--all"]]
 if os.environ.get("WRITES"):
     QUESTIONS = [["comments", "add", "a-1", "hi", "--json"], ["comments", "add", "a-1", "hi", "--json", "--no-db"]]
+LINKS = os.environ.get("WRITES") == "links"
+if LINKS:
+    QUESTIONS = [["dep", "add", "a-1", "a-3", "--json"], ["dep", "remove", "a-1", "a-2", "--json"], ["reopen", "a-1", "--json"]]
 ISSUE = """id title status issue_type description design acceptance_criteria prerequisites notes assignee owner created_by external_ref
 source_system source_repo source_repo_path agent_context close_reason closed_by_session closed_by closed_by_agent_name closed_by_harness
 closed_by_model bypass_reason deleted_by delete_reason original_type compacted_at_commit sender closed_at due_at defer_until deleted_at
@@ -41,7 +45,13 @@ def rows():
         yield [{"id": "a-1", "title": "T", "created_at": T, "updated_at": T, "comments": [one]}]
 
 
-table = list(itertools.product(QUESTIONS, rows()))
+def among_others(tracker):
+    """The issue with a link, if the table says nothing of its links, and two more issues."""
+    link = {"issue_id": "a-1", "depends_on_id": "a-2", "type": "related", "created_at": T}
+    return [{"dependencies": [link]} | tracker[0], *({"id": name, "title": "T", "created_at": T, "updated_at": T} for name in ("a-2", "a-3"))]
+
+
+table = list(itertools.product(QUESTIONS, map(among_others, rows()) if LINKS else rows()))
 calls = itertools.count()
 
 

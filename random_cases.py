@@ -1,7 +1,7 @@
 """Random trackers for compare_random.py: good ones with many links, and ones with a thing or two wrong.
 
-With WRITES=1 in the environment the commands are those that write. Then both programs run in legacy/oracle.py, which prints
-the files after the command, and compare_random.py needs --state-after 1e.
+With WRITES=1 in the environment the commands are those that write, and with WRITES=link, or another name of WRITERS, that one alone.
+Then both programs run in legacy/oracle.py, which prints the files after the command, and compare_random.py needs --state-after 1e.
 """
 import json
 import os
@@ -119,6 +119,30 @@ def change(rng, rows):
     return [*ids, *words, *flags]
 
 
+def marking(rng, rows):
+    """The words of an `update` of labels, of a checklist, or of both, on issues that mostly have some."""
+    living = [row for row in rows if row.get("status", "").lower() != "tombstone" and not row.get("ephemeral")] or rows
+    holders = [row for row in living if "[" in row.get("acceptance_criteria", "")]
+    ticks, words = holders and rng.random() < 0.6, []
+    ids = [rng.choice(holders)["id"]] if ticks else some_of(rng, rows, ("tombstone",))
+    if ticks:
+        which = ["1", "1", "2", "1,2", " 2 ,\t3", "3,1,1", "a", "B", "c", "d", "0", "9", "", "\u00e9", "[ ]"]
+        for option, values, chance in (("--check-acceptance", which, 0.6), ("--uncheck-acceptance", which, 0.4),
+                                       ("--add-acceptance", ["new", " two words ", "- [ ] x", "\u00e9", "\x01", "", "a\nb"], 0.3)):
+            while rng.random() < chance:
+                words += [option, rng.choice(values if rng.random() < 0.3 else values[:5])]
+                chance /= 3
+    if not words or rng.random() < 0.3:
+        there = [label for row in rows for label in row.get("labels") or []] or ["a"]
+        for option, chance in ((rng.choice(["--add-label", "--add-label", "--set-labels", "--labels"]), 0.7), ("--remove-label", 0.5), ("--add-label", 0.2)):
+            while rng.random() < chance:
+                words += [option, rng.choice(LABELS[:8] + there + ["b,a", " a , B,", "a,a"] + ["", " ", "a b", "x" * 51, "\u00e9"] * (rng.random() < 0.2))]
+                chance /= 3
+    if rng.random() < 0.2:
+        words += rng.choice([["--status", "in_progress"], ["--title", "new"], ["--priority", "1"], ["--append-notes", "a"]])
+    return [*ids, *words, *["--force"] * (rng.random() < 0.3), *["--json"] * (rng.random() < 0.6), *["--no-db"] * (rng.random() < 0.3)]
+
+
 def closing(rng, rows):
     """The words of a `close` of one of these issues, or of a few."""
     ids = some_of(rng, rows, ("tombstone", "closed", "done") if rng.random() < 0.95 else ())
@@ -152,6 +176,40 @@ def creation(rng, rows):
     return [*rng.choice([[title], [title], ["--title", title]]), *words, *flags]
 
 
+def linking(rng, rows):
+    """The words of a `dep add` between two of these issues. A third of them ask for the way back over a link that is there, which makes a ring."""
+    living = [row["id"] for row in rows if row.get("status", "").lower() != "tombstone" and not row.get("ephemeral")] or [rows[0]["id"]]
+    links = [(row["id"], link) for row in rows for link in row.get("dependencies") or [] if row["id"] in living and link["depends_on_id"] in living]
+    one, other = rng.choice(living), rng.choice(living)
+    kinds, asked = ["", "", "blocks", "Blocks", "parent-child", "parent-child", "related", "waits-for", "conditional-blocks", "discovered-from"], rng.random()
+    if links and asked < 0.6:
+        holder, link = rng.choice(links)
+        one, other = (link["depends_on_id"], holder) if asked < 0.35 else (holder, link["depends_on_id"])
+        kinds += [link["type"]] * 8
+    words = [word for option, value, chance in (("--type", rng.choice(kinds + ["own"] * (rng.random() < 0.1)), 0.7),
+                                                ("--metadata", rng.choice(["{}", '{"a":1}', " ", "", "[1,true]", "nope"]), 0.15),
+                                                ("--actor", rng.choice(["bob", " \u00e9", ""]), 0.1)) if value or option != "--type"
+             if rng.random() < chance for word in (option, value)]
+    flags = ["--json"] * (rng.random() < 0.7) + ["--no-db"] * (rng.random() < 0.35)
+    return [one.upper() if rng.random() < 0.05 else one, other, *words, *flags]
+
+
+def unlinking(rng, rows):
+    """The words of a `dep remove`, mostly of a link that is there."""
+    links = [(row["id"], link["depends_on_id"], link["type"]) for row in rows for link in row.get("dependencies") or []]
+    one, other, kind = rng.choice(links) if links and rng.random() < 0.85 else (rng.choice(rows)["id"], rng.choice(rows)["id"], "blocks")
+    asked = rng.random()
+    words = ["--type", kind.upper() if asked < 0.1 else kind if asked < 0.35 else rng.choice(KINDS)] if asked < 0.45 else []
+    return [one, other, *words, *["--json"] * (rng.random() < 0.7), *["--no-db"] * (rng.random() < 0.35)]
+
+
+def reopening(rng, rows):
+    """The words of a `reopen` of one of these issues, or of a few, mostly of closed ones."""
+    ids = some_of(rng, rows, {status.lower() for status in STATUSES} - {"closed", "done"} if rng.random() < 0.8 else ("tombstone",))
+    words = ["--reason", rng.choice(["why", *TEXTS[:9]])] if rng.random() < 0.5 else []
+    return [*ids, *words, *["--json"] * (rng.random() < 0.6), *["--robot"] * (rng.random() < 0.1), *["--no-db"] * (rng.random() < 0.35)]
+
+
 def spoil(rng, data):
     """One byte more, less or other, or an end that comes too early."""
     at = rng.randrange(len(data) + 1)
@@ -165,6 +223,11 @@ def case(rng, _folder):
     if rng.random() < 0.5:
         words = ["@clock=1790000000." + rng.choice(["5", "000001", "123456789", "9994", "9996", f"{rng.randrange(10**9):09}"]), *words]
     return words, data
+
+
+# The commands that write, besides `comments add` with its 4: their words, and how many of 23 questions ask them. `mark` is asked for alone.
+WRITERS = {"mark": (["update"], marking, 0), "update": (["update"], change, 4), "close": (["close"], closing, 3), "create": (["create"], creation, 5),
+           "link": (["dep", "add"], linking, 4), "unlink": (["dep", "remove"], unlinking, 2), "reopen": (["reopen"], reopening, 1)}
 
 
 def question(rng):
@@ -181,11 +244,12 @@ def question(rng):
     if odd and rng.random() < 0.4:
         data = spoil(rng, data)
     if os.environ.get("WRITES"):
-        kind = rng.random()
-        if kind < 0.8:
-            words = (["update", *change(rng, rows)] if kind < 0.25 else ["close", *closing(rng, rows)] if kind < 0.45
-                     else ["create", *creation(rng, rows)])
-            return words, data
+        command = rng.choice(["add"] * 4 + [name for name, (_, _, share) in WRITERS.items() for _ in range(share)])
+        if os.environ["WRITES"] in WRITERS:
+            command = os.environ["WRITES"]
+        if command != "add":
+            first, words_of, _ = WRITERS[command]
+            return [*first, *words_of(rng, rows)], data
         said = rng.choice(["hi", " two\nlines ", "\u00e9 \u2003", "\x01\x7f"])
         asked = rng.choice(names + ["c-1"] * (rng.random() < 0.1))
         flags = ["--json"] * (rng.random() < 0.7) + ["--no-db"] * (rng.random() < 0.4)

@@ -22,9 +22,12 @@ OF_THE_SHELL = ("show_no_db", "comments_no_id", "add_no_auto_flush", "ready_cloc
 # goldens test them on the program alone.
 OF_THE_FOLDER = ("setup_", "add_setup_", "add_format_", "add_tty", "db_", "add_db_", "update_policy", "update_inherited",
                  "update_env_", "update_tty", "update_db_", "update_below", "update_no_file", "update_attribution",
+                 "update_label_add_db_", "update_label_set_none_db_", "update_tick_add_db_",
                  "close_env_", "close_tty", "close_policy", "close_inherited", "close_below", "close_no_file", "close_db_",
                  "create_env_", "create_tty", "create_policy", "create_inherited", "create_below", "create_no_file", "create_db_",
-                 "create_prefix_env", "create_prefix_home", "create_priority_env", "create_priority_home")
+                 "create_prefix_env", "create_prefix_home", "create_priority_env", "create_priority_home",
+                 *(f"{command}_{state}" for command in ("link", "unlink", "reopen") for state in (
+                     "db_", "env_", "tty", "policy", "configured", "inherited", "below", "no_file", "before", "last_touched")))
 # What the settings for `create` may be: a prefix as plain text. The shell refuses the others that count.
 PREFIX = re.compile(r"^issue[_-]prefix: *(?:'([^'\n]*)'|\"([^\"\\\n]*)\"|([A-Za-z][^\"'\n]*?))? *(?: #.*)?$", re.M)
 SETTING = re.compile(r"^(?:prefix|default_priority|default_type|min_hash_length|max_hash_length|max_collision_prob):", re.M)
@@ -35,16 +38,19 @@ NEXT = b"\x1e"  # legacy/oracle.py: between the answer and the files after it
 # them. What they ask of the core, other cases ask in the plain form; the goldens test the reading on the program alone.
 OF_THE_LINE = ("cli_ready_", "cli_blocked_", "cli_show_", "cli_list_", "cli_search_", "cli_comment", "cli_dep_",
                "cli_before_", "cli_help", "cli_version", "cli_add_", "cli_json_", "cli_quiet_", "cli_upper_",
-               "cli_nothing", "cli_lone_", "cli_command_", "update_cli_")
+               "cli_nothing", "cli_lone_", "cli_command_", "cli_sync_", "update_cli_")
 PENDING = ()  # captured, and the spec has no function for them yet: conform.sh --pending
 WISP = re.compile(r"-wisp-", re.I)
 ACTORS = ("BD_ACTOR", "BEADS_ACTOR", "USER", "LOGNAME", "USERNAME")
 # The options of `update` that the core gets, and what of a Change each one is
 CHANGES = {"--status": "status", "-s": "status", "--priority": "level", "-p": "level", "--transition-comment": "comment",
-           "--if-unchanged": "unchanged", "--append-notes": "added", "--description-file": "file", "--actor": "actor",
+           "--if-unchanged": "unchanged", "--description-file": "file", "--actor": "actor",
            "--title": "title", "--description": "description", "-d": "description", "--body": "description", "--design": "design",
            "--acceptance-criteria": "acceptance_criteria", "--acceptance": "acceptance_criteria", "--prerequisites": "prerequisites",
            "--notes": "notes", "--assignee": "assignee", "--owner": "owner"}
+# And those that may stand there several times. `--set-labels` says one list, whatever their number.
+LISTED = {"--append-notes": "added", "--check-acceptance": "ticked", "--uncheck-acceptance": "unticked", "--add-acceptance": "more",
+          "--add-label": "labels_in", "--remove-label": "labels_out", "--set-labels": "set", "--labels": "set"}
 # And of `close`: what of a Closing each one is. None is an option that says nothing to the core.
 CLOSINGS = {"--reason": "reason", "-r": "reason", "--session": "session", "--transition-comment": "comment", "--actor": "actor",
             "--agent-name": None, "--harness": None, "--model": None, "--bypass-reason": "bypass"}
@@ -55,6 +61,9 @@ CREATIONS = {"--title": "title", "--type": "kind", "-t": "kind", "--priority": "
              "--acceptance-criteria": "acceptance_criteria", "--acceptance": "acceptance_criteria", "--assignee": "assignee",
              "-a": "assignee", "--prerequisites": "prerequisites", "--owner": "owner", "--external-ref": "external_ref",
              "--estimate": "minutes", "-e": "minutes", "--actor": "actor", "--agent-name": None, "--harness": None, "--model": None}
+# And of `dep add`, `dep remove` and `reopen`.
+LINKINGS = {"--type": "kind", "-t": "kind", "--metadata": "metadata", "--actor": "actor"}
+REOPENINGS = {"--reason": "reason", "-r": "reason", "--actor": "actor", "--agent-name": None, "--harness": None, "--model": None}
 TEXTS = ("description", "acceptance_criteria", "prerequisites", "assignee", "owner", "external_ref")
 # Unicode's White_Space, which Rust's `str::trim` takes off. Python's `str.strip()` takes off more, such as U+001C.
 WHITE = "\t\n\x0b\x0c\r \x85\xa0\u1680" + "".join(map(chr, range(0x2000, 0x200B))) + "\u2028\u2029\u202f\u205f\u3000"
@@ -66,7 +75,9 @@ from Rattle.beads_rattle.specs.Answer use blocked, ready
 from Rattle.beads_rattle.specs.Close use issues_close
 from Rattle.beads_rattle.specs.Create use issue_create, seeds, size_for
 from Rattle.beads_rattle.specs.Cycles use cycles
+from Rattle.beads_rattle.specs.Dep use dep_add, dep_remove
 from Rattle.beads_rattle.specs.Listing use list
+from Rattle.beads_rattle.specs.Reopen use issues_reopen
 from Rattle.beads_rattle.specs.Search use search
 from Rattle.beads_rattle.specs.Show use comments, show
 from Rattle.beads_rattle.specs.Sync use flushed, status
@@ -238,7 +249,7 @@ def changed(arguments, text):
     files = ({path: bundled(value) for path, value in json.loads(text).items() if isinstance(value, str)}
              if "@bundle" in arguments else {".beads/issues.jsonl": text})
     words = [word for word in arguments if not word.startswith("@")][1:]
-    ids, given, added_notes, flags = [], {}, [], set()
+    ids, given, several, flags = [], {}, {name: [] for name in LISTED.values()}, set()
     while words:
         word = words.pop(0)
         name, equals, value = word.partition("=")
@@ -246,12 +257,10 @@ def changed(arguments, text):
             ids.append(word)
         elif word in ("--json", "--no-db", "--claim", "--force", "-q"):
             flags.add(word)
+        elif name in LISTED:
+            several[LISTED[name]].append((value if equals else words.pop(0)).encode())
         elif name in CHANGES:
-            value = value if equals else words.pop(0)
-            if name == "--append-notes":
-                added_notes.append(value.encode())
-            else:
-                given[CHANGES[name]] = value.encode()
+            given[CHANGES[name]] = (value if equals else words.pop(0)).encode()
         else:
             return None
     if not ids or ("-q" in flags and "--json" not in flags) or ".beads/issues.jsonl" not in files:
@@ -272,9 +281,11 @@ def changed(arguments, text):
     who = layer or env.get("USER", "").strip(WHITE) or "unknown"
     status, level, comment, unchanged = (maybe(given.pop(key, None)) for key in ("status", "level", "comment", "unchanged"))
     named = ", ".join(f"record {{ key = {listed(key.encode())}; text = {listed(value)} }}" for key, value in given.items())
-    more = "[ " + ", ".join(map(listed, added_notes)) + " ]" if added_notes else "[]"
+    labels = several.pop("set")
+    lists = " ".join(f"{name} = {'[ ' + ', '.join(map(listed, values)) + ' ]' if values else '[]'};" for name, values in several.items())
     change = (f"(record {{ texts = {'[ ' + named + ' ]' if named else '[]'}; status = {status}; level = {level}; comment = {comment};"
-              f" unchanged = {unchanged}; added = {more}; claim = {str('--claim' in flags).lower()};"
+              f" unchanged = {unchanged}; {lists} labels_set = {maybe(b','.join(labels) if labels else None)};"
+              f" claim = {str('--claim' in flags).lower()};"
               f" force = {str('--force' in flags).lower()}; actor = {listed(who.encode())} }})")
     now = f"(or_no_date (date {listed(shown_at(clock_in(arguments)))}))"
     call = (f"issues_update {now} {str('--no-db' in flags).lower()} {str('--json' in flags).lower()} {change} {texts(ids)}")
@@ -309,6 +320,62 @@ def closed(arguments, text):
                f" force = {str('--force' in flags).lower()}; actor = {listed(who.encode())} }})")
     now = f"(or_no_date (date {listed(shown_at(clock_in(arguments)))}))"
     return f"issues_close {now} {str('--no-db' in flags).lower()} {str('--json' in flags).lower()} {closing} {texts(ids)}", text
+
+
+def sorted_out(arguments, options):
+    """The command line of a write in three: words, values of `options`, and flags. None where the shell decides without the core: beside
+    a folder, with another option, and with `-q` alone."""
+    words, given, flags = [], {}, set()
+    left = [word for word in arguments if not word.startswith("@")]
+    if "@bundle" in arguments:
+        return None
+    while left:
+        word = left.pop(0)
+        name, equals, value = word.partition("=")
+        if not word.startswith("-"):
+            words.append(word)
+        elif word in ("--json", "--robot", "--no-db", "-q"):
+            flags.add({"--robot": "--json"}.get(word, word))
+        elif name in options:
+            given[options[name]] = value if equals else left.pop(0)
+        elif word[:2] in options:
+            given[options[word[:2]]] = word[2:]
+        else:
+            return None
+    return None if "-q" in flags and "--json" not in flags else (words, given, flags)
+
+
+def acting(arguments, given):
+    """Who writes, as `write::actor_of` in the shell has it, without a folder."""
+    env = {word[1:].split("=", 1)[0]: word.split("=", 1)[1] for word in arguments if word.startswith("@") and "=" in word}
+    return (layer_actor(given.get("actor"), env, "") or env.get("USER", "").strip(WHITE) or "unknown").encode()
+
+
+def linked(arguments, text):
+    """`dep add` and `dep remove`: as `changed` for `update`."""
+    found = sorted_out(arguments, LINKINGS)
+    if found is None or len(found[0]) != 4:
+        return None
+    (_, command, id_, target), given, flags = found
+    kind, metadata = (given[name].encode() if name in given else None for name in ("kind", "metadata"))
+    now = f"(or_no_date (date {listed(shown_at(clock_in(arguments)))}))"
+    asked = f"{now} {str('--no-db' in flags).lower()} {str('--json' in flags).lower()}"
+    ids = f"{listed(id_.encode())} {listed(target.encode())}"
+    if command == "add":
+        return f"dep_add {asked} {listed(acting(arguments, given))} {ids} {listed(b'blocks' if kind is None else kind)} ({maybe(metadata)})", text
+    return f"dep_remove {asked} {ids} ({maybe(kind)})", text
+
+
+def reopened(arguments, text):
+    """`reopen`: as `changed` for `update`."""
+    found = sorted_out(arguments, REOPENINGS)
+    if found is None or len(found[0]) < 2:
+        return None
+    words, given, flags = found
+    now = f"(or_no_date (date {listed(shown_at(clock_in(arguments)))}))"
+    reason = maybe(given["reason"].encode() if "reason" in given else None)
+    return (f"issues_reopen {now} {str('--no-db' in flags).lower()} {str('--json' in flags).lower()} {listed(acting(arguments, given))}"
+            f" ({reason}) {texts(words[1:])}"), text
 
 
 def created(arguments, text):
@@ -594,6 +661,9 @@ def main():
         if name.startswith(OF_THE_FOLDER) or name.startswith(OF_THE_LINE):
             left.append(name)
             continue
+        if any("\udc80" <= letter <= "\udcff" for word in arguments for letter in word):
+            left.append(name)  # the shell alone sees a word that isn't UTF-8 (S1.10)
+            continue
         if [word for word in case["arguments"] if not word.startswith("@")][:2] == ["comments", "add"]:
             made = added(case["arguments"], text)
             if case["exit"] == 2 or made is None or len(made[1]) > LIMIT or name in OF_THE_SHELL:
@@ -618,6 +688,21 @@ def main():
             if case["exit"] == 0 and name not in differences:
                 out, file = after(case)
                 lines.append(f"pub {name} : {answer} ≡ Ok (record {{ out = {listed(out)}; file = {maybe(file)} }})\n{name} = refl\n")
+            else:
+                lines.append(f"pub {name} : is_refused ({answer}) ≡ true\n{name} = refl\n")
+            continue
+        if command == "reopen" or case["arguments"][:1] != ["@bundle"] and [word for word in case["arguments"] if not word.startswith("@")][:2] in (
+                ["dep", "add"], ["dep", "remove"], ["dep", "rm"]):
+            made = (reopened if command == "reopen" else linked)(case["arguments"], text) if case["exit"] != 2 else None
+            if made is None or len(made[1]) > LIMIT:
+                left.append(name)
+                continue
+            answer = f"{made[0]} {listed(made[1])}"
+            if case["exit"] == 0 and name not in differences:
+                out, file = after(case)
+                touched = {path: content for path, _, content in json.loads(unpack(case["out"]).partition(NEXT)[2])}.get(".beads/last-touched", "")
+                id_ = f"id = {listed((touched.splitlines() or [''])[0].encode())}; " if command == "reopen" else ""
+                lines.append(f"pub {name} : {answer} ≡ Ok (record {{ {id_}out = {listed(out)}; file = {maybe(file)} }})\n{name} = refl\n")
             else:
                 lines.append(f"pub {name} : is_refused ({answer}) ≡ true\n{name} = refl\n")
             continue

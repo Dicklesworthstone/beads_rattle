@@ -6,8 +6,8 @@
 BR and CLOCK as for legacy/oracle.py. For each of COUNT pairs (200) `br` makes a database of a random file, and mostly works in
 it, sometimes without writing to the file. Some get the number of an old schema. Then the file is changed line by line, as by
 somebody else, or is gone. Each question goes to the port and to `br`, which gets a copy of its own for each, since its import
-changes the database. Where the port answers, `br` has to say the same, and for a write (`comments add`, an `update`, a `close` and a
-`create` of random_cases.py) and for `sync --flush-only` to leave the same files, `issues.jsonl` and `beads.base.jsonl`. Where only
+changes the database. Where the port answers, `br` has to say the same, and for a write (`comments add`, and one of each of the WRITERS
+of random_cases.py) and for `sync --flush-only` to leave the same files, `issues.jsonl` and `beads.base.jsonl`. Where only
 the port refuses, a pair is counted apart if by the rule of store_check.py the port could have answered. NUMBERs run those pairs
 alone. WORK is a new empty folder, where all of it stays.
 
@@ -212,11 +212,11 @@ def main():
         rows = [{"id": name, "updated_at": LATER[0]} for name in names]
         if os.path.exists(file):
             with open(file, encoding="utf-8") as f:
-                rows = [{"id": row["id"], "status": str(row.get("status", "")), "updated_at": str(row.get("updated_at", ""))}
-                        for row in map(json.loads, f)] or rows
-        writes = {"add": ["comments", "add", rng.choice(names), "one more", "--json"], "update": ["update", *random_cases.change(rng, rows)],
-                  "close": ["close", *random_cases.closing(rng, rows)], "create": ["create", *random_cases.creation(rng, rows)], "flush": ["sync", "--flush-only", "--json"],
-                  "status": ["sync", "--status", "--json"]}
+                rows = [{"id": row["id"], "status": str(row.get("status", "")), "updated_at": str(row.get("updated_at", "")),
+                         "dependencies": row.get("dependencies") or []} for row in map(json.loads, f)] or rows
+        writes = {name: [*first, *words_of(rng, rows)] for name, (first, words_of, _) in random_cases.WRITERS.items()}
+        writes |= {"add": ["comments", "add", rng.choice(names), "one more", "--json"], "flush": ["sync", "--flush-only", "--json"],
+                   "status": ["sync", "--status", "--json"]}
 
         def write(who, command, own, words, without=()):
             copy = os.path.join(work, str(number), who)

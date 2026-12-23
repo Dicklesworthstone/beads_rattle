@@ -1,9 +1,9 @@
 # Parity of beads_rattle
 
-Programs: `tool/beads` (SHA-256 `66881ff6…ffce`) and `tool/beads.o3` (`e1d3afd8…53f6`), built by `bazel build` from the tree of the
-commit that wrote this page, on two machines with the same bytes. Both pass the same goldens. The random files, the field tables,
-`store_check.py` and `corpus_check.py` ran on `beads.o3`, `merge_check.py` on `beads`. Where a line below says "before", it was the
-program before this one, which the last corrections of the shell set apart.
+Programs: `tool/beads` (SHA-256 `8d084bdc…98d1`) and `tool/beads.o3` (`3ae7e80b…57e8`), built by `bazel build` from the tree of the
+commit that wrote this page. Both pass the same goldens. The random files,
+`store_check.py` and `corpus_check.py` ran on `beads.o3`, `merge_check.py` on `beads`. Where a line below says "before", it was a
+program before this one.
 
 | Clause | Function | Evidence | Status |
 |---|---|---|---|
@@ -18,13 +18,15 @@ program before this one, which the last corrections of the shell set apart.
 | S7 numbers | all | No overflow, since the core is `#![total]` | proved |
 | S8 effects | `shell` | Read line by line. The goldens of a write hold every file that it left | tested |
 | S9 which error wins | the core | The number of the line is in the contract. `br` gives no number, so nothing compares it | proved, and not compared |
-| S12 `comments add` | `write::comments_add`; `shell/src/write.rt` for the locks, the history, the file and `last-touched` | `ensures result ≡ twin.comments_add …` for the answer and the new file. 2,832 goldens whose command line has `comments add`, each with the files it left | proved (core), tested (shell) |
+| S12 `comments add` | `write::comments_add`; `shell/src/write.rt` for the locks, the history, the file and `last-touched` | `ensures result ≡ twin.comments_add …` for the answer and the new file. 2,857 goldens whose command line has `comments add`, each with the files it left | proved (core), tested (shell) |
 | S13 the folder around the file | `shell/src/setup.rt`, `shell/src/store.rt` | Goldens `setup_*`, `add_setup_*`, `db_*`, `add_db_*`, among them links, unreadable files and the folders above. `legacy/yamldiff`, `store_check.py`, `corpus_check.py` | tested |
-| S14 `update` | `update::issues_update`; `shell/src/write.rt` for what S12 has there | `ensures result ≡ twin.issues_update …` for the answer and the new file. 828 goldens, each with the files it left | proved (core), tested (shell) |
-| S15 `sync --status`, `sync --flush-only` | `sync::status`, `sync::flushed`; `shell/src/store/standing.rt` for what the folder and the database say | `ensures result ≡ twin.status …`, `twin.flushed …` for the answer. What it is told about the folder is read by the shell. 1,975 goldens | proved (the answer), tested (what it is about) |
-| S16 `close` | `close::issues_close`; `shell/src/write.rt` | `ensures result ≡ twin.issues_close …` for the answer and the new file. 577 goldens, each with the files it left | proved (core), tested (shell) |
-| S17 `create` | `create::issues_create`; `shell/src/lib.rt` for SHA-256 and the prefix, `shell/src/write.rt` | `ensures result ≡ twin.issues_create …` for the answer and the new file, with the ten hashes given. 786 goldens, each with the files it left | proved (core), tested (shell, and with it the hash) |
-| DISC-002 … DISC-030 | | 1,453 goldens that the port refuses, by name in `differences.tsv`, with status 7 | excluded |
+| S14 `update` | `update::issues_update`, `checklist.rt`; `shell/src/write.rt` for what S12 has there | `ensures result ≡ twin.issues_update …` for the answer and the new file. 1,796 goldens, each with the files it left | proved (core), tested (shell) |
+| S15 `sync --status`, `sync --flush-only` | `sync::status`, `sync::flushed`; `shell/src/store/standing.rt` for what the folder and the database say | `ensures result ≡ twin.status …`, `twin.flushed …` for the answer. What it is told about the folder is read by the shell. 2,068 goldens | proved (the answer), tested (what it is about) |
+| S16 `close` | `close::issues_close`; `shell/src/write.rt` | `ensures result ≡ twin.issues_close …` for the answer and the new file. 595 goldens, each with the files it left | proved (core), tested (shell) |
+| S17 `create` | `create::issues_create`; `shell/src/lib.rt` for SHA-256 and the prefix, `shell/src/write.rt` | `ensures result ≡ twin.issues_create …` for the answer and the new file, with the ten hashes given. 837 goldens, each with the files it left | proved (core), tested (shell, and with it the hash) |
+| S18 `dep add`, `dep remove` | `dep::dep_add`, `dep::dep_remove`; `shell/src/write.rt` | `ensures result ≡ twin.dep_add …`, `twin.dep_remove …` for the answer and the new file. 1,031 goldens, each with the files it left | proved (core), tested (shell) |
+| S19 `reopen` | `reopen::issues_reopen`; `shell/src/write.rt` | `ensures result ≡ twin.issues_reopen …` for the answer and the new file. 380 goldens, each with the files it left | proved (core), tested (shell) |
+| DISC-002 … DISC-033 | | 1,672 goldens that the port refuses, by name in `differences.tsv`, with status 7 | excluded |
 
 What `br` does is behind "proved" only as far as the goldens and the comparisons below say it. The proofs speak of the spec.
 
@@ -32,18 +34,19 @@ What `br` does is behind "proved" only as far as the goldens and the comparisons
 
 ```
 build:               bazel build //...   exit 0, no axiom
-check-spec:          ADMITTED, 38 modules, 4038 declarations, 0 refused; 2821 equations
-conform:             PASS, 9889 equal, 1453 refused as agreed, 11342 cases; the same for both programs
-field table:         PASS, 21,000 reads and 21,000 writes, 0 differ, 235 refused of each
-random input:        2,500 reads, 0 differ, 11 refused; 2,500 writes, 0 differ, 26 refused. Before: 4,000 of each, 1 write differs
-                     (DISC-009, both refuse)
+check-spec:          ADMITTED, 41 modules, 5831 declarations, 0 refused; 4476 equations
+conform:             PASS, 12057 equal, 1672 refused as agreed, 13729 cases; the same for both programs
+field table:         before: PASS, 21,000 reads and 21,000 writes, 0 differ, 235 refused of each; 20,664 of `dep add`, 0 differ, 225 refused
+random input:        2,500 reads, 0 differ, 14 refused; 13,500 writes, 4,000 of them `update` for labels and checklists and 5,500 `dep add`,
+                     `dep remove` and `reopen`, 55 refused, and 1 differs, where both refuse (DISC-009). Each of the 69 refusals has its number
+command lines:       13,719 random ones, the port's reader against br's parser: no ported command differs
 real trackers:       462 real trackers, 20,952 questions: no wrong answer, and no refusal without a number
 br's database:       copies of 151, nothing wrong: `list` answered on 95, `show` 88, `comments add` 54, `create` 54, `update` 45, `close` 27
-merge of a file:     500 random pairs, no answer differs, and could_answer is empty. Before: 1,500, the same
+merge of a file:     500 random pairs, no answer differs, and could_answer is empty. Before: 2,000, the same
 YAML reader:         legacy/yamldiff: 2,000,000 made-up files, 2,000,000 with an actor and 4,000,000 with a prefix, and 443 real ones: 0 dangerous
-plant-bugs (spec):   487 of 487 caught
-plant-bugs (code):   255 of 255 caught
-plant-bugs (shell):  920 of 920 caught, 12 only after new cases (round 33)
+plant-bugs (spec):   690 of 690 caught, 2 only after new cases
+plant-bugs (code):   367 of 367 caught
+plant-bugs (shell):  987 of 987 caught, 12 only after new cases (round 33)
 ```
 
 conform runs with `--no-stderr --refuses differences.tsv --answers 5,3 --refusal 7 --state-after 1e --refusal-leaves '\.beads/\.[a-z<>-]*\.lock'`.
@@ -90,3 +93,5 @@ its own database, after an import if the file has changed. Since round 28 the po
 | 31 | `update`: each of its rules read in the source at the tag, a case for both sides of each, random writes, and the cross with the states of the folder | Beside a database whose table of who waits is out of date `br` refuses to start an issue that is free, or starts one that waits; the port asked the file. The rule about reads didn't help, since it left out issues that are done, and `br` believes a row of one that is. Then a clause that no check had caught: a new status takes `deleted_by` and `delete_reason` away only beside a `deleted_at`. The spec dropped them always, and so did the code, proved. 3,000 random writes passed, because the generator set all three or none | The port refuses where the table differs from the file for an issue that is asked for (S13.3.5). The clause is right now, with a case for each field alone, and the generator sets each alone |
 | 32 | `close`, in the same way, and all three on one tree: 9,506 cases captured anew, with a clock's age and a group for a file | `br` closes the issues that it can, skips the others, ends with 3, and leaves `issues.jsonl` as it was. The two programs can't be compared there. A blocker that is closed along doesn't hold an issue, but a child does. Of the first 47 wrong specs 6 broke something else than the case that they named: five entries were wrong, and one had no case at all, an id that is only longer (`a-12` beside `a-1`) | All or none (DISC-028). Its case is `close_dotted_without_dot`. The wrong shells left one more: that the file, and not the table of who waits, holds an issue. Two databases have it now |
 | 33 | `create`, with the hash that makes the id; then each command once more under a clock that has a fraction of a second, all of it beside databases that hold more than the file, and `store_check.py` with every write on copies of 151 real databases | Of 103 wrong specs 12 survived, for want of equations about large trackers and odd clocks, and two for want of a case. No golden had ever had a clock with a fraction: **`comments add`, as it was published, wrote the fraction into the date of the comment, where `br` writes the whole second, and `ready` took the wrong second in the last half thousandth of one.** Clause S13.3.7 was wrong as published: it took a setting that is there twice for one that can't be used. **14 of the 151 real databases have a schema of version 4 or 7 beside a WAL that is only its header. There every command of `br` 0.7.6 fails, and the port had answered.** No planted old database had a WAL. One random pair in 500 showed that the draft of `close` answered beside an issue that only the database has and that depends on the closed one: 44 of 990 such questions were wrong. And the clock of `store_check.py` stood before the dates of most real issues, so that both programs had refused most of its `close` and `update` for that alone | A clock with a fraction in the oracle, and in each generator. The port refuses beside such an old database, as `br` does (S13.7.5), and beside such an issue where it could count (S13.3.11). `store_check.py` has a clock of 2027. All 6,467 published cases stand unchanged, and none that was answered is refused. The first run of the 919 planted shells had 12 survivors and 3 that broke another case than the one named. One was a real fault: beside an old database whose WAL has an index that can't be used, `sync --status` left no lock files where `br` leaves two; and next to it `sync --flush-only` left one too many. Five conditions decided nothing. The rest wanted cases: 287 new ones. And what the port leaves where it refuses had been compared by nothing; it is now, and was lock files alone |
+| 34 | `dep add`, `dep remove` and `reopen`: their rules in the source at the tag, a case for both sides of each, the cross with the states of the folder, and random links that ask for the way back, which makes a ring | `br` looks 500 links far for a ring, and writes a link that closes a longer one. Of 99 wrong specs 2 survived for want of a case, and one broke another case than the one named, as 5 of 54 wrong shells did. **Three random runs, named after the new commands, had passed with the generator of the round before**: it had never been sent to the build host, and nothing counted what was asked. The files of the refused cases showed it | DISC-031 and DISC-032. The cases are there, and `compare_random.py` counts the commands now (`--asks`), and is no PASS where the original never answered one. The three runs again, with the right generator: 0 of 5,500 differ |
+| 35 | `update` for labels and checklists; and the command line by itself: 16,713 random lines, made from a table of every option of every command, read by the port and by `br`'s own parser | Two lines of finished commands were read wrong: a subcommand after a word (`comments A list B`), and an option without the one that it needs, beside one that excludes that (`sync --expect-plan-sha256 X --dry-run`). **An argument that isn't UTF-8 ended every command with a signal, in each version published before.** And a gate had passed on the wrong thing: the last check of the spec had run on the equations of the round before, since the script that writes them had stopped at a new case and its caller went on | S1.10, and all three are mended, with cases. `check-spec.sh` refuses equations that aren't of these goldens. On the right ones the spec is admitted as it was: nothing had been hidden |

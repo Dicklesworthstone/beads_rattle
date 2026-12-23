@@ -154,7 +154,11 @@ for name, args in (
         ("comments_dashes", ["comments", "--json", "--", "a-1"]), ("comments_list_dashes", ["comments", "list", "--json", "--", "a-1"]),
         ("comments_quiet", ["comments", "a-1", "-q", "--json"]), ("comments_text", ["comments", "a-1"]),
         ("comments_format", ["comments", "a-1", "--format", "json"]), ("before_comments", ["--json", "comments", "a-1"]),
-        ("comments_help_word", ["comments", "help"]),
+        ("comments_help_word", ["comments", "help"]), ("comments_id_then_help", ["comments", "a-1", "help"]),
+        ("comments_id_then_list_id", ["comments", "a-1", "--json", "list", "a-2"]), ("comments_id_then_other_id", ["comments", "a-2", "list", "a-1", "--json"]),
+        ("comments_dashes_then_list", ["comments", "--json", "--", "a-1", "list"]),
+        # --dry-run doesn't go with --apply, and so clap doesn't ask for that beside a plan's hash
+        ("sync_plan_dry_run", ["sync", "--expect-plan-sha256", "x", "--dry-run"]), ("sync_plan_alone", ["sync", "--expect-plan-sha256", "x"]),
         # dep cycles
         ("dep_json_first", ["dep", "--json", "cycles"]), ("dep_alone", ["dep", "--json"]), ("dep_word", ["dep", "bogus", "--json"]),
         ("dep_cycles_quiet", ["dep", "cycles", "-q", "--json"]), ("dep_cycles_text", ["dep", "cycles"]),
@@ -2858,7 +2862,7 @@ update("cli_format_json", ONE, "a-1", "-s", "blocked", "--format", "json")
 update("cli_no_color", ONE, "a-1", "-s", "blocked", "--no-color", "-v")
 update("cli_help", ONE, "--help")
 update("cli_nothing", ONE)
-# The options that the port doesn't take yet, each on an issue where br does something
+# Options one at a time, each on an issue where br does something. DISC-024 has those that the port doesn't take yet
 for name, value in (("design", "d"), ("acceptance-criteria", "- [ ] a"), ("acceptance", "- [ ] a"), ("prerequisites", "p"),
                     ("check-acceptance", "1"), ("uncheck-acceptance", "1"), ("add-acceptance", "new"), ("type", "bug"), ("due", "2027-01-01"),
                     ("defer", "2027-01-01"), ("estimate", "30"), ("add-label", "l"), ("remove-label", "l"), ("set-labels", "l,m"), ("labels", "l"),
@@ -3880,6 +3884,443 @@ MARKS = BYTES[DATABASES["prefixed_short"][MAIN]]
 ALONE = {MAIN: patched(DATABASES["prefixed_short"][MAIN], *((at, b"issue_prefiy") for at in range(len(MARKS)) if MARKS.startswith(b"issue_prefix", at)))}
 create("db_prefixed_short_alone_same", stored("prefixed_short", None, **ALONE | {"config.yaml": "issue_prefix: row\n"}), "New", "--json", before=["@bundle"])
 
+
+
+# ---- S18: `dep add` and `dep remove`, which write one link of one issue
+def link(name, text, *words, before=()):
+    case("link_" + name, text, [*before, "dep", "add", *words])
+
+
+def unlink(name, text, *words, before=()):
+    case("unlink_" + name, text, [*before, "dep", "remove", *words])
+
+
+def linked(*links, id_="a-1", **more):
+    """An issue with links, each a target or (target, kind)."""
+    return issue(id_, dependencies=[dep(id_, *(one if isinstance(one, tuple) else (one,))) for one in links], **more)
+
+
+THREE = jsonl(issue("a-1"), issue("a-2"), issue("a-3"))
+KINDS = ("blocks", "parent-child", "conditional-blocks", "waits-for", "related", "discovered-from", "replies-to", "relates-to", "duplicates", "supersedes", "caused-by")
+for name, text, words in (
+        # What is said
+        ("plain", PAIR, ["a-1", "a-2"]), ("upper", PAIR, ["A-1", "A-2"]), ("padded", PAIR, [" a-1", "a-2 "]), ("one_word", PAIR, ["a-1"]), ("no_word", PAIR, []),
+        ("three_words", THREE, ["a-1", "a-2", "a-3"]), ("first_missing", PAIR, ["a-7", "a-2"]), ("second_missing", PAIR, ["a-1", "a-7"]), ("both_missing", PAIR, ["a-7", "a-8"]),
+        ("part_of_id", jsonl(issue("a-1"), issue("a-xyz")), ["a-1", "xyz"]), ("empty_id", PAIR, ["a-1", ""]), ("self", PAIR, ["a-1", "a-1"]), ("self_upper", PAIR, ["a-1", "A-1"]),
+        ("self_parent", PAIR, ["a-1", "a-1", "-t", "parent-child"]), ("self_related", PAIR, ["a-1", "a-1", "-t", "related"]),
+        # Kinds
+        *((f"kind_{as_name(kind)}", PAIR, ["a-1", "a-2", "--type", kind]) for kind in KINDS),
+        ("kind_short", PAIR, ["a-1", "a-2", "-t", "related"]), ("kind_joined", PAIR, ["a-1", "a-2", "-trelated"]), ("kind_capital", PAIR, ["a-1", "a-2", "-t", "Blocks"]),
+        ("kind_under", PAIR, ["a-1", "a-2", "-t", "parent_child"]), ("kind_joined_words", PAIR, ["a-1", "a-2", "-t", "parentchild"]), ("kind_blank", PAIR, ["a-1", "a-2", "-t", "blocks "]),
+        ("kind_empty", PAIR, ["a-1", "a-2", "-t", ""]), ("kind_unknown", PAIR, ["a-1", "a-2", "-t", "bogus"]), ("kind_blocked_by", PAIR, ["a-1", "a-2", "-t", "blocked-by"]),
+        ("kind_twice", PAIR, ["a-1", "a-2", "-t", "related", "-t", "blocks"]), ("kind_unknown_missing", PAIR, ["a-1", "a-7", "-t", "bogus"]), ("kind_unknown_self", PAIR, ["a-1", "a-1", "-t", "bogus"]),
+        # Metadata
+        ("meta_object", PAIR, ["a-1", "a-2", "--metadata", '{"k": [1, "x"]}']), ("meta_empty", PAIR, ["a-1", "a-2", "--metadata", ""]), ("meta_blank", PAIR, ["a-1", "a-2", "--metadata", "  "]),
+        ("meta_none", PAIR, ["a-1", "a-2", "--metadata", "{}"]), ("meta_text", PAIR, ["a-1", "a-2", "--metadata", '"x"']), ("meta_number", PAIR, ["a-1", "a-2", "--metadata=-1"]),
+        ("meta_bad", PAIR, ["a-1", "a-2", "--metadata", "{k:1}"]), ("meta_padded", PAIR, ["a-1", "a-2", "--metadata", ' {"k":1}\n']), ("meta_two", PAIR, ["a-1", "a-2", "--metadata", "{} {}"]),
+        ("meta_exponent", PAIR, ["a-1", "a-2", "--metadata", '{"k":1e3}']), ("meta_long", PAIR, ["a-1", "a-2", "--metadata", '{"k":"' + "x" * 400 + '"}']),
+        ("meta_dash", PAIR, ["a-1", "a-2", "--metadata", "-1"]), ("meta_again", jsonl(linked("a-2"), issue("a-2")), ["a-1", "a-2", "--metadata", '{"k":1}']),
+        ("meta_bad_again", jsonl(linked("a-2"), issue("a-2")), ["a-1", "a-2", "--metadata", "{k"]),
+        # Who may have a link, and to whom
+        ("from_closed", jsonl(issue("a-1", **SHUT_ONE), issue("a-2")), ["a-1", "a-2"]), ("to_closed", jsonl(issue("a-1"), issue("a-2", **SHUT_ONE)), ["a-1", "a-2"]),
+        ("from_gone", jsonl(issue("a-1", **BURIED), issue("a-2")), ["a-1", "a-2"]), ("to_gone", jsonl(issue("a-1"), issue("a-2", **BURIED)), ["a-1", "a-2"]),
+        ("from_wisp", jsonl(issue("a-wisp-1"), issue("a-2")), ["a-wisp-1", "a-2"]), ("to_wisp", jsonl(issue("a-1"), issue("a-wisp-2")), ["a-1", "a-wisp-2"]),
+        ("beside_wisp", jsonl(issue("a-1"), issue("a-2"), issue("a-wisp-2")), ["a-1", "a-2"]), ("beside_gone", jsonl(issue("a-1"), issue("a-2"), issue("a-3", **BURIED)), ["a-1", "a-2"]),
+        ("external", PAIR, ["a-1", "external:x:y"]), ("external_first", PAIR, ["external:x:y", "a-1"]), ("external_parent", PAIR, ["a-1", "external:x:y", "-t", "parent-child"]),
+        ("external_alone", PAIR, ["a-1", "external:"]), ("external_capital", PAIR, ["a-1", "External:x:y"]),
+        # A link that is there
+        ("again", jsonl(linked("a-2"), issue("a-2")), ["a-1", "a-2"]), ("again_other_kind", jsonl(linked("a-2"), issue("a-2")), ["a-1", "a-2", "-t", "related"]),
+        ("again_related", jsonl(linked(("a-2", "related")), issue("a-2")), ["a-1", "a-2", "-t", "related"]), ("again_turned", jsonl(linked(("a-2", "related")), issue("a-2")), ["a-2", "a-1", "-t", "related"]),
+        ("again_capital_kind", jsonl(linked(("a-2", "Blocks")), issue("a-2")), ["a-1", "a-2"]), ("again_custom_kind", jsonl(linked(("a-2", "mine")), issue("a-2")), ["a-1", "a-2"]),
+        ("beside_dangling", jsonl(linked("gone-1"), issue("a-2")), ["a-1", "a-2"]), ("again_beside_dangling", jsonl(linked("gone-1", "a-2"), issue("a-2")), ["a-1", "a-2"]),
+        ("order", jsonl(linked("a-3", ("a-2", "waits-for")), issue("a-2"), issue("a-3")), ["a-1", "a-2", "-t", "related"]),
+        ("order_by_target", jsonl(linked("a-3"), issue("a-2"), issue("a-3")), ["a-1", "a-2"]),
+        # One parent
+        ("parent_again", jsonl(linked(("a-2", "parent-child")), issue("a-2")), ["a-1", "a-2", "-t", "parent-child"]),
+        ("parent_second", jsonl(linked(("a-2", "parent-child")), issue("a-2"), issue("a-3")), ["a-1", "a-3", "-t", "parent-child"]),
+        ("parent_second_closed", jsonl(linked(("a-2", "parent-child"), **SHUT_ONE), issue("a-2"), issue("a-3")), ["a-1", "a-3", "-t", "parent-child"]),
+        ("parent_beside_dangling", jsonl(linked(("gone-1", "parent-child")), issue("a-2")), ["a-1", "a-2", "-t", "parent-child"]),
+        ("parent_beside_two", jsonl(linked(("a-3", "parent-child"), ("a-2", "parent-child")), issue("a-2"), issue("a-3")), ["a-1", "a-2", "-t", "parent-child"]),
+        ("parent_beside_two_other", jsonl(linked(("a-3", "parent-child"), ("a-2", "parent-child")), issue("a-2"), issue("a-3")), ["a-1", "a-3", "-t", "parent-child"]),
+        ("parent_and_blocks", jsonl(linked(("a-2", "parent-child")), issue("a-2")), ["a-1", "a-2"]), ("parent_of_dotted", jsonl(issue("a-1"), issue("a-1.1")), ["a-1.1", "a-1", "-t", "parent-child"]),
+        ("dotted_blocks_parent", jsonl(issue("a-1"), issue("a-1.1")), ["a-1.1", "a-1"]), ("parent_blocks_dotted", jsonl(issue("a-1"), issue("a-1.1")), ["a-1", "a-1.1"]),
+        # Rings
+        ("ring_two", jsonl(linked("a-2"), issue("a-2")), ["a-2", "a-1"]), ("ring_three", jsonl(linked("a-2"), linked("a-3", id_="a-2"), issue("a-3")), ["a-3", "a-1"]),
+        ("ring_waits", jsonl(linked(("a-2", "waits-for")), issue("a-2")), ["a-2", "a-1", "-t", "conditional-blocks"]), ("ring_related_new", jsonl(linked("a-2"), issue("a-2")), ["a-2", "a-1", "-t", "related"]),
+        ("ring_related_old", jsonl(linked(("a-2", "related")), issue("a-2")), ["a-2", "a-1"]), ("ring_child", jsonl(linked(("a-2", "parent-child")), issue("a-2")), ["a-1", "a-2"]),
+        ("ring_child_turned", jsonl(linked(("a-2", "parent-child")), issue("a-2")), ["a-2", "a-1"]), ("ring_parents", jsonl(linked(("a-2", "parent-child")), issue("a-2")), ["a-2", "a-1", "-t", "parent-child"]),
+        ("ring_parent_of_blocker", jsonl(linked("a-2"), issue("a-2")), ["a-1", "a-2", "-t", "parent-child"]), ("ring_parent_of_blocked", jsonl(linked("a-2"), issue("a-2")), ["a-2", "a-1", "-t", "parent-child"]),
+        ("ring_closed", jsonl(linked("a-2", **SHUT_ONE), issue("a-2", **SHUT_ONE)), ["a-2", "a-1"]), ("ring_over_gone", jsonl(linked("a-2"), linked("a-3", id_="a-2", **BURIED), issue("a-3")), ["a-3", "a-1"]),
+        ("ring_elsewhere", jsonl(issue("a-1"), issue("a-2"), linked("a-4", id_="a-3"), linked("a-3", id_="a-4")), ["a-1", "a-2"]),
+        ("ring_behind", jsonl(issue("a-1"), linked("a-3", id_="a-2"), linked("a-2", id_="a-3")), ["a-1", "a-2"]),
+        ("ring_capital_kind", jsonl(linked(("a-2", "Blocks")), issue("a-2")), ["a-2", "a-1"]), ("ring_again", jsonl(linked("a-2"), linked("a-1", id_="a-2")), ["a-1", "a-2"]),
+        ("ring_grandchild", jsonl(issue("a-1"), linked(("a-1", "parent-child"), id_="a-2"), linked(("a-2", "parent-child"), id_="a-3")), ["a-3", "a-1"]),
+        ("ring_over_dangling", jsonl(linked("gone-1"), linked("a-1", id_="a-2")), ["a-1", "a-2"])):
+    for more, word in ((("--json",), ""), (("--json", "--no-db"), "_no_db")):
+        link(name + word, text, *words, *more)
+        if name.split("_")[0] in ("plain", "upper", "padded", "one", "no", "three", "first", "second", "both", "part", "empty", "self", "kind", "from", "to", "beside", "external", "again", "order", "parent"):
+            unlink(name + word, text, *words, *more)
+for command, text in ((link, PAIR), (unlink, jsonl(linked("a-2"), issue("a-2")))):
+    for name, words in (("human", []), ("quiet", ["-q"]), ("json_quiet", ["--json", "-q"]), ("robot", ["--robot"]), ("format", ["--format", "json"]), ("actor", ["--json", "--actor", "ann"]),
+                        ("actor_empty", ["--json", "--actor", ""]), ("no_import", ["--json", "--no-auto-import"]), ("no_flush", ["--json", "--no-auto-flush"]), ("stale", ["--json", "--allow-stale"]),
+                        ("unknown_option", ["--json", "--bogus"]), ("reason", ["--json", "--reason", "x"])):
+        command("one_" + name, text, "a-1", "a-2", *words)
+    command("human_child", jsonl(issue("a-1"), issue("a-2")), "a-1", "a-2", "-t", "parent-child")
+    command("human_none", jsonl(linked("a-2"), issue("a-2")) if command is link else PAIR, "a-1", "a-2")
+    command("before", text, "a-1", "a-2", before=["--json", "--no-db"])
+    command("no_file", bundle(), "a-1", "a-2", "--json", before=["@bundle"])
+    command("empty_file", "", "a-1", "a-2", "--json")
+    command("refused_file", "{}\n", "a-1", "a-2", "--json")
+    command("clock", text, "a-1", "a-2", "--json", before=["@clock=1790000000.123456789"])
+    command("clock_early", text, "a-1", "a-2", "--json", before=["@clock=1700000000"])
+    command("policy", bundle(**{"issues.jsonl": text, "policy.yaml": "a: 1\n"}), "a-1", "a-2", "--json", before=["@bundle"])
+# Removal alone: which of several links
+TWICE = jsonl(linked("a-2", ("a-2", "related")), issue("a-2"))
+for name, text, words in (
+        ("two_kinds", TWICE, ["a-1", "a-2"]), ("two_kinds_one", TWICE, ["a-1", "a-2", "-t", "related"]), ("two_kinds_other", TWICE, ["a-1", "a-2", "-t", "blocks"]), ("two_kinds_none", TWICE, ["a-1", "a-2", "-t", "waits-for"]),
+        ("one_of_two", jsonl(linked("a-2", "a-3"), issue("a-2"), issue("a-3")), ["a-1", "a-3"]), ("turned", jsonl(linked("a-2"), issue("a-2")), ["a-2", "a-1"]),
+        ("custom_exact", jsonl(linked(("a-2", "mine")), issue("a-2")), ["a-1", "a-2", "-t", "mine"]), ("custom_any", jsonl(linked(("a-2", "mine")), issue("a-2")), ["a-1", "a-2"]),
+        ("capital_kind", jsonl(linked(("a-2", "Blocks")), issue("a-2")), ["a-1", "a-2", "-t", "Blocks"]), ("capital_asked", jsonl(linked("a-2"), issue("a-2")), ["a-1", "a-2", "-t", "BLOCKS"]),
+        ("dangling", jsonl(linked("gone-1", "a-2"), issue("a-2")), ["a-1", "gone-1"]), ("beside_dangling_one", jsonl(linked("gone-1", "a-2"), issue("a-2")), ["a-1", "a-2"]),
+        ("parent", jsonl(linked(("a-2", "parent-child")), issue("a-2")), ["a-1", "a-2"]), ("in_ring", jsonl(linked("a-2"), linked("a-1", id_="a-2")), ["a-1", "a-2"]),
+        ("with_metadata", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", metadata='{"k":1}', thread_id="t")]), issue("a-2")), ["a-1", "a-2"]),
+        ("closed", jsonl(linked("a-2", **SHUT_ONE), issue("a-2")), ["a-1", "a-2"]), ("alias", jsonl(linked("a-2"), issue("a-2")), ["a-1", "a-2", "--metadata", "{}"])):
+    for more, word in ((("--json",), ""), (("--json", "--no-db"), "_no_db")):
+        unlink(name + word, text, *words, *more)
+case("unlink_rm", jsonl(linked("a-2"), issue("a-2")), ["dep", "rm", "a-1", "a-2", "--json"])
+
+# ---- S19: `reopen`
+def reopen(name, text, *words, before=()):
+    case("reopen_" + name, text, [*before, "reopen", *words])
+
+
+SHUT = {"status": "closed", "closed_at": "2026-01-03T03:04:05Z", "close_reason": "done", "closed_by_session": "s"}
+for name, text, words in (
+        ("one", jsonl(issue("a-1", **SHUT)), ["a-1"]), ("upper", jsonl(issue("a-1", **SHUT)), ["A-1"]), ("reason", jsonl(issue("a-1", **SHUT)), ["a-1", "-r", "not done"]),
+        ("reason_empty", jsonl(issue("a-1", **SHUT)), ["a-1", "--reason", ""]), ("reason_blank", jsonl(issue("a-1", **SHUT)), ["a-1", "--reason", "  "]), ("reason_dash", jsonl(issue("a-1", **SHUT)), ["a-1", "-r", "-x"]),
+        ("reason_lines", jsonl(issue("a-1", **SHUT)), ["a-1", "-r", "a\nb\t"]), ("reason_long", jsonl(issue("a-1", **SHUT)), ["a-1", "-r", "x" * 60000]),
+        ("reason_beside_comment", jsonl(issue("a-1", comments=[comment("a-1", id=7)], **SHUT)), ["a-1", "-r", "why"]),
+        ("reason_two", jsonl(issue("a-1", **SHUT), issue("a-2", **SHUT)), ["a-2", "a-1", "-r", "why"]),
+        ("two", jsonl(issue("a-1", **SHUT), issue("a-2", **SHUT)), ["a-2", "a-1"]), ("twice", jsonl(issue("a-1", **SHUT)), ["a-1", "a-1"]), ("twice_upper", jsonl(issue("a-1", **SHUT)), ["a-1", "A-1"]),
+        ("open", ONE, ["a-1"]), ("in_progress", jsonl(issue("a-1", status="in_progress")), ["a-1"]), ("other", jsonl(issue("a-1", status="Later")), ["a-1"]), ("gone", jsonl(issue("a-1", **BURIED)), ["a-1"]),
+        ("gone_beside", jsonl(issue("a-1", **SHUT), issue("a-2", **BURIED)), ["a-1", "a-2"]), ("open_beside", jsonl(issue("a-1", **SHUT), issue("a-2")), ["a-2", "a-1"]), ("open_two", PAIR, ["a-2", "a-1"]),
+        ("missing", ONE, ["a-7"]), ("missing_beside", jsonl(issue("a-1", **SHUT)), ["a-1", "a-7"]), ("no_id", jsonl(issue("a-1", **SHUT)), []), ("empty_id", jsonl(issue("a-1", **SHUT)), [""]),
+        ("deferred", jsonl(issue("a-1", defer_until="2027-01-01T00:00:00Z", **SHUT)), ["a-1"]), ("deleted_fields", jsonl(issue("a-1", deleted_at=T, deleted_by="d", delete_reason="r", original_type="bug", **SHUT)), ["a-1"]),
+        ("deleted_by_alone", jsonl(issue("a-1", deleted_by="d", delete_reason="r", **SHUT)), ["a-1"]),
+        ("bypassed", jsonl(issue("a-1", bypassed_policy=True, bypass_reason="b", policy_gates_fired=["g"], **SHUT)), ["a-1"]), ("closed_by", jsonl(issue("a-1", closed_by="x", closed_by_agent_name="n", **SHUT)), ["a-1"]),
+        ("blocked", jsonl(linked("a-2", **SHUT), issue("a-2")), ["a-1"]), ("blocker", jsonl(linked("a-2"), issue("a-2", **SHUT)), ["a-2"]), ("wisp", jsonl(issue("a-wisp-1", **SHUT)), ["a-wisp-1"]),
+        ("beside_wisp", jsonl(issue("a-1", **SHUT), issue("a-wisp-1")), ["a-1"]), ("later", jsonl(issue("a-1", **(SHUT | {"updated_at": "2030-01-01T00:00:00Z"}))), ["a-1"]),
+        ("closed_later", jsonl(issue("a-1", **(SHUT | {"closed_at": "2030-01-01T00:00:00Z"}))), ["a-1"]), ("assignee", jsonl(issue("a-1", assignee="ann", **SHUT)), ["a-1"]),
+        ("capital_status", jsonl(issue("a-1", **(SHUT | {"status": "Closed"}))), ["a-1"]), ("done_status", jsonl(issue("a-1", **(SHUT | {"status": "done"}))), ["a-1"])):
+    for more, word in ((("--json",), ""), (("--json", "--no-db"), "_no_db"), ((), "_human")):
+        reopen(name + word, text, *words, *more)
+ENDED = jsonl(issue("a-1", **SHUT))
+for name, words in (("quiet", ["-q"]), ("json_quiet", ["--json", "-q"]), ("robot", ["--robot"]), ("format", ["--format", "json"]), ("actor", ["--json", "-r", "why", "--actor", "ann"]),
+                    ("names", ["--json", "--agent-name", "n", "--harness", "h", "--model", "m"]), ("no_import", ["--json", "--no-auto-import"]), ("no_flush", ["--json", "--no-auto-flush"]),
+                    ("stale", ["--json", "--allow-stale"]), ("unknown_option", ["--json", "--bogus"]), ("force", ["--json", "--force"]), ("reason_human", ["-r", "x\x1b[1m\ny"])):
+    reopen("one_" + name, ENDED, "a-1", *words)
+for name, text, before in (("no_file", bundle(), ["@bundle"]), ("empty_file", "", []), ("refused_file", "{}\n", []), ("clock", ENDED, ["@clock=1790000000.123456789"]),
+                           ("clock_early", ENDED, ["@clock=1700000000"]), ("policy", bundle(**{"issues.jsonl": ENDED, "policy.yaml": "a: 1\n"}), ["@bundle"]),
+                           ("last_touched", bundle(**{"issues.jsonl": ENDED, "last-touched": "a-1"}), ["@bundle"])):
+    reopen(name, text, *([] if name == "last_touched" else ["a-1"]), "-r", "why", "--json", before=before)
+# ---- S18, S19: what the first cases left open
+MORE = (("", ("--json",)), ("_no_db", ("--json", "--no-db")))
+LONG = "ä" * 101  # 202 bytes, 101 characters
+for word, more in MORE:
+    for name, value in (("number_in", '{"k":12.5}'), ("too_large", '{"k":1e999}'), ("digits_301", '{"k":' + "1" * 301 + "}"), ("nul", '{"k":"\\u0000"}'), ("half", '{"k":"\\ud800"}'),
+                        ("pair", '{"k":"\\ud83d\\ude00"}'), ("key_twice", '{"k":1,"k":2}'), ("deep_127", "[" * 127 + "]" * 127), ("deep_128", "[" * 128 + "]" * 128), ("list", '["x"]'), ("true", "true"), ("null", "null"),
+                        ("comma", '{"k":1,}'), ("single", "{'k':1}"), ("control", '{"k":"\t"}'), ("control_out", '\t{"k":\n1}\r'), ("wide", '{"k":"é"}'), ("wide_blank", "\u00a0"), ("wide_blank_beside", "\u00a0{}"),
+                        ("form_feed", "\f{}"), ("form_feed_alone", "\f"), ("zero_before", '{"k":01}'), ("minus_zero", '{"k":-0}'), ("bare_word", "x"), ("open", '{"k"'), ("quote", '{"a\\"b":"c\\\\d"}')):
+        link("meta_" + name + word, PAIR, "a-1", "a-2", "--metadata", value, *more)
+    link("meta_twice" + word, PAIR, "a-1", "a-2", "--metadata", "{}", "--metadata", "[]", *more)
+    for name, actor in (("200", "x" * 200), ("201", "x" * 201), ("wide", LONG), ("blank", "  "), ("padded", " ann "), ("lines", "a\nb"), ("quote", 'a"b')):
+        link("actor_" + name + word, PAIR, "a-1", "a-2", "--actor", actor, *more)
+        unlink("actor_" + name + word, jsonl(linked("a-2"), issue("a-2")), "a-1", "a-2", "--actor", actor, *more)
+        reopen("actor_" + name + word, jsonl(issue("a-1", **SHUT)), "a-1", "--actor", actor, *more)
+        reopen("actor_" + name + "_reason" + word, jsonl(issue("a-1", **SHUT)), "a-1", "-r", "why", "--actor", actor, *more)
+        reopen("actor_" + name + "_reason_open" + word, ONE, "a-1", "-r", "why", "--actor", actor, *more)
+    LATE = issue("a-2", **(SHUT | {"created_at": "2030-01-01T00:00:00Z", "updated_at": "2030-01-01T00:00:00Z", "closed_at": "2030-01-01T00:00:00Z"}))
+    for name, text, words in (
+            ("twice_open", ONE, ["a-1", "a-1"]), ("twice_gone", jsonl(issue("a-1", **BURIED)), ["a-1", "A-1"]), ("made_later", jsonl(LATE), ["a-2"]), ("made_later_second", jsonl(issue("a-1", **SHUT), LATE), ["a-1", "a-2"]),
+            ("made_later_first", jsonl(issue("a-1", **SHUT), LATE), ["a-2", "a-1"]), ("made_later_open", jsonl(issue("a-1", **SHUT), LATE | {"status": "open", "closed_at": None}), ["a-1", "a-2"]),
+            ("title_control", jsonl(issue("a-1", title="a\1b\u0085", **SHUT)), ["a-1", "-r", "c\2d"]), ("status_quote", jsonl(issue("a-1", status='x"y')), ["a-1"]), ("status_wide", jsonl(issue("a-1", status="é")), ["a-1"]),
+            ("template", jsonl(issue("a-1", is_template=True, **SHUT)), ["a-1"]), ("pinned", jsonl(issue("a-1", pinned=True, **SHUT)), ["a-1"]), ("epic", jsonl(linked(("a-2", "parent-child"), **SHUT), issue("a-2", **SHUT)), ["a-1"]),
+            ("reason_twice", jsonl(issue("a-1", **SHUT)), ["a-1", "-r", "x", "-r", "y"]), ("reason_wide_blank", jsonl(issue("a-1", **SHUT)), ["a-1", "-r", "\u00a0x\u00a0"]),
+            ("many_numbers", jsonl(issue("a-1", comments=[comment("a-1", id=7), comment("a-1", id=3)], **SHUT), issue("a-2", comments=[comment("a-2", id=9)], **SHUT)), ["a-1", "a-2", "-r", "why"]),
+            ("reason_some", jsonl(issue("a-1"), issue("a-2", **SHUT), issue("a-3", **SHUT)), ["a-3", "a-1", "a-2", "-r", "why"])):
+        reopen(name + word, text, *words, *more)
+    # A link that is made earlier than its issue, or is another one's
+    link("made_later" + word, jsonl(issue("a-1", created_at="2030-01-01T00:00:00Z", updated_at="2030-01-01T00:00:00Z"), issue("a-2")), "a-1", "a-2", *more)
+    unlink("made_later" + word, jsonl(linked("a-2", created_at="2030-01-01T00:00:00Z", updated_at="2030-01-01T00:00:00Z"), issue("a-2")), "a-1", "a-2", *more)
+    link("others_lines" + word, jsonl(issue("a-3", labels=["b", "a"]), issue("a-1", labels=["y", "x"], comments=[comment("a-1", id=4)]), issue("a-2")), "a-1", "a-2", *more)
+    unlink("others_lines" + word, jsonl(issue("a-3", labels=["b", "a"]), linked("a-2", labels=["y", "x"], comments=[comment("a-1", id=4)]), issue("a-2")), "a-1", "a-2", *more)
+    for name, kind in (("quote", 'x"y'), ("control", "x\1y"), ("empty", ""), ("wide", "é"), ("blank_in", "a b"), ("capital", "Mine")):
+        text = jsonl(linked(("a-2", kind)), issue("a-2"))
+        unlink("custom_" + name + word, text, "a-1", "a-2", *more)
+        unlink("custom_" + name + "_asked" + word, text, "a-1", "a-2", "-t", kind, *more)
+        link("custom_" + name + "_again" + word, text, "a-1", "a-2", "-t", kind, *more)
+    unlink("custom_control_human" + word, jsonl(linked(("a-2", "x\1y")), issue("a-2")), "a-1", "a-2", *more[1:])
+    # The way of a ring over kinds that don't hold, over parents, and past other issues
+    CHAINED = jsonl(issue("a-1"), linked(("a-1", "waits-for"), id_="a-2"), linked(("a-2", "conditional-blocks"), id_="a-3"), linked(("a-3", "related"), id_="a-4"), linked("a-3", id_="a-5"), linked(("a-5", "parent-child"), id_="a-6"),
+                    linked(("a-5", "mine"), id_="a-7"))
+    for one in ("a-1", "a-2"):
+        for other in ("a-3", "a-4", "a-5", "a-6", "a-7"):
+            for kind in ("blocks", "parent-child"):
+                link(f"ring_{as_name(one)}_{as_name(other)}_{as_name(kind)}{word}", CHAINED, one, other, "-t", kind, *more)
+# The file behind the locks, the folder, and what a terminal or a variable changes
+LAST = {"last-touched": "a-1\nunknown\n"}
+for command, name, text, words in ((link, "add", PAIR, ["a-1", "a-2"]), (unlink, "remove", jsonl(linked("a-2"), issue("a-2")), ["a-1", "a-2"]), (reopen, "reopen", ENDED, ["a-1"])):
+    for more, at in (("env_json", "@BR_OUTPUT_FORMAT=json"), ("env_toon", "@BR_OUTPUT_FORMAT=toon"), ("tty", "@tty")):
+        command(more, text, *words, before=[at])
+    command("tty_plain", text, *words, before=["@tty", "@TERM=dumb"])
+    command("tty_no_color", text, *words, before=["@tty", "@NO_COLOR=1"])
+    command("tty_json", text, *words, "--json", before=["@tty"])
+    command("tty_quiet", text, *words, "-q", before=["@tty"])
+    command("below", bundle(**{"issues.jsonl": text}), *words, "--json", before=["@bundle", "@in=sub"])
+    command("inherited", bundle(**{"issues.jsonl": text, "config.yaml": "inherited_context:\n  - x\n"}), *words, "--json", before=["@bundle"])
+    command("configured_actor", bundle(**{"issues.jsonl": text, "config.yaml": "actor: bob\n"}), *words, "--json", before=["@bundle"])
+    command("not_utf8", text, *words[:-1], "\udcff", "--json")
+    command("dash_word", text, *words[:-1], "--", words[-1], "--json")
+    command("limit_word", text, *words, "--lock-timeout", "100", "--json")
+    command("toon", text, *words, "--format", "toon")
+for name, text, words, more in (("no_id_last", ENDED, [], {}), ("no_id_reason", ENDED, ["-r", "why"], {}), ("no_id_open", ONE, [], {}), ("no_id_robot", ENDED, ["--robot"], {}), ("no_id_json", ENDED, ["--json"], {}),
+                                ("no_id_other_actor", ENDED, ["--actor", "ann"], {})):
+    reopen(name, bundle(**{"issues.jsonl": text} | LAST | more), *words, before=["@bundle"])
+# Beside br's database
+for kind in ("clean", "dirty", "newer", "kept", "settled", "rich", "rich_link", "rich_turned", "rich_turned_parents", "rich_waits", "rich_waits_stale", "wide", "lived", "lived_agreed", "lived_dirty", "tomb", "tomb_hidden", "path",
+             "version_0", "version_12", "version_18", "version_20", "policed", "prefixed_unusable", "triggered", "numbered", "bypassed", "closed", "nobody", "said_date", "twins", "flush_needed"):
+    text = stored(kind, None)
+    for flags, word in (((), ""), (("--no-auto-import",), "_no_import"), (("--no-db",), "_no_db")):
+        link(f"db_{kind}{word}", text, "a-1", "a-2", "-t", "related", "--json", *flags, before=["@bundle"])
+        unlink(f"db_{kind}{word}", text, "a-2", "a-1", "--json", *flags, before=["@bundle"])
+        reopen(f"db_{kind}{word}", text, "a-1", "a-2", "-r", "why", "--json", *flags, before=["@bundle"])
+for name, text in CHANGED.items():
+    link(f"db_lived_agreed_{name}", stored("lived_agreed", text), "a-1", "a-2", "--json", before=["@bundle"])
+    unlink(f"db_lived_agreed_{name}", stored("lived_agreed", text), "a-2", "a-1", "--json", before=["@bundle"])
+    reopen(f"db_lived_agreed_{name}", stored("lived_agreed", text), "a-1", "a-3", "-r", "why", "--json", before=["@bundle"])
+for gone in (*LONE, ""):
+    text = stored("lone", jsonl(*(row for id_, row in LONE.items() if id_ != gone)))
+    name = f"db_lone_{as_name(gone).replace('.', '_') or 'none'}"
+    for one, other in (("a-1", "a-2"), ("a-4", "a-2"), ("a-6", "a-1"), ("a-1", "a-3")):
+        if gone not in (one, other):
+            for kind in ("blocks", "parent-child", "related"):
+                link(f"{name}_{as_name(one)}_{as_name(other)}_{as_name(kind)}", text, one, other, "-t", kind, "--json", before=["@bundle"])
+            unlink(f"{name}_{as_name(one)}_{as_name(other)}", text, one, other, "--json", before=["@bundle"])
+            unlink(f"{name}_{as_name(other)}_{as_name(one)}", text, other, one, "--json", before=["@bundle"])
+
+# ---- What the first program of `dep add` and `reopen` asked for: a word that isn't UTF-8 (S1.10), before the command, as its word, and as an option's
+ODD_WORD = "\udcff"
+for name, words in (
+        ("ready", ["ready"]), ("blocked", ["blocked"]), ("show", ["show"]), ("list", ["list"]), ("search", ["search"]), ("comments", ["comments"]), ("cycles", ["dep", "cycles"]), ("add", ["comments", "add", "a-1"]),
+        ("update", ["update", "a-1", "--title"]), ("close", ["close", "a-1", "-r"]), ("create", ["create"]), ("sync", ["sync", "--flush-only"]), ("dep", ["dep"]), ("alone", []),
+        ("first", None), ("list_status", ["list", "--status"]), ("list_limit", ["list", "--limit"]), ("create_joined", ["create", "New", "-d" + ODD_WORD]), ("add_author", ["comments", "add", "a-1", "x", "--author"]),
+        ("add_file", ["comments", "add", "a-1", "--file"]), ("db", ["list", "--db"]), ("update_file", ["update", "a-1", "--description-file"]), ("create_file", ["create", "New", "--description-file"]), ("actor", ["close", "a-1", "--actor"]), ("behind_help", ["list", "--help"]), ("behind_end", ["show", "--"]),
+        ("beside_unknown", ["list", "--bogus"]), ("dep_add", ["dep", "add", "a-1"]), ("dep_add_metadata", ["dep", "add", "a-1", "a-2", "--metadata"]), ("reopen_reason", ["reopen", "a-1", "-r"])):
+    case(f"odd_word_{name}", PAIR, [ODD_WORD, "list"] if words is None else [*words, ODD_WORD])
+    if name in ("show", "update", "close", "create", "add", "dep_add"):
+        case(f"odd_word_{name}_json", PAIR, [*words, "a" + ODD_WORD + "b", "--json"])
+case("odd_word_add_file_and_author", PAIR, ["comments", "add", "a-1", "--author", ODD_WORD, "--file", ODD_WORD])
+case("odd_word_beside_replaced_file", PAIR, ["comments", "add", ODD_WORD, "--file", "\ufffd"])
+case("odd_word_before_help", PAIR, ["list", ODD_WORD, "--help"])
+case("odd_word_replaced", PAIR, ["show", "\ufffd", "--json"])
+# With `--no-db` `br` passes over a trigger in its database (S13.7.6)
+for command, name, words in ((update, "", ("a-1", "--title", "x")), (update, "_missing", ("a-404", "--title", "x")), (close, "", ("a-1",)), (close, "_missing", ("a-404",)), (create, "", ("New",)), (reopen, "_one", ("a-1",)),
+                             (link, "_missing", ("a-1", "a-404")), (add, "_missing", ("a-404", "hi"))):
+    command(f"db_triggered{name}_no_db", stored("triggered", None), *words, "--json", "--no-db", before=["@bundle"])
+    command(f"db_triggered{name}_with_db", stored("triggered", None), *words, "--json", before=["@bundle"])
+# `-q` keeps the text of `reopen` also where a variable asks for another format
+for name in ("json", "toon"):
+    for at in ("BR_OUTPUT_FORMAT", "TOON_DEFAULT_FORMAT"):
+        reopen(f"quiet_env_{name}_{at.split('_')[0].lower()}", ENDED, "a-1", "-q", before=[f"@{at}={name}"])
+    link(f"quiet_env_{name}", PAIR, "a-1", "a-2", "-q", before=[f"@BR_OUTPUT_FORMAT={name}"])
+# `br` goes 500 links far for a ring (S18.3, S17.9)
+def chain(count):
+    """a-1 waits for a-2, that for a-3, and so on."""
+    return jsonl(*(linked(f"a-{i + 1}", id_=f"a-{i}") if i < count else issue(f"a-{i}") for i in range(1, count + 1)))
+
+
+for count, command, words in ((501, link, ()), (502, link, ()), (500, create, ("New", "--parent", "a-500", "--deps")), (501, create, ("New", "--parent", "a-501", "--deps"))):
+    command(f"ring_of_{count}", chain(count), *(words or (f"a-{count}",)), "a-1", "--json")
+# What the wrong specs asked for: a skipped status that isn't shown as it is (S19.4), and `--no-db` beside a wisp where nothing is reopened (S19.2)
+for more in ((), ("--no-db",)):
+    word = "_no_db" if more else ""
+    reopen("status_control" + word, jsonl(issue("a-1", status="x\1y")), "a-1", *more)
+    reopen("status_control_json" + word, jsonl(issue("a-1", status="x\1y")), "a-1", "--json", *more)
+    reopen("open_beside_wisp" + word, jsonl(issue("a-1"), issue("a-wisp-1")), "a-1", "--json", *more)
+    link("order_beside_parent" + word, jsonl(linked(("a-3", "parent-child")), issue("a-2"), issue("a-3")), "a-1", "a-2", "--json", *more)
+    link("parent_beside_blocks" + word, jsonl(linked("a-3"), issue("a-2"), issue("a-3")), "a-1", "a-2", "-t", "parent-child", "--json", *more)
+    link("with_comments" + word, jsonl(issue("a-1", comments=[comment("a-1", id=7), comment("a-1", id=3)]), issue("a-2")), "a-1", "a-2", "--json", *more)
+    unlink("with_comments" + word, jsonl(linked("a-2", comments=[comment("a-1", id=7), comment("a-1", id=3)]), issue("a-2")), "a-1", "a-2", "--json", *more)
+    unlink("metadata" + word, jsonl(linked("a-2"), issue("a-2")), "a-1", "a-2", "--metadata", "{}", "--json", *more)
+    reopen("title_control_human" + word, jsonl(issue("a-1", title="a\1b\u0085", **SHUT)), "a-1", *more)
+    reopen("reason_control_human" + word, jsonl(issue("a-1", **SHUT)), "a-1", "-r", "c\2d\u0085", *more)
+# A value that begins with a dash, for each option of the three commands that takes one
+for name, words, options in (("dep_add", ("dep", "add", "a-1", "a-2"), ("type", "metadata", *WHO)), ("dep_remove", ("dep", "remove", "a-1", "a-2"), ("type", "metadata", *WHO)),
+                             ("reopen", ("reopen", "a-1"), ("reason", *WHO))):
+    for option in options:
+        case(f"dash_{name}_{option.replace('-', '_')}", jsonl(issue("a-1", **SHUT), issue("a-2")), [*words, "--" + option, "-x", "--json"])
+
+# ---- S14.15: `--check-acceptance`, `--uncheck-acceptance` and `--add-acceptance`
+TASKS = ("## Done when\n- [ ] one\n  * [x] Two\n+ [X] three, four\n- [-] not one\n```sh\n- [ ] in a block\n```\n-  [\u00a0] five \nplain one\n")
+
+
+def tasked(text=TASKS, **more):
+    return jsonl(issue("a-1", acceptance_criteria=text, **more), issue("a-2"))
+
+
+def tick(name, *words, text=TASKS, before=(), **more):
+    update("tick_" + name, tasked(text, **more), "a-1", *words, before=before)
+
+
+for name, value in (("one", "1"), ("done_one", "2"), ("capital_one", "3"), ("wide_blank", "4"), ("several", "1,4"), ("several_spaced", " 1 , 4 "), ("same_twice", "1,1"), ("turned", "4,1"),
+                    ("zero", "0"), ("zero_among", "1,0"), ("beyond", "5"), ("beyond_among", "1,5"), ("zeros_before", "01"), ("plus", "+1"), ("minus", "-1"), ("comma_end", "1,"), ("comma_only", ","),
+                    ("empty", ""), ("blank", "  "), ("largest", "18446744073709551615"), ("too_large", "18446744073709551616"), ("very_large", "9" * 60), ("wide_digit", "\u0661"), ("half", "1.0"),
+                    ("text", "one"), ("text_capital", "ONE"), ("text_part", "iv"), ("text_several", "o"), ("text_comma", "three, four"), ("text_comma_part", "three,"), ("text_blanks", " one "),
+                    ("text_nowhere", "six"), ("text_blocked", "in a block"), ("text_plain", "plain"), ("text_number_in", "1 one"), ("text_done", "two"), ("text_tab", "\tfive\n")):
+    tick("on_" + name, "--check-acceptance", value, "--json")
+    tick("off_" + name, "--uncheck-acceptance", value, "--json")
+for name, words in (("twice", ["--check-acceptance", "1", "--check-acceptance", "five"]), ("both", ["--check-acceptance", "1", "--uncheck-acceptance", "2,3"]),
+                    ("against", ["--check-acceptance", "1", "--uncheck-acceptance", "1"]), ("against_text", ["--check-acceptance", "1", "--uncheck-acceptance", "one"]),
+                    ("wrong_second", ["--check-acceptance", "1", "--check-acceptance", "9"]), ("wrong_other", ["--check-acceptance", "1", "--uncheck-acceptance", "9"]),
+                    ("add", ["--add-acceptance", "six"]), ("add_two", ["--add-acceptance", "six", "--add-acceptance", "seven"]), ("add_same", ["--add-acceptance", "one"]),
+                    ("add_and_on", ["--check-acceptance", "1", "--add-acceptance", "six"]), ("add_and_on_new", ["--check-acceptance", "5", "--add-acceptance", "six"]),
+                    ("add_and_on_new_text", ["--check-acceptance", "six", "--add-acceptance", "six"]), ("add_blanks", ["--add-acceptance", "  six \t"]),
+                    ("add_empty", ["--add-acceptance", ""]), ("add_blank", ["--add-acceptance", " \u2003"]), ("add_empty_second", ["--add-acceptance", "six", "--add-acceptance", ""]),
+                    ("add_lines", ["--add-acceptance", "six\nseven"]), ("add_return", ["--add-acceptance", "six\rseven"]), ("add_line_end", ["--add-acceptance", "six\r\n"]),
+                    ("add_tab_inside", ["--add-acceptance", "six\tseven"]), ("add_task", ["--add-acceptance", "- [x] six"]), ("add_dash", ["--add-acceptance", "-x"]), ("add_option", ["--add-acceptance", "--json"]),
+                    ("add_fence", ["--add-acceptance", "```"]), ("add_wide", ["--add-acceptance", "\u00e9 \u2192 \U0001f600"]), ("add_control", ["--add-acceptance", "a\x01\x1b[2Jb\x7f\u0085c"]),
+                    ("beside_field", ["--check-acceptance", "1", "--acceptance", "x"]), ("off_beside_field", ["--uncheck-acceptance", "1", "--acceptance-criteria", "x"]),
+                    ("no_value", ["--check-acceptance"]), ("attached", ["--check-acceptance=1", "--add-acceptance=six"]), ("on_status", ["--check-acceptance", "1", "-s", "blocked"]),
+                    ("on_same_status", ["--check-acceptance", "2", "-s", "open"]), ("on_title", ["--check-acceptance", "1", "--title", "new"]), ("on_notes", ["--check-acceptance", "1", "--append-notes", "n"]),
+                    ("done_notes", ["--check-acceptance", "2", "--append-notes", "n"]), ("on_description", ["--check-acceptance", "2", "-d", "x"]), ("on_claim", ["--check-acceptance", "1", "--claim", "--actor", "bob"]),
+                    ("on_priority", ["--check-acceptance", "2", "-p", "2"]), ("on_other_priority", ["--check-acceptance", "2", "-p", "1"]), ("on_force", ["--check-acceptance", "1", "--force"]),
+                    ("on_comment", ["--check-acceptance", "1", "--transition-comment", "why"]), ("on_moved_comment", ["--check-acceptance", "1", "-s", "blocked", "--transition-comment", "why"]),
+                    ("on_unchanged", ["--check-acceptance", "1", "--if-unchanged", T]), ("on_stale", ["--check-acceptance", "1", "--if-unchanged", PAST]), ("done_stale", ["--check-acceptance", "2", "--if-unchanged", PAST]),
+                    ("no_db", ["--check-acceptance", "1", "--no-db"]), ("done_no_db", ["--check-acceptance", "2", "--no-db"]), ("add_no_db", ["--add-acceptance", "six", "--no-db"])):
+    tick(name, *words, "--json")
+    tick(name + "_human", *words)
+tick("on_quiet", "--check-acceptance", "1", "-q")
+tick("on_quiet_json", "--check-acceptance", "1", "-q", "--json")
+# The text of the field: what an added line follows, its bullet and line end, and what a task is
+ENDS = {"none": ..., "null": None, "empty": "", "blank": " \n \t\n", "wide_blank": "\u2003\n", "plain": "some text", "plain_line": "some text\n", "plain_lines": "some text\n\n\n", "returns": "- [ ] a\r\n- [ ] b\r\n",
+        "returns_end": "- [ ] a\r\n- [ ] b", "one_return": "a\r\nb\n- [ ] c\n", "lone_return": "- [ ] a\r", "lone_return_inside": "- [ ] a\rb\n", "star": "- [ ] a\n* [ ] b", "plus": "+[ ] a\n\n", "star_text_after": "* [ ] a\ntext",
+        "open_block": "- [ ] a\n```\n- [ ] b\n", "open_block_tilde": "~~~~\n~~~\n", "closed_block": "- [ ] a\n```\n- [ ] b\n```", "block_first": "```\n* [ ] b\n```\n", "short_close": "````\n```\n- [ ] a\n", "inline_code": "```a``` b\n- [ ] c\n",
+        "tenth": "".join(f"- [{'x' if i % 3 else ' '}] item {i}\n" for i in range(1, 11)), "wide_marker": "- [\u3000] a\n- [\u2003] b\n", "no_text": "- [ ]\n- [x]", "same_text": "- [ ] a\n- [ ] A\n- [ ] ab\n",
+        "blanks_at_end": "- [ ] a  \n  ", "blank_line_end": "- [ ] a\n \n", "nested": "- [ ] a\n    - [ ] b\n", "tabbed": "\t-\t[ ]\ta\n", "controls": "- [ ] a\x07b\u0085c\td\n", "wide_text": "- [ ] caf\u00e9 \u2192 \u00c9t\u00e9\n- [ ] \U0001f600 ok\n"}
+for name, text in ENDS.items():
+    for how, words in (("on", ["--check-acceptance", "1"]), ("add", ["--add-acceptance", "new"]), ("add_on", ["--add-acceptance", "new", "--check-acceptance", "1"])):
+        tick(f"{how}_in_{name}", *words, "--json", text=text)
+        tick(f"{how}_in_{name}_human", *words, text=text)
+    if name in ("empty", "blank", "returns", "open_block", "plain_lines"):
+        tick(f"off_in_{name}", "--uncheck-acceptance", "1", "--json", text=text)
+# A text picks a task: the whole text before a part of it, in small letters
+SAME = "- [ ] a\n- [ ] A\n- [ ] ab\n- [x] Stra\u00dfe\n- [ ] \u00c9t\u00e9\n- [ ] \u03a3\u0391\u03a3\n- [ ] \u0130x\n- [ ] caf\u00e9 \u2192 b\u2026\n- [ ] \u212a1\n- [ ] \u2160 \u24b6\n- [ ] 7\n"
+for name, value in (("same", "a"), ("part_of_one", "ab"), ("sharp", "stra\u00dfe"), ("sharp_part", "RA\u00df"), ("sharp_ss", "strasse"), ("accent", "\u00e9T\u00c9"), ("accent_other", "ete"), ("sigma", "\u03c3\u03b1\u03c2"), ("sigma_inner", "\u03c3\u03b1\u03c3"),
+                    ("sigma_capital", "\u03a3\u0391\u03a3"), ("dotted", "i\u0307x"), ("dotted_plain", "ix"), ("wide", "\u2192 B\u2026"), ("wide_small", "CAF\u00c9"), ("kelvin", "k1"), ("roman", "\u2170"), ("circled", "\u24d0"), ("number_as_text", "7"),
+                    ("composed", "cafe\u0301")):
+    tick("picks_" + name, "--check-acceptance", value, "--json", text=SAME)
+# Several issues, and one that is named twice
+MANY = jsonl(issue("a-1", acceptance_criteria="- [ ] one\n- [ ] two"), issue("a-2", acceptance_criteria="* [x] one"), issue("a-3"), issue("a-4", status="tombstone", deleted_at=T, acceptance_criteria="- [ ] one"),
+             issue("a-5", status="closed", closed_at=T, acceptance_criteria="- [ ] one"))
+for name, ids in (("both", ["a-1", "a-2"]), ("one_without", ["a-1", "a-3"]), ("one_missing", ["a-1", "a-9"]), ("tombstone", ["a-4"]), ("closed", ["a-5"]), ("same", ["a-1", "a-1"]), ("same_done", ["a-2", "a-2"]), ("turned", ["A-2", "a-1"])):
+    for how, words in (("on", ["--check-acceptance", "1"]), ("add", ["--add-acceptance", "new"])):
+        update(f"tick_{how}_ids_{name}", MANY, *ids, *words, "--json")
+        update(f"tick_{how}_ids_{name}_human", MANY, *ids, *words)
+update("tick_later_issue", tasked(created_at=LATER, updated_at=LATER), "a-1", "--check-acceptance", "1", "--json")
+update("tick_done_later_issue", tasked(created_at=LATER, updated_at=LATER), "a-1", "--check-acceptance", "2", "--json")
+update("tick_beside_wisp", jsonl(issue("a-1", acceptance_criteria=TASKS), issue("a-wisp-1")), "a-1", "--check-acceptance", "1", "--json", "--no-db")
+update("tick_done_beside_wisp", jsonl(issue("a-1", acceptance_criteria=TASKS), issue("a-wisp-1")), "a-1", "--check-acceptance", "2", "--json", "--no-db")
+update("tick_touched", bundle(**{"issues.jsonl": tasked(), "last-touched": "a-1\n"}), "--check-acceptance", "1", "--json", before=["@bundle"])
+update("tick_odd_title", jsonl(issue("a-1", title="a\x07b", acceptance_criteria="- [ ] x")), "a-1", "--check-acceptance", "1")
+
+# ---- S14.16: `--add-label`, `--remove-label` and `--set-labels`
+LABELS = jsonl(issue("a-1", labels=["b", "d"]), issue("a-2", labels=["B", "d"]), issue("a-3"), issue("a-4", status="tombstone", deleted_at=T, labels=["b"]), issue("a-5", status="closed", closed_at=T))
+LABELS_64 = jsonl(issue("a-1", labels=[f"l{i:02}" for i in range(64)]), issue("a-2", labels=[f"l{i:02}" for i in range(63)]))
+
+
+def labels(name, *words, text=LABELS, ids=("a-1",)):
+    update("label_" + name, text, *ids, *words, "--json")
+    update("label_" + name + "_human", text, *ids, *words)
+
+
+for name, value in (("new", "c"), ("first", "a"), ("last", "z"), ("there", "b"), ("capital", "B"), ("digit", "0"), ("colon", "a:b"), ("under", "_"), ("dash", "-x"), ("lone_dash", "-"), ("empty", ""), ("blank", " c"), ("comma", "c,e"),
+                    ("wide", "\u00e9"), ("dot", "a.b"), ("slash", "a/b"), ("size_50", "x" * 50), ("size_51", "x" * 51), ("nul", "a\x01")):
+    for how in ("add", "remove", "set"):
+        labels(f"{how}_{name}", f"--{how}-label{'s' if how == 'set' else ''}={value}")
+for name, words in (("add_two", ["--add-label", "c", "--add-label", "a"]), ("add_two_one_there", ["--add-label", "c", "--add-label", "d"]), ("add_same_twice", ["--add-label", "c", "--add-label", "c"]), ("add_second_wrong", ["--add-label", "c", "--add-label", "a b"]),
+                    ("remove_two", ["--remove-label", "b", "--remove-label", "d"]), ("remove_one_there", ["--remove-label", "b", "--remove-label", "x"]), ("remove_turned", ["--remove-label", "d", "--remove-label", "b"]), ("remove_same_twice", ["--remove-label", "b", "--remove-label", "b"]),
+                    ("swap", ["--remove-label", "b", "--add-label", "c"]), ("swap_same", ["--remove-label", "b", "--add-label", "b"]), ("swap_new", ["--remove-label", "c", "--add-label", "c"]), ("swap_nothing", ["--remove-label", "x", "--add-label", "b"]),
+                    ("swap_wrong", ["--remove-label", "a b", "--add-label", "c"]), ("set_two", ["--set-labels", "a,b"]), ("set_spaced", ["--set-labels", " c , b ,, "]), ("set_twice", ["--set-labels", "c", "--set-labels", "a"]), ("set_same", ["--set-labels", "d,b"]),
+                    ("set_double", ["--set-labels", "a,a"]), ("set_none", ["--set-labels", ","]), ("set_second_wrong", ["--set-labels", "c,a b"]), ("set_alias", ["--labels", "c"]), ("set_and_add", ["--set-labels", "c", "--add-label", "a"]), ("set_and_remove", ["--set-labels", "c", "--remove-label", "c"]),
+                    ("all_three", ["--set-labels", "c,b", "--add-label", "a", "--remove-label", "b"]), ("add_dash_apart", ["--add-label", "-x"]), ("add_no_value", ["--add-label"]), ("add_and_title", ["--add-label", "c", "--title", "new"]), ("there_and_title", ["--add-label", "b", "--title", "new"]),
+                    ("add_and_status", ["--add-label", "c", "-s", "blocked"]), ("add_and_same_priority", ["--add-label", "c", "-p", "2"]), ("there_and_same_priority", ["--add-label", "b", "-p", "2"]), ("add_and_notes", ["--add-label", "c", "--append-notes", "n"]), ("add_and_claim", ["--add-label", "c", "--claim", "--actor", "bob"]),
+                    ("add_and_comment", ["--add-label", "c", "--transition-comment", "why"]), ("add_and_moved_comment", ["--add-label", "c", "-s", "blocked", "--transition-comment", "why"]), ("add_and_unchanged", ["--add-label", "c", "--if-unchanged", T]), ("add_and_stale", ["--add-label", "c", "--if-unchanged", PAST]),
+                    ("there_and_unchanged", ["--add-label", "b", "--if-unchanged", T]), ("add_and_force", ["--add-label", "c", "--force"]), ("add_and_task", ["--add-label", "c", "--add-acceptance", "x"]), ("there_and_task", ["--add-label", "b", "--add-acceptance", "x"]),
+                    ("add_no_db", ["--add-label", "c", "--no-db"]), ("there_no_db", ["--add-label", "b", "--no-db"]), ("remove_no_db", ["--remove-label", "b", "--no-db"]), ("set_no_db", ["--set-labels", "a", "--no-db"])):
+    labels(name, *words)
+for name, ids in (("each", ("a-1", "a-2", "a-3")), ("same", ("a-1", "a-1")), ("same_apart", ("a-1", "a-3", "a-1")), ("missing", ("a-1", "a-9")), ("tombstone", ("a-4",)), ("tombstone_second", ("a-1", "a-4")), ("closed", ("a-5",))):
+    for how, words in (("add", ["--add-label", "c"]), ("add_there", ["--add-label", "b"]), ("remove", ["--remove-label", "b"]), ("remove_nowhere", ["--remove-label", "x"]), ("set", ["--set-labels", "c"]), ("set_there", ["--set-labels", "b,d"]), ("both", ["--add-label", "c", "--remove-label", "b"])):
+        labels(f"{how}_ids_{name}", *words, ids=ids)
+for name, ids, words in (("add", ("a-1",), ["--add-label", "x"]), ("add_there", ("a-1",), ["--add-label", "l00"]), ("add_last", ("a-2",), ["--add-label", "x"]), ("add_two", ("a-2",), ["--add-label", "x", "--add-label", "y"]), ("swap", ("a-1",), ["--add-label", "x", "--remove-label", "l00"]),
+                         ("set", ("a-1",), ["--set-labels", "x"]), ("set_64", ("a-2",), ["--set-labels", ",".join(f"m{i:02}" for i in range(64))]), ("set_65", ("a-2",), ["--set-labels", ",".join(f"m{i:02}" for i in range(65))]), ("add_set", ("a-1",), ["--add-label", "x", "--set-labels", "y"]),
+                         ("set_65_double", ("a-2",), ["--set-labels", ",".join(["m00"] + [f"m{i:02}" for i in range(64)])]), ("add_each", ("a-2", "a-1"), ["--add-label", "x"])):
+    labels("full_" + name, *words, text=LABELS_64, ids=ids)
+LABELED_LATER = jsonl(issue("a-1", created_at=LATER, updated_at=LATER, labels=["b"]), issue("a-2"))
+for name, words in (("add", ["--add-label", "c"]), ("there", ["--add-label", "b"]), ("remove", ["--remove-label", "b"]), ("set", ["--set-labels", "c"]), ("both", ["--add-label", "c", "--remove-label", "b"]), ("there_unchanged", ["--add-label", "b", "--if-unchanged", LATER]), ("add_title", ["--add-label", "c", "--title", "n"])):
+    labels(f"{name}_later_issue", *words, text=LABELED_LATER)
+labels("add_quiet", "--add-label", "c", "-q")
+labels("add_odd_title", "--add-label", "c", text=jsonl(issue("a-1", title="a\x07b")))
+labels("add_beside_wisp", "--add-label", "c", "--no-db", text=jsonl(issue("a-1"), issue("a-wisp-1")))
+labels("there_beside_wisp", "--remove-label", "c", "--no-db", text=jsonl(issue("a-1"), issue("a-wisp-1")))
+labels("add_wisp", "--add-label", "c", text=jsonl(issue("a-1"), issue("a-wisp-1")), ids=("a-wisp-1",))
+labels("add_open_with_closed_at", "--add-label", "c", text=jsonl(issue("a-1", closed_at=T)))
+labels("add_no_updated_at_order", "--add-label", "c", text=jsonl(issue("a-1", created_at="2026-09-21T14:13:20.5Z", updated_at="2026-09-21T14:13:20.5Z")))
+labels("add_beside_tombstone", "--add-label", "c", text=jsonl(issue("b-1", status="tombstone", deleted_at=T), issue("a-1"), issue("a-0")))
+labels("add_unknown_fields", "--add-label", "c", text=jsonl(issue("a-1", zebra=1, dependencies=[dep("a-1", "a-2")], comments=[comment("a-1")]), issue("a-2")))
+labels("add_to_waiting", "--add-label", "c", text=jsonl(issue("a-1", dependencies=[dep("a-1", "a-2")]), issue("a-2")))
+update("label_touched", bundle(**{"issues.jsonl": LABELS, "last-touched": "a-1\n"}), "--add-label", "c", "--json", before=["@bundle"])
+update("label_config", configured("actor: zed\n", **{"issues.jsonl": LABELS}), "a-1", "--add-label", "c", "--json", before=["@bundle"])
+update("label_below", configured("", **{"issues.jsonl": LABELS}), "a-1", "--add-label", "c", "--json", before=["@bundle", "@in=sub"])
+# Only the labels change, or something else with them: an issue made later than now, and one named twice
+for name, words in (("same_priority", ["--add-label", "c", "-p", "2"]), ("priority", ["--add-label", "c", "-p", "1"]), ("unchanged", ["--add-label", "c", "--if-unchanged", LATER]), ("force", ["--add-label", "c", "--force"]), ("status", ["--add-label", "c", "-s", "open"]),
+                    ("notes_there", ["--add-label", "c", "--append-notes", "n"]), ("task_done", ["--add-label", "c", "--check-acceptance", "1"]), ("task", ["--add-label", "c", "--uncheck-acceptance", "1"]), ("task_there", ["--add-label", "b", "--uncheck-acceptance", "1"]), ("no_db", ["--add-label", "c", "--no-db"])):
+    labels("add_later_issue_" + name, *words, text=jsonl(issue("a-1", created_at=LATER, updated_at=LATER, labels=["b"], notes="n", acceptance_criteria="- [x] t"), issue("a-2")))
+NOTED = jsonl(issue("a-1", labels=["b"], notes="n", acceptance_criteria="- [x] t"), issue("a-2"))
+for name, words in (("force", ["--add-label", "c", "--force"]), ("same_priority", ["--add-label", "b", "-p", "2"]), ("notes_there", ["--add-label", "b", "--append-notes", "n"]), ("notes_there_new", ["--add-label", "c", "--append-notes", "n"]), ("task_done", ["--add-label", "b", "--check-acceptance", "1"]),
+                    ("task_done_new", ["--remove-label", "b", "--check-acceptance", "1"]), ("notes_and_task", ["--check-acceptance", "1", "--append-notes", "n"]), ("two", ["--add-label", "c", "--add-label", "a"]), ("no_db", ["--add-label", "c", "--no-db"]), ("empty_set", ["--set-labels", ""]), ("task_and_notes", ["--check-acceptance", "1", "--append-notes", "m"])):
+    labels("twice_" + name, *words, text=NOTED, ids=("a-1", "a-1"))
+for name, words in (("add", ["--add-label", "c"]), ("task", ["--check-acceptance", "1"]), ("task_done", ["--uncheck-acceptance", "1"]), ("set", ["--set-labels", ""])):
+    update("last_touched_" + name, bundle(**{"issues.jsonl": jsonl(issue("a-1", labels=["b"], acceptance_criteria="- [ ] t")), "last-touched": "a-1\nunknown\n"}), *words, before=["@bundle"])
+# The net change: what goes and comes again, and the order
+for name, words in (("back", ["--add-label", "x", "--add-label", "y", "--remove-label", "x", "--set-labels", "y,x"]), ("order", ["--add-label", "x", "--remove-label", "d", "--set-labels", "z,x,e"]), ("undone", ["--add-label", "x", "--remove-label", "x"]), ("undone_set", ["--add-label", "x", "--set-labels", "d,b"]),
+                    ("removed_and_set", ["--remove-label", "b", "--set-labels", "b,d"]), ("removed_two_and_set", ["--remove-label", "d", "--set-labels", "a"])):
+    labels("net_" + name, *words)
+# A text among tasks without the two letters of DISC-033, a list of numbers that is a text, and a list of one task
+AMONG = "- [ ] a\n- [ ] A\n- [ ] ab\n- [x] Stra\u00dfe ab\n- [ ] \u00c9 ok\n- [ ] 1, 2 steps\n- [ ] 7\n"
+for name, value in (("same", "a"), ("whole", "AB"), ("part", "stra"), ("sharp", "stra\u00dfe"), ("sharp_whole", "stra\u00dfe ab"), ("after_accent", "OK"), ("comma_end", "1,"), ("mixed", "1, 2 steps"), ("mixed_part", "1,2"),
+                    ("number", "7"), ("number_part", "2 s"), ("comma_first", ",1"), ("blank_between", "1, ,2")):
+    tick("among_" + name, "--check-acceptance", value, "--json", text=AMONG)
+    tick("among_" + name + "_human", "--uncheck-acceptance", value, text=AMONG)
+for name, text in (("dotted", "- [ ] \u0130x\n- [ ] b\n"), ("kelvin", "- [ ] \u212a1\n- [ ] b\n"), ("dotless", "- [ ] \u0131x\n- [ ] b\n")):
+    for how, value in (("text", "b"), ("number", "2"), ("part", "x"), ("nowhere", "c")):
+        tick(f"beside_{name}_{how}", "--check-acceptance", value, "--json", text=text)
+tick("on_in_inner_bracket", "--check-acceptance", "1", "--json", text="- [ ] a [ ] [b]\n")
+tick("off_in_inner_bracket", "--uncheck-acceptance", "1", "--json", text="- [x] a [x] [b]\n")
+for name, value in (("empty", ""), ("blank", " "), ("text", "only"), ("number", "1")):
+    tick("alone_" + name, "--check-acceptance", value, "--json", text="- [ ] only\n")
+for name in ("none", "empty", "blank", "returns", "returns_end", "star", "plain_lines"):
+    tick(f"add_two_in_{name}", "--add-acceptance", "x", "--add-acceptance", " y ", "--json", text=ENDS[name])
+# The same with labels: a set that has all the old ones and more, and one that has some of them
+for name, value in (("more", "b,d,x"), ("fewer", "d"), ("none_before", "x")):
+    labels("set_with_" + name, "--set-labels", value, ids=("a-3",) if name == "none_before" else ("a-1",))
+# What the options are on the line: each may come several times, and a label that begins with a hyphen needs `=`
+tick("off_twice", "--uncheck-acceptance", "2", "--uncheck-acceptance", "3", "--json")
+labels("remove_dash_apart", "--remove-label", "-x")
+labels("set_dash_apart", "--set-labels", "-x")
+# Beside br's database: in step with the file, with changes of its own, and older than the file
+for name, files in (("clean", stored("clean", ONE)), ("dirty", stored("dirty", ONE)), ("newer", stored("newer", FILE)), ("later", stored("clean", newer(ONE)))):
+    for how, words in (("label_add", ["--add-label", "x"]), ("label_set_none", ["--set-labels", ""]), ("tick_add", ["--add-acceptance", "x"])):
+        update(f"{how}_db_{name}", files, "a-1", *words, "--json", before=["@bundle"])
 
 print("# name\targuments\tstandard input. Written by cases.py. Don't edit this file, edit that one.")
 for name, args, text in CASES:

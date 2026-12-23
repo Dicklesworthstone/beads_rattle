@@ -16,7 +16,8 @@ goldens don't show which line.
   `update`, `close`, `sync` with `--flush-only` or `--status`, and `dep cycles`. An option is `--name value` or `--name=value`, and
   one with a short name also `-n value`, `-nvalue` or `-n=value`.
   Short names go together, and the last of them may take a value (`-as open`). The twelve global options come before the command
-  or after it, and in `comments add` the later `--actor` counts. After `--` each word is a word. A value doesn't begin with `-`,
+  or after it, and in `comments add` the later `--actor` counts. After `--` each word is a word. A command of `comments` may also
+  come after an id, which then doesn't count: `comments A list B` is `comments list B`. A value doesn't begin with `-`,
   but for `-` alone, the text of `-m`, the long texts of `update` and `create`, and `--reason` and `--transition-comment`. A path isn't empty. Wrong
   use, status 2, is each thing that clap refuses: a word that is no command and has no place; an option of another command, or a long name cut short; a value that is missing, or that the option's parser refuses
   (a number below 0 or above 2^64 - 1, a sort or a format outside its list, a priority above 255); an option twice in one place,
@@ -61,6 +62,11 @@ goldens don't show which line.
   cli_show_stats, cli_list_long, cli_list_pretty, cli_list_tree, cli_list_wrap, cli_list_stats, cli_search_long,
   cli_search_pretty, cli_search_tree, cli_search_wrap, cli_search_stats, cli_comments_wrap, cli_comments_list_wrap, cli_list_verbose, cli_list_no_color,
   cli_list_actor, cli_list_lock_timeout, cli_help, cli_version, cli_ready_text, cli_ready_brief_description
+- **S1.10** A word that isn't UTF-8, such as the byte FF alone, is wrong use (2) for every command, wherever it stands: as an id, a text, an
+  option's value, an unknown word, or behind `--`. `br`'s parser takes one only for a path. `comments add --file` with such a path goes as far as
+  the locks, and then finds no file (7). One that a program before `br` has replaced by U+FFFD is a word like any other. DISC-024: such a path for
+  `--db`, and DISC-023: such a word behind `--help` or `--version`, where `br` answers.
+  Cases: odd_word_*
 
 ## S2. Input
 
@@ -653,14 +659,14 @@ spec in AnTT has none of them, and only the goldens test them.
     for some, when it has three locks (DISC-026).
     The schema has the 73 tables and indexes of `br`, each once, with a text that one of its versions wrote, and with a first page of
     its own within the file. `br`'s engine reads the schema before anything else, also with `--no-db`, and fails where a letter is
-    another; where one of the 73 is gone, `br` fails once it needs that. Beside an index or a trigger of somebody else's it goes on
-    (DISC-026). A row of `issues` that ends before its last columns has their defaults.
+    another; where one of the 73 is gone, `br` fails once it needs that. Beside an index of somebody else's it goes on (DISC-026). A trigger
+    in the schema stops `br` where it reads or writes the database, and with `--no-db` it passes over it, and so does the port. A row of `issues` that ends before its last columns has their defaults.
     A write also needs the list of free pages whole, and no root of a tree on it. A row `sync_merge_pending_v1` or `_v2` in `metadata`
     stops a write, also with `--no-db`, when it holds two locks, before it could find such damage; and `br` reads there as before,
     where the port refuses. The row `runtime_schema_witness_v1` names version 19 and the schema's cookie, unless the schema was
     changed: `br` then mends it, and the port refuses (DISC-022), but for a trigger or an index of another's name, where both do.
     Cases: db_*_page_*, add_db_page_*, db_list_head_*, add_db_head_*, db_list_merging*, add_db_merging*, db_list_unchecked, add_db_unchecked*,
-    db_list_indexed, add_db_indexed*, db_list_triggered, add_db_triggered*, db_list_freed*, add_db_freed*, db_list_text_*, add_db_text_*,
+    db_list_indexed, add_db_indexed*, db_list_triggered, add_db_triggered*, update_db_triggered*, close_db_triggered*, create_db_triggered*, db_list_freed*, add_db_freed*, db_list_text_*, add_db_text_*,
     db_list_nothing_*, add_db_nothing_*, db_list_schema_*, add_db_schema_*, db_list_extended, add_db_extended*, db_list_row_twice,
     add_db_row_twice*, db_list_name_twice, add_db_name_twice*, db_list_short, add_db_short*, db_*_odd_*, add_db_odd_*,
     db_*_wide*, add_db_wide*
@@ -717,13 +723,15 @@ As in S12, the answer is standard output, the status, and the files after the co
 
 - **S14.1** The ids, each whole and in any case (S1.4), in the order of the answer. The file is read as in S12.1. Each issue is asked
   before any is changed, and one refusal refuses all of them, with nothing written. Refused: an id that isn't in the file or is a
-  wisp's; a tombstone, if anything is asked; one id twice, unless nothing is asked but `--append-notes` of a text that is there.
+  wisp's; a tombstone, if anything is asked; one id twice, unless nothing is asked but `--append-notes` of a text that is there and
+  a checklist that is so already (S14.15), or labels alone that only come or only go (S14.16).
   DISC-012: `br` also takes a part of an id, and white space around it. Without an id, the issue is that of `last-touched`: its first
   line, trimmed, if the file is UTF-8 of at most 4,096 bytes, and unless its second line, trimmed, names another than the actor of
   S12.4. With `--json` that is refused.
   Cases: update_two, update_two_*, update_twice, update_twice_*, update_missing, update_partial_id, update_upper_id, update_spaced_id,
   update_empty_id, update_among_others, update_tombstone, update_tombstone_*, update_wisp, update_no_id_*, update_empty_file,
-  update_valid_*, update_priority_9_in_file, update_assignee_201_in_file
+  update_valid_*, update_priority_9_in_file, update_assignee_201_in_file, update_tick_on_ids_*, update_tick_add_ids_*,
+  update_label_twice_*, update_last_touched_*, update_tick_touched, update_label_touched
 - **S14.2** `--status` is taken in small letters, and `inprogress` is `in_progress`. `closed` and `tombstone` are refused, also beside
   `--claim`. Each other text is a status, also an empty one and `done`, which S2.6 reads as `closed` in the file and which here isn't
   closed. Refused: more than 50 characters. DISC-005: a space, a colon, a control character or a letter beyond ASCII, which `br` takes.
@@ -761,7 +769,7 @@ As in S12, the answer is standard output, the status, and the files after the co
   has more than 200 bytes. Each issue gets it as a comment by the actor, trimmed, with the numbers of S12.5 in the order of the ids.
   Cases: update_transition_comment, update_transition_comment_*, update_claim_comment_actor_*, update_two_comments, update_with_comments
 - **S14.11** Each field that is named is written, also with its old value, but the priority. `updated_at` becomes now. Refused if
-  something is written and `created_at` is after now. A status that is named, or a claim, takes `closed_at`, `close_reason`
+  something is written, other than labels alone, and `created_at` is after now. A status that is named, or a claim, takes `closed_at`, `close_reason`
   and `closed_by_session` away, with `deleted_at` also `deleted_by` and `delete_reason`, and what S12.8 says of a bypassed policy, if
   the issue was closed. The line is that of S12.8, in the place of S12.7, or in a file as S12.11 has it. If nothing is written the file stays, byte
   for byte, and there is no copy in the history. `last-touched` gets the last id also then (S12.10).
@@ -769,10 +777,10 @@ As in S12, the answer is standard output, the status, and the files after the co
   update_created_later_nothing, update_no_db, update_no_db_*, update_nothing, update_nothing_*, update_all, update_random_*
 - **S14.12** The answer with `--json`, also with `-q`: a list with `id`, `title`, `status`, `priority`, `assignee`, `owner` and
   `updated_at` of each issue. An empty assignee or owner is `null`. With `--append-notes` also `notes`: `appended`, the block; `applied`,
-  whether it was written; `chars_before` and `chars_after`; `text`. Cases: update_quiet_json, update_claim_all, update_env_json,
+  whether it was written; `chars_before` and `chars_after`; `text`. S14.15 has what stands before that. Cases: update_quiet_json, update_claim_all, update_env_json,
   update_tty_json, and those above with `--json`
 - **S14.13** Without `--json`, for each issue `Updated ID: TITLE`, then a line `  NAME: OLD → NEW` for `status`, `priority` (`P2`),
-  `assignee` and `owner` if it changed, where `(none)` is for an empty name, and with `--append-notes` whether they were written, and how
+  `assignee` and `owner` if it changed, where `(none)` is for an empty name, then what S14.16 and S14.15 have, and with `--append-notes` whether they were written, and how
   many lines and characters the notes have. If nothing is asked it is `No updates specified for ID`, also with `--force`. In the title,
   the assignee and the owner a control character is written as Rust's `escape_default` writes it. `-q` prints nothing. A terminal
   changes nothing. DISC-021: other formats.
@@ -783,6 +791,34 @@ As in S12, the answer is standard output, the status, and the files after the co
   `--session` is refused, as the only status that it goes with is `closed`. DISC-024 has the options that the port doesn't take yet.
   Cases: update_cli_*, update_option_*, update_attribution, update_attribution_*, update_session_*, update_policy, update_policy_*,
   update_inherited, update_no_auto_flush, update_lock_timeout, update_below, update_below_file, update_no_file, update_db_*
+- **S14.15** `--check-acceptance`, `--uncheck-acceptance` and `--add-acceptance`, each once or several times, change the checklist of S4.7
+  where it stands. They don't go with `--acceptance-criteria` (wrong use), and their value may begin with a hyphen.
+  - **S14.15.1** Which tasks: if each part between commas is digits, with white space around them or not, these are their numbers, from 1.
+    Any other value is one text as a whole, trimmed, and in any case: the task that has this text, if it is one, or else the one
+    that has it as a part. Refused: a number that isn't there, 0 too; a text of no task, or of several; a blank value; a task to
+    be checked and unchecked at once. DISC-033: a text beyond ASCII, and any text beside a task with U+0130 or U+212A.
+    Cases: update_tick_on_*, update_tick_off_*, update_tick_twice, update_tick_twice_human, update_tick_against*, update_tick_wrong_*, update_tick_picks_*,
+    update_tick_among_*, update_tick_beside_*, update_tick_alone_*, update_tick_no_value*
+  - **S14.15.2** Only the character between the brackets changes, to `x` or a space, and only where the task isn't so yet: an `X` stays.
+    Cases: update_tick_both, update_tick_both_human, update_tick_on_in_*, update_tick_off_in_*
+  - **S14.15.3** A new task is a line `- [ ] TEXT`, with its text trimmed and with the bullet of the last task that was there. It goes behind the
+    last line, before the line ends that the text has there, or takes the place of a blank text. The line end is CR and LF if the text has that
+    anywhere, else LF. Refused: a blank text, one with a CR or an LF in it, and any if the checklist ends in an open block of code.
+    Its number can't be asked for in the same command. Cases: update_tick_add, update_tick_add_*
+  - **S14.15.4** If the text is another one then, it is written (S14.11). With `--json` the answer has `acceptance_criteria` behind `updated_at`, also if
+    nothing changed: `items` as in S4.7, `checked_count`, `total`, `remaining`, and the numbers of the tasks that were asked to be `checked` and
+    `unchecked`, in their order and each once, and of those `added`. Without it there is a line `ID acceptance criteria (N items)`, one for each task,
+    `  [x] NUMBER  TEXT`, where the numbers are as wide as the last one and a control character is written as in S14.13, and
+    `checked N (1,2) · unchecked N (3) · added N (4) · N of N complete · N remaining`, without the groups that are empty.
+    Cases: update_tick_done_*, update_tick_attached*, update_tick_no_db*, update_tick_odd_title, update_tick_later_issue,
+    update_tick_done_later_issue, update_tick_beside_*, update_tick_done_beside_wisp, update_tick_off_beside_field*
+- **S14.16** `--add-label`, `--remove-label`, each once or several times, and `--set-labels` (also `--labels`), whose values are one list with commas
+  between the labels, white space around them, and blank ones left out. First the new ones come, then the others go, and then the list takes the place
+  of all, also an empty one. Each is a label of S2.11, or the command is refused, as it is with more than 64 of them, also before some go.
+  The issue is written if one of these steps changes something, even if a later one takes it back. The answer with `--json` doesn't have them. Without
+  it there is a line `  labels: +NEW -GONE` if the labels are others in the end, below those of S14.13: the new ones in the order in which
+  they were asked for, and the others too, before those that aren't on the list.
+  Cases: update_label_*
 
 ## S15. `sync --flush-only` and `sync --status`
 
@@ -792,7 +828,8 @@ the file first, as for any command (S13.3.1), under the locks of a write.
 - **S15.1** Exactly one of the eight modes. The port answers two, and with `--flush-only` no `--force` (DISC-027). `br` fails on
   two modes or none, on `--dry-run` or `--rebuild` with another mode than theirs, and on `--export-parallelism 0`, before it looks
   for `.beads`. Wrong use, status 2, is what clap refuses, also an option without the one it needs: `--skip-invalid-records`
-  without `--import-only`, `--expect-plan-sha256` without `--apply`, `--resolve-source-id` without `--reconcile-additive`,
+  without `--import-only`, `--expect-plan-sha256` without `--apply` (but not beside `--dry-run`, which `--apply` doesn't go
+  with), `--resolve-source-id` without `--reconcile-additive`,
   `--witness-chunk-lines` and `--witness-parallelism` without `--witness`, `--force-db` and `--force-jsonl` without `--merge`; and
   `--dry-run` with `--apply`, and two of `--force`, `--force-db` and `--force-jsonl`. `--robot` is `--json`. With `-q` and no JSON
   nothing is printed. With `--status` an `--error-policy` isn't looked at, and `--force` changes nothing. `--manifest`,
@@ -979,7 +1016,7 @@ As in S14, the answer is standard output, the status, and the files after the co
   Cases: create_deps, create_deps_no_db, create_deps_*, create_all, create_all_no_db
 - **S17.9** Refused: a ring. A parent waits for its children (S4.10.1), so the new issue may not wait, by a kind that holds an issue open, for
   one that waits for its parent. A ring that was there before doesn't matter.
-  Cases: create_ring, create_ring_no_db, create_ring_*, create_deps_and_parent, create_deps_and_parent_no_db,
+  DISC-032: a ring of more than 500 issues. Cases: create_ring, create_ring_no_db, create_ring_*, create_deps_and_parent, create_deps_and_parent_no_db,
   create_deps_parent_child_and_parent, create_deps_parent_child_and_parent_no_db
 - **S17.10** The new issue has `created_at` and `updated_at` now, the actor as `created_by`, `closed_at` now if it is `closed`, and as
   `source_repo` the name of the folder that has `.beads`, after all links. An empty text is left out, and a blank one stays. Labels are trimmed,
@@ -1009,3 +1046,90 @@ As in S14, the answer is standard output, the status, and the files after the co
   create_prefix_home, create_priority_env, create_priority_home, create_ephemeral, create_ephemeral_*, create_due, create_due_*,
   create_defer, create_defer_*, create_context, create_context_*, create_dry, create_dry_*, create_human_dry, create_tty, create_env_json,
   create_robot, create_policy, create_policy_*, create_inherited, create_below, create_db_*
+
+## S18. `dep add` and `dep remove`, the fifth and the sixth command that write
+
+As in S14, the answer is standard output, the status, and the files after the command. The definitions are in
+`beads_rattle/specs/Dep.antt`. Both write one link of one issue, and no other issue changes. The last clause, and what the others say about
+`last-touched` and standard error, are the shell's.
+
+- **S18.1** Two words: the issue, and the one that it depends on. Letters of an id count as small ones. The issue has to be in the file, and be
+  no tombstone and no wisp. The target of `add` has to be so, too, and may not be the issue itself, whatever the kind. That of
+  `remove` may be a tombstone or the issue itself, and has to be in the file: a link to an issue that is gone can't be removed. A closed issue
+  is like any other. `rm` is `remove`. DISC-007: `external:…`. DISC-012: a part of an id.
+  Cases: link_plain, link_plain_no_db, link_upper*, link_padded*, link_one_word*, link_no_word*, link_three_words*, link_first_missing*, link_second_missing*,
+  link_both_missing*, link_part_of_id*, link_empty_id*, link_self*, link_from_*, link_to_*, link_beside_wisp*, link_beside_gone*, link_external*,
+  unlink_plain, unlink_plain_no_db, unlink_upper*, unlink_padded*, unlink_one_word*, unlink_no_word*, unlink_three_words*, unlink_first_missing*,
+  unlink_second_missing*, unlink_both_missing*, unlink_part_of_id*, unlink_empty_id*, unlink_self*, unlink_from_*, unlink_to_*,
+  unlink_beside_wisp*, unlink_beside_gone*, unlink_external*, unlink_dangling*, unlink_rm
+- **S18.2** Refused of a new link: a kind that isn't one of `br`'s eleven names (S3.2), in any case of letters, with nothing trimmed; metadata that
+  is neither blank nor JSON (S2.12), also where the link is there already; and with `parent-child` a link of that kind to another issue, there or
+  not. Without `--type` the kind is `blocks`. DISC-010: numbers in the metadata. DISC-031: an issue with two parents.
+  Cases: link_kind_*, link_meta_*, link_parent_*
+- **S18.3** Refused: a ring. By a kind that holds an issue open (S4.1.1) the issue then waits for the target, and by `parent-child` the target
+  for the issue. If the one that is waited for already waits for the other, over links that hold an issue open and from parents to
+  their children (S4.10.1), whatever the status of the issues on the way, that is a ring. The other kinds make none. DISC-032: a ring of more
+  than 501 issues. Cases: link_ring_*, link_dotted_blocks_parent*
+- **S18.4** The new link has the target, the kind in small letters, `created_at` now, the actor as `created_by`, the metadata as it was given, `{}` if
+  it is blank, and an empty `thread_id`. It gets its place among the others by target and kind (S12.8.1), and a link of another kind to the same
+  target stays beside it. The line is that of S12.8 with `updated_at` now, also if that is before `created_at`, in the place of S12.7, or
+  in a file as S12.11 has it. `last-touched` gets the issue.
+  Cases: link_order*, link_beside_dangling*, link_actor_*, link_clock, link_clock_early, link_made_later*, link_others_lines*,
+  link_with_comments*
+- **S18.5** The answer with `--json`, also with `-q`: `status`, `issue_id`, `depends_on_id`, `type` and `action`: `ok` with `added` or `removed`. Without
+  it `✓ Added dependency: ID -> TARGET (KIND)`, or `Removed`, where a control character of the kind is written as in S14.13, and nothing with `-q`.
+  A link that is there with this kind isn't written again, also one of a ring: `exists` and `already_exists`, or
+  `Dependency already exists: ID → TARGET`. The file stays as it is, and `last-touched` gets the issue all the same.
+  Cases: link_again*, link_human_*, link_custom_*, link_one_human, link_one_quiet, link_one_json_quiet, link_one_robot, link_one_format, link_quiet_env_*
+- **S18.6** `remove` takes the link of the kind that `--type` names: one of the issue's own links to the target if a kind of theirs is that text, also a
+  kind of the user's, and else one of the eleven names in any case of letters. Another one is refused. Without `--type` it takes the one
+  link that there is, and refuses if there are several. With none to take the answer is `not_found` twice, with the kind asked for or
+  `unknown`, or without `--json` nothing on standard output and `Warning: Dependency not found: ID → TARGET` on standard error, with status 0. The file
+  stays as it is, and `last-touched` gets the issue.
+  Cases: unlink_two_kinds*, unlink_one_of_two*, unlink_turned*, unlink_custom_*, unlink_capital_*, unlink_kind_*, unlink_again*, unlink_order*,
+  unlink_parent*, unlink_in_ring*, unlink_with_metadata*, unlink_closed*, unlink_alias*, unlink_human_*, unlink_beside_dangling*,
+  unlink_actor_*, unlink_clock, unlink_clock_early, unlink_made_later*, unlink_others_lines*, unlink_with_comments*
+- **S18.7** The options, the locks, the setup and the rules are as for `update` (S14.14). There is no `--robot` here but as `--json`, and `--metadata`
+  is an option of `add` alone. Each of the two
+  reads every issue of `br`'s database for a ring (`add`), or the one that changes (S13.3.5). DISC-021: a terminal, or a variable, that changes the
+  plain answer. Cases: link_one_*, unlink_one_*, link_before, unlink_before, link_no_file, unlink_no_file, link_empty_file, unlink_empty_file, link_refused_file,
+  unlink_refused_file, link_policy, unlink_policy, link_env_*, unlink_env_*, link_tty*, unlink_tty*, link_below, unlink_below, link_inherited, unlink_inherited,
+  link_configured_actor, unlink_configured_actor, link_not_utf8, unlink_not_utf8, link_dash_word, unlink_dash_word, link_limit_word, unlink_limit_word, link_toon,
+  unlink_toon, unlink_metadata*,
+  link_db_lone_*, link_db_lived*, link_db_rich*, link_db_version_*, link_db_tomb*, link_db_triggered*, link_db_bypassed*, link_db_clean*,
+  link_db_closed*, link_db_dirty*, link_db_flush_needed*, link_db_kept*, link_db_newer*, link_db_nobody*, link_db_numbered*, link_db_path*,
+  link_db_policed*, link_db_prefixed_*, link_db_said_date*, link_db_settled*, link_db_twins*, link_db_wide*, unlink_db_lone_*,
+  unlink_db_lived*, unlink_db_rich*, unlink_db_version_*, unlink_db_tomb*, unlink_db_triggered*, unlink_db_bypassed*, unlink_db_clean*,
+  unlink_db_closed*, unlink_db_dirty*, unlink_db_flush_needed*, unlink_db_kept*, unlink_db_newer*, unlink_db_nobody*, unlink_db_numbered*,
+  unlink_db_path*, unlink_db_policed*, unlink_db_prefixed_*, unlink_db_said_date*, unlink_db_settled*, unlink_db_twins*, unlink_db_wide*
+
+## S19. `reopen`, the seventh command that writes
+
+The definitions are in `beads_rattle/specs/Reopen.antt`.
+
+- **S19.1** The ids are those of S14.1, and the file is read as in S12.1. Each has to be in the file, and be no wisp. Without an id it is the one of
+  `last-touched`, without `--json` and `--robot` and with the actor who is named there. DISC-012: a part of an id.
+  Cases: reopen_one, reopen_one_no_db, reopen_upper*, reopen_missing*, reopen_empty_id*, reopen_no_id*, reopen_wisp*, reopen_last_touched
+- **S19.2** Reopened is what is closed (S4.1), and no tombstone. The others are skipped, and that is no fault. Refused, for all of them: a closed one
+  that is named twice or was made after now, and a comment that `br` doesn't take (S14.10) if there is a closed one. One that is skipped may be named
+  twice, and is then skipped twice. Beside a wisp `--no-db` fails, but not where nothing is reopened.
+  Cases: reopen_two*, reopen_twice*, reopen_open, reopen_open_*, reopen_in_progress*, reopen_other*, reopen_gone*, reopen_made_later*, reopen_later*,
+  reopen_closed_later*, reopen_beside_wisp*, reopen_capital_status*, reopen_done_status*, reopen_actor_*
+- **S19.3** The status becomes `open`, and `updated_at` now. `closed_at`, `close_reason`, `closed_by_session`, `bypassed_policy` with what belongs to it, `defer_until`,
+  `deleted_at`, `deleted_by` and `delete_reason` go, the last two also where there is no `deleted_at`, other than in S14.11. The line is that of S12.8 in the
+  place of S12.7, or in a file as S12.11 has it. `--reason`, also an empty one, adds the comment `Reopened: REASON` by the actor, as in S14.10, and the
+  comments of several issues have numbers in the order of the ids. `last-touched` gets the last id that is reopened, and stays as it is without one.
+  Cases: reopen_reason*, reopen_deferred*, reopen_deleted_*, reopen_bypassed*, reopen_closed_by*, reopen_blocked*, reopen_blocker*, reopen_assignee*,
+  reopen_template*, reopen_pinned*, reopen_epic*, reopen_many_numbers*, reopen_clock, reopen_clock_early
+- **S19.4** The answer with `--json` or `--robot`: an object with `reopened`, a list with `id`, `title` and `status` of each, and `skipped`, a list with `id` and
+  `reason` of each, which isn't there if it is empty. The reason is `already STATUS`, or `cannot reopen tombstone issue`. Without it a line `✓ Reopened ID: TITLE` for each,
+  with ` (REASON)` behind it if there is one, and then `⊘ Skipped ID: REASON`. A control character of a title or a reason is written as in S14.13. `-q` changes nothing, but that no
+  variable makes it JSON or TOON then.
+  Cases: reopen_one_human, reopen_title_control*, reopen_status_*, reopen_one_quiet, reopen_one_json_quiet, reopen_one_robot, reopen_one_format, reopen_one_reason_human, reopen_quiet_env_*
+- **S19.5** The options, the locks, the setup and the rules are as for `update` (S14.14), and there is `--robot`. `--agent-name`, `--harness` and `--model` change
+  neither the file nor the answer. DISC-021: a terminal, or a variable, that changes the plain answer.
+  Cases: reopen_one_*, reopen_no_file, reopen_empty_file, reopen_refused_file, reopen_policy, reopen_env_*, reopen_tty*, reopen_below, reopen_inherited, reopen_configured_actor,
+  reopen_not_utf8, reopen_dash_word, reopen_limit_word, reopen_toon,
+  reopen_db_lived*, reopen_db_rich*, reopen_db_version_*, reopen_db_tomb*, reopen_db_triggered*, reopen_db_bypassed*, reopen_db_clean*,
+  reopen_db_closed*, reopen_db_dirty*, reopen_db_flush_needed*, reopen_db_kept*, reopen_db_newer*, reopen_db_nobody*, reopen_db_numbered*,
+  reopen_db_path*, reopen_db_policed*, reopen_db_prefixed_*, reopen_db_said_date*, reopen_db_settled*, reopen_db_twins*, reopen_db_wide*

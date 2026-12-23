@@ -20,8 +20,10 @@ whose files changed while they were copied is counted apart. Then, on the copies
 - where the port refuses `list`, `br` with its database against `br --no-db`: what the safe default costs;
 - `comments add` to the first issue of the file, with the database and with `--no-db`, by each on a copy of its own: where the
   port answers, it has to say what `br` says and to leave the same issues.jsonl; and where both refuse, the same locks;
-- in the same way an `update` that starts the first open issue of the file, a `close` of the first and of the last one, and
-  `sync --status` and `sync --flush-only`, which have to leave the same beads.base.jsonl.
+- in the same way an `update` that starts the first open issue of the file, a `close` of the first and of the last one, a `create`, a
+  `dep add` between the two, a `dep remove` of the last link, a `reopen` of the last closed issue, an `update` of labels, one that checks
+  a task and adds another where an open issue has a checklist, and `sync --status` and
+  `sync --flush-only`, which have to leave the same beads.base.jsonl.
 
 JOBS trackers at a time (4), each with up to six processes. A program that runs longer than LIMIT seconds (1800) is stopped. Of
 `br` that says nothing about the port, and its copy may hold half an import then, so that question and the later ones on the
@@ -436,18 +438,23 @@ def run(command, place, env):
 
 
 def some_ids(jsonl):
-    """The first issue of the file, and the first and the last that is open."""
-    first, living = None, []
+    """The first issue of the file, the first and the last that is open, the last that is closed, the two ends of the last link, and the
+    last open one that has a task to check."""
+    first, living, closed, link, tasked = None, [], None, None, None
     with open(jsonl, "rb") as f:
         for line in f:
             try:
                 row = json.loads(line)
                 first = first or row["id"]
                 living += [row["id"]] * (row.get("status") == "open")
+                closed = row["id"] if row.get("status") == "closed" else closed
+                tasked = row["id"] if row.get("status") == "open" and "- [ ] " in (row.get("acceptance_criteria") or "") else tasked
+                for one in row.get("dependencies") or []:
+                    link = (row["id"], one["depends_on_id"])
             except (ValueError, KeyError, TypeError, AttributeError):
                 pass
     first = first or "none"
-    return first, *([living[0], living[-1]] if living else [first, first])
+    return first, *([living[0], living[-1]] if living else [first, first]), closed or first, link or (first, first), tasked
 
 
 def anywhere(place, text):
@@ -468,7 +475,7 @@ def left(place):
 
 def written(folder, place, br, port, env, clock):
     """Commands that write a file or a lock, by both, each on a copy of its own: what to count, and whether the port is wrong."""
-    first, living, last = some_ids(os.path.join(folder, "issues.jsonl"))
+    first, living, last, closed, link, tasked = some_ids(os.path.join(folder, "issues.jsonl"))
     add = ["comments", "add", first, "one more"]
     ask = {"a write": add, "a write with --no-db": [*add, "--no-db"], "sync --status": ["sync", "--status"],
            "sync --flush-only": ["sync", "--flush-only"], "update": ["update", living, "--status", "in_progress", "--append-notes", "one more"],
@@ -476,7 +483,13 @@ def written(folder, place, br, port, env, clock):
            "close with --no-db": ["close", last, "--no-db"],
            "create": ["create", "One more", "--type", "bug", "--labels", "b,a", "--description", "text"],
            "create --parent": ["create", "One more", "--parent", living, "--deps", f"related:{last}"] if living != last else ["create", "One more"],
-           "create with --no-db": ["create", "One more", "--slug", "one more", "--no-db"]}
+           "create with --no-db": ["create", "One more", "--slug", "one more", "--no-db"],
+           "dep add": ["dep", "add", last, living], "dep add with --no-db": ["dep", "add", living, last, "--type", "related", "--no-db"],
+           "dep remove": ["dep", "remove", *link], "dep remove with --no-db": ["dep", "remove", *link, "--no-db"],
+           "reopen": ["reopen", closed, "--reason", "one more"], "reopen with --no-db": ["reopen", closed, "--no-db"],
+           "update of labels": ["update", living, "--add-label", "one-more", "--remove-label", "bug"]}
+    if tasked:
+        ask["update of tasks"] = ["update", tasked, "--check-acceptance", "1", "--add-acceptance", "one more"]
 
     def one(task):
         what, who = task

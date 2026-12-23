@@ -66,7 +66,7 @@ rounds two to four.
 
 | Not ported | Class | Why |
 |---|---|---|
-| All other commands | scope | Most of them write. Next, by use: `comments add`, `update`, `sync`, `create`, `close`, `dep add` |
+| All other commands | scope | Next, by use: the reads as text, and then all others (STATE, "Next") |
 | The database, and so `br` without `--no-db` | library | An SQL engine. There the answer also depends on what is in the cache |
 | Text and TOON output, colors | scope | Agents read the JSON |
 | The filters of `ready` and `blocked` (type, label, assignee, priority, parent) | scope | Each is one more test on an issue. Later, if someone wants them |

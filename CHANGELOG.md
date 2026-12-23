@@ -5,6 +5,28 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### `dep add`, `dep remove`, `reopen`, and `update` for labels and checklists (2026-12-22)
+
+Three answers of the version before were wrong, and are mended:
+
+- **An argument that isn't UTF-8 ended every command with a signal (status 132)**, before it did anything. It is wrong use now (2), as in
+  `br`, or a path that isn't there (S1.10). No case had had one
+- `comments A list B` is `comments list B`, as for `br`. It ended with 2
+- `sync --expect-plan-sha256 X --dry-run` is refused with 7, and not as wrong use: `br`'s parser doesn't ask for an option beside one that
+  excludes it. This one and the last came out of random command lines, read by the port and by `br`'s own parser. 13,719 more of them for
+  the commands here: none differs
+
+And the slice:
+
+- `dep add` and `dep remove` (S18), with a kind, metadata and the check for a ring. **`br` looks only 500 links far for one**: it writes a link that
+  closes a longer ring, and `dep cycles` finds it afterwards. The port refuses it (DISC-032). An issue with two parents: DISC-031
+- `reopen` (S19), with a reason
+- `update --check-acceptance`, `--uncheck-acceptance` and `--add-acceptance` (S14.15), by number or by text. A text beyond ASCII is refused
+  (DISC-033)
+- `update --add-label`, `--remove-label` and `--set-labels` (S14.16). Labels that come and go in one command leave the issue as it was, but for
+  `updated_at`, which `br` moves too
+- 13,729 cases, 2,387 of them new; 690 planted bugs in the spec, 367 in the core and 987 in the shell
+
 ### `create`, `update`, `close`, and `sync` where nothing is to be written (2026-12-22)
 
 Three answers of the port as it was published before were wrong, and are mended:
@@ -17,9 +39,9 @@ Three answers of the port as it was published before were wrong, and are mended:
 - A line of `config.yaml` with a tab alone, between a key and its list, was read otherwise than `br` reads it. None of 443 real files
   has one
 
-Three faults were found after the gates of this slice, and are still there. They are mended in the next one:
+Three faults were found after the gates of this slice, and it was published with them. The slice above mends them:
 
-- **An argument that isn't UTF-8 ends every command with a signal (status 132)**, before it does anything. `br` ends with 2, or takes it, if
+- An argument that isn't UTF-8 ends every command with a signal (status 132), before it does anything. `br` ends with 2, or takes it, if
   it is a path
 - `comments A list B` ends with 2, where `br` answers for B
 - `sync --expect-plan-sha256 X --dry-run` ends with 2, where `br` fails with 4

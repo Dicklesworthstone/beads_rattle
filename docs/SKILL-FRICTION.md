@@ -186,6 +186,13 @@ With the skills as they were after the first round. The changes are in the commi
 | 163 | P, PARITY-GATE | 14 of 151 real databases were of a shape that no made one had: an old schema beside a bare WAL | PARITY-GATE: compare the shapes of the made states with those of the real ones, and count |
 | 164 | P, PLANTED-BUGS | Of 103 wrong specs of `create` 12 survived. Cases with a thousand issues are too large for an equation, so the clause about size had none | PLANTED-BUGS: after the bound on equations, look for clauses that have none left, and make the size an argument of its own |
 | 165 | P, PARITY-GATE | A script wrote the made databases anew while a check of all cases read them. Eleven cases failed for that alone | PARITY-GATE: a check runs in a folder that nobody changes |
+| 166 | P, `conform.sh` | What an agreed refusal leaves was skipped, as if it could only be right. A planted shell that wrote a file and then refused survived 11,000 cases | A new option `--refusal-leaves REGEX` |
+| 167 | P, `compare_random.py` | Three runs named after new commands had never asked them | A new option `--asks`: it counts, and fails where the original answered none |
+| 168 | P, `golden-capture.sh` | It crashed on an argument that isn't UTF-8, and left an empty file of goldens. So the first case of that kind found a fault in the tool, and then one in the port | Mended. It writes the file at the end, in one step |
+| 169 | P, `check-spec.sh` | It checked the equations that lay there. They were a round old, and it said ADMITTED | It compares the sum of `goldens.json` that `vectors.py` writes into the file, and refuses |
+| 170 | P, PARITY-GATE | 13,723 goldens held two command lines that the port read wrong, and 7,000 random ones showed them in a minute | PARITY-GATE: compare the readers of the command line by themselves |
+| 171 | P, FIT-SCREEN | DISC-024 said that agents don't ask for text. 15.7% of all calls do. The count of options had no line for one that is absent | FIT-SCREEN: count what isn't there, too |
+| 172 | P, PORT-LOOP | A dozen rounds went into rare states of the first commands, while three quarters of the commands were missing | PORT-LOOP: go wide before deep |
 
 What worked as written:
 
