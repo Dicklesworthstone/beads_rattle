@@ -56,6 +56,8 @@ pub mod examining;
 pub mod toon;
 // modules of slice 17: help, --version
 pub mod help;
+// modules of slice 20: db-read (round 2)
+pub mod dbread;
 // modules of slice 28: edge-misc (`completions`)
 pub mod edge_misc;
 // modules of slice 25: reading `.git` directly
@@ -95,6 +97,17 @@ const UNFLUSHED: &str = "error: br would write .beads/issues.jsonl from its data
 const UNSURE: &str = "error: br's database here and .beads/issues.jsonl differ, or the database is damaged or of another \
                       version, and the port can't tell what br would answer. With --no-db both use the file alone\n";
 
+/// What `source_for` returns: the resolved source, any active `blocked_issues_cache` rows,
+/// whether `show` fell back to `--no-db` JSONL rendering (`build_issue_details_from_jsonl`),
+/// and whether the DB rows include ephemeral/`-wisp-` issues.
+#[derive(Drop)]
+pub(crate) struct SourceInfo {
+    pub(crate) source: Source,
+    pub(crate) waits: Option<Vec<store::Wait>>,
+    pub(crate) show_fallback: bool,
+    pub(crate) has_passing: bool,
+}
+
 /// What `br` answers a read from: the file, or what its database holds, after an import of the file if `br` would make one.
 /// Or why the port refuses: it doesn't know that (DISC-022), or `br` fails to import the file. `file` is `None` if there is
 /// none; without a database, too, that is a tracker without issues. `how` is the use that the command makes of the database. With
@@ -102,29 +115,21 @@ const UNSURE: &str = "error: br's database here and .beads/issues.jsonl differ, 
 #[unconfined]
 #[partial]
 fn source(file: Option<&[u8]>, how: store::Use, no_import: bool, is_fixed: bool) -> Result<Source, &'static str> {
+    source_for(file, how, no_import, is_fixed, false, false).map(|info| info.source)
+}
+
+#[unconfined]
+#[partial]
+fn source_for(
+    file: Option<&[u8]>,
+    how: store::Use,
+    no_import: bool,
+    is_fixed: bool,
+    allow_waits: bool,
+    allow_passing: bool,
+) -> Result<SourceInfo, &'static str> {
     let name = setup::database_name().ok_or(UNSURE)?;
-    if !store::is_there(name.as_str()) {
-        return Ok(Source::File(Vec::new()));
-    }
-    if is_fixed && store::is_unindexed(name.as_str()) {
-        return Err(SHUT);
-    }
-    let mut state = store::facts_fixed(name.as_str(), how, is_fixed).ok_or(UNSURE)?;
-    let is_loose = store::is_loose(name.as_str());
-    if state.is_aged && (is_loose || write::is_fixed(name.as_str())) {
-        return Err(SHUT);
-    }
-    if state.olds.is_some() && write::is_unrenewable(name.as_str()) {
-        return Err(UNSURE);
-    }
-    let no_import = no_import || is_loose;
-    if let Some(file) = file {
-        store::compare(&mut state, file);
-        if store::merge::is_importing(&state, no_import) && write::is_shut_to_import(name.as_str(), file) {
-            return Err(SHUT);
-        }
-    }
-    store::merge::source(&state, file, how, no_import).ok_or(UNSURE)
+    dbpath::source_named_for(name.as_str(), Path::new(".beads/issues.jsonl"), file, how, no_import, is_fixed, allow_waits, allow_passing)
 }
 
 /// Whether `br` can't open its database for a read, or can't make it where there is none (S13.7).
@@ -670,7 +675,12 @@ fn asked(found: &Line) -> Result<Asked, u8> {
 #[derive(Drop)]
 struct Opened {
     locks: write::Locks,
+    /// Input JSONL passed to the core command (`plan.db_jsonl` when `plan.is_some()`, else on-disk `issues.jsonl`).
     text: Vec<u8>,
+    /// Original on-disk `.beads/issues.jsonl` bytes (for backups, locking, and incremental auto-flush).
+    disk: Vec<u8>,
+    plan: Option<dbread::WritePlan>,
+    dummy_id: Option<Vec<u8>>,
     ahead_text: Option<Vec<u8>>,
     at: write::Moment,
     clock: Date,
@@ -734,14 +744,22 @@ fn opened(it: &mut Asked, wrong: Option<&'static str>) -> Result<Opened, u8> {
         // DISC-019
         return Err(fail("error: --no-auto-flush keeps a change in a database, and the port has none\n", 7));
     }
-    let Ok(text) = fs::read(format!("{FOLDER}issues.jsonl").as_str()) else {
-        return Err(fail("error: cannot read .beads/issues.jsonl\n", 7));
+    let (disk, has_disk) = match file_there() {
+        Ok(Some(bytes)) => (bytes, true),
+        Ok(None) if locks.state.is_some() => (Vec::new(), false),
+        _ => return Err(fail("error: cannot read .beads/issues.jsonl\n", 7)),
     };
+    let at = write::now(it.now);
+    let Some(clock) = write::clock_of(at) else {
+        return Err(fail("error: the clock doesn't give a date\n", 7));
+    };
+    let mut text = disk.clone();
+    let mut plan: Option<dbread::WritePlan> = None;
     let mut ahead_text: Option<Vec<u8>> = None;
     if let Some(state) = &mut locks.state {
-        store::compare(state, &text);
-        // Behind the id of `comments add` stands its text. An id of `last-touched` is one that nobody has compared with `br` beside a
-        // changed file.
+        if has_disk {
+            store::compare(state, &disk);
+        }
         let mut ids: Vec<&[u8]> = Vec::new();
         for id in it.ids.iter() {
             ids.push(id);
@@ -750,7 +768,6 @@ fn opened(it: &mut Asked, wrong: Option<&'static str>) -> Result<Opened, u8> {
             }
         }
         let is_closing = it.command == Some(Command::Close);
-        // A ring may go over any issue.
         let is_later = it.command == Some(Command::Later);
         let is_whole = is_creation
             || is_later
@@ -759,8 +776,18 @@ fn opened(it: &mut Asked, wrong: Option<&'static str>) -> Result<Opened, u8> {
             || (it.command == Some(Command::Update) && (it.has_parent_update || it.has_nonempty_ext_ref));
         let asked = if is_whole { None } else { Some(ids.as_slice()) };
         let is_held = is_closing && !it.closing.force;
-        let is_alone = (is_creation || !is_nameless) && store::merge::is_as_alone(state, &text, asked, is_held, it.no_import);
-        if store::is_ahead(state, &text, write_use, it.no_import) && !is_alone {
+        let is_alone = has_disk
+            && (is_creation || !is_nameless)
+            && store::merge::is_as_alone(state, &disk, asked, is_held, it.no_import);
+        let is_ahead = !has_disk || store::is_ahead(state, &disk, write_use, it.no_import);
+        let is_waits_cmd = it.command == Some(Command::Update) || is_closing;
+        if dbread::needs_write_plan(state, &disk, has_disk, it.no_import, is_ahead, is_alone, is_waits_cmd, is_creation) {
+            let Some(prepared) = dbread::prepare_write(state, &disk, has_disk, it.no_import, &clock, setup::retention_days()) else {
+                return Err(fail(AHEAD, 7));
+            };
+            text = prepared.db_jsonl.clone();
+            plan = Some(prepared);
+        } else if is_ahead && !is_alone {
             if is_closing && !it.no_db && !it.closing.next && 1 < it.ids.len() {
                 match store::merge::source(state, Some(&text), store::Use::Write, it.no_import) {
                     Some(Source::Rows(merged, _)) => ahead_text = Some(merged),
@@ -772,25 +799,63 @@ fn opened(it: &mut Asked, wrong: Option<&'static str>) -> Result<Opened, u8> {
             }
         }
     }
-    let at = write::now(it.now);
-    let Some(clock) = write::clock_of(at) else {
-        return Err(fail("error: the clock doesn't give a date\n", 7));
-    };
     let Ok(actor) = write::layer_actor(bytes_of(&it.actor)) else {
         return Err(fail(ODD_ACTOR, 7));
     };
-    Ok(Opened { locks, text, ahead_text, at, clock, actor })
+    Ok(Opened { locks, text, disk, plan, dummy_id: None, ahead_text, at, clock, actor })
 }
 
 /// The last steps: the history and the file, if there is a new one, then `last-touched`, and the answer.
 #[unconfined]
 #[partial]
 fn finished(it: &Asked, opened: &mut Opened, file: Option<&[u8]>, id: &[u8], out: &[u8]) -> u8 {
-    if let Some(file) = file {
-        if !write::file_locked(&mut opened.locks, it.lock_timeout.unwrap_or(30000), &opened.text) {
+    let mut final_out = out.to_vec();
+    if let Some(plan) = &opened.plan {
+        let is_add_json = it.command == Some(Command::Add) && (it.json || it.toon);
+        let (shifted_file, shifted_out) = dbread::shift_comments(plan, file, out, is_add_json);
+        final_out = shifted_out;
+        let is_eph = it.command == Some(Command::Create) && it.is_ephemeral && !it.no_db;
+        let (needs_lock, outcome) = if it.command == Some(Command::Create) && it.is_dry {
+            (false, dbread::FlushOutcome::NoChange)
+        } else {
+            dbread::plan_flush(
+                plan,
+                &opened.disk,
+                shifted_file.as_deref(),
+                opened.dummy_id.as_deref(),
+                is_eph,
+                &opened.clock,
+            )
+        };
+        if needs_lock {
+            let wait = it.lock_timeout.unwrap_or(30000);
+            let locked_ok = if plan.has_disk {
+                write::file_locked(&mut opened.locks, wait, &opened.disk)
+            } else {
+                write::takes_file(&mut opened.locks, wait)
+            };
+            if !locked_ok {
+                return fail(LOCKED, 7);
+            }
+        }
+        match outcome {
+            dbread::FlushOutcome::Write(new_bytes) => {
+                if (plan.has_disk && !write::back_up(opened.at, &opened.disk)) || !write::replace(&new_bytes) {
+                    return fail("error: the history or the new file can't be written, and nothing is changed\n", 7);
+                }
+            }
+            dbread::FlushOutcome::BackupOnly => {
+                if plan.has_disk {
+                    let _ = write::back_up(opened.at, &opened.disk);
+                }
+            }
+            dbread::FlushOutcome::NoChange | dbread::FlushOutcome::Skipped => {}
+        }
+    } else if let Some(file) = file {
+        if !write::file_locked(&mut opened.locks, it.lock_timeout.unwrap_or(30000), &opened.disk) {
             return fail(LOCKED, 7);
         }
-        if !write::back_up(opened.at, &opened.text) || !write::replace(file) {
+        if !write::back_up(opened.at, &opened.disk) || !write::replace(file) {
             // DISC-020. `br` would keep the change in its database, and the port has none.
             return fail("error: the history or the new file can't be written, and nothing is changed\n", 7);
         }
@@ -804,9 +869,9 @@ fn finished(it: &Asked, opened: &mut Opened, file: Option<&[u8]>, id: &[u8], out
         return 0;
     }
     if it.toon && !it.new.silent && !out.is_empty() {
-        return toon::print_plain(out);
+        return toon::print_plain(&final_out);
     }
-    match io::stdout().write_all(out) {
+    match io::stdout().write_all(&final_out) {
         Ok(()) => 0,
         Err(_) => 1,
     }
@@ -822,7 +887,7 @@ fn refused(opened: &Opened, line: usize, wisp: bool, why: &str) -> u8 {
         return fail(&format!("error: line {line} of .beads/issues.jsonl is refused\n"), 7);
     }
     if wisp {
-        let _ = write::back_up(opened.at, &opened.text);
+        let _ = write::back_up(opened.at, &opened.disk);
     }
     fail(why, 7)
 }
@@ -952,14 +1017,51 @@ where
         it.change.texts.push(Named { key: b"non_utc".to_vec(), text: Vec::new() });
     }
     it.change.actor = write::actor_of(bytes_of(&opened.actor));
-    if let Some(state) = &opened.locks.state {
-        let is_start = !it.change.force && beads_rattle::update::is_start(&it.change);
-        if is_start && !store::is_waiting_told(state, &opened.text, Some(&it.ids), it.no_import) {
-            return fail(AHEAD, 7);
+    let is_start = !it.change.force && beads_rattle::update::is_start(&it.change);
+    let active_waits = match &opened.plan {
+        Some(plan) => plan.active_waits.as_deref(),
+        None => None,
+    };
+    let mut resolved_ids: Vec<Vec<u8>> = Vec::new();
+    for id in it.ids.iter() {
+        resolved_ids.push(beads_rattle::edge_misc::resolve_in_text(id, &opened.text).unwrap_or_else(|| id.clone()));
+    }
+    let mut waits_unblocked = false;
+    if is_start {
+        if let Some(waits) = active_waits {
+            match dbread::has_start_blocker(&resolved_ids, waits) {
+                Some(true) => {
+                    return refused(
+                        &opened,
+                        0,
+                        false,
+                        "error: br update refuses this: start of an issue blocked in blocked_issues_cache\n",
+                    );
+                }
+                Some(false) => waits_unblocked = true,
+                None => {}
+            }
         }
     }
     let structured = it.json || it.toon;
-    match update(&opened.clock, it.no_db, structured, &it.change, &it.ids, &opened.text) {
+    let core_no_db = it.no_db && opened.plan.is_none();
+    let res = match update(&opened.clock, core_no_db, structured, &it.change, &it.ids, &opened.text) {
+        Ok(updated) => Ok(updated),
+        Err(0) if waits_unblocked => {
+            let masked = dbread::mark_others_closed(&resolved_ids, &opened.text);
+            match update(&opened.clock, core_no_db, structured, &it.change, &it.ids, &masked) {
+                Ok(mut updated) => {
+                    if let Some(alt) = &updated.file {
+                        updated.file = Some(dbread::splice_lines(&opened.text, alt, &resolved_ids));
+                    }
+                    Ok(updated)
+                }
+                Err(e) => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    };
+    match res {
         Ok(updated) => {
             let Some(last) = it.ids.last() else {
                 return fail(USAGE, 2);
@@ -968,7 +1070,7 @@ where
             finished(&it, &mut opened, bytes_of(&updated.file), &touched, &updated.out)
         }
         Err(line) => {
-            let wisp = line == 0 && it.no_db && update(&opened.clock, false, structured, &it.change, &it.ids, &opened.text).is_ok();
+            let wisp = line == 0 && core_no_db && update(&opened.clock, false, structured, &it.change, &it.ids, &opened.text).is_ok();
             refused(
                 &opened,
                 line,
@@ -1007,29 +1109,59 @@ where
         Err(status) => return status,
     };
     it.closing.actor = write::actor_of(bytes_of(&opened.actor));
-    if let Some(state) = &opened.locks.state {
-        // What is free afterwards depends on every issue that waits.
-        let is_told = if it.closing.next {
-            store::is_waiting_told(state, &opened.text, None, it.no_import)
-        } else if 1 < it.ids.len() {
-            true
-        } else {
-            it.closing.force || store::is_waiting_told(state, &opened.text, Some(&it.ids), it.no_import)
-        };
-        if !is_told {
-            return fail(AHEAD, 7);
+    let active_waits = match &opened.plan {
+        Some(plan) => plan.active_waits.as_deref(),
+        None => None,
+    };
+    let mut resolved_ids: Vec<Vec<u8>> = Vec::new();
+    for id in it.ids.iter() {
+        resolved_ids.push(beads_rattle::edge_misc::resolve_in_text(id, &opened.text).unwrap_or_else(|| id.clone()));
+    }
+    if !it.closing.force {
+        if opened.plan.as_ref().is_some_and(|plan| dbread::has_unportable_open_child(&resolved_ids, plan)) {
+            return refused(
+                &opened,
+                0,
+                false,
+                "error: nothing is closed: an issue has an open child in beads.db\n",
+            );
         }
     }
     let structured = it.json || it.toon;
+    let core_no_db = it.no_db && opened.plan.is_none();
     if 1 < it.ids.len() {
-        let (waits, use_cache) = match &opened.locks.state {
-            Some(state) => store::cached_waits(state, it.no_import),
-            None => (Vec::new(), false),
+        let (waits, use_cache) = match &opened.plan {
+            Some(plan) => match &plan.active_waits {
+                Some(ws) => {
+                    let mut out: Vec<Named> = Vec::new();
+                    let mut valid = true;
+                    for w in ws.iter() {
+                        if dbread::parse_wait_refs(&w.why).is_none() {
+                            valid = false;
+                            break;
+                        }
+                        out.push(Named { key: w.id.clone(), text: w.why.clone() });
+                    }
+                    if valid { (out, true) } else { (Vec::new(), false) }
+                }
+                None => (Vec::new(), false),
+            },
+            None => match &opened.locks.state {
+                Some(state) => {
+                    let (ws, use_c) = store::cached_waits(state, it.no_import);
+                    if use_c && ws.iter().any(|w| dbread::parse_wait_refs(&w.text).is_none()) {
+                        (Vec::new(), false)
+                    } else {
+                        (ws, use_c)
+                    }
+                }
+                None => (Vec::new(), false),
+            },
         };
         let effective = opened.ahead_text.as_deref().unwrap_or(&opened.text);
         return match beads_rattle::edge_misc::issues_close_partial(
             &opened.clock,
-            it.no_db,
+            core_no_db,
             structured,
             &it.closing,
             &it.ids,
@@ -1043,10 +1175,10 @@ where
                 }
                 if done.status == 3 {
                     if let Some(ref file) = done.file {
-                        if !write::file_locked(&mut opened.locks, it.lock_timeout.unwrap_or(30000), &opened.text) {
+                        if !write::file_locked(&mut opened.locks, it.lock_timeout.unwrap_or(30000), &opened.disk) {
                             return fail(LOCKED, 7);
                         }
-                        if !write::back_up(opened.at, &opened.text) || !write::replace(file) {
+                        if !write::back_up(opened.at, &opened.disk) || !write::replace(file) {
                             return fail("error: the history or the new file can't be written, and nothing is changed\n", 7);
                         }
                     }
@@ -1069,7 +1201,7 @@ where
             }
             Err(line) => {
                 let wisp = line == 0
-                    && it.no_db
+                    && core_no_db
                     && beads_rattle::edge_misc::issues_close_partial(
                         &opened.clock,
                         false,
@@ -1092,23 +1224,56 @@ where
             }
         };
     }
-    match close(&opened.clock, it.no_db, structured, &it.closing, &it.ids, &opened.text) {
+    let mut closing_for_core = Closing {
+        reason: it.closing.reason.clone(),
+        session: it.closing.session.clone(),
+        comment: it.closing.comment.clone(),
+        next: it.closing.next,
+        force: it.closing.force,
+        actor: it.closing.actor.clone(),
+    };
+    if let Some(waits) = active_waits {
+        if !it.closing.force {
+            match dbread::close_allowed_by_waits(&resolved_ids, &opened.text, waits) {
+                Some(false) => {
+                    return refused(
+                        &opened,
+                        0,
+                        false,
+                        "error: nothing is closed: an issue is blocked in blocked_issues_cache or has an open child\n",
+                    );
+                }
+                Some(true) => closing_for_core.force = true,
+                None => {}
+            }
+        }
+    }
+    match close(&opened.clock, core_no_db, structured, &closing_for_core, &it.ids, &opened.text) {
         Ok(updated) => {
             let Some(last) = it.ids.last() else {
                 return fail(USAGE, 2);
             };
             let touched = beads_rattle::edge_misc::resolve_in_text(last, &opened.text).unwrap_or_else(|| last.clone());
-            finished(&it, &mut opened, bytes_of(&updated.file), &touched, &updated.out)
+            let out_bytes = if it.closing.next {
+                match active_waits {
+                    Some(waits) => dbread::close_suggest_next_out(&opened.clock, structured, &it.closing, &opened.text, &resolved_ids, waits)
+                        .unwrap_or(updated.out),
+                    None => updated.out,
+                }
+            } else {
+                updated.out
+            };
+            finished(&it, &mut opened, bytes_of(&updated.file), &touched, &out_bytes)
         }
         Err(line) => {
-            let mut wisp = line == 0 && it.no_db && close(&opened.clock, false, structured, &it.closing, &it.ids, &opened.text).is_ok();
+            let mut wisp = line == 0 && core_no_db && close(&opened.clock, false, structured, &closing_for_core, &it.ids, &opened.text).is_ok();
             // `br` finds all of the issues first. Then it closes those that it can, also if it skips others (DISC-028), and so gets
             // as far beside a wisp.
-            if line == 0 && it.no_db && !wisp && are_beside_a_wisp(&it.ids, &opened.text) {
+            if line == 0 && core_no_db && !wisp && are_beside_a_wisp(&it.ids, &opened.text) {
                 for id in it.ids.iter() {
                     let mut alone = Vec::new();
                     alone.push(id.clone());
-                    if close(&opened.clock, false, structured, &it.closing, &alone, &opened.text).is_ok() {
+                    if close(&opened.clock, false, structured, &closing_for_core, &alone, &opened.text).is_ok() {
                         wisp = true;
                         break;
                     }
@@ -1287,11 +1452,21 @@ where
         numbers.push(write::first_eight(&write::sha256(seed)));
     }
     let structured = it.json || it.toon;
-    match create(&opened.clock, it.no_db, structured, &it.new, &numbers, &opened.text) {
+    let create_text = if let Some(plan) = &opened.plan {
+        let (augmented, dummy) = dbread::create_input(plan, bytes_of(&it.new.parent));
+        opened.dummy_id = dummy;
+        augmented
+    } else {
+        opened.text.clone()
+    };
+    let core_no_db = it.no_db && opened.plan.is_none();
+    match create(&opened.clock, core_no_db, structured, &it.new, &numbers, &create_text) {
         Ok(created) => {
-            if let Some(state) = &opened.locks.state {
-                if it.new.parent.is_some() && !store::is_next_child(state, &created.id, it.no_import) {
-                    return fail(AHEAD, 7);
+            if opened.plan.is_none() {
+                if let Some(state) = &opened.locks.state {
+                    if it.new.parent.is_some() && !store::is_next_child(state, &created.id, it.no_import) {
+                        return fail(AHEAD, 7);
+                    }
                 }
             }
             if it.is_dry {
@@ -1299,7 +1474,12 @@ where
             } else if it.is_ephemeral && !it.no_db {
                 finished(&it, &mut opened, None, &created.id, &created.out)
             } else if beads_rattle::text::contains(b"-wisp-", &created.id) && !it.no_db {
-                if !write::file_locked(&mut opened.locks, it.lock_timeout.unwrap_or(30000), &opened.text) {
+                let locked_ok = if opened.plan.as_ref().is_some_and(|p| !p.has_disk) {
+                    write::takes_file(&mut opened.locks, it.lock_timeout.unwrap_or(30000))
+                } else {
+                    write::file_locked(&mut opened.locks, it.lock_timeout.unwrap_or(30000), &opened.disk)
+                };
+                if !locked_ok {
                     return fail(LOCKED, 7);
                 }
                 finished(&it, &mut opened, None, &created.id, &created.out)
@@ -1313,9 +1493,9 @@ where
             it.new.prefix = Some(b"br".to_vec());
             let wisp = !it.is_dry
                 && line == 0
-                && it.no_db
-                && create(&opened.clock, false, structured, &it.new, &numbers, &opened.text).is_ok()
-                && create(&opened.clock, true, structured, &it.new, &numbers, &opened.text).is_err();
+                && core_no_db
+                && create(&opened.clock, false, structured, &it.new, &numbers, &create_text).is_ok()
+                && create(&opened.clock, true, structured, &it.new, &numbers, &create_text).is_err();
             refused(
                 &opened,
                 line,
@@ -1373,14 +1553,64 @@ fn outgoing_in(text: &[u8]) -> Option<(u64, bool)> {
 
 /// `sync --status` (S15.3): what the database says of itself, and what lies beside it. Without a database `br` makes one, from the
 /// file if there is one, at that moment. With `--no-db` it takes the file alone, also at that moment, and still says what lies
-/// beside a database (S15.9).
+/// beside a database (S15.9). Returns `Err(true)` when `br` attempts repair locks and fails (remade WAL index on aged schema).
 #[unconfined]
 #[partial]
-fn standing_of(name: &str, file: Option<&[u8]>, now: Option<write::Moment>, no_db: bool) -> Option<(Standing, bool)> {
+fn standing_of(name: &str, file: Option<&[u8]>, now: Option<write::Moment>, no_db: bool) -> Result<(Standing, bool), bool> {
     let (mut it, has_issues) = if !no_db && store::is_there(name) {
-        let state = store::facts(name, store::Use::Status)?;
-        let (mut it, has_issues) = store::standing::standing_any(&state, file)?;
+        let Some(state) = store::facts(name, store::Use::Status) else {
+            return Err(false);
+        };
+        let (mut it, has_issues) = if state.is_aged {
+            if state.is_remade_shm {
+                return Err(true);
+            }
+            if state.is_below_13_unexported
+                && state
+                    .olds
+                    .as_ref()
+                    .is_some_and(|olds| file.is_some_and(|text| store::old::is_carried(olds, text)))
+            {
+                return Err(false);
+            }
+            let mut fresh = Standing {
+                dirty: 0,
+                owes: false,
+                rows: 0,
+                outgoing: 0,
+                exported: None,
+                imported: None,
+                hash: None,
+                newer: false,
+                missing: false,
+                foreign: false,
+                lone: false,
+                torn: false,
+                journal: false,
+                held: false,
+            };
+            if let Some(text) = file {
+                let Some((kept, _)) = outgoing_in(text) else {
+                    return Err(false);
+                };
+                fresh.outgoing = kept;
+                fresh.hash = Some(store::file_hash(text));
+                let Some(stamp) = write::stamp_of(write::now(now)) else {
+                    return Err(false);
+                };
+                fresh.imported = Some(stamp);
+            }
+            (fresh, true)
+        } else {
+            match store::standing::standing_any(&state, file) {
+                Some(found) => found,
+                None => return Err(false),
+            }
+        };
         write::beside(name, file.is_some(), &mut it);
+        if state.is_empty_db {
+            it.foreign = false;
+        }
         (it, has_issues)
     } else {
         let mut it = Standing {
@@ -1400,10 +1630,15 @@ fn standing_of(name: &str, file: Option<&[u8]>, now: Option<write::Moment>, no_d
             held: false,
         };
         if let Some(text) = file {
-            let (kept, _) = outgoing_in(text)?;
+            let Some((kept, _)) = outgoing_in(text) else {
+                return Err(false);
+            };
             it.outgoing = kept;
             it.hash = Some(store::file_hash(text));
-            it.imported = Some(write::stamp_of(write::now(now))?);
+            let Some(stamp) = write::stamp_of(write::now(now)) else {
+                return Err(false);
+            };
+            it.imported = Some(stamp);
         }
         // `br` mends all of that where it makes a database.
         if no_db {
@@ -1412,7 +1647,7 @@ fn standing_of(name: &str, file: Option<&[u8]>, now: Option<write::Moment>, no_d
         (it, true)
     };
     it.held = write::is_held(name);
-    Some((it, has_issues))
+    Ok((it, has_issues))
 }
 
 #[unconfined]
@@ -1432,7 +1667,14 @@ where
     let is_alone = !it.no_db && !store::is_there(name.as_str());
     let wait = it.lock_timeout.unwrap_or(30000);
     let mut locks = None;
-    let is_own = !store::is_no_file(format!(".beads/{name}").as_str());
+    let main_path = store::db_file(name.as_str());
+    let is_own = !store::is_no_file(main_path.as_str());
+    let is_empty_db = !it.no_db && store::is_empty_db_file(name.as_str());
+    let is_link_wal = !it.no_db
+        && store::is_there(name.as_str())
+        && !setup::is_link(main_path.as_str())
+        && setup::is_link(format!("{main_path}-wal").as_str());
+    let mut empty_ws = None;
     if is_alone {
         if !is_same(name.as_bytes(), b"beads.db") || store::is_no_file(".beads/issues.jsonl") {
             return fail(SHUT, 7);
@@ -1443,6 +1685,10 @@ where
         locks = write::locked(workspace, wait, false, true, false, false);
         if locks.is_none() || store::is_folder_shut(".beads") {
             return fail(LOCKED, 7);
+        }
+    } else if is_link_wal {
+        if store::is_shared() {
+            return fail(SHUT, 7);
         }
     } else {
         let is_shut = store::is_shared()
@@ -1455,24 +1701,38 @@ where
         if is_shut {
             return fail(SHUT, 7);
         }
+        if is_empty_db {
+            empty_ws = write::workspace_locked(wait);
+            write::take_db_lock(wait);
+        }
     }
     if setup::is_ruled(false) {
         return fail(RULED, 7);
     }
     // The prefix stops `br` only where it reads the file.
-    if (is_alone || it.no_db) && setup::is_prefix_unusable() {
+    if (is_alone || it.no_db || is_link_wal) && setup::is_prefix_unusable() {
         return fail(SET_UP_OTHERWISE, 7);
     }
     let Ok(file) = file_there() else {
         return fail("error: cannot read .beads/issues.jsonl\n", 7);
     };
-    let Some((known, has_issues)) = standing_of(name.as_str(), file.as_deref(), it.now, it.no_db) else {
-        // Once it has read the schema it doesn't try again.
-        if !it.no_db && !is_alone && is_own && store::facts(name.as_str(), store::Use::Schema).is_none() {
-            write::try_to_mend(name.as_str(), wait);
+    let (known, has_issues) = match standing_of(name.as_str(), file.as_deref(), it.now, it.no_db || is_link_wal) {
+        Ok(found) => found,
+        Err(true) => {
+            if !it.no_db && !is_alone && is_own {
+                write::try_to_mend(name.as_str(), wait);
+            }
+            return fail(SHUT, 7);
         }
-        return fail(UNSURE, 7);
+        Err(false) => {
+            // Once it has read the schema it doesn't try again.
+            if !it.no_db && !is_alone && is_own && store::facts(name.as_str(), store::Use::Schema).is_none() {
+                write::try_to_mend(name.as_str(), wait);
+            }
+            return fail(UNSURE, 7);
+        }
     };
+    drop(empty_ws);
     drop(locks);
     let result = if has_issues {
         status(it.json, &file, &known)
@@ -1834,8 +2094,10 @@ where
         Command::Cycles => store::Use::Cycles,
         _ => store::Use::Read,
     };
+    let allow_waits = command == Command::Ready || command == Command::Blocked;
+    let allow_passing = matches!(command, Command::Ready | Command::Show | Command::List | Command::Comments);
     let silent = it.silent;
-    let (path, text, own) = if let Some(ref target) = target_opt {
+    let (path, text, own, waits, show_fallback, has_passing) = if let Some(ref target) = target_opt {
         if store::is_no_file_path(&target.jsonl_path) {
             return fail(SET_UP_OTHERWISE, 7);
         }
@@ -1866,23 +2128,34 @@ where
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(_) => return fail(&format!("error: cannot read {shown_path}\n"), 7),
         };
-        let asked = match db_name {
-            Some(name) => dbpath::source_named(name.as_str(), &target.jsonl_path, file.as_deref(), how, it.no_import, it.is_fixed && it.no_flush),
-            None => Ok(Source::File(Vec::new())),
+        let info = match db_name {
+            Some(name) => match dbpath::source_named_for(
+                name.as_str(),
+                &target.jsonl_path,
+                file.as_deref(),
+                how,
+                it.no_import,
+                it.is_fixed && it.no_flush,
+                allow_waits,
+                allow_passing,
+            ) {
+                Ok(info) => info,
+                Err(why) => return fail(why, 7),
+            },
+            None => SourceInfo { source: Source::File(Vec::new()), waits: None, show_fallback: false, has_passing: false },
         };
-        let (text, own) = match asked {
-            Ok(Source::File(own)) => (file.unwrap_or(Vec::new()), own),
-            Ok(Source::Rows(text, own)) => (text, own),
-            Err(why) => return fail(why, 7),
+        let (text, own) = match info.source {
+            Source::File(own) => (file.unwrap_or(Vec::new()), own),
+            Source::Rows(text, own) => (text, own),
         };
-        (shown_path, text, own)
+        (shown_path, text, own, info.waits, info.show_fallback, info.has_passing)
     } else {
         let path = it.path.unwrap_or(format!("{FOLDER}issues.jsonl"));
         let text = match fs::read(path.as_str()) {
             Ok(text) => text,
             Err(_) => return fail(&format!("error: cannot read {path}\n"), 3),
         };
-        (path, text, Vec::new())
+        (path, text, Vec::new(), None, false, false)
     };
     let mut status = 0u8;
     let answer = match command {
@@ -1890,12 +2163,37 @@ where
             let Some(now) = write::database_second(write::now(it.now)) else {
                 return fail("error: the clock is before 2014 or after 2106\n", 7);
             };
-            ready(now, it.limit.unwrap_or(0), it.order.unwrap_or(Order::Hybrid), it.deferred_too, &text)
+            if has_passing {
+                dbread::ready_all_rows(now, it.limit.unwrap_or(0), it.order.unwrap_or(Order::Hybrid), it.deferred_too, &text, waits.as_deref())
+            } else {
+                match &waits {
+                    Some(waits) => dbread::ready_with_waits(now, it.limit.unwrap_or(0), it.order.unwrap_or(Order::Hybrid), it.deferred_too, &text, waits),
+                    None => ready(now, it.limit.unwrap_or(0), it.order.unwrap_or(Order::Hybrid), it.deferred_too, &text),
+                }
+            }
         }
-        Command::Blocked => blocked(it.limit.unwrap_or(50), &text),
-        Command::Show => show(&own, &it.ids, &text),
-        Command::List => list(it.limit.unwrap_or(0), &it.filter, &text),
+        Command::Blocked => match &waits {
+            Some(waits) => dbread::blocked_with_waits(it.limit.unwrap_or(50), &text, waits),
+            None => blocked(it.limit.unwrap_or(50), &text),
+        },
+        Command::Show => {
+            if show_fallback {
+                dbread::show_jsonl_fallback(&it.ids, &text)
+            } else if has_passing {
+                dbread::show_all_rows(&own, &text, &it.ids)
+            } else {
+                show(&own, &it.ids, &text)
+            }
+        }
+        Command::List => {
+            if has_passing {
+                dbread::list_all_rows(it.limit.unwrap_or(0), &it.filter, &text)
+            } else {
+                list(it.limit.unwrap_or(0), &it.filter, &text)
+            }
+        }
         Command::Comments => match it.ids.first() {
+            Some(id) if has_passing => dbread::comments_all_rows(&own, &text, id),
             Some(id) => comments(&own, id, &text),
             None => Err(0),
         },

@@ -1,0 +1,2675 @@
+//! Slice 20 (`20-db-read`, S39): reading and writing against diverged/lived/lone SQLite databases,
+//! `blocked_issues_cache` overrides, and `show` JSONL fallback. Follows `br` 0.7.6 (`src/sync/mod.rs`,
+//! `src/storage/sqlite.rs`, `src/cli/commands/show.rs`, `src/cli/commands/close.rs`).
+
+use crate::store;
+use crate::store::merge::{
+    self, content_hash, detect_collision, entries_of, known_of, places_of, stored, ties_renamed, united, with_id,
+    with_path, Entry, Hit, Numbers, Remark,
+};
+use crate::store::{
+    close_fragment, date_shown, file_hash, line_shown, rows_of, text_of, without_space, Row, State, Use, Value, Wait,
+    ISSUE_EPHEMERAL, ISSUE_ID,
+};
+use crate::write::sha256;
+use beads_rattle::answer::{
+    blocked_key, first, push_always, push_behind, push_count, push_created, push_listed, push_moment, push_name,
+    push_number, push_opposite, push_plain, push_quoted, push_ready_rows, ready_items,
+};
+use beads_rattle::comments::{all_given, push_said, said_from};
+use beads_rattle::dates::{date, is_earlier};
+use beads_rattle::fields::{find, flag_in, number_in, text_in, text_of as field_text_of};
+use beads_rattle::graph::{blockers as graph_blockers, position, spread};
+use beads_rattle::issues::{
+    bonds_of, date_in, deps_in, is_among, is_beaten, is_terminal, is_text, kept, kind_of, labels_from, priority_in,
+    reference_in, status_in, updated,
+};
+use beads_rattle::json::{parts_of, scan, split};
+use beads_rattle::listing::{are_plain, are_states, has_labels, is_kind_asked, is_state_asked, push_window};
+use beads_rattle::record::{
+    after_line, first_line, line_at, newest_key, parts_of_line, push_closed, push_date, push_first, push_text,
+    push_text_if_there, repo_in,
+};
+use beads_rattle::relations::{is_there, push_parent, push_ties, ties_in, ties_out};
+use beads_rattle::rollup::{one_more, push_rollup};
+use beads_rattle::show::{all_lowered, comments_page};
+use beads_rattle::tasks::{push_tasks, tasks};
+use beads_rattle::text::{contains, is_external_exact, is_same, lowered, natural};
+use beads_rattle::update::push_clean;
+use beads_rattle::write::{export_linked, link_kind, push_bypass};
+use beads_rattle::{Closing, Count, Date, Filter, Issue, Item, Link, Part, Said, Token};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// Sorts `Item`s by `(key, at)` without calling `beads_rattle::answer::sorted` (which has a `requires` contract).
+fn sort_items(items: Vec<Item>) -> Vec<Item> {
+    let mut order: Vec<(Vec<u8>, usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    for item in items.iter() {
+        order.push((item.key.clone(), item.at, i));
+        i = i.wrapping_add(1);
+    }
+    order.sort_unstable();
+    let mut out: Vec<Item> = Vec::new();
+    for (_, _, idx) in order.iter() {
+        if let Some(item) = items.get(*idx) {
+            out.push(Item { key: item.key.clone(), at: item.at });
+        }
+    }
+    out
+}
+
+fn clone_part(p: &Part) -> Part {
+    Part { key: p.key.clone(), value: p.value.clone() }
+}
+
+fn clone_parts(ps: &[Part]) -> Vec<Part> {
+    let mut out: Vec<Part> = Vec::new();
+    for p in ps.iter() {
+        out.push(clone_part(p));
+    }
+    out
+}
+
+/// Filters an issue's raw JSONL dependencies exactly like `beads_rattle::write::links_of`, without `Look`/`requires`.
+fn kept_links(parts: &[Part], known_ids: &HashSet<Vec<u8>>) -> Vec<Vec<Part>> {
+    let deps = deps_in(parts);
+    let bonds = bonds_of(&deps);
+    let mut out: Vec<Vec<Part>> = Vec::new();
+    let mut i = 0usize;
+    for bond in bonds.iter() {
+        let front = bonds.get(..i).unwrap_or(&[]);
+        let rest = bonds.get(i.saturating_add(1)..).unwrap_or(&[]);
+        let beaten = is_beaten(true, bond, front) || is_beaten(false, bond, rest);
+        if !beaten && (known_ids.contains(&bond.target) || is_external_exact(&bond.target)) {
+            if let Some(dep) = deps.get(i) {
+                out.push(clone_parts(dep));
+            }
+        }
+        i = i.wrapping_add(1);
+    }
+    out
+}
+
+// ============================================================================
+// Section A: `blocked_issues_cache` (`G1`: ready, blocked, update, close)
+// ============================================================================
+
+/// Parses a `blocked_issues_cache.blocked_by` JSON string array (e.g. `["a-1:open"]`).
+/// Returns `None` if malformed or not a JSON array of strings (triggers graph fallback in `br`).
+pub fn parse_wait_refs(why: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let tokens = scan(why)?;
+    if tokens.len() < 2 {
+        return None;
+    }
+    if !matches!(tokens.first(), Some(Token::Mark(91))) || !matches!(tokens.last(), Some(Token::Mark(93))) {
+        return None;
+    }
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut i = 1usize;
+    let end = tokens.len().saturating_sub(1);
+    while i < end {
+        match tokens.get(i) {
+            Some(Token::Text(text)) => out.push(text.clone()),
+            _ => return None,
+        }
+        i = i.wrapping_add(1);
+        if i < end {
+            if !matches!(tokens.get(i), Some(Token::Mark(44))) {
+                return None;
+            }
+            i = i.wrapping_add(1);
+            if i == end {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// `SqliteStorage::blocker_refs_to_issue_ids`: slice before the first `:`.
+fn blocker_ref_id(raw: &[u8]) -> Vec<u8> {
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw.get(i) == Some(&58) {
+            break;
+        }
+        i = i.wrapping_add(1);
+    }
+    raw.get(..i).unwrap_or(raw).to_vec()
+}
+
+/// `br ready --json` answered directly from `blocked_issues_cache` rows (`waits`).
+pub fn ready_with_waits(
+    now: u64,
+    limit: u64,
+    order: beads_rattle::Order,
+    deferred_too: bool,
+    text: &[u8],
+    waits: &[Wait],
+) -> Result<Vec<u8>, usize> {
+    let all_read = beads_rattle::fast::read(text)?;
+    let issues = kept(all_read);
+    let mut blocked_ids: HashSet<Vec<u8>> = HashSet::new();
+    for w in waits.iter() {
+        blocked_ids.insert(w.id.clone());
+    }
+    let mut reasons: Vec<Vec<Vec<u8>>> = Vec::new();
+    for issue in issues.iter() {
+        let mut entry: Vec<Vec<u8>> = Vec::new();
+        if blocked_ids.contains(&issue.id) {
+            entry.push(b"x".to_vec());
+        }
+        reasons.push(entry);
+    }
+    let items = ready_items(now, deferred_too, order, &issues, &reasons);
+    let mut out: Vec<u8> = Vec::new();
+    out.push(91);
+    push_ready_rows(&mut out, &issues, &first(limit, sort_items(items)));
+    out.push(93);
+    out.push(10);
+    Ok(out)
+}
+
+fn push_blocked_cached_row(out: &mut Vec<u8>, it: &Issue, blocker_ids: &[Vec<u8>]) {
+    out.push(123);
+    push_name(out, b"blocked_by");
+    out.push(91);
+    push_listed(out, blocker_ids);
+    push_count(out, b"blocked_by_count", blocker_ids.len() as u64);
+    out.push(44);
+    push_created(out, it);
+    push_behind(out, b"created_by", &it.created_by);
+    push_behind(out, b"description", &it.description);
+    push_always(out, b"id", &it.id);
+    push_always(out, b"issue_type", &it.kind);
+    push_count(out, b"priority", it.priority);
+    push_always(out, b"status", &it.status);
+    push_always(out, b"title", &it.title);
+    push_always(out, b"updated_at", &it.updated.shown);
+    out.push(125);
+}
+
+/// `br blocked --json` answered directly from `blocked_issues_cache` rows (`waits`).
+/// Falls back to the dependency graph if any non-terminal cached row has malformed `blocked_by` JSON.
+pub fn blocked_with_waits(limit: u64, text: &[u8], waits: &[Wait]) -> Result<Vec<u8>, usize> {
+    let all_read = beads_rattle::fast::read(text)?;
+    let issues = kept(all_read);
+    let mut raw_map: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    for w in waits.iter() {
+        raw_map.insert(w.id.clone(), w.why.clone());
+    }
+    let mut parsed: Vec<Option<Vec<Vec<u8>>>> = Vec::new();
+    let mut bad_json = false;
+    for issue in issues.iter() {
+        if is_terminal(&issue.status) {
+            parsed.push(None);
+            continue;
+        }
+        if let Some(why) = raw_map.get(&issue.id) {
+            match parse_wait_refs(why) {
+                Some(refs) => {
+                    let mut ids: Vec<Vec<u8>> = Vec::new();
+                    for r in refs.iter() {
+                        ids.push(blocker_ref_id(r));
+                    }
+                    parsed.push(Some(ids));
+                }
+                None => {
+                    bad_json = true;
+                    break;
+                }
+            }
+        } else {
+            parsed.push(None);
+        }
+    }
+    if bad_json {
+        parsed.clear();
+        let reasons = graph_blockers(&issues, &beads_rattle::fast::all_links(&issues));
+        let mut i = 0usize;
+        for issue in issues.iter() {
+            if is_terminal(&issue.status) {
+                parsed.push(None);
+            } else if let Some(own) = reasons.get(i) {
+                if own.is_empty() {
+                    parsed.push(None);
+                } else {
+                    let mut ids: Vec<Vec<u8>> = Vec::new();
+                    for r in own.iter() {
+                        ids.push(blocker_ref_id(r));
+                    }
+                    parsed.push(Some(ids));
+                }
+            } else {
+                parsed.push(None);
+            }
+            i = i.wrapping_add(1);
+        }
+    }
+    let mut items: Vec<Item> = Vec::new();
+    let mut at = 0usize;
+    for issue in issues.iter() {
+        if let Some(Some(ids)) = parsed.get(at) {
+            items.push(Item { key: blocked_key(issue, ids.len()), at });
+        }
+        at = at.wrapping_add(1);
+    }
+    let items = sort_items(items);
+    let total = items.len();
+    let shown = first(limit, items);
+    let mut out: Vec<u8> = Vec::new();
+    out.push(123);
+    push_name(&mut out, b"issues");
+    out.push(91);
+    let mut is_first = true;
+    for item in shown.iter() {
+        if !is_first {
+            out.push(44);
+        }
+        is_first = false;
+        if let (Some(issue), Some(Some(ids))) = (issues.get(item.at), parsed.get(item.at)) {
+            push_blocked_cached_row(&mut out, issue, ids);
+        }
+    }
+    out.push(93);
+    push_count(&mut out, b"total", total as u64);
+    push_count(&mut out, b"limit", limit);
+    push_plain(&mut out, b"offset", b"0");
+    let has_more = 0 < limit && limit < total as u64;
+    push_plain(&mut out, b"has_more", if has_more { b"true" } else { b"false" });
+    out.push(125);
+    out.push(10);
+    Ok(out)
+}
+
+/// Whether any issue in `ids` has a start blocker in `waits` (`get_start_blockers`: ignores `:child-open` and `:parent-blocked`).
+/// Returns `None` if a referenced `blocked_by` JSON is malformed (fallback to graph).
+pub fn has_start_blocker(ids: &[Vec<u8>], waits: &[Wait]) -> Option<bool> {
+    for id in ids.iter() {
+        let low = lowered(id);
+        for w in waits.iter() {
+            if lowered(&w.id) != low {
+                continue;
+            }
+            let refs = parse_wait_refs(&w.why)?;
+            for r in refs.iter() {
+                if !r.ends_with(b":child-open") && !r.ends_with(b":parent-blocked") {
+                    return Some(true);
+                }
+            }
+        }
+    }
+    Some(false)
+}
+
+/// Replaces `"status"` with `"closed"` on every non-target issue so `beads_rattle::update` validates
+/// all rules (including half-length text guards) without triggering a false graph-blocker refusal when
+/// `blocked_issues_cache` says the target issue is not start-blocked.
+pub fn mark_others_closed(ids: &[Vec<u8>], text: &[u8]) -> Vec<u8> {
+    let mut targets: HashSet<Vec<u8>> = HashSet::new();
+    for id in ids.iter() {
+        targets.insert(lowered(id));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let line = first_line(rest);
+        rest = after_line(rest);
+        let trimmed = without_space(line);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts = parts_of_line(trimmed);
+        let id = text_in(b"id", &parts);
+        if targets.contains(&lowered(id)) {
+            out.extend_from_slice(trimmed);
+            out.push(10);
+        } else {
+            // Keep id, title, created_at, updated_at with status="closed" so non-target edges don't block.
+            out.push(123);
+            push_name(&mut out, b"id");
+            push_quoted(&mut out, id);
+            push_always(&mut out, b"title", text_in(b"title", &parts));
+            push_always(&mut out, b"status", b"closed");
+            push_always(&mut out, b"created_at", &date_in(b"created_at", &parts).shown);
+            push_always(&mut out, b"updated_at", &updated(&parts).shown);
+            out.push(125);
+            out.push(10);
+        }
+    }
+    out
+}
+
+/// Splices updated lines for `ids` from `alt_file` back into `base_text`, preserving all other lines untouched.
+pub fn splice_lines(base_text: &[u8], alt_file: &[u8], ids: &[Vec<u8>]) -> Vec<u8> {
+    let mut targets: HashSet<Vec<u8>> = HashSet::new();
+    for id in ids.iter() {
+        targets.insert(lowered(id));
+    }
+    let mut updated_map: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    let mut rest = alt_file;
+    while !rest.is_empty() {
+        let line = without_space(first_line(rest));
+        rest = after_line(rest);
+        if line.is_empty() {
+            continue;
+        }
+        let parts = parts_of_line(line);
+        let low = lowered(text_in(b"id", &parts));
+        if targets.contains(&low) {
+            updated_map.insert(low, line.to_vec());
+        }
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = base_text;
+    while !rest.is_empty() {
+        let line = without_space(first_line(rest));
+        rest = after_line(rest);
+        if line.is_empty() {
+            continue;
+        }
+        let parts = parts_of_line(line);
+        let low = lowered(text_in(b"id", &parts));
+        if let Some(repl) = updated_map.get(&low) {
+            out.extend_from_slice(repl);
+        } else {
+            out.extend_from_slice(line);
+        }
+        out.push(10);
+    }
+    out
+}
+
+fn is_dotted_child(parent: &[u8], id: &[u8]) -> bool {
+    if id.len() <= parent.len().saturating_add(1) {
+        return false;
+    }
+    if id.get(..parent.len()) != Some(parent) || id.get(parent.len()) != Some(&46) {
+        return false;
+    }
+    !contains(b".", id.get(parent.len().saturating_add(1)..).unwrap_or(b""))
+}
+
+fn is_active_status(status: &[u8]) -> bool {
+    is_same(status, b"open") || is_same(status, b"in_progress")
+}
+
+/// Checks whether closing `ids` (without `--force`) is allowed under live open-child checks plus
+/// `blocked_issues_cache` (`get_close_blockers`: keeps `:child-open` and direct blockers, strips `:parent-blocked`).
+/// Returns `None` if a cached `blocked_by` JSON is malformed (fallback to graph).
+pub fn close_allowed_by_waits(ids: &[Vec<u8>], text: &[u8], waits: &[Wait]) -> Option<bool> {
+    let Ok(all_read) = beads_rattle::fast::read(text) else {
+        return Some(false);
+    };
+    let issues = kept(all_read);
+    let mut req: Vec<Vec<u8>> = Vec::new();
+    let mut req_set: HashSet<Vec<u8>> = HashSet::new();
+    for id in ids.iter() {
+        let low = lowered(id);
+        if !req_set.insert(low.clone()) {
+            return Some(false);
+        }
+        req.push(low);
+    }
+    // Check live formal children and dot-notation children (not from blocked_issues_cache).
+    for id in req.iter() {
+        let at = position(id, &issues);
+        if issues.len() <= at {
+            return Some(false);
+        }
+        let Some(target) = issues.get(at) else {
+            return Some(false);
+        };
+        if is_terminal(&target.status) {
+            return Some(false);
+        }
+        for other in issues.iter() {
+            if !(is_terminal(&other.status) || other.template) {
+                for edge in other.edges.iter() {
+                    if edge.parent && is_same(&edge.target, &target.id) {
+                        return Some(false);
+                    }
+                }
+            }
+            if is_active_status(&other.status)
+                && !other.template
+                && is_dotted_child(&target.id, &other.id)
+                && !req_set.contains(&lowered(&other.id))
+            {
+                return Some(false);
+            }
+        }
+    }
+    // Build internal/external close blockers from `waits` + requested dot children.
+    let mut internal: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
+    let mut external: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
+    for id in req.iter() {
+        let mut blks: Vec<Vec<u8>> = Vec::new();
+        for w in waits.iter() {
+            if lowered(&w.id) == *id {
+                let refs = parse_wait_refs(&w.why)?;
+                for r in refs.iter() {
+                    if !r.ends_with(b":parent-blocked") {
+                        blks.push(lowered(&blocker_ref_id(r)));
+                    }
+                }
+            }
+        }
+        for other in issues.iter() {
+            if is_active_status(&other.status)
+                && !other.template
+                && is_dotted_child(id, &other.id)
+                && req_set.contains(&lowered(&other.id))
+            {
+                blks.push(lowered(&other.id));
+            }
+        }
+        let mut int_b: Vec<Vec<u8>> = Vec::new();
+        let mut ext_b: Vec<Vec<u8>> = Vec::new();
+        for b in blks {
+            if req_set.contains(&b) {
+                int_b.push(b);
+            } else {
+                ext_b.push(b);
+            }
+        }
+        internal.insert(id.clone(), int_b);
+        external.insert(id.clone(), ext_b);
+    }
+    let mut closable: HashSet<Vec<u8>> = HashSet::new();
+    loop {
+        let mut added = false;
+        for id in req.iter() {
+            if closable.contains(id) {
+                continue;
+            }
+            let ext_empty = match external.get(id) {
+                Some(v) => v.is_empty(),
+                None => true,
+            };
+            let int_ok = match internal.get(id) {
+                Some(v) => v.iter().all(|b| closable.contains(b)),
+                None => true,
+            };
+            if ext_empty && int_ok {
+                closable.insert(id.clone());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    Some(req.iter().all(|id| closable.contains(id)))
+}
+
+fn with_offset(text: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for &byte in text {
+        if byte == 90 {
+            out.extend_from_slice(b"+00:00");
+            return out;
+        }
+        out.push(byte);
+    }
+    out.extend_from_slice(b"+00:00");
+    out
+}
+
+/// Formats `close --suggest-next` output when `blocked_before` comes from `blocked_issues_cache`
+/// (`waits`) and `blocked_after` comes from the post-close dependency graph.
+pub fn close_suggest_next_out(
+    clock: &Date,
+    json: bool,
+    closing: &Closing,
+    db_jsonl: &[u8],
+    ids: &[Vec<u8>],
+    waits: &[Wait],
+) -> Option<Vec<u8>> {
+    let all_read = beads_rattle::fast::read(db_jsonl).ok()?;
+    let issues = kept(all_read);
+    let mut low_ids: Vec<Vec<u8>> = Vec::new();
+    for id in ids.iter() {
+        low_ids.push(lowered(id));
+    }
+    // `blocked_before`: non-terminal issues present in `blocked_issues_cache` (or graph if parse fails).
+    let mut raw_map: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    for w in waits.iter() {
+        raw_map.insert(w.id.clone(), w.why.clone());
+    }
+    let mut blocked_before: HashSet<Vec<u8>> = HashSet::new();
+    let mut parse_failed = false;
+    for issue in issues.iter() {
+        if is_terminal(&issue.status) {
+            continue;
+        }
+        if let Some(why) = raw_map.get(&issue.id) {
+            if parse_wait_refs(why).is_some() {
+                blocked_before.insert(issue.id.clone());
+            } else {
+                parse_failed = true;
+                break;
+            }
+        }
+    }
+    if parse_failed {
+        blocked_before.clear();
+        let before = graph_blockers(&issues, &beads_rattle::fast::all_links(&issues));
+        let mut at = 0usize;
+        for issue in issues.iter() {
+            if !is_terminal(&issue.status) && before.get(at).is_some_and(|v| !v.is_empty()) {
+                blocked_before.insert(issue.id.clone());
+            }
+            at = at.wrapping_add(1);
+        }
+    }
+    let reason = match &closing.reason {
+        Some(r) => r.clone(),
+        None => b"done".to_vec(),
+    };
+    let mut out: Vec<u8> = Vec::new();
+    if json {
+        out.push(123);
+        push_name(&mut out, b"closed");
+        out.push(91);
+    }
+    let mut is_first = true;
+    for id in low_ids.iter() {
+        let at = position(id, &issues);
+        let Some(it) = issues.get(at) else {
+            return None;
+        };
+        if json {
+            if !is_first {
+                out.push(44);
+            }
+            out.push(123);
+            push_name(&mut out, b"id");
+            push_quoted(&mut out, &it.id);
+            push_always(&mut out, b"title", &it.title);
+            push_always(&mut out, b"status", b"closed");
+            push_always(&mut out, b"closed_at", &with_offset(&clock.shown));
+            push_always(&mut out, b"close_reason", &reason);
+            out.push(125);
+        } else {
+            out.extend_from_slice(b"\xe2\x9c\x93 Closed ");
+            out.extend_from_slice(&it.id);
+            out.extend_from_slice(b": ");
+            push_clean(&mut out, &it.title);
+            out.extend_from_slice(b" (");
+            push_clean(&mut out, &reason);
+            out.extend_from_slice(b")\n");
+        }
+        is_first = false;
+    }
+    let mut seed: HashSet<Vec<u8>> = HashSet::new();
+    for id in low_ids.iter() {
+        seed.insert(id.clone());
+    }
+    for it in issues.iter() {
+        for edge in it.edges.iter() {
+            if !edge.parent && is_among(&edge.target, &low_ids) {
+                seed.insert(it.id.clone());
+            }
+        }
+    }
+    let mut affected: HashSet<Vec<u8>> = seed;
+    loop {
+        let mut expanded = false;
+        for it in issues.iter() {
+            for edge in it.edges.iter() {
+                if edge.parent {
+                    let has_child = affected.contains(&it.id);
+                    let has_parent = affected.contains(&edge.target);
+                    if has_child && !has_parent {
+                        affected.insert(edge.target.clone());
+                        expanded = true;
+                    } else if has_parent && !has_child {
+                        affected.insert(it.id.clone());
+                        expanded = true;
+                    }
+                }
+            }
+        }
+        if !expanded {
+            break;
+        }
+    }
+    let mut closed_issues: Vec<Issue> = Vec::new();
+    for it in issues {
+        if is_among(&it.id, &low_ids) {
+            closed_issues.push(Issue { status: b"closed".to_vec(), ..it });
+        } else {
+            closed_issues.push(it);
+        }
+    }
+    let after = graph_blockers(&closed_issues, &beads_rattle::fast::all_links(&closed_issues));
+    let mut freed: Vec<Item> = Vec::new();
+    let mut at = 0usize;
+    for it in closed_issues.iter() {
+        if is_active_status(&it.status)
+            && blocked_before.contains(&it.id)
+            && (parse_failed || affected.contains(&it.id))
+            && after.get(at).is_some_and(|v| v.is_empty())
+        {
+            freed.push(Item { key: newest_key(it), at });
+        }
+        at = at.wrapping_add(1);
+    }
+    let freed = sort_items(freed);
+    if !json {
+        if !freed.is_empty() {
+            out.extend_from_slice(b"\nUnblocked ");
+            push_number(&mut out, freed.len() as u64);
+            out.extend_from_slice(b" issue(s):\n");
+            for item in freed.iter() {
+                if let Some(it) = closed_issues.get(item.at) {
+                    out.extend_from_slice(b"  ");
+                    out.extend_from_slice(&it.id);
+                    out.extend_from_slice(b": ");
+                    push_clean(&mut out, &it.title);
+                    out.push(10);
+                }
+            }
+        }
+        return Some(out);
+    }
+    out.push(93);
+    out.push(44);
+    push_name(&mut out, b"unblocked");
+    out.push(91);
+    let mut first_u = true;
+    for item in freed.iter() {
+        if let Some(it) = closed_issues.get(item.at) {
+            if !first_u {
+                out.push(44);
+            }
+            first_u = false;
+            out.push(123);
+            push_name(&mut out, b"id");
+            push_quoted(&mut out, &it.id);
+            push_always(&mut out, b"title", &it.title);
+            push_count(&mut out, b"priority", it.priority);
+            out.push(125);
+        }
+    }
+    out.push(93);
+    out.push(125);
+    out.push(10);
+    Some(out)
+}
+
+// ============================================================================
+// Section B: `show` JSONL fallback (`B2`, `build_issue_details_from_jsonl`)
+// ============================================================================
+
+#[derive(Drop)]
+struct DepMeta {
+    id: Vec<u8>,
+    title: Vec<u8>,
+    status: Vec<u8>,
+    priority: u64,
+    dep_type: Vec<u8>,
+    created: Date,
+}
+
+fn push_dep_meta(out: &mut Vec<u8>, d: &DepMeta) {
+    out.push(123);
+    push_name(out, b"id");
+    push_quoted(out, &d.id);
+    push_always(out, b"title", &d.title);
+    push_always(out, b"status", &d.status);
+    push_count(out, b"priority", d.priority);
+    push_always(out, b"dependency_type", &d.dep_type);
+    out.push(125);
+}
+
+fn sort_dep_metas(list: Vec<DepMeta>) -> Vec<DepMeta> {
+    let mut order: Vec<(Vec<u8>, usize)> = Vec::new();
+    let mut i = 0usize;
+    for d in list.iter() {
+        let mut moment: Vec<u8> = Vec::new();
+        push_moment(&mut moment, &d.created);
+        let mut key: Vec<u8> = Vec::new();
+        key.push((d.priority % 256) as u8);
+        push_opposite(&mut key, &moment);
+        key.extend_from_slice(&d.id);
+        order.push((key, i));
+        i = i.wrapping_add(1);
+    }
+    order.sort_unstable();
+    let mut out: Vec<DepMeta> = Vec::new();
+    for (_, idx) in order.iter() {
+        if let Some(d) = list.get(*idx) {
+            out.push(DepMeta {
+                id: d.id.clone(),
+                title: d.title.clone(),
+                status: d.status.clone(),
+                priority: d.priority,
+                dep_type: d.dep_type.clone(),
+                created: d.created.clone(),
+            });
+        }
+    }
+    out
+}
+
+fn raw_labels_in(parts: &[Part]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for item in parts_of(find(b"labels", parts)).iter() {
+        out.push(field_text_of(&item.value).to_vec());
+    }
+    out
+}
+
+fn push_raw_comments_fallback(out: &mut Vec<u8>, parts: &[Part]) {
+    let items = parts_of(find(b"comments", parts));
+    if items.is_empty() {
+        return;
+    }
+    push_plain(out, b"comments", b"[");
+    let mut is_first = true;
+    for item in items.iter() {
+        if !is_first {
+            out.push(44);
+        }
+        is_first = false;
+        let Some(cparts) = split(item.value.clone()) else {
+            continue;
+        };
+        let id_digits = number_in(b"id", &cparts);
+        let id_num = if id_digits.is_empty() { 0 } else { natural(id_digits) };
+        let issue_id = text_in(b"issue_id", &cparts);
+        let author = text_in(b"author", &cparts);
+        let text = text_in(b"text", &cparts);
+        let created = date_in(b"created_at", &cparts);
+        out.push(123);
+        push_name(out, b"id");
+        push_number(out, id_num);
+        push_always(out, b"issue_id", issue_id);
+        push_always(out, b"author", author);
+        push_always(out, b"text", text);
+        push_always(out, b"created_at", &created.shown);
+        out.push(125);
+    }
+    out.push(93);
+}
+
+fn push_fallback_fields(out: &mut Vec<u8>, parts: &[Part]) {
+    let status = status_in(parts);
+    push_first(out, &status, parts);
+    let (created, changed) = (date_in(b"created_at", parts), date_in(b"updated_at", parts));
+    push_always(out, b"created_at", &created.shown);
+    push_text(out, b"created_by", parts);
+    push_always(out, b"updated_at", &changed.shown);
+    // JSONL fallback prints `closed_at` only if explicitly present in JSONL (does NOT synthesize it).
+    push_date(out, b"closed_at", parts);
+    push_text(out, b"close_reason", parts);
+    push_text(out, b"closed_by_session", parts);
+    push_bypass(out, parts);
+    push_date(out, b"due_at", parts);
+    push_date(out, b"defer_until", parts);
+    push_behind(out, b"external_ref", &reference_in(parts));
+    push_text(out, b"source_system", parts);
+    // JSONL fallback omits `source_repo` when absent in JSONL.
+    if is_text(find(b"source_repo", parts)) {
+        push_always(out, b"source_repo", text_in(b"source_repo", parts));
+    }
+    push_text(out, b"source_repo_path", parts);
+    push_text(out, b"agent_context", parts);
+    push_date(out, b"deleted_at", parts);
+    push_text(out, b"deleted_by", parts);
+    push_text(out, b"delete_reason", parts);
+    push_text(out, b"original_type", parts);
+    let comp = number_in(b"compaction_level", parts);
+    push_plain(out, b"compaction_level", if comp.is_empty() { b"0" } else { comp });
+    push_date(out, b"compacted_at", parts);
+    push_text_if_there(out, b"compacted_at_commit", parts);
+    // JSONL fallback omits `original_size` when absent in JSONL.
+    let orig = number_in(b"original_size", parts);
+    if !orig.is_empty() {
+        push_plain(out, b"original_size", orig);
+    }
+    push_text(out, b"sender", parts);
+    if flag_in(b"ephemeral", parts) {
+        push_plain(out, b"ephemeral", b"true");
+    }
+    if flag_in(b"pinned", parts) {
+        push_plain(out, b"pinned", b"true");
+    }
+    if flag_in(b"is_template", parts) {
+        push_plain(out, b"is_template", b"true");
+    }
+    let labels = raw_labels_in(parts);
+    if !labels.is_empty() {
+        push_plain(out, b"labels", b"[");
+        push_listed(out, &labels);
+    }
+}
+
+/// `br show --json` JSONL fallback (`build_issue_details_from_jsonl`, src/cli/commands/show.rs).
+pub fn show_jsonl_fallback(ids: &[Vec<u8>], text: &[u8]) -> Result<Vec<u8>, usize> {
+    let all_read = beads_rattle::fast::read(text)?;
+    let issues = kept(all_read);
+    if ids.is_empty() {
+        return Err(0);
+    }
+    let mut low_ids: Vec<Vec<u8>> = Vec::new();
+    for id in ids.iter() {
+        let low = lowered(id);
+        let at = position(&low, &issues);
+        if issues.len() <= at {
+            return Err(0);
+        }
+        low_ids.push(low);
+    }
+    let mut by_id: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut all_deps: Vec<Vec<Vec<Part>>> = Vec::new();
+    let mut idx = 0usize;
+    for issue in issues.iter() {
+        by_id.insert(issue.id.clone(), idx);
+        let parts = parts_of_line(line_at(issue.line, text));
+        all_deps.push(deps_in(&parts));
+        idx = idx.wrapping_add(1);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.push(91);
+    let mut first_row = true;
+    for low in low_ids.iter() {
+        if !first_row {
+            out.push(44);
+        }
+        first_row = false;
+        let at = position(low, &issues);
+        let Some(issue) = issues.get(at) else {
+            return Err(0);
+        };
+        let parts = parts_of_line(line_at(issue.line, text));
+        push_fallback_fields(&mut out, &parts);
+        // Dependencies from this issue's raw JSONL deps.
+        let mut deps_out: Vec<DepMeta> = Vec::new();
+        let mut parent: Option<Vec<u8>> = None;
+        if let Some(raw_deps) = all_deps.get(at) {
+            for dep in raw_deps.iter() {
+                let target_id = text_in(b"depends_on_id", dep).to_vec();
+                let dep_type = link_kind(dep);
+                if dep_type.as_slice() == b"parent-child" {
+                    parent = Some(target_id.clone());
+                }
+                if let Some(t) = by_id.get(&target_id).and_then(|&t_at| issues.get(t_at)) {
+                    deps_out.push(DepMeta {
+                        id: t.id.clone(),
+                        title: t.title.clone(),
+                        status: t.status.clone(),
+                        priority: t.priority,
+                        dep_type,
+                        created: t.created.clone(),
+                    });
+                } else if target_id.starts_with(b"external:") {
+                    deps_out.push(DepMeta {
+                        id: target_id.clone(),
+                        title: target_id.get(9..).unwrap_or(b"").to_vec(),
+                        status: b"blocked".to_vec(),
+                        priority: 2,
+                        dep_type,
+                        created: date_in(b"created_at", dep),
+                    });
+                } else {
+                    let mut missing_title = b"[missing issue: ".to_vec();
+                    missing_title.extend_from_slice(&target_id);
+                    missing_title.push(93);
+                    deps_out.push(DepMeta {
+                        id: target_id,
+                        title: missing_title,
+                        status: b"tombstone".to_vec(),
+                        priority: 2,
+                        dep_type,
+                        created: date_in(b"created_at", dep),
+                    });
+                }
+            }
+        }
+        let deps_out = sort_dep_metas(deps_out);
+        if !deps_out.is_empty() {
+            push_plain(&mut out, b"dependencies", b"[");
+            let mut f = true;
+            for d in deps_out.iter() {
+                if !f {
+                    out.push(44);
+                }
+                f = false;
+                push_dep_meta(&mut out, d);
+            }
+            out.push(93);
+        }
+        // Dependents across all issues in JSONL.
+        let mut dependents_out: Vec<DepMeta> = Vec::new();
+        let mut c_at = 0usize;
+        for cand in issues.iter() {
+            if let Some(raw_deps) = all_deps.get(c_at) {
+                for dep in raw_deps.iter() {
+                    if text_in(b"depends_on_id", dep) == issue.id.as_slice() {
+                        dependents_out.push(DepMeta {
+                            id: cand.id.clone(),
+                            title: cand.title.clone(),
+                            status: cand.status.clone(),
+                            priority: cand.priority,
+                            dep_type: link_kind(dep),
+                            created: cand.created.clone(),
+                        });
+                    }
+                }
+            }
+            c_at = c_at.wrapping_add(1);
+        }
+        let dependents_out = sort_dep_metas(dependents_out);
+        if !dependents_out.is_empty() {
+            push_plain(&mut out, b"dependents", b"[");
+            let mut f = true;
+            for d in dependents_out.iter() {
+                if !f {
+                    out.push(44);
+                }
+                f = false;
+                push_dep_meta(&mut out, d);
+            }
+            out.push(93);
+        }
+        push_raw_comments_fallback(&mut out, &parts);
+        if let Some(p) = parent {
+            push_always(&mut out, b"parent", &p);
+        }
+        // JSONL fallback deliberately omits `rollup`.
+        push_tasks(&mut out, &tasks(text_in(b"acceptance_criteria", &parts)));
+        out.push(125);
+    }
+    out.push(93);
+    out.push(10);
+    Ok(out)
+}
+
+// ============================================================================
+// Section C: DB-backed Writes + Exact 2-Branch Auto-Flush (`H1` + `H2` + `H3`)
+// ============================================================================
+
+/// Prepared database state for a mutating command when the database and `issues.jsonl` diverge
+/// or `blocked_issues_cache` / `child_counters` / `sqlite_sequence` differ from the file alone.
+#[derive(Drop)]
+pub struct WritePlan {
+    /// Synthetic JSONL representing the database's active rows (post-import if auto-import ran).
+    pub db_jsonl: Vec<u8>,
+    /// Pre-existing rows of `dirty_issues` (empty if auto-import ran).
+    pub dirty_before: BTreeSet<Vec<u8>>,
+    /// Whether `needs_flush == "true"` after auto-import (if any).
+    pub needs_flush: bool,
+    /// Whether `jsonl_unimported_source == "true"` after auto-import (if any).
+    pub unimported_source: bool,
+    /// Whether `jsonl_row_receipt_version == "1"` after auto-import (if any).
+    pub is_receipted: bool,
+    /// Stored `jsonl_content_hash` after auto-import (if any).
+    pub stored_content_hash: Option<Vec<u8>>,
+    /// Baseline `jsonl_row_hashes` map (`id -> sha256(trimmed_line)`).
+    pub row_hashes: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// `import_omitted_ids` set (non-ephemeral DB issues absent from last imported JSONL).
+    pub omitted_ids: BTreeSet<Vec<u8>>,
+    /// `export_hashes` ID set (certified IDs in DB).
+    pub export_hashes: BTreeSet<Vec<u8>>,
+    /// `sqlite_sequence.comments` counter after auto-import.
+    pub counter: u64,
+    /// Greatest comment ID currently present in `db_jsonl`.
+    pub max_comment_id: u64,
+    /// `child_counters` map (`lowered(parent_id) -> last_child`); empty after auto-import.
+    pub child_counters: HashMap<Vec<u8>, u64>,
+    /// Active `blocked_issues_cache` rows (if not stale and no import ran).
+    pub active_waits: Option<Vec<Wait>>,
+    /// Configured `deletions_retention_days` (None when 0 or absent).
+    pub retention_days: Option<u64>,
+    /// Whether `.beads/issues.jsonl` existed on disk before the write.
+    pub has_disk: bool,
+    /// DB-only rows with non-lowercase IDs omitted from `db_jsonl` (still tracked for full-export guards).
+    pub unportable_omitted: bool,
+    /// Non-terminal, non-template omitted DB-only rows with non-lowercase IDs: `(lowered_id, is_active, lowered_parent_targets)`.
+    pub unportable_active: Vec<(Vec<u8>, bool, Vec<Vec<u8>>)>,
+}
+
+/// Whether any requested close ID has a live open child among omitted non-lowercase DB-only rows.
+pub fn has_unportable_open_child(ids: &[Vec<u8>], plan: &WritePlan) -> bool {
+    if plan.unportable_active.is_empty() {
+        return false;
+    }
+    let mut req: Vec<Vec<u8>> = Vec::new();
+    for id in ids.iter() {
+        req.push(lowered(id));
+    }
+    for (child_low, is_active, parents) in plan.unportable_active.iter() {
+        if req.iter().any(|r| r == child_low) {
+            continue;
+        }
+        for target in req.iter() {
+            if parents.iter().any(|p| p == target) {
+                return true;
+            }
+            if *is_active && is_dotted_child(target, child_low) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// What `plan_flush` decides to do with `.beads/issues.jsonl` after a write succeeds.
+#[derive(Drop)]
+pub enum FlushOutcome {
+    /// Nothing to write (no dirty rows / unchanged bytes).
+    NoChange,
+    /// Auto-flush declined or hit `SyncConflict` / merge-conflict markers before backup (exit 0, no backup, file untouched).
+    Skipped,
+    /// Full export backed up `.beads/issues.jsonl` to `.br_history/`, then refused on stale-DB/empty-DB safety guard (exit 0, file untouched).
+    BackupOnly,
+    /// Replace `.beads/issues.jsonl` with these bytes after backing up the original disk file (if `has_disk`).
+    Write(Vec<u8>),
+}
+
+/// Parses a JSON object mapping string keys to string values (`jsonl_row_hashes`).
+fn parse_string_map(raw: &[u8]) -> Option<BTreeMap<Vec<u8>, Vec<u8>>> {
+    let tokens = scan(raw)?;
+    let parts = split(tokens)?;
+    let mut out: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    for p in parts {
+        match p.value.as_slice() {
+            [Token::Text(v)] => {
+                out.insert(p.key, v.clone());
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Computes `jsonl_row_hashes` (`id -> sha256(trim_ascii(line))`) from raw JSONL bytes.
+fn compute_row_hashes(raw: &[u8]) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let mut out: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let line = without_space(first_line(rest));
+        rest = after_line(rest);
+        if line.is_empty() {
+            continue;
+        }
+        let parts = parts_of_line(line);
+        let id = text_in(b"id", &parts);
+        if !id.is_empty() {
+            out.insert(id.to_vec(), sha256(line));
+        }
+    }
+    out
+}
+
+/// Parses a JSON array of non-empty unique strings (`import_omitted_ids`).
+fn parse_string_set(raw: &[u8]) -> Option<BTreeSet<Vec<u8>>> {
+    let items = parse_wait_refs(raw)?;
+    let mut out: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for item in items {
+        if item.is_empty() || !out.insert(item) {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Exact tombstone TTL check (`tombstone_expired_at`, br-src/src/model/mod.rs).
+fn is_tombstone_expired(status: &[u8], deleted_at: Option<&Date>, retention_days: Option<u64>, clock: &Date) -> bool {
+    if status != b"tombstone".as_slice() {
+        return false;
+    }
+    let Some(days) = retention_days else {
+        return false;
+    };
+    if days == 0 {
+        return false;
+    }
+    let Some(del) = deleted_at else {
+        return false;
+    };
+    let clamped = days.min(365000);
+    let exp_at = del.at.saturating_add(clamped.saturating_mul(86400));
+    clock.at > exp_at || (clock.at == exp_at && clock.nanos > del.nanos)
+}
+
+fn is_issue_exportable(id: &[u8], ephemeral: bool, status: &[u8], deleted_at: Option<&Date>, retention_days: Option<u64>, clock: &Date) -> bool {
+    !ephemeral && !contains(b"-wisp-", &lowered(id)) && !is_tombstone_expired(status, deleted_at, retention_days, clock)
+}
+
+/// Normalizes a `close_metadata` audit fragment from an incoming JSONL issue's `parts`.
+fn incoming_bypass_fragment(parts: &[Part]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    push_bypass(&mut out, parts);
+    out
+}
+
+/// Replaces `created_at` and `updated_at` in `parts` with a fixed sentinel so `line_shown` compares
+/// every synced scalar field while ignoring `created_at` and `updated_at` (matching `Issue::sync_equals`).
+/// Preserves synthesized `closed_at` for terminal statuses before normalizing `updated_at`.
+fn sync_scalar_key(parts: &[Part]) -> Option<Vec<u8>> {
+    let status = status_in(parts);
+    let has_closed = !text_in(b"closed_at", parts).is_empty();
+    let mut closed_val: Option<Vec<u8>> = None;
+    if is_terminal(&status) && !has_closed {
+        closed_val = Some(updated(parts).shown);
+    }
+    let sentinel = scan(b"\"2000-01-01T00:00:00Z\"")?;
+    let mut norm: Vec<Part> = Vec::new();
+    for p in parts.iter() {
+        let k = p.key.as_slice();
+        if k == b"created_at" || k == b"updated_at" {
+            norm.push(Part { key: p.key.clone(), value: sentinel.clone() });
+        } else if k == b"labels" || k == b"dependencies" || k == b"comments" || k == b"source_repo_path" {
+            // Compared separately or excluded from sync_equals.
+        } else {
+            norm.push(clone_part(p));
+        }
+    }
+    if let Some(cv) = closed_val {
+        let mut q: Vec<u8> = Vec::new();
+        push_quoted(&mut q, &cv);
+        norm.push(Part { key: b"closed_at".to_vec(), value: scan(&q)? });
+    }
+    Some(line_shown(norm, false))
+}
+
+/// Exact `skipped_import_matches_stored_issue` (`Issue::sync_equals` after `canonicalize_persisted_issue_defaults`).
+fn entry_sync_equals(stored_entry: &Entry, target_id: &[u8], incoming_parts: &[Part], renames: &HashMap<Vec<u8>, Vec<u8>>) -> Option<bool> {
+    // Compare scalar fields (ignoring created_at, updated_at, source_repo_path, bypass*).
+    let mut stored_obj = stored_entry.shown.clone();
+    stored_obj.push(125);
+    let stored_parts = parts_of_line(&stored_obj);
+    let mut inc = clone_parts(incoming_parts);
+    if text_in(b"id", &inc) != target_id {
+        inc = with_id(inc, target_id)?;
+    }
+    if sync_scalar_key(&stored_parts)? != sync_scalar_key(&inc)? {
+        return Some(false);
+    }
+    // Compare labels (sorted, deduped).
+    let mut s_labels = stored_entry.labels.clone();
+    s_labels.sort_unstable();
+    s_labels.dedup();
+    let mut i_labels = raw_labels_in(&inc);
+    i_labels.sort_unstable();
+    i_labels.dedup();
+    if s_labels != i_labels {
+        return Some(false);
+    }
+    // Compare dependencies (normalized with default created_by="import", metadata="{}", thread_id="",
+    // WITHOUT dropping dangling edges — `certify_skipped_imports` runs before orphan cleanup!).
+    let mut s_deps: Vec<Vec<u8>> = Vec::new();
+    for link in stored_entry.links.iter() {
+        s_deps.push(link.shown.clone());
+    }
+    s_deps.sort_unstable();
+    let i_ties = ties_renamed(target_id, &inc, renames)?;
+    let mut i_deps: Vec<Vec<u8>> = Vec::new();
+    for link in i_ties.iter() {
+        i_deps.push(link.shown.clone());
+    }
+    i_deps.sort_unstable();
+    if s_deps != i_deps {
+        return Some(false);
+    }
+    // Compare comments by sync key `(created.at, created.nanos, author, text)` (ignoring `id`).
+    let mut s_coms: Vec<(u64, u32, Vec<u8>, Vec<u8>)> = Vec::new();
+    for r in stored_entry.remarks.iter() {
+        s_coms.push((r.said.created.at, r.said.created.nanos, r.said.author.clone(), r.said.text.clone()));
+    }
+    s_coms.sort_unstable();
+    let mut i_coms: Vec<(u64, u32, Vec<u8>, Vec<u8>)> = Vec::new();
+    for item in parts_of(find(b"comments", &inc)).iter() {
+        if let Some(cparts) = split(item.value.clone()) {
+            let created = date_in(b"created_at", &cparts);
+            i_coms.push((
+                created.at,
+                created.nanos,
+                text_in(b"author", &cparts).to_vec(),
+                text_in(b"text", &cparts).to_vec(),
+            ));
+        }
+    }
+    i_coms.sort_unstable();
+    Some(s_coms == i_coms)
+}
+
+/// Serializes an `Entry` into a single JSONL line (including `close_metadata` fragment if bypassed).
+fn push_write_entry_line(out: &mut Vec<u8>, one: &Entry, close_frag: Option<&Vec<u8>>) {
+    out.extend_from_slice(&one.shown);
+    if let Some(frag) = close_frag {
+        if !frag.is_empty() {
+            out.extend_from_slice(frag);
+        }
+    }
+    if !one.labels.is_empty() {
+        push_plain(out, b"labels", b"[");
+        push_listed(out, &one.labels);
+    }
+    let mut is_first = true;
+    for link in one.links.iter() {
+        if is_first {
+            push_plain(out, b"dependencies", b"[");
+        } else {
+            out.push(44);
+        }
+        is_first = false;
+        out.extend_from_slice(&link.shown);
+    }
+    if !is_first {
+        out.push(93);
+    }
+    is_first = true;
+    for remark in one.remarks.iter() {
+        if is_first {
+            push_plain(out, b"comments", b"[");
+        } else {
+            out.push(44);
+        }
+        is_first = false;
+        beads_rattle::comments::push_said_row(out, &one.id, &remark.said);
+    }
+    if !is_first {
+        out.push(93);
+    }
+    out.push(125);
+    out.push(10);
+}
+
+/// Deduplicates exact duplicate comments `(created, author, text)` within a single incoming JSONL line,
+/// matching `for_each_jsonl_import_issue`.
+fn dedup_incoming_remarks(remarks: Vec<Remark>) -> Vec<Remark> {
+    let mut seen: HashSet<(u64, u32, Vec<u8>, Vec<u8>)> = HashSet::new();
+    let mut out: Vec<Remark> = Vec::new();
+    for r in remarks {
+        let key = (r.said.created.at, r.said.created.nanos, r.said.author.clone(), r.said.text.clone());
+        if seen.insert(key) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// Strips `"external:..."` dependency entries from a raw JSONL buffer only for feeding `beads_rattle::fast::read`
+/// when a peer line carries an external dependency (`DISC-007`) while the write operates on another issue.
+fn strip_external_deps_for_read(raw: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let line = first_line(rest);
+        rest = after_line(rest);
+        let trimmed = without_space(line);
+        if trimmed.is_empty() {
+            out.push(10);
+            continue;
+        }
+        let parts = parts_of_line(trimmed);
+        let deps = deps_in(&parts);
+        let has_ext = deps.iter().any(|d| text_in(b"depends_on_id", d).starts_with(b"external:"));
+        if !has_ext {
+            out.extend_from_slice(line);
+            out.push(10);
+            continue;
+        }
+        let mut kept_deps: Vec<Vec<Part>> = Vec::new();
+        for d in deps {
+            if !text_in(b"depends_on_id", &d).starts_with(b"external:") {
+                kept_deps.push(d);
+            }
+        }
+        let mut rebuilt = line_shown(clone_parts(&parts), true);
+        let labels = raw_labels_in(&parts);
+        if !labels.is_empty() {
+            push_plain(&mut rebuilt, b"labels", b"[");
+            push_listed(&mut rebuilt, &labels);
+        }
+        if !kept_deps.is_empty() {
+            push_plain(&mut rebuilt, b"dependencies", b"[");
+            let mut f = true;
+            let id = text_in(b"id", &parts);
+            for d in kept_deps.iter() {
+                if !f {
+                    rebuilt.push(44);
+                }
+                f = false;
+                beads_rattle::write::push_link_row(&mut rebuilt, id, d);
+            }
+            rebuilt.push(93);
+        }
+        let saids = raw_said_from_parts(&parts);
+        if !saids.is_empty() {
+            push_plain(&mut rebuilt, b"comments", b"[");
+            let mut f = true;
+            let id = text_in(b"id", &parts);
+            for s in saids.iter() {
+                if !f {
+                    rebuilt.push(44);
+                }
+                f = false;
+                beads_rattle::comments::push_said_row(&mut rebuilt, id, s);
+            }
+            rebuilt.push(93);
+        }
+        rebuilt.push(125);
+        rebuilt.push(10);
+        out.extend_from_slice(&rebuilt);
+    }
+    out
+}
+
+/// Prepares a `WritePlan` for a mutating command against `state` and on-disk `raw_file`.
+/// Returns `None` if the database or file state cannot be resolved safely (caller falls back to `AHEAD`).
+pub fn prepare_write(
+    state: &State,
+    raw_file: &[u8],
+    has_disk: bool,
+    no_import: bool,
+    clock: &Date,
+    retention_days: Option<u64>,
+) -> Option<WritePlan> {
+    if state.merging || state.is_aged || state.is_replaced || state.olds.is_some() {
+        return None;
+    }
+    if state.is_empty_db {
+        return Some(WritePlan {
+            db_jsonl: Vec::new(),
+            dirty_before: BTreeSet::new(),
+            needs_flush: false,
+            unimported_source: false,
+            is_receipted: false,
+            stored_content_hash: None,
+            row_hashes: BTreeMap::new(),
+            omitted_ids: BTreeSet::new(),
+            export_hashes: BTreeSet::new(),
+            counter: 0,
+            max_comment_id: 0,
+            child_counters: HashMap::new(),
+            active_waits: None,
+            retention_days,
+            has_disk,
+            unportable_omitted: false,
+            unportable_active: Vec::new(),
+        });
+    }
+    // Extract metadata and auxiliary tables from `state`.
+    let mut needs_flush_before = false;
+    let mut unimported_before = false;
+    let mut omitted_before: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for Row { values, .. } in rows_of(b"metadata", &state.tables)?.iter() {
+        let Some(k) = text_of(values, 0) else {
+            continue;
+        };
+        let v = text_of(values, 1);
+        if k == b"needs_flush" {
+            needs_flush_before = v == Some(b"true".as_slice());
+        } else if k == b"jsonl_unimported_source" {
+            unimported_before = v == Some(b"true".as_slice());
+        } else if k == b"import_omitted_ids" {
+            if let Some(raw) = v {
+                omitted_before = parse_string_set(raw)?;
+            }
+        }
+    }
+    let row_hashes_before = match &state.lines {
+        Some(raw) => parse_string_map(raw)?,
+        None => BTreeMap::new(),
+    };
+    let mut dirty_before: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for Row { values, .. } in rows_of(b"dirty_issues", &state.tables)?.iter() {
+        dirty_before.insert(text_of(values, 0)?.to_vec());
+    }
+    let mut export_hashes_before: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for Row { values, .. } in rows_of(b"export_hashes", &state.tables)?.iter() {
+        export_hashes_before.insert(text_of(values, 0)?.to_vec());
+    }
+    let mut child_counters_before: HashMap<Vec<u8>, u64> = HashMap::new();
+    for Row { values, .. } in rows_of(b"child_counters", &state.tables)?.iter() {
+        let parent = lowered(text_of(values, 0)?);
+        if let Some(Value::Number(last)) = values.get(1) {
+            child_counters_before.insert(parent, *last);
+        }
+    }
+    // Load `close_metadata` rows (both bypassed and non-bypassed records are authoritative).
+    let mut close_audit: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    for Row { values, .. } in rows_of(b"close_metadata", &state.tables)?.iter() {
+        let id = text_of(values, 0)?.to_vec();
+        let frag = close_fragment(values)?;
+        close_audit.insert(id, frag);
+    }
+    // Load entries (with `source_repo_path` preserved so `create`/`update` keep DB metadata,
+    // and track ephemeral/deleted_at from DB rows).
+    let mut rows = entries_of(state, Use::Read)?;
+    let mut db_ephemeral: HashSet<Vec<u8>> = HashSet::new();
+    let mut db_deleted_at: HashMap<Vec<u8>, Date> = HashMap::new();
+    for Row { values, .. } in rows_of(b"issues", &state.tables)?.iter() {
+        let id = text_of(values, ISSUE_ID)?.to_vec();
+        if matches!(values.get(ISSUE_EPHEMERAL), Some(Value::Number(1))) {
+            db_ephemeral.insert(id.clone());
+        }
+        if let Some(d_raw) = text_of(values, 24) {
+            if let Some(shown) = date_shown(d_raw) {
+                if let Some(dt) = date(&shown) {
+                    db_deleted_at.insert(id, dt);
+                }
+            }
+        }
+    }
+
+    let did_import = has_disk && merge::is_importing(state, no_import);
+    let (needs_flush, unimported_source, is_receipted, stored_content_hash, row_hashes, omitted_ids, export_hashes, counter, child_counters, active_waits) =
+        if did_import {
+            let known = known_of(state)?;
+            let stripped_buf;
+            let all_read = match beads_rattle::fast::read(raw_file) {
+                Ok(all) => all,
+                Err(_) => {
+                    stripped_buf = strip_external_deps_for_read(raw_file);
+                    match beads_rattle::fast::read(&stripped_buf) {
+                        Ok(all) => all,
+                        Err(_) => return None,
+                    }
+                }
+            };
+            let all = kept(all_read);
+            let places = places_of(&rows);
+            let mut references: HashMap<Vec<u8>, usize> = HashMap::new();
+            let mut hashes: HashMap<Vec<u8>, usize> = HashMap::new();
+            let mut at = 0usize;
+            for row in known.iter() {
+                if !row.reference.is_empty() {
+                    references.entry(row.reference.clone()).or_insert(at);
+                }
+                if !row.is_tombstone && !row.hash.is_empty() {
+                    hashes.entry(row.hash.clone()).or_insert(at);
+                }
+                at = at.wrapping_add(1);
+            }
+            // Pass 0: collect line slices, incoming fingerprints, created_at by id.
+            let mut line_slices: Vec<&[u8]> = Vec::new();
+            let mut fingerprints: HashMap<(u64, u32, Vec<u8>, Vec<u8>), Vec<u8>> = HashMap::new();
+            let mut created_at_by_id: HashMap<Vec<u8>, (u64, u32)> = HashMap::new();
+            let (mut rest, mut line) = (raw_file, 1usize);
+            for issue in all.iter() {
+                while line < issue.line {
+                    rest = after_line(rest);
+                    line = line.wrapping_add(1);
+                }
+                let slice = first_line(rest);
+                line_slices.push(slice);
+                let parts = parts_of_line(slice);
+                let key = (
+                    issue.created.at,
+                    issue.created.nanos,
+                    text_in(b"created_by", &parts).to_vec(),
+                    text_in(b"title", &parts).to_vec(),
+                );
+                fingerprints.entry(key).or_insert_with(|| issue.id.clone());
+                created_at_by_id.insert(issue.id.clone(), (issue.created.at, issue.created.nanos));
+            }
+            let mut displaced: HashSet<Vec<u8>> = HashSet::new();
+            let mut idx = 0usize;
+            for row in known.iter() {
+                if let Some(entry) = rows.get(idx) {
+                    if let Some(&(jsonl_at, jsonl_nanos)) = created_at_by_id.get(&entry.id) {
+                        if jsonl_at != row.created.at || jsonl_nanos != row.created.nanos {
+                            let key = (row.created.at, row.created.nanos, row.created_by.clone(), row.title.clone());
+                            if fingerprints.get(&key).is_some_and(|other| other != &entry.id) {
+                                displaced.insert(entry.id.clone());
+                            }
+                        }
+                    }
+                }
+                idx = idx.wrapping_add(1);
+            }
+            // Pass 1: collision scan.
+            let mut seen_refs: HashSet<Vec<u8>> = HashSet::new();
+            let mut renames: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+            let mut replaced: HashSet<Vec<u8>> = HashSet::new();
+            let mut incoming_comments: HashMap<Vec<u8>, Vec<Remark>> = HashMap::new();
+            let mut plans: Vec<(Option<(usize, Hit)>, bool)> = Vec::new();
+            let mut i = 0usize;
+            for issue in all.iter() {
+                if !issue.external.is_empty() && !seen_refs.insert(issue.external.clone()) {
+                    return None;
+                }
+                let slice = *line_slices.get(i)?;
+                let parts = parts_of_line(slice);
+                let computed_hash = content_hash(&parts);
+                let hit = detect_collision(
+                    issue,
+                    &computed_hash,
+                    &rows,
+                    &known,
+                    &places,
+                    &references,
+                    &hashes,
+                    &displaced,
+                    &created_at_by_id,
+                )?;
+                let (target_id, is_update) = match hit {
+                    None => (issue.id.clone(), true),
+                    Some((existing_at, Hit::DisplacedId)) => {
+                        let target = rows.get(existing_at)?;
+                        if !target.remarks.is_empty() {
+                            return None;
+                        }
+                        (target.id.clone(), true)
+                    }
+                    Some((existing_at, _)) => {
+                        let row = known.get(existing_at)?;
+                        let target = rows.get(existing_at)?;
+                        let upd = !row.is_tombstone && is_earlier(&row.updated, &issue.updated);
+                        (target.id.clone(), upd)
+                    }
+                };
+                if target_id != issue.id {
+                    renames.insert(issue.id.clone(), target_id.clone());
+                }
+                if is_update && hit.is_some() {
+                    replaced.insert(target_id.clone());
+                }
+                let mut remarks: Vec<Remark> = Vec::new();
+                for said in beads_rattle::comments::said_from(0, &issue.numbers, &parts_of(find(b"comments", &parts))) {
+                    remarks.push(Remark { said, is_own: false });
+                }
+                let remarks = dedup_incoming_remarks(remarks);
+                if !remarks.is_empty() {
+                    let current = incoming_comments.remove(&target_id).unwrap_or(Vec::new());
+                    incoming_comments.insert(target_id, united(current, &remarks));
+                }
+                plans.push((hit, is_update));
+                i = i.wrapping_add(1);
+            }
+            // Snapshot existing comments of replaced targets.
+            let mut existing_comments: HashMap<Vec<u8>, Vec<Remark>> = HashMap::new();
+            let mut numbers = Numbers { taken: BTreeSet::new(), counter: state.counter };
+            let mut current_paths: Vec<Option<Vec<u8>>> = Vec::new();
+            for row in known.iter() {
+                current_paths.push(row.path.clone());
+            }
+            for row in rows.iter() {
+                if replaced.contains(&row.id) {
+                    existing_comments.insert(row.id.clone(), row.remarks.clone());
+                } else {
+                    for one in row.remarks.iter() {
+                        numbers.taken.insert(one.said.number);
+                    }
+                }
+            }
+            // Pass 2: replay actions and certify skips/updates (`stream_import_actions_in_tx`).
+            let mut written_targets: HashSet<Vec<u8>> = HashSet::new();
+            let mut source_target_ids: HashSet<Vec<u8>> = HashSet::new();
+            let mut export_hash_ids: BTreeSet<Vec<u8>> = BTreeSet::new();
+            let mut uncertified_local_wins: usize = 0;
+            let mut pending_skips: Vec<(usize, Vec<u8>, Vec<Part>)> = Vec::new();
+            i = 0;
+            for issue in all.iter() {
+                let slice = *line_slices.get(i)?;
+                let (hit, is_update) = *plans.get(i)?;
+                i = i.wrapping_add(1);
+                let mut parts = parts_of_line(slice);
+                let mut remarks: Vec<Remark> = Vec::new();
+                for said in beads_rattle::comments::said_from(0, &issue.numbers, &parts_of(find(b"comments", &parts))) {
+                    remarks.push(Remark { said, is_own: false });
+                }
+                let remarks = dedup_incoming_remarks(remarks);
+                let target_id = match hit {
+                    Some((existing_at, _)) => rows.get(existing_at)?.id.clone(),
+                    None => issue.id.clone(),
+                };
+                source_target_ids.insert(target_id.clone());
+                if target_id != issue.id {
+                    parts = with_id(parts, &target_id)?;
+                }
+                let inc_bypass = incoming_bypass_fragment(&parts);
+                if let Some((existing_at, _)) = hit {
+                    if !is_update {
+                        // Skip: union incoming comments if not scheduled for replace.
+                        if !replaced.contains(&target_id) && !remarks.is_empty() {
+                            let (before, both) = {
+                                let row = rows.get(existing_at)?;
+                                (row.remarks.len(), united(row.remarks.clone(), &remarks))
+                            };
+                            if before < both.len() {
+                                // Certify earlier skips before modifying relation rows.
+                                for (s_at, s_id, s_parts) in pending_skips.drain(..) {
+                                    let s_entry = rows.get(s_at)?;
+                                    if !entry_sync_equals(s_entry, &s_id, &s_parts, &renames)? {
+                                        uncertified_local_wins = uncertified_local_wins.saturating_add(1);
+                                        continue;
+                                    }
+                                    let s_bypass = incoming_bypass_fragment(&s_parts);
+                                    if !s_bypass.is_empty() && !close_audit.contains_key(&s_id) {
+                                        close_audit.insert(s_id.clone(), s_bypass.clone());
+                                    }
+                                    let stored_bypass = close_audit.get(&s_id).map(|v| v.as_slice()).unwrap_or(b"");
+                                    if stored_bypass == s_bypass.as_slice() {
+                                        export_hash_ids.insert(s_id);
+                                    } else {
+                                        uncertified_local_wins = uncertified_local_wins.saturating_add(1);
+                                    }
+                                }
+                                export_hash_ids.remove(&target_id);
+                                let row = rows.get_mut(existing_at)?;
+                                for one in row.remarks.iter() {
+                                    numbers.taken.remove(&one.said.number);
+                                }
+                                row.remarks = stored(&mut numbers, both)?;
+                            }
+                        }
+                        pending_skips.push((existing_at, target_id, parts));
+                        continue;
+                    }
+                    // Flush pending skips before mutation.
+                    for (s_at, s_id, s_parts) in pending_skips.drain(..) {
+                        let s_entry = rows.get(s_at)?;
+                        if !entry_sync_equals(s_entry, &s_id, &s_parts, &renames)? {
+                            uncertified_local_wins = uncertified_local_wins.saturating_add(1);
+                            continue;
+                        }
+                        let s_bypass = incoming_bypass_fragment(&s_parts);
+                        if !s_bypass.is_empty() && !close_audit.contains_key(&s_id) {
+                            close_audit.insert(s_id.clone(), s_bypass.clone());
+                        }
+                        let stored_bypass = close_audit.get(&s_id).map(|v| v.as_slice()).unwrap_or(b"");
+                        if stored_bypass == s_bypass.as_slice() {
+                            export_hash_ids.insert(s_id);
+                        } else {
+                            uncertified_local_wins = uncertified_local_wins.saturating_add(1);
+                        }
+                    }
+                    if !written_targets.insert(target_id.clone()) {
+                        for one in rows.get(existing_at)?.remarks.iter() {
+                            numbers.taken.remove(&one.said.number);
+                        }
+                    }
+                    let source_comment_count = remarks.len();
+                    let mut merged_remarks = remarks;
+                    if let Some(existing) = existing_comments.get(&target_id) {
+                        merged_remarks = united(merged_remarks, existing);
+                    }
+                    if let Some(incoming) = incoming_comments.get(&target_id) {
+                        merged_remarks = united(merged_remarks, incoming);
+                    }
+                    let union_added_comments = merged_remarks.len() > source_comment_count;
+                    let links = ties_renamed(&target_id, &parts, &renames)?;
+                    if let Some(Some(path)) = current_paths.get(existing_at) {
+                        parts = with_path(parts, path)?;
+                    } else {
+                        let incoming_path = text_in(b"source_repo_path", &parts).to_vec();
+                        if !incoming_path.is_empty() {
+                            if let Some(slot) = current_paths.get_mut(existing_at) {
+                                *slot = Some(incoming_path);
+                            }
+                        }
+                    }
+                    if !text_in(b"deleted_at", &parts).is_empty() {
+                        if let Some(dt) = date(text_in(b"deleted_at", &parts)) {
+                            db_deleted_at.insert(target_id.clone(), dt);
+                        }
+                    } else {
+                        db_deleted_at.remove(&target_id);
+                    }
+                    let entry = Entry {
+                        id: target_id.clone(),
+                        shown: line_shown(parts, true),
+                        labels: issue.labels.clone(),
+                        links,
+                        remarks: stored(&mut numbers, merged_remarks)?,
+                        line: None,
+                    };
+                    *rows.get_mut(existing_at)? = entry;
+                    if !inc_bypass.is_empty() && !close_audit.contains_key(&target_id) {
+                        close_audit.insert(target_id.clone(), inc_bypass.clone());
+                    }
+                    let stored_bypass = close_audit.get(&target_id).map(|v| v.as_slice()).unwrap_or(b"");
+                    if !union_added_comments && stored_bypass == inc_bypass.as_slice() {
+                        export_hash_ids.insert(target_id);
+                    } else {
+                        uncertified_local_wins = uncertified_local_wins.saturating_add(1);
+                        export_hash_ids.remove(&target_id);
+                    }
+                } else {
+                    // Insert: flush pending skips before mutation.
+                    for (s_at, s_id, s_parts) in pending_skips.drain(..) {
+                        let s_entry = rows.get(s_at)?;
+                        if !entry_sync_equals(s_entry, &s_id, &s_parts, &renames)? {
+                            uncertified_local_wins = uncertified_local_wins.saturating_add(1);
+                            continue;
+                        }
+                        let s_bypass = incoming_bypass_fragment(&s_parts);
+                        if !s_bypass.is_empty() && !close_audit.contains_key(&s_id) {
+                            close_audit.insert(s_id.clone(), s_bypass.clone());
+                        }
+                        let stored_bypass = close_audit.get(&s_id).map(|v| v.as_slice()).unwrap_or(b"");
+                        if stored_bypass == s_bypass.as_slice() {
+                            export_hash_ids.insert(s_id);
+                        } else {
+                            uncertified_local_wins = uncertified_local_wins.saturating_add(1);
+                        }
+                    }
+                    let links = ties_renamed(&target_id, &parts, &renames)?;
+                    if !text_in(b"deleted_at", &parts).is_empty() {
+                        if let Some(dt) = date(text_in(b"deleted_at", &parts)) {
+                            db_deleted_at.insert(target_id.clone(), dt);
+                        }
+                    }
+                    let entry = Entry {
+                        id: target_id.clone(),
+                        shown: line_shown(parts, true),
+                        labels: issue.labels.clone(),
+                        links,
+                        remarks: stored(&mut numbers, remarks)?,
+                        line: None,
+                    };
+                    rows.push(entry);
+                    if !inc_bypass.is_empty() && !close_audit.contains_key(&target_id) {
+                        close_audit.insert(target_id.clone(), inc_bypass.clone());
+                    }
+                    let stored_bypass = close_audit.get(&target_id).map(|v| v.as_slice()).unwrap_or(b"");
+                    if stored_bypass == inc_bypass.as_slice() {
+                        export_hash_ids.insert(target_id);
+                    } else {
+                        uncertified_local_wins = uncertified_local_wins.saturating_add(1);
+                        export_hash_ids.remove(&target_id);
+                    }
+                }
+            }
+            // Certify remaining pending skips.
+            for (s_at, s_id, s_parts) in pending_skips.drain(..) {
+                let s_entry = rows.get(s_at)?;
+                if !entry_sync_equals(s_entry, &s_id, &s_parts, &renames)? {
+                    uncertified_local_wins = uncertified_local_wins.saturating_add(1);
+                    continue;
+                }
+                let s_bypass = incoming_bypass_fragment(&s_parts);
+                if !s_bypass.is_empty() && !close_audit.contains_key(&s_id) {
+                    close_audit.insert(s_id.clone(), s_bypass.clone());
+                }
+                let stored_bypass = close_audit.get(&s_id).map(|v| v.as_slice()).unwrap_or(b"");
+                if stored_bypass == s_bypass.as_slice() {
+                    export_hash_ids.insert(s_id);
+                } else {
+                    uncertified_local_wins = uncertified_local_wins.saturating_add(1);
+                }
+            }
+            // Drop dangling non-external dependencies (orphan cleanup after certification), keeping `external:` deps.
+            let places = places_of(&rows);
+            for row in rows.iter_mut() {
+                let mut kept_links: Vec<store::Tied> = Vec::new();
+                for one in std::mem::take(&mut row.links) {
+                    if places.get(&one.target).is_some() || is_external_exact(&one.target) {
+                        kept_links.push(one);
+                    }
+                }
+                row.links = kept_links;
+            }
+            // Record `import_omitted_ids`: non-ephemeral DB issues absent from `source_target_ids`
+            // (and not newly expired tombstones unless previously omitted).
+            let mut omitted_after: BTreeSet<Vec<u8>> = BTreeSet::new();
+            for row in rows.iter() {
+                if db_ephemeral.contains(&row.id) || contains(b"-wisp-", &lowered(&row.id)) {
+                    continue;
+                }
+                if !source_target_ids.contains(&row.id) && !dirty_before.contains(&row.id) {
+                    let mut obj = row.shown.clone();
+                    obj.push(125);
+                    let rparts = parts_of_line(&obj);
+                    let st = status_in(&rparts);
+                    let del = db_deleted_at.get(&row.id);
+                    let exp = is_tombstone_expired(&st, del, retention_days, clock);
+                    if !exp || omitted_before.contains(&row.id) {
+                        omitted_after.insert(row.id.clone());
+                    }
+                }
+            }
+            let new_counter = state.counter.max(numbers.taken.last().copied().unwrap_or(0));
+            (
+                uncertified_local_wins > 0,
+                false,
+                true,
+                Some(file_hash(raw_file)),
+                compute_row_hashes(raw_file),
+                omitted_after,
+                export_hash_ids,
+                new_counter,
+                HashMap::new(),
+                None,
+            )
+        } else {
+            (
+                needs_flush_before,
+                unimported_before,
+                state.is_receipted,
+                state.hash.clone(),
+                row_hashes_before,
+                omitted_before,
+                export_hashes_before,
+                state.counter,
+                child_counters_before,
+                state.waits.clone(),
+            )
+        };
+
+    let mut db_jsonl: Vec<u8> = Vec::new();
+    let mut max_comment_id = 0u64;
+    let mut unportable_omitted = false;
+    let mut unportable_active: Vec<(Vec<u8>, bool, Vec<Vec<u8>>)> = Vec::new();
+    for row in rows.iter() {
+        for r in row.remarks.iter() {
+            max_comment_id = max_comment_id.max(r.said.number);
+        }
+        // `beads_rattle::fast::read` rejects uppercase IDs; skip omitted DB-only rows with non-lowercase IDs
+        // from `db_jsonl` while still tracking them for full-export guards and open-child close checks.
+        if row.id != lowered(&row.id) && omitted_ids.contains(&row.id) {
+            unportable_omitted = true;
+            let mut obj = row.shown.clone();
+            obj.push(125);
+            let rparts = parts_of_line(&obj);
+            let status = status_in(&rparts);
+            let is_tmpl = flag_in(b"is_template", &rparts);
+            if !is_terminal(&status) && !is_tmpl {
+                let mut parents: Vec<Vec<u8>> = Vec::new();
+                for link in row.links.iter() {
+                    if link.kind.as_slice() == b"parent-child" {
+                        parents.push(lowered(&link.target));
+                    }
+                }
+                unportable_active.push((lowered(&row.id), is_active_status(&status), parents));
+            }
+            continue;
+        }
+        push_write_entry_line(&mut db_jsonl, row, close_audit.get(&row.id));
+    }
+    Some(WritePlan {
+        db_jsonl,
+        dirty_before,
+        needs_flush,
+        unimported_source,
+        is_receipted,
+        stored_content_hash,
+        row_hashes,
+        omitted_ids,
+        export_hashes,
+        counter,
+        max_comment_id,
+        child_counters,
+        active_waits,
+        retention_days,
+        has_disk,
+        unportable_omitted,
+        unportable_active,
+    })
+}
+
+/// For `create --parent` / `q --parent`: if `child_counters` has counted further than existing children
+/// in `plan.db_jsonl`, appends a closed sentinel child `<parent>.<last_child>` so the proved core
+/// assigns `<parent>.<last_child + 1>`, returning `(augmented_jsonl, Some(sentinel_id))`.
+pub fn create_input(plan: &WritePlan, parent: Option<&[u8]>) -> (Vec<u8>, Option<Vec<u8>>) {
+    let Some(parent) = parent else {
+        return (plan.db_jsonl.clone(), None);
+    };
+    let low_parent = lowered(parent);
+    let Some(&stored_last) = plan.child_counters.get(&low_parent) else {
+        return (plan.db_jsonl.clone(), None);
+    };
+    if stored_last == 0 {
+        return (plan.db_jsonl.clone(), None);
+    }
+    let mut max_existing = 0u64;
+    let mut canonical_parent = low_parent.clone();
+    let mut rest = plan.db_jsonl.as_slice();
+    while !rest.is_empty() {
+        let line = without_space(first_line(rest));
+        rest = after_line(rest);
+        if line.is_empty() {
+            continue;
+        }
+        let parts = parts_of_line(line);
+        let id = text_in(b"id", &parts);
+        let low = lowered(id);
+        if low == low_parent {
+            canonical_parent = id.to_vec();
+        }
+        if low.len() > low_parent.len().saturating_add(1)
+            && low.get(..low_parent.len()) == Some(low_parent.as_slice())
+            && low.get(low_parent.len()) == Some(&46)
+        {
+            let suffix = low.get(low_parent.len().saturating_add(1)..).unwrap_or(b"");
+            if !suffix.is_empty() && !contains(b".", suffix) && suffix.iter().all(|b| *b >= 48 && *b <= 57) {
+                max_existing = max_existing.max(natural(suffix));
+            }
+        }
+    }
+    if stored_last <= max_existing {
+        return (plan.db_jsonl.clone(), None);
+    }
+    let mut sentinel_id = canonical_parent;
+    sentinel_id.push(46);
+    push_number(&mut sentinel_id, stored_last);
+    let mut augmented = plan.db_jsonl.clone();
+    augmented.push(123);
+    push_name(&mut augmented, b"id");
+    push_quoted(&mut augmented, &sentinel_id);
+    push_always(&mut augmented, b"title", b"_");
+    push_always(&mut augmented, b"status", b"closed");
+    push_always(&mut augmented, b"created_at", b"2000-01-01T00:00:00Z");
+    push_always(&mut augmented, b"updated_at", b"2000-01-01T00:00:00Z");
+    augmented.push(125);
+    augmented.push(10);
+    (augmented, Some(sentinel_id))
+}
+
+/// Parses raw comment rows from a JSONL line preserving their exact `id` numbers.
+fn raw_said_from_parts(parts: &[Part]) -> Vec<Said> {
+    let mut out: Vec<Said> = Vec::new();
+    for item in parts_of(find(b"comments", parts)).iter() {
+        let Some(cparts) = split(item.value.clone()) else {
+            continue;
+        };
+        let digits = number_in(b"id", &cparts);
+        let number = if digits.is_empty() { 0 } else { natural(digits) };
+        let author = text_in(b"author", &cparts).to_vec();
+        let text = text_in(b"text", &cparts).to_vec();
+        let created = date_in(b"created_at", &cparts);
+        out.push(Said { number, author, text, created });
+    }
+    out
+}
+
+/// Shifts newly minted comment IDs (`id > plan.max_comment_id`) by `plan.counter - plan.max_comment_id`
+/// when `sqlite_sequence.comments` has counted further than the highest existing comment ID.
+pub fn shift_comments(plan: &WritePlan, mutated_jsonl: Option<&[u8]>, out: &[u8], is_add_json: bool) -> (Option<Vec<u8>>, Vec<u8>) {
+    if plan.counter <= plan.max_comment_id {
+        return (mutated_jsonl.map(|b| b.to_vec()), out.to_vec());
+    }
+    let delta = plan.counter.saturating_sub(plan.max_comment_id);
+    let mut new_out = out.to_vec();
+    if is_add_json && new_out.starts_with(b"{\"id\":") {
+        let mut end = 6usize;
+        while end < new_out.len() && new_out.get(end).is_some_and(|b| *b >= 48 && *b <= 57) {
+            end = end.wrapping_add(1);
+        }
+        if end > 6 {
+            let old_id = natural(new_out.get(6..end).unwrap_or(b""));
+            if old_id > plan.max_comment_id {
+                let mut rebuilt = b"{\"id\":".to_vec();
+                push_number(&mut rebuilt, old_id.saturating_add(delta));
+                rebuilt.extend_from_slice(new_out.get(end..).unwrap_or(b""));
+                new_out = rebuilt;
+            }
+        }
+    }
+    let Some(text) = mutated_jsonl else {
+        return (None, new_out);
+    };
+    let Ok(all_read) = beads_rattle::fast::read(text) else {
+        return (Some(text.to_vec()), new_out);
+    };
+    let issues = kept(all_read);
+    let mut known_ids: HashSet<Vec<u8>> = HashSet::new();
+    for it in issues.iter() {
+        known_ids.insert(it.id.clone());
+    }
+    let mut rebuilt_file: Vec<u8> = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let line = without_space(first_line(rest));
+        rest = after_line(rest);
+        if line.is_empty() {
+            continue;
+        }
+        let parts = parts_of_line(line);
+        let mut saids = raw_said_from_parts(&parts);
+        let mut shifted = false;
+        for s in saids.iter_mut() {
+            if s.number > plan.max_comment_id {
+                s.number = s.number.saturating_add(delta);
+                shifted = true;
+            }
+        }
+        if shifted {
+            let status = status_in(&parts);
+            let upd = updated(&parts);
+            let links = kept_links(&parts, &known_ids);
+            let new_line = export_linked(&upd, &status, &parts, &links, &saids);
+            rebuilt_file.extend_from_slice(&new_line);
+            rebuilt_file.push(10);
+        } else {
+            rebuilt_file.extend_from_slice(line);
+            rebuilt_file.push(10);
+        }
+    }
+    (Some(rebuilt_file), new_out)
+}
+
+/// Whether `raw` contains Git merge-conflict markers at the start of any line (`scan_conflict_markers`).
+fn has_conflict_markers(raw: &[u8]) -> bool {
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let line = first_line(rest);
+        rest = after_line(rest);
+        if line.starts_with(b"<<<<<<<") || line.starts_with(b"=======") || line.starts_with(b">>>>>>>") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses non-blank lines of a JSONL buffer into `(id -> trimmed_line)` in `BTreeMap` order.
+fn lines_map_of(raw: &[u8], skip_id: Option<&[u8]>) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let mut out: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let line = without_space(first_line(rest));
+        rest = after_line(rest);
+        if line.is_empty() {
+            continue;
+        }
+        let parts = parts_of_line(line);
+        let id = text_in(b"id", &parts);
+        if id.is_empty() || skip_id.is_some_and(|s| s == id) {
+            continue;
+        }
+        out.insert(id.to_vec(), line.to_vec());
+    }
+    out
+}
+
+/// Extracts metadata needed for exportability and canonical export from a `post_db` JSONL buffer.
+fn canonical_export_map(post_jsonl: &[u8]) -> Option<BTreeMap<Vec<u8>, Vec<u8>>> {
+    let all_read = beads_rattle::fast::read(post_jsonl).ok()?;
+    let issues = kept(all_read);
+    let mut known_ids: HashSet<Vec<u8>> = HashSet::new();
+    for it in issues.iter() {
+        known_ids.insert(it.id.clone());
+    }
+    let mut out: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut rest = post_jsonl;
+    while !rest.is_empty() {
+        let line = without_space(first_line(rest));
+        rest = after_line(rest);
+        if line.is_empty() {
+            continue;
+        }
+        let parts = parts_of_line(line);
+        let id = text_in(b"id", &parts);
+        if id.is_empty() {
+            continue;
+        }
+        let status = status_in(&parts);
+        let upd = updated(&parts);
+        let saids = raw_said_from_parts(&parts);
+        let links = kept_links(&parts, &known_ids);
+        let canonical = export_linked(&upd, &status, &parts, &links, &saids);
+        out.insert(id.to_vec(), canonical);
+    }
+    Some(out)
+}
+
+/// Exact 2-branch `auto_flush_with_authority` (`br-src/src/sync/mod.rs`).
+/// Returns `(needs_file_lock, FlushOutcome)`.
+pub fn plan_flush(
+    plan: &WritePlan,
+    raw_file: &[u8],
+    mutated_db_jsonl: Option<&[u8]>,
+    dummy_id: Option<&[u8]>,
+    is_ephemeral_create: bool,
+    clock: &Date,
+) -> (bool, FlushOutcome) {
+    let pre_map = lines_map_of(&plan.db_jsonl, None);
+    let raw_post = mutated_db_jsonl.unwrap_or(plan.db_jsonl.as_slice());
+    let post_map = lines_map_of(raw_post, dummy_id);
+
+    // Rebuild a clean `post_jsonl` without `dummy_id` (if any).
+    let mut clean_post_jsonl: Vec<u8> = Vec::new();
+    if dummy_id.is_some() {
+        for (_, line) in post_map.iter() {
+            clean_post_jsonl.extend_from_slice(line);
+            clean_post_jsonl.push(10);
+        }
+    } else {
+        clean_post_jsonl = raw_post.to_vec();
+    }
+
+    // Identify touched and hard-deleted issue IDs.
+    let mut touched_ids: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut hard_deleted_ids: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for (id, line) in post_map.iter() {
+        let pre_line = pre_map.get(id);
+        if pre_line != Some(line) {
+            if !(is_ephemeral_create && pre_line.is_none()) {
+                touched_ids.insert(id.clone());
+            }
+        }
+    }
+    for id in pre_map.keys() {
+        if !post_map.contains_key(id) {
+            hard_deleted_ids.insert(id.clone());
+        }
+    }
+
+    let mut all_dirty: BTreeSet<Vec<u8>> = plan.dirty_before.clone();
+    for id in touched_ids.iter() {
+        all_dirty.insert(id.clone());
+    }
+    for id in hard_deleted_ids.iter() {
+        all_dirty.insert(id.clone());
+    }
+
+    let db_newer = !all_dirty.is_empty() || plan.needs_flush;
+    if !db_newer {
+        return (false, FlushOutcome::NoChange);
+    }
+
+    let Some(canonical_map) = canonical_export_map(&clean_post_jsonl) else {
+        return (false, FlushOutcome::Skipped);
+    };
+
+    // Inspect exportability and tombstone retention across all rows in `post_map`.
+    let mut exportable_ids: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut non_ephemeral_ids: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut retained_tombs: Vec<Vec<u8>> = Vec::new();
+    let mut expired_tombs: Vec<Vec<u8>> = Vec::new();
+    for (id, line) in post_map.iter() {
+        let parts = parts_of_line(line);
+        let ephemeral = flag_in(b"ephemeral", &parts);
+        let status = status_in(&parts);
+        let del_text = text_in(b"deleted_at", &parts);
+        let del_date = if del_text.is_empty() { None } else { date(del_text) };
+        if !ephemeral && !contains(b"-wisp-", &lowered(id)) {
+            non_ephemeral_ids.insert(id.clone());
+        }
+        if is_issue_exportable(id, ephemeral, &status, del_date.as_ref(), plan.retention_days, clock) {
+            exportable_ids.insert(id.clone());
+        }
+        if status.as_slice() == b"tombstone" {
+            if is_tombstone_expired(&status, del_date.as_ref(), plan.retention_days, clock) {
+                expired_tombs.push(id.clone());
+            } else {
+                retained_tombs.push(id.clone());
+            }
+        }
+    }
+
+    // ---- Branch A: `!plan.needs_flush && plan.has_disk` (`try_incremental_auto_flush`) ----
+    if !plan.needs_flush && plan.has_disk {
+        if has_conflict_markers(raw_file) {
+            return (true, FlushOutcome::Skipped);
+        }
+        let mut replacement_lines: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        let mut removed_hash_ids: BTreeSet<Vec<u8>> = BTreeSet::new();
+        for id in all_dirty.iter() {
+            if exportable_ids.contains(id) {
+                // Touched rows were already formatted canonically by the proved core command (preserving
+                // e.g. `delete`'s omission of `closed_at` on newly deleted tombstones); only untouched
+                // preexisting dirty rows need `canonical_map`.
+                if touched_ids.contains(id) {
+                    if let Some(line) = post_map.get(id) {
+                        replacement_lines.insert(id.clone(), line.clone());
+                    }
+                } else if let Some(canon) = canonical_map.get(id) {
+                    replacement_lines.insert(id.clone(), canon.clone());
+                }
+            } else {
+                removed_hash_ids.insert(id.clone());
+            }
+        }
+        // `collect_incremental_retention_changes`
+        let has_any_tombstone = !retained_tombs.is_empty() || !expired_tombs.is_empty();
+        let mut raw_by_id_opt: Option<BTreeMap<Vec<u8>, Vec<u8>>> = None;
+        if has_any_tombstone {
+            let raw_by_id = lines_map_of(raw_file, None);
+            for id in retained_tombs.iter() {
+                if !raw_by_id.contains_key(id)
+                    && !plan.omitted_ids.contains(id)
+                    && !replacement_lines.contains_key(id)
+                    && !removed_hash_ids.contains(id)
+                {
+                    if let Some(canon) = canonical_map.get(id) {
+                        replacement_lines.insert(id.clone(), canon.clone());
+                    }
+                }
+            }
+            for id in expired_tombs.iter() {
+                if removed_hash_ids.contains(id) {
+                    continue;
+                }
+                if let Some(raw_line) = raw_by_id.get(id) {
+                    let rparts = parts_of_line(raw_line);
+                    let rst = status_in(&rparts);
+                    let rdel_text = text_in(b"deleted_at", &rparts);
+                    let rdel = if rdel_text.is_empty() { None } else { date(rdel_text) };
+                    if !is_tombstone_expired(&rst, rdel.as_ref(), plan.retention_days, clock) {
+                        return (true, FlushOutcome::Skipped);
+                    }
+                }
+                if raw_by_id.contains_key(id) || plan.export_hashes.contains(id) {
+                    removed_hash_ids.insert(id.clone());
+                }
+            }
+            raw_by_id_opt = Some(raw_by_id);
+        }
+        // `certify_incremental_source_changes`
+        let current_hashes = compute_row_hashes(raw_file);
+        for (id, repl) in replacement_lines.iter() {
+            let already = sha256(without_space(repl));
+            let cur = current_hashes.get(id);
+            if cur != plan.row_hashes.get(id) && cur != Some(&already) {
+                return (true, FlushOutcome::Skipped);
+            }
+        }
+        for id in removed_hash_ids.iter() {
+            if current_hashes.get(id) != plan.row_hashes.get(id) {
+                return (true, FlushOutcome::Skipped);
+            }
+        }
+        // Try in-place line replacement when no tombstones exist, no removals, and every replacement ID is in `raw_file`.
+        if raw_by_id_opt.is_none() && removed_hash_ids.is_empty() && !replacement_lines.is_empty() {
+            let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
+            let mut changed = false;
+            let mut out: Vec<u8> = Vec::new();
+            let mut rest = raw_file;
+            while !rest.is_empty() {
+                let raw_line = first_line(rest);
+                rest = after_line(rest);
+                let trimmed = without_space(raw_line);
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let parts = parts_of_line(trimmed);
+                let id = text_in(b"id", &parts).to_vec();
+                if let Some(repl) = replacement_lines.get(&id) {
+                    seen.insert(id);
+                    if trimmed != repl.as_slice() {
+                        changed = true;
+                    }
+                    out.extend_from_slice(repl);
+                    out.push(10);
+                } else {
+                    out.extend_from_slice(raw_line);
+                    out.push(10);
+                }
+            }
+            if seen.len() == replacement_lines.len() {
+                if !changed {
+                    return (true, FlushOutcome::NoChange);
+                }
+                return (true, FlushOutcome::Write(out));
+            }
+        }
+        // Fall through to ID-sorted `BTreeMap` write.
+        let mut lines_by_id = match raw_by_id_opt {
+            Some(map) => map,
+            None => lines_map_of(raw_file, None),
+        };
+        let mut changed = false;
+        for (id, repl) in replacement_lines.iter() {
+            if lines_by_id.get(id) != Some(repl) {
+                lines_by_id.insert(id.clone(), repl.clone());
+                changed = true;
+            }
+        }
+        for id in removed_hash_ids.iter() {
+            if lines_by_id.remove(id).is_some() {
+                changed = true;
+            }
+        }
+        if !changed {
+            return (true, FlushOutcome::NoChange);
+        }
+        let mut out: Vec<u8> = Vec::new();
+        for (_, line) in lines_by_id.iter() {
+            out.extend_from_slice(line);
+            out.push(10);
+        }
+        return (true, FlushOutcome::Write(out));
+    }
+
+    // ---- Branch B: `plan.needs_flush || !plan.has_disk` (Full Export) ----
+    // Conflict markers and `automatic_full_export_previous_hash` checks run BEFORE acquiring `.br-jsonl-write-*.lock`.
+    if plan.has_disk && has_conflict_markers(raw_file) {
+        return (false, FlushOutcome::Skipped);
+    }
+    if plan.unportable_omitted {
+        return (false, FlushOutcome::Skipped);
+    }
+    if plan.needs_flush {
+        // `ensure_full_export_preserves_imported_omissions`
+        for id in non_ephemeral_ids.iter() {
+            if plan.omitted_ids.contains(id) && !all_dirty.contains(id) && !plan.export_hashes.contains(id) {
+                return (false, FlushOutcome::Skipped);
+            }
+        }
+    }
+    if plan.unimported_source {
+        return (false, FlushOutcome::Skipped);
+    }
+    if plan.has_disk {
+        let stored_nonempty = plan.stored_content_hash.as_ref().is_some_and(|h| !h.is_empty());
+        if !plan.is_receipted && stored_nonempty {
+            return (false, FlushOutcome::Skipped);
+        }
+        if stored_nonempty && plan.stored_content_hash.as_deref() != Some(file_hash(raw_file).as_slice()) {
+            return (true, FlushOutcome::Skipped);
+        }
+        // In `export_to_jsonl_with_policy_expected_authority`, `.br_history` backup happens BEFORE the
+        // empty-DB and stale-DB data-loss guards. Check whether any JSONL ID is missing from `non_ephemeral_ids`
+        // (including an `"ephemeral":true` line in `issues.jsonl`) and not intentionally purged (`hard_deleted_ids`).
+        let raw_by_id = lines_map_of(raw_file, None);
+        let mut loses_issue = false;
+        if non_ephemeral_ids.is_empty() && !raw_by_id.is_empty() {
+            for id in raw_by_id.keys() {
+                if !hard_deleted_ids.contains(id) {
+                    loses_issue = true;
+                    break;
+                }
+            }
+        }
+        if !loses_issue {
+            for id in raw_by_id.keys() {
+                if !non_ephemeral_ids.contains(id) && !hard_deleted_ids.contains(id) {
+                    loses_issue = true;
+                    break;
+                }
+            }
+        }
+        if loses_issue {
+            return (true, FlushOutcome::BackupOnly);
+        }
+    }
+    let mut out: Vec<u8> = Vec::new();
+    for (id, canon) in canonical_map.iter() {
+        if exportable_ids.contains(id) {
+            if touched_ids.contains(id) {
+                if let Some(line) = post_map.get(id) {
+                    out.extend_from_slice(line);
+                    out.push(10);
+                    continue;
+                }
+            }
+            out.extend_from_slice(canon);
+            out.push(10);
+        }
+    }
+    (true, FlushOutcome::Write(out))
+}
+
+/// Checks whether a `WritePlan` should be constructed in `opened()` for a write command.
+pub fn needs_write_plan(
+    state: &State,
+    disk: &[u8],
+    has_disk: bool,
+    no_import: bool,
+    is_ahead: bool,
+    is_alone: bool,
+    is_waits_cmd: bool,
+    is_creation: bool,
+) -> bool {
+    if state.merging || state.is_aged || state.is_replaced || state.olds.is_some() {
+        return false;
+    }
+    if !has_disk {
+        return true;
+    }
+    if is_ahead && !is_alone {
+        return true;
+    }
+    if is_waits_cmd && !store::is_waiting_told(state, disk, None, no_import) {
+        return true;
+    }
+    if is_creation && !merge::is_importing(state, no_import) {
+        if let Some(rows) = rows_of(b"child_counters", &state.tables) {
+            if !rows.is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Section D: DB-backed reads containing ephemeral / `-wisp-` rows (`passing`)
+// ============================================================================
+
+/// Prints all JSON issue fields exactly like `beads_rattle::record::push_fields`,
+/// plus `"ephemeral":true` when set (omitted by `record.rt` because JSONL imports drop wisps).
+pub fn push_db_fields(out: &mut Vec<u8>, parts: &[Part], with_path: bool, with_labels: bool) {
+    let status = status_in(parts);
+    push_first(out, &status, parts);
+    let (created, changed) = (date_in(b"created_at", parts), updated(parts));
+    push_always(out, b"created_at", &created.shown);
+    push_text(out, b"created_by", parts);
+    push_always(out, b"updated_at", &changed.shown);
+    push_closed(out, &status, parts);
+    push_text(out, b"close_reason", parts);
+    push_text(out, b"closed_by_session", parts);
+    push_date(out, b"due_at", parts);
+    push_date(out, b"defer_until", parts);
+    push_behind(out, b"external_ref", &reference_in(parts));
+    push_text(out, b"source_system", parts);
+    push_always(out, b"source_repo", repo_in(parts));
+    if with_path {
+        push_text(out, b"source_repo_path", parts);
+    }
+    push_text(out, b"agent_context", parts);
+    push_date(out, b"deleted_at", parts);
+    push_text(out, b"deleted_by", parts);
+    push_text(out, b"delete_reason", parts);
+    push_text(out, b"original_type", parts);
+    let comp = number_in(b"compaction_level", parts);
+    push_plain(out, b"compaction_level", if comp.is_empty() { b"0" } else { comp });
+    push_date(out, b"compacted_at", parts);
+    push_text_if_there(out, b"compacted_at_commit", parts);
+    let orig = number_in(b"original_size", parts);
+    push_plain(out, b"original_size", if orig.is_empty() { b"0" } else { orig });
+    push_text(out, b"sender", parts);
+    if flag_in(b"ephemeral", parts) {
+        push_plain(out, b"ephemeral", b"true");
+    }
+    if flag_in(b"pinned", parts) {
+        push_plain(out, b"pinned", b"true");
+    }
+    if flag_in(b"is_template", parts) {
+        push_plain(out, b"is_template", b"true");
+    }
+    if with_labels {
+        let labels = labels_from(&parts_of(find(b"labels", parts)));
+        if !labels.is_empty() {
+            push_plain(out, b"labels", b"[");
+            push_listed(out, &labels);
+        }
+    }
+}
+
+fn filter_asks_all(states: &[Vec<u8>]) -> bool {
+    for word in states.iter() {
+        if is_same(&lowered(word), b"all") {
+            return true;
+        }
+    }
+    false
+}
+
+fn filter_has_state(filter: &Filter, status: &[u8]) -> bool {
+    if filter_asks_all(&filter.states) || (filter.states.is_empty() && filter.all) {
+        return !is_same(status, b"tombstone");
+    }
+    if filter.states.is_empty() {
+        return !is_terminal(status);
+    }
+    is_state_asked(&filter.states, status)
+}
+
+fn filter_matches(filter: &Filter, it: &Issue) -> bool {
+    !it.template
+        && filter_has_state(filter, &it.status)
+        && (filter.kinds.is_empty() || is_kind_asked(&filter.kinds, &it.kind))
+        && has_labels(&filter.labels, &it.labels)
+}
+
+/// `br list --json` over all DB rows (including ephemeral and `-wisp-` rows stored in SQLite).
+pub fn list_all_rows(limit: u64, filter: &Filter, text: &[u8]) -> Result<Vec<u8>, usize> {
+    let issues = beads_rattle::fast::read(text)?;
+    if !are_plain(&filter.states) || !are_plain(&filter.kinds) || !are_states(&issues, &filter.states) {
+        return Err(0);
+    }
+    let mut items: Vec<Item> = Vec::new();
+    let mut at = 0usize;
+    for it in issues.iter() {
+        if filter_matches(filter, it) {
+            items.push(Item { key: newest_key(it), at });
+        }
+        at = at.wrapping_add(1);
+    }
+    let items = sort_items(items);
+    let total = items.len() as u64;
+    let shown = first(limit, items);
+    let mut out: Vec<u8> = Vec::new();
+    out.push(123);
+    push_name(&mut out, b"issues");
+    out.push(91);
+    let mut is_first = true;
+    for item in shown.iter() {
+        if let Some(it) = issues.get(item.at) {
+            if !is_first {
+                out.push(44);
+            }
+            is_first = false;
+            let parts = parts_of_line(line_at(it.line, text));
+            push_db_fields(&mut out, &parts, true, true);
+            push_count(&mut out, b"dependency_count", ties_out(&issues, &it.bonds).len() as u64);
+            push_count(&mut out, b"dependent_count", ties_in(&it.id, &issues).len() as u64);
+            out.push(125);
+        }
+    }
+    out.push(93);
+    push_count(&mut out, b"total", total);
+    push_window(&mut out, limit, total);
+    out.push(125);
+    out.push(10);
+    Ok(out)
+}
+
+fn rollup_counts_all(id: &[u8], issues: &[Issue], graph: &[Vec<Link>]) -> Vec<Count> {
+    let mut start: Vec<bool> = Vec::new();
+    for it in issues.iter() {
+        start.push(is_same(&it.id, id));
+    }
+    let marks = spread(issues.len(), start, graph);
+    let mut found: Vec<Count> = Vec::new();
+    let mut at = 0usize;
+    for it in issues.iter() {
+        if marks.get(at) == Some(&true) && !is_same(&it.id, id) && !it.status.is_empty() {
+            one_more(&it.status, &mut found);
+        }
+        at = at.wrapping_add(1);
+    }
+    found
+}
+
+/// `br show --json` over all DB rows (including ephemeral and `-wisp-` rows stored in SQLite).
+pub fn show_all_rows(own: &[u64], text: &[u8], ids: &[Vec<u8>]) -> Result<Vec<u8>, usize> {
+    let issues = beads_rattle::fast::read(text)?;
+    let low_ids = all_lowered(ids);
+    if low_ids.is_empty() {
+        return Err(0);
+    }
+    for id in low_ids.iter() {
+        if !is_there(id, &issues) {
+            return Err(0);
+        }
+    }
+    let graph = beads_rattle::fast::all_links(&issues);
+    let given = all_given(&issues);
+    let mut offsets: Vec<usize> = Vec::new();
+    let mut running = 0usize;
+    for it in issues.iter() {
+        offsets.push(running);
+        running = running.saturating_add(it.numbers.len());
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.push(91);
+    let mut is_first = true;
+    for id in low_ids.iter() {
+        if !is_first {
+            out.push(44);
+        }
+        is_first = false;
+        let at = position(id, &issues);
+        if let Some(it) = issues.get(at) {
+            let parts = parts_of_line(line_at(it.line, text));
+            let before = offsets.get(at).copied().unwrap_or(0);
+            push_db_fields(&mut out, &parts, true, true);
+            push_ties(&mut out, b"dependencies", &issues, &ties_out(&issues, &it.bonds));
+            push_ties(&mut out, b"dependents", &issues, &ties_in(&it.id, &issues));
+            push_said(&mut out, own, &it.id, &said_from(before, &given, &parts_of(find(b"comments", &parts))));
+            push_parent(&mut out, &issues, &it.bonds);
+            push_rollup(&mut out, &rollup_counts_all(&it.id, &issues, &graph));
+            push_tasks(&mut out, &tasks(text_in(b"acceptance_criteria", &parts)));
+            out.push(125);
+        }
+    }
+    out.push(93);
+    out.push(10);
+    Ok(out)
+}
+
+/// `br ready --json` over all DB rows: ephemeral/`-wisp-` rows still block dependents in SQLite,
+/// while themselves being excluded from ready output (`ephemeral = 0 AND id NOT LIKE '%-wisp-%'`).
+pub fn ready_all_rows(
+    now: u64,
+    limit: u64,
+    order: beads_rattle::Order,
+    deferred_too: bool,
+    text: &[u8],
+    waits: Option<&[Wait]>,
+) -> Result<Vec<u8>, usize> {
+    let issues = beads_rattle::fast::read(text)?;
+    let mut reasons = match waits {
+        Some(waits) => {
+            let mut blocked_ids: HashSet<Vec<u8>> = HashSet::new();
+            for w in waits.iter() {
+                blocked_ids.insert(w.id.clone());
+            }
+            let mut r: Vec<Vec<Vec<u8>>> = Vec::new();
+            for it in issues.iter() {
+                let mut entry: Vec<Vec<u8>> = Vec::new();
+                if blocked_ids.contains(&it.id) {
+                    entry.push(b"x".to_vec());
+                }
+                r.push(entry);
+            }
+            r
+        }
+        None => graph_blockers(&issues, &beads_rattle::fast::all_links(&issues)),
+    };
+    let mut at = 0usize;
+    for it in issues.iter() {
+        if it.wisp {
+            if let Some(slot) = reasons.get_mut(at) {
+                if slot.is_empty() {
+                    slot.push(b"w".to_vec());
+                }
+            }
+        }
+        at = at.wrapping_add(1);
+    }
+    let items = ready_items(now, deferred_too, order, &issues, &reasons);
+    let mut out: Vec<u8> = Vec::new();
+    out.push(91);
+    push_ready_rows(&mut out, &issues, &first(limit, sort_items(items)));
+    out.push(93);
+    out.push(10);
+    Ok(out)
+}
+
+/// `br comments --json` over all DB rows (including ephemeral and `-wisp-` rows stored in SQLite).
+pub fn comments_all_rows(own: &[u64], text: &[u8], id: &[u8]) -> Result<Vec<u8>, usize> {
+    let issues = beads_rattle::fast::read(text)?;
+    comments_page(own, text, &lowered(id), &issues)
+}

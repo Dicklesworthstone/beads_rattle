@@ -44,7 +44,7 @@ br 0.7.6  ==  the spec in AnTT  ==  the code in Rattle
        tested on goldens          proved by the compiler
 ```
 
-- **The spec equals `br`**: a script captures what `br` printed for each of 19,179 cases. Each answer that the core decides
+- **The spec equals `br`**: a script captures what `br` printed for each of 19,231 cases. Each answer that the core decides
   becomes an equation about the spec, 8,296 of them, which AnTT checks. The others, about the command line, the folder and
   `br`'s database, test the program itself.
 - **The code equals the spec**: every function carries `ensures { result ≡ spec … }`, but for one helper whose result is only a
@@ -229,7 +229,7 @@ All of them read the file with `Json.antt`, `Fields.antt`, `Issues.antt`, `Dates
 [docs/SURFACE.tsv](docs/SURFACE.tsv) lists every command and option of `br` 0.7.6, with how often agents used it in 30 days, and
 what the cases say of it: `surface.py` works each state out from `cases.tsv` and `differences.tsv`, and nothing in it is written by hand.
 Each of the 101 commands has cases: 35 are answered in all of them, and 66 have some cases that the port refuses, with their numbers. Of
-the 472 options (each command's own, and the global ones once), 350 are answered in all their cases, 63 in some, 6 in none, and 53 are
+the 472 options (each command's own, and the global ones once), 359 are answered in all their cases, 54 in some, 6 in none, and 53 are
 named by no case. Those 53 had no use in 30 days, and they are the next work. What that is worth in real calls is counted apart: over
 473,966 calls of 30 days, sorted by their form, the program of 6604cd3 answers 78.3 %, refuses 17.9 % only because of the state of the tracker it was
 tried on, and 3.8 % are usage errors in `br` too. None is refused for its form.
@@ -246,7 +246,7 @@ rattle-mega-skill. All sixteen commands:
 | `check-spec.sh` | The spec type-checks with `antt` alone, and each golden that the core decides holds as an equation | ADMITTED, 8,296 equations |
 | `bazel build //...` | Every function meets its contract, ends, and doesn't panic | exit 0 |
 | `plant-bugs.sh` | Each wrong spec, wrong program and wrong shell is caught | 690 of 690 specs, 367 of 367 programs, 987 of 987 shells, on the code before the join. On the join's slices: their wrong specs, and some of their wrong programs and shells, all caught; the rest not run (CHANGELOG) |
-| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 17,819 equal, 1,360 refused as agreed, 0 different, with both programs. What a refusal leaves is compared, too |
+| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 18,701 equal, 530 refused as agreed, 0 different, with both programs. What a refusal leaves is compared, too |
 | `compare_random.py` | Both programs on random files, and on each field with each kind of value | 2,500 random reads: 0 differ. 13,500 writes: 1 differs, where both refuse and `br` has made a copy of the file by then (DISC-009). 69 are refused. 21,000 of the table for reads and as many for writes: 0 differ |
 | Real trackers | Both programs on the files of private trackers, `br` with a database that has just read the file | 462 real trackers, 38,393 questions in JSON and text: no wrong answer, and no refusal without a number (on the program of 5e93ac9, the join before this one) |
 | `store_check.py` | The reader of `br`'s database, on copies of real ones, against SQLite and `br` | copies of 151 databases: no wrong answer; how many get one is below |

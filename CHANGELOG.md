@@ -5,6 +5,22 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### More of `br`'s database read: slice 20 (2026-12-23)
+
+Joined on 2e32f3f, and checked again as one port: the spec admitted (111 modules, 13,044 declarations, 0 refused, the same 8,296
+equations from goldens and 24 facts), `bazel build //...` exit 0, and all 19,231 cases with both programs: 18,701 equal to `br`, 530
+refused as agreed, 0 different.
+
+- Where `br` reads its database and the port had refused (DISC-022), the port reads it now in 838 of the 840 cases: unchecked and
+  older schemas (13 to 18) with their checks, WAL and SHM states, an empty file, a pending merge, duplicate config keys, the four phases
+  of the import's collisions, ephemeral rows, `show` from the file where an old database can't be rebuilt, `blocked_issues_cache` for
+  `ready`, `blocked`, `update` and `close`, and the writes beside a database. Two cases are left: a linked database, and a write beside
+  a lock that can't be written, which needs a writer of the database
+- All of it is in the shell (`shell/src/dbread.rt`), with its meaning tested and not proved; the core is unchanged
+- `docs/SURFACE.tsv` again from `surface.py`: of 472 options, 359 are answered in all their cases, 54 in some
+
+**Not planted** (the owner's order).
+
 ### Ids as `br` resolves them, external dependencies, partial close, and more of YAML: slice 28 (2026-12-23)
 
 Joined with the slices below, and checked again as one port: the spec admitted (110 modules, 13,044 declarations, 0 refused; 8,296
