@@ -226,14 +226,13 @@ S6 the order. Each clause names its cases.
 
 All of them read the file with `Json.antt`, `Fields.antt`, `Issues.antt`, `Dates.antt` and `Text.antt`.
 
-[docs/SURFACE.tsv](docs/SURFACE.tsv) lists every command and option of `br` 0.7.6, with how often agents used it in 30 days.
-The 16 commands here are 92.7% of 510,875 calls. **That isn't the share that gets an answer.** It counts every call of them, also those
-that the port refuses. Two groups of these are known: 80,080 calls, 15.7% of all, ask a read for its text, without `--json`, and 26,444,
-5.2%, ask for `--help` or `--version`. Both are answered since the join of the fleet's first eleven slices (CHANGELOG), which also brought `where`, `config`, `info`, `gate`,
-`epic status`, `dep list`, `dep tree`, `graph`, `stats`, `count`, `status`, `stale`, `lint`, `label`, `delete`, `q`, `defer`, the modes of
-`sync`, since slices 10 and 11 `coordination`, `scheduler`, `capacity`, `audit` and the other options of `update` and `create`, and since slices 14 to
-16 `capabilities`, `schema`, `robot-docs`, `query`, `doctor` without writing, and TOON, and since slice 13 `init`, `history`,
-`agents` and `completions`. `docs/SURFACE.tsv` is not yet written again for them. 142 of the 521 options are here, 28 of them in part.
+[docs/SURFACE.tsv](docs/SURFACE.tsv) lists every command and option of `br` 0.7.6, with how often agents used it in 30 days, and
+what the cases say of it: `surface.py` works each state out from `cases.tsv` and `differences.tsv`, and nothing in it is written by hand.
+Each of the 101 commands has cases: 35 are answered in all of them, and 66 have some cases that the port refuses, with their numbers. Of
+the 472 options (each command's own, and the global ones once), 350 are answered in all their cases, 63 in some, 6 in none, and 53 are
+named by no case. Those 53 had no use in 30 days, and they are the next work. What that is worth in real calls is counted apart: over
+473,966 calls of 30 days, sorted by their form, the program of 6604cd3 answers 78.3 %, refuses 17.9 % only because of the state of the tracker it was
+tried on, and 3.8 % are usage errors in `br` too. None is refused for its form.
 
 ---
 

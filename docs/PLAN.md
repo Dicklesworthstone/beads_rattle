@@ -61,7 +61,7 @@ refusal is in `docs/DISCREPANCIES.md`.
 | Reading and checking `issues.jsonl`, as far as it decides these | `src/sync/mod.rs`, `src/model/mod.rs`, `src/validation/mod.rs`, `src/util/id.rs` |
 
 Later slices, in the order of their use, are in `docs/SURFACE.tsv` (`surface.py` writes it from `br`'s own `--help` and 30 days of
-sessions, and stops if an option that is called present is in no case): `show`, `list`, `comments`, `dep cycles` and `search` came in
+sessions, and works out each state from the cases and `differences.tsv`): `show`, `list`, `comments`, `dep cycles` and `search` came in
 rounds two to four.
 
 | Not ported | Class | Why |

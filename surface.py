@@ -4,98 +4,66 @@
     python3 -I surface.py docs/surface/br-0.7.6-help.json docs/surface/usage-30d.json > docs/SURFACE.tsv
 
 SURFACE.json lists br's commands and options as its own `--help` gives them (help_walk.py, run on the build machine). USAGE.json has
-counts of the Bash commands of 30 days of agent sessions, counts only. The states are written here by hand, in PORTED. Each option that is called present has to be in some
-case of cases.tsv, or this stops. The global options are listed once, under no command.
+counts of the Bash commands of 30 days of agent sessions, counts only. Run it in the port's folder: the states come from cases.tsv and
+differences.tsv, and nothing here says by hand what the port does. A list written by hand stayed as the first slices left it while
+thirty more answered their commands.
 
-States: present (ported, with goldens), partial (some values of the option, as the note says), missing (to come),
-excluded (won't come, as the note says, and still counts against "complete").
+A case names a command when the command's words come first in its arguments (after the markers such as `@tty` and the global options), and
+it names an option of that command when the option's long or short form is among the arguments after them, alone or as `--option=VALUE`.
+The global options are listed once, under no command, with every case that names them.
+
+States: answered (each case that names it is answered as br answers it), partial (some are, others are refused: the note has their
+numbers in docs/DISCREPANCIES.md), refused (all of its cases are refused), no case (no case names it: what the port does is unknown).
 """
 import json
 import pathlib
 import sys
 
-# What the port does, by command. Options that aren't named here are missing.
-PORTED = {
-    (): {"--json": "present", "--no-db": "present", "--no-daemon": "present", "--no-auto-flush": "partial",
-         "--actor": "present", "--lock-timeout": "present", "--quiet": "present", "--verbose": "present",
-         "--no-color": "present", "--no-auto-import": "present", "--allow-stale": "present"},
-    # --format: json, and with -q text and CSV (S1.9). The options about text and TOON change nothing beside --json.
-    ("ready",): {"--limit": "present", "--sort": "present", "--include-deferred": "present", "--robot": "present",
-                 "--format": "partial", "--wrap": "present", "--stats": "present"},
-    ("blocked",): {"--limit": "present", "--robot": "present", "--format": "partial", "--detailed": "present",
-                   "--wrap": "present", "--stats": "present"},
-    ("show",): {"[IDS]...": "partial", "--format": "partial", "--wrap": "present", "--no-wrap": "present",
-                "--stats": "present"},
-    ("list",): {"--limit": "present", "--all": "present", "--status": "partial", "--type": "present", "--label": "present",
-                "--format": "partial", "--long": "present", "--pretty": "present", "--tree": "present", "--wrap": "present",
-                "--stats": "present"},
-    ("comments",): {"[ID]": "partial", "--wrap": "present"},
-    ("comments", "list"): {"<ID>": "partial", "--wrap": "present"},
-    ("dep", "cycles"): {"--include-closed": "present", "--blocking-only": "present"},
-    ("search",): {"<QUERY>": "partial", "--limit": "present", "--all": "present", "--format": "partial", "--long": "present",
-                  "--pretty": "present", "--tree": "present", "--wrap": "present", "--stats": "present"},
-    ("comments", "add"): {"<ID>": "partial", "[TEXT]...": "present", "--file": "present", "--author": "present",
-                          "--message": "present"},
-    # --flush-only where there is nothing to export, and --status.
-    ("sync",): {"--flush-only": "partial", "--status": "present", "--robot": "present", "--error-policy": "present",
-                "--export-parallelism": "present", "--allow-external-jsonl": "present", "--manifest": "present",
-                "--orphans": "present", "--rename-prefix": "present"},
-    ("update",): {"[IDS]...": "partial", "--title": "present", "--description": "present", "--description-file": "present",
-                  "--design": "present", "--acceptance-criteria": "present", "--prerequisites": "present", "--notes": "present",
-                  "--append-notes": "present", "--transition-comment": "present", "--status": "partial", "--priority": "present",
-                  "--assignee": "present", "--owner": "present", "--claim": "present", "--if-unchanged": "present",
-                  "--force": "present", "--session": "present", "--agent-name": "present", "--harness": "present",
-                  "--model": "present", "--check-acceptance": "partial", "--uncheck-acceptance": "partial",
-                  "--add-acceptance": "present", "--add-label": "present", "--remove-label": "present", "--set-labels": "present"},
-    ("close",): {"[IDS]...": "partial", "--reason": "present", "--transition-comment": "present", "--force": "present",
-                 "--suggest-next": "present", "--session": "present", "--robot": "present", "--agent-name": "present",
-                 "--harness": "present", "--model": "present", "--bypass-policy": "present", "--bypass-reason": "present"},
-    ("create",): {"[TITLE]": "present", "--title": "present", "--type": "present", "--slug": "partial", "--priority": "present",
-                  "--description": "present", "--description-file": "present", "--assignee": "present", "--owner": "present",
-                  "--labels": "present", "--parent": "partial", "--deps": "partial", "--estimate": "present", "--external-ref": "present",
-                  "--status": "partial", "--acceptance-criteria": "present", "--prerequisites": "present", "--silent": "present",
-                  "--agent-name": "present", "--harness": "present", "--model": "present"},
-    ("dep", "add"): {"<ISSUE>": "partial", "<DEPENDS_ON>": "partial", "--type": "present", "--metadata": "partial"},
-    ("dep", "remove"): {"<ISSUE>": "partial", "<DEPENDS_ON>": "partial", "--type": "present"},
-    ("reopen",): {"[IDS]...": "partial", "--reason": "present", "--robot": "present", "--agent-name": "present",
-                  "--harness": "present", "--model": "present"},
-}
-COMMANDS = {words for words in PORTED if words}
-NOTES = {
-    ("search", "<QUERY>"): "ASCII only (DISC-016); br loses some matches on large trackers (DISC-017)",
-    ("show", "[IDS]..."): "whole ids only (DISC-012)",
-    ("comments", "[ID]"): "whole ids only (DISC-012)",
-    ("comments list", "<ID>"): "whole ids only (DISC-012)",
-    ("list", "--status"): "ASCII only (DISC-013)",
-    ("comments add", "<ID>"): "whole ids only (DISC-012)",
-    ("", "--no-auto-flush"): "a read ignores it; a write refuses it (DISC-019)",
-    ("sync", "--flush-only"): "where there is nothing to export; the rest is refused (DISC-027)",
-    ("update", "[IDS]..."): "whole ids only (DISC-012)",
-    ("update", "--status"): "ASCII only (DISC-013)",
-    ("update", "--check-acceptance"): "a number, or a text in ASCII (DISC-033)",
-    ("update", "--uncheck-acceptance"): "a number, or a text in ASCII (DISC-033)",
-    ("close", "[IDS]..."): "whole ids only (DISC-012); all of them or none (DISC-028)",
-    ("create", "--slug"): "but one that makes the id a wisp's (DISC-029)",
-    ("create", "--parent"): "whole ids only (DISC-012)",
-    ("create", "--deps"): "whole ids only (DISC-012), and none of another project (DISC-007)",
-    ("create", "--status"): "ASCII only (DISC-005), and no tombstone (DISC-029)",
-    ("dep add", "<ISSUE>"): "whole ids only (DISC-012)",
-    ("dep add", "<DEPENDS_ON>"): "whole ids only (DISC-012), and none of another project (DISC-007)",
-    ("dep add", "--metadata"): "some forms of numbers are refused (DISC-010)",
-    ("dep remove", "<ISSUE>"): "whole ids only (DISC-012)",
-    ("dep remove", "<DEPENDS_ON>"): "whole ids only (DISC-012), and none of another project (DISC-007)",
-    ("reopen", "[IDS]..."): "whole ids only (DISC-012)",
-    ("", "--actor"): "who writes; a read takes it and doesn't use it",
-    ("", "--lock-timeout"): "how long a write waits; a read takes it and doesn't use it",
-    ("", "--quiet"): "without JSON it prints nothing (S1.9)",
-    ("", "--no-auto-import"): "where the port answers, the database holds the file (S13.3, DISC-022)",
-    ("", "--allow-stale"): "where the port answers, the database holds the file (S13.3, DISC-022)",
-    ("ready", "--format"): "json; with -q also text (S1.9); toon refused (DISC-024)",
-    ("blocked", "--format"): "json; with -q also text (S1.9); toon refused (DISC-024)",
-    ("show", "--format"): "json; with -q also text (S1.9); toon refused (DISC-024)",
-    ("list", "--format"): "json; with -q also text and csv (S1.9); toon refused (DISC-024)",
-    ("search", "--format"): "json; with -q also text and csv (S1.9); toon refused (DISC-024)",
-}
+
+def read_cases():
+    cases = []
+    for line in pathlib.Path("cases.tsv").read_text(encoding="utf-8").splitlines():
+        if line and not line.startswith("#"):
+            name, args = line.split("\t")[:2]
+            cases.append((name, [a for a in json.loads(args) if isinstance(a, str)]))
+    refused = {}
+    for line in pathlib.Path("differences.tsv").read_text(encoding="utf-8").splitlines():
+        if line and not line.startswith("#") and "\t" in line:
+            name, why = line.split("\t")[:2]
+            refused[name] = why.split()[0] if why.split() else why
+    return cases, refused
+
+
+def command_and_rest(args, global_values):
+    """The arguments without the leading markers and global options (and their values): the command's words and what follows."""
+    rest = [a for a in args if not a.startswith("@")]
+    i = 0
+    while i < len(rest) and rest[i].startswith("-"):
+        i += 2 if rest[i] in global_values else 1
+    return rest[i:]
+
+
+def names(args, option):
+    forms = {option["flag"]} | ({option["short"]} if option.get("short") else set())
+    return any(a in forms or a.split("=", 1)[0] in forms for a in args)
+
+
+def row(hits, refused):
+    numbers = {}
+    for name in hits:
+        if name in refused:
+            numbers[refused[name]] = numbers.get(refused[name], 0) + 1
+    answered = len(hits) - sum(numbers.values())
+    if not hits:
+        state = "no case"
+    elif not numbers:
+        state = "answered"
+    elif answered:
+        state = "partial"
+    else:
+        state = "refused"
+    note = ", ".join(f"{number} {count}" for number, count in sorted(numbers.items()))
+    return state, answered, len(hits) - answered, note
 
 
 def main():
@@ -103,32 +71,31 @@ def main():
     usage = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
     commands = dict(usage["commands"])
     options = dict(usage["options"])
-    cases = pathlib.Path("cases.tsv").read_text(encoding="utf-8")
+    cases, refused = read_cases()
     globals_ = {o["flag"] for o in surface[0]["options"]}
-    print("command\toption\tuses_30d\tstate\tnote")
-    missing_case = []
+    global_values = set()
+    for o in surface[0]["options"]:
+        if o["value"]:
+            global_values |= {o["flag"]} | ({o["short"]} if o.get("short") else set())
+    split = [(name, command_and_rest(args, global_values), args) for name, args in cases]
+    print("command\toption\tuses_30d\tstate\tanswered\trefused\tnote")
     for entry in surface:
-        words = tuple(entry["words"])
-        name = " ".join(words)
+        words = list(entry["words"])
+        label = " ".join(words)
         if words:
-            state = "present" if words in COMMANDS else "missing"
-            if entry.get("subcommands") and words not in COMMANDS:
+            mine = [(name, rest[len(words):]) for name, rest, _ in split if rest[:len(words)] == words]
+            state, answered, refused_n, note = row([name for name, _ in mine], refused)
+            if entry.get("subcommands") and state == "no case":
                 state = "group"
-            print(f"{name}\t\t{commands.get(name, 0)}\t{state}\t")
+            print(f"{label}\t\t{commands.get(label, 0)}\t{state}\t{answered}\t{refused_n}\t{note}")
+        else:
+            mine = [(name, args) for name, _, args in split]
         for option in entry["options"]:
             flag = option["flag"]
-            if words and flag in globals_ or flag in ("--help", "--version"):
+            if not flag.startswith("-") or flag in ("--help", "--version") or words and flag in globals_:
                 continue
-            state = PORTED.get(words, {}).get(flag, "missing")
-            uses = options.get(f"{name} {flag}", 0) if flag.startswith("-") else ""
-            note = NOTES.get((name, flag), "")
-            if state in ("present", "partial") and flag.startswith("--") and not words == () and f'"{flag}"' not in cases:
-                short = option["short"]
-                if not (short and f'"{short}"' in cases):
-                    missing_case.append(f"{name} {flag}")
-            print(f"{name or '(global)'}\t{flag}\t{uses}\t{state}\t{note}")
-    if missing_case:
-        sys.exit("present, but in no case of cases.tsv: " + ", ".join(missing_case))
+            state, answered, refused_n, note = row([name for name, rest in mine if names(rest, option)], refused)
+            print(f"{label or '(global)'}\t{flag}\t{options.get(f'{label} {flag}', 0)}\t{state}\t{answered}\t{refused_n}\t{note}")
 
 
 if __name__ == "__main__":
