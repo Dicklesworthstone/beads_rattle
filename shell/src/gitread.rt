@@ -1,0 +1,3505 @@
+//! Pure-Rattle reader for `.git` repositories (S44, round 2: DISC-047 and DISC-050).
+//! Reads loose objects, packfiles v2 (`.idx` v2 + `.pack` v2 with OFS_DELTA/REF_DELTA),
+//! refs & `packed-refs`, commits/trees/tags, `.git/index` v2/v3/v4, `.git/config`,
+//! `.gitignore`/`info/exclude`, and `.gitattributes`/`info/attributes`, for both SHA-1 and SHA-256.
+
+use crate::write::sha256;
+use beads_rattle::gitread::{activity_of, Activity, CommitDiff, CommitMsg, GitIdentity, GitStage, VcsExport, VcsRuntime};
+use beads_rattle::text::{is_same, lowered};
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::ffi::OsStr;
+use std::fs;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+const MAX_INFLATE: usize = 64 * 1024 * 1024;
+const MAX_DELTA_DEPTH: usize = 100;
+const MAX_SYMREF_DEPTH: usize = 16;
+
+// ---- Safe slice, integer, and hex helpers
+
+fn byte(data: &[u8], i: usize) -> u8 {
+    match data.get(i) {
+        Some(&b) => b,
+        None => 0,
+    }
+}
+
+fn get_u16(data: &[u16], i: usize) -> u16 {
+    match data.get(i) {
+        Some(&v) => v,
+        None => 0,
+    }
+}
+
+fn set_u16(data: &mut [u16], i: usize, val: u16) {
+    if let Some(slot) = data.get_mut(i) {
+        *slot = val;
+    }
+}
+
+fn get_u32(data: &[u32], i: usize) -> u32 {
+    match data.get(i) {
+        Some(&v) => v,
+        None => 0,
+    }
+}
+
+fn set_u32(data: &mut [u32], i: usize, val: u32) {
+    if let Some(slot) = data.get_mut(i) {
+        *slot = val;
+    }
+}
+
+fn set_u8(data: &mut [u8], i: usize, val: u8) {
+    if let Some(slot) = data.get_mut(i) {
+        *slot = val;
+    }
+}
+
+fn u16_be(data: &[u8], at: usize) -> u16 {
+    (u16::from(byte(data, at)) << 8) | u16::from(byte(data, at.wrapping_add(1)))
+}
+
+fn u32_be(data: &[u8], at: usize) -> u32 {
+    (u32::from(byte(data, at)) << 24)
+        | (u32::from(byte(data, at.wrapping_add(1))) << 16)
+        | (u32::from(byte(data, at.wrapping_add(2))) << 8)
+        | u32::from(byte(data, at.wrapping_add(3)))
+}
+
+fn u64_be(data: &[u8], at: usize) -> u64 {
+    (u64::from(u32_be(data, at)) << 32) | u64::from(u32_be(data, at.wrapping_add(4)))
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    if 48 <= b && b <= 57 {
+        Some(b.wrapping_sub(48))
+    } else if 97 <= b && b <= 102 {
+        Some(b.wrapping_sub(87))
+    } else if 65 <= b && b <= 70 {
+        Some(b.wrapping_sub(55))
+    } else {
+        None
+    }
+}
+
+fn hex_digit(v: u8) -> u8 {
+    match b"0123456789abcdef".get(usize::from(v & 15)) {
+        Some(&c) => c,
+        None => 48,
+    }
+}
+
+#[partial]
+fn bytes_to_hex(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &b in raw {
+        out.push(hex_digit(b >> 4));
+        out.push(hex_digit(b & 15));
+    }
+    out
+}
+
+#[partial]
+fn hex_to_bytes(hex: &[u8]) -> Option<Vec<u8>> {
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < hex.len() {
+        let hi = hex_nibble(byte(hex, i))?;
+        let lo = hex_nibble(byte(hex, i.wrapping_add(1)))?;
+        out.push((hi << 4) | lo);
+        i = i.wrapping_add(2);
+    }
+    Some(out)
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+#[partial]
+fn trim_ascii(bytes: &[u8]) -> &[u8] {
+    let mut s = 0usize;
+    while s < bytes.len() && is_ascii_ws(byte(bytes, s)) {
+        s = s.wrapping_add(1);
+    }
+    let mut e = bytes.len();
+    while e > s && is_ascii_ws(byte(bytes, e.saturating_sub(1))) {
+        e = e.saturating_sub(1);
+    }
+    bytes.get(s..e).unwrap_or(b"")
+}
+
+#[partial]
+fn starts_with(text: &[u8], pre: &[u8]) -> bool {
+    match text.get(..pre.len()) {
+        Some(h) => is_same(h, pre),
+        None => false,
+    }
+}
+
+#[partial]
+fn ends_with(text: &[u8], suf: &[u8]) -> bool {
+    if text.len() < suf.len() {
+        return false;
+    }
+    match text.get(text.len().saturating_sub(suf.len())..) {
+        Some(t) => is_same(t, suf),
+        None => false,
+    }
+}
+
+#[partial]
+fn parse_i64_ascii(s: &[u8]) -> Option<i64> {
+    if s.len() == 0 {
+        return None;
+    }
+    let (neg, digits) = if byte(s, 0) == 45 {
+        (true, s.get(1..).unwrap_or(b""))
+    } else if byte(s, 0) == 43 {
+        (false, s.get(1..).unwrap_or(b""))
+    } else {
+        (false, s)
+    };
+    if digits.len() == 0 {
+        return None;
+    }
+    let mut val = 0u64;
+    let limit: u64 = if neg { 9223372036854775808 } else { 9223372036854775807 };
+    for &b in digits {
+        if b < 48 || 57 < b {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u64::from(b.wrapping_sub(48)))?;
+        if val > limit {
+            return None;
+        }
+    }
+    if neg {
+        if val == 9223372036854775808 {
+            Some(i64::MIN)
+        } else {
+            let pos = i64::try_from(val).ok()?;
+            Some(pos.wrapping_neg())
+        }
+    } else {
+        i64::try_from(val).ok()
+    }
+}
+
+#[partial]
+fn parse_usize_ascii(s: &[u8]) -> Option<usize> {
+    if s.len() == 0 {
+        return None;
+    }
+    let mut val = 0usize;
+    for &b in s {
+        if b < 48 || 57 < b {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(usize::from(b.wrapping_sub(48)))?;
+    }
+    Some(val)
+}
+
+#[partial]
+fn parse_octal_u32(s: &[u8]) -> Option<u32> {
+    if s.len() == 0 {
+        return None;
+    }
+    let mut val = 0u32;
+    for &b in s {
+        if b < 48 || 55 < b {
+            return None;
+        }
+        val = val.checked_mul(8)?.checked_add(u32::from(b.wrapping_sub(48)))?;
+    }
+    Some(val)
+}
+
+#[partial]
+fn mode_to_six_octal(mode: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    for shift in [15u32, 12, 9, 6, 3, 0] {
+        let d = u8::try_from(mode.wrapping_shr(shift) & 7).unwrap_or(0);
+        out.push(48u8.wrapping_add(d));
+    }
+    out
+}
+
+/// First 7 Unicode scalar values (matching `str::chars().take(7)`).
+#[partial]
+pub fn short_ref_label(raw: &[u8]) -> Vec<u8> {
+    let s = String::from_utf8_lossy(raw);
+    let mut out = String::new();
+    let mut count = 0usize;
+    for ch in s.chars() {
+        if count >= 7 {
+            break;
+        }
+        out.push(ch);
+        count = count.wrapping_add(1);
+    }
+    out.into_bytes()
+}
+
+// ---- SHA-1 (FIPS 180-4) and Git blob hashing
+
+#[partial]
+fn sha1_raw(data: &[u8]) -> Vec<u8> {
+    let mut h0: u32 = 0x67452301;
+    let mut h1: u32 = 0xEFCDAB89;
+    let mut h2: u32 = 0x98BADCFE;
+    let mut h3: u32 = 0x10325476;
+    let mut h4: u32 = 0xC3D2E1F0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    for shift in [56u32, 48, 40, 32, 24, 16, 8, 0] {
+        msg.push(u8::try_from(bit_len.wrapping_shr(shift) & 0xff).unwrap_or(0));
+    }
+
+    let mut w = [0u32; 80];
+    let mut chunk = 0usize;
+    while chunk < msg.len() {
+        let mut t = 0usize;
+        while t < 16 {
+            set_u32(&mut w, t, u32_be(&msg, chunk.wrapping_add(t.wrapping_mul(4))));
+            t = t.wrapping_add(1);
+        }
+        while t < 80 {
+            let v = (get_u32(&w, t.wrapping_sub(3))
+                ^ get_u32(&w, t.wrapping_sub(8))
+                ^ get_u32(&w, t.wrapping_sub(14))
+                ^ get_u32(&w, t.wrapping_sub(16)))
+            .rotate_left(1);
+            set_u32(&mut w, t, v);
+            t = t.wrapping_add(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        t = 0;
+        while t < 80 {
+            let (f, k) = if t < 20 {
+                ((b & c) | ((!b) & d), 0x5A827999u32)
+            } else if t < 40 {
+                (b ^ c ^ d, 0x6ED9EBA1u32)
+            } else if t < 60 {
+                ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32)
+            } else {
+                (b ^ c ^ d, 0xCA62C1D6u32)
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(get_u32(&w, t));
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+            t = t.wrapping_add(1);
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+        chunk = chunk.wrapping_add(64);
+    }
+
+    let mut out = Vec::new();
+    for word in [h0, h1, h2, h3, h4] {
+        for shift in [24u32, 16, 8, 0] {
+            out.push(u8::try_from(word.wrapping_shr(shift) & 0xff).unwrap_or(0));
+        }
+    }
+    out
+}
+
+#[partial]
+fn hash_raw(data: &[u8], is_sha256: bool) -> Vec<u8> {
+    if is_sha256 {
+        hex_to_bytes(&sha256(data)).unwrap_or_else(Vec::new)
+    } else {
+        sha1_raw(data)
+    }
+}
+
+#[partial]
+fn git_blob_hash_hex(data: &[u8], is_sha256: bool) -> Vec<u8> {
+    let mut framed = format!("blob {}\0", data.len()).into_bytes();
+    framed.extend_from_slice(data);
+    if is_sha256 {
+        sha256(&framed)
+    } else {
+        bytes_to_hex(&sha1_raw(&framed))
+    }
+}
+
+// ---- Zlib (RFC 1950) + DEFLATE (RFC 1951) Inflate
+
+#[derive(Drop)]
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    buf: u64,
+    bits: u32,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8], pos: usize) -> Self {
+        BitReader { data, pos, buf: 0, bits: 0 }
+    }
+
+    #[partial]
+    fn fill(&mut self, need: u32) -> bool {
+        if need > 56 {
+            return false;
+        }
+        while self.bits < need {
+            let Some(&b) = self.data.get(self.pos) else {
+                return false;
+            };
+            self.pos = self.pos.wrapping_add(1);
+            self.buf |= u64::from(b).wrapping_shl(self.bits);
+            self.bits = self.bits.wrapping_add(8);
+        }
+        true
+    }
+
+    #[partial]
+    fn read_bits(&mut self, n: u32) -> Option<u32> {
+        if n == 0 {
+            return Some(0);
+        }
+        if n > 24 || !self.fill(n) {
+            return None;
+        }
+        let mask = (1u64.wrapping_shl(n)).wrapping_sub(1);
+        let val = u32::try_from(self.buf & mask).ok()?;
+        self.buf = self.buf.wrapping_shr(n);
+        self.bits = self.bits.saturating_sub(n);
+        Some(val)
+    }
+
+    fn align_byte(&mut self) {
+        let drop_bits = self.bits & 7;
+        self.buf = self.buf.wrapping_shr(drop_bits);
+        self.bits = self.bits.saturating_sub(drop_bits);
+    }
+
+    #[partial]
+    fn read_aligned_byte(&mut self) -> Option<u8> {
+        if self.bits >= 8 {
+            let v = u8::try_from(self.buf & 0xff).unwrap_or(0);
+            self.buf = self.buf.wrapping_shr(8);
+            self.bits = self.bits.saturating_sub(8);
+            return Some(v);
+        }
+        let &b = self.data.get(self.pos)?;
+        self.pos = self.pos.wrapping_add(1);
+        Some(b)
+    }
+
+    fn byte_offset(&self) -> usize {
+        self.pos.saturating_sub(usize::try_from(self.bits / 8).unwrap_or(0))
+    }
+}
+
+#[derive(Drop)]
+struct HuffTable {
+    count: [u16; 16],
+    first_code: [u32; 16],
+    first_sym: [u16; 16],
+    syms: Vec<u16>,
+    max_bits: usize,
+}
+
+#[partial]
+fn build_huffman(lengths: &[u8]) -> Option<HuffTable> {
+    let mut count = [0u16; 16];
+    let mut max_bits = 0usize;
+    for &len in lengths {
+        let l = usize::from(len);
+        if l > 15 {
+            return None;
+        }
+        if l > 0 {
+            let next_c = get_u16(&count, l).checked_add(1)?;
+            set_u16(&mut count, l, next_c);
+            if l > max_bits {
+                max_bits = l;
+            }
+        }
+    }
+    let mut first_code = [0u32; 16];
+    let mut first_sym = [0u16; 16];
+    let mut code = 0u32;
+    let mut total = 0u16;
+    let mut l = 1usize;
+    while l <= 15 {
+        code = code.wrapping_shl(1);
+        set_u32(&mut first_code, l, code);
+        set_u16(&mut first_sym, l, total);
+        let c = get_u16(&count, l);
+        code = code.checked_add(u32::from(c))?;
+        let cap = 1u32.wrapping_shl(u32::try_from(l).unwrap_or(0));
+        if code > cap {
+            return None;
+        }
+        total = total.checked_add(c)?;
+        l = l.wrapping_add(1);
+    }
+    let mut syms = vec![0u16; usize::from(total)];
+    let mut next_idx = first_sym;
+    let mut sym = 0usize;
+    while sym < lengths.len() {
+        let len = usize::from(byte(lengths, sym));
+        if len > 0 {
+            let slot = usize::from(get_u16(&next_idx, len));
+            if slot >= syms.len() {
+                return None;
+            }
+            set_u16(&mut syms, slot, u16::try_from(sym).ok()?);
+            let bumped = get_u16(&next_idx, len).wrapping_add(1);
+            set_u16(&mut next_idx, len, bumped);
+        }
+        sym = sym.wrapping_add(1);
+    }
+    Some(HuffTable { count, first_code, first_sym, syms, max_bits })
+}
+
+#[partial]
+fn decode_huffman(br: &mut BitReader, tbl: &HuffTable) -> Option<u16> {
+    if tbl.max_bits == 0 || tbl.max_bits > 15 {
+        return None;
+    }
+    let mut code = 0u32;
+    let mut len = 1usize;
+    while len <= tbl.max_bits {
+        let bit = br.read_bits(1)?;
+        code = code.wrapping_shl(1) | bit;
+        let fc = get_u32(&tbl.first_code, len);
+        let cnt = u32::from(get_u16(&tbl.count, len));
+        if code >= fc && code.wrapping_sub(fc) < cnt {
+            let idx = usize::from(get_u16(&tbl.first_sym, len))
+                .wrapping_add(usize::try_from(code.wrapping_sub(fc)).ok()?);
+            return tbl.syms.get(idx).copied();
+        }
+        len = len.wrapping_add(1);
+    }
+    None
+}
+
+#[partial]
+fn adler32(data: &[u8]) -> u32 {
+    let (mut s1, mut s2) = (1u32, 0u32);
+    for &b in data {
+        s1 = s1.wrapping_add(u32::from(b)) % 65521;
+        s2 = s2.wrapping_add(s1) % 65521;
+    }
+    s2.wrapping_shl(16) | s1
+}
+
+#[partial]
+fn zlib_inflate(input: &[u8], max_out: usize) -> Option<(Vec<u8>, usize)> {
+    if input.len() < 6 {
+        return None;
+    }
+    let cmf = byte(input, 0);
+    let flg = byte(input, 1);
+    if (cmf & 0x0f) != 8 || (cmf >> 4) > 7 {
+        return None;
+    }
+    if ((u16::from(cmf) << 8) | u16::from(flg)) % 31 != 0 {
+        return None;
+    }
+    if (flg & 0x20) != 0 {
+        return None;
+    }
+
+    let len_base: [u16; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+    ];
+    let len_extra: [u8; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    let dist_base: [u16; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    let dist_extra: [u8; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+    ];
+    let cl_order: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+    let mut br = BitReader::new(input, 2);
+    let mut out = Vec::new();
+    loop {
+        let bfinal = br.read_bits(1)?;
+        let btype = br.read_bits(2)?;
+        if btype == 0 {
+            br.align_byte();
+            let lo = u16::from(br.read_aligned_byte()?);
+            let hi = u16::from(br.read_aligned_byte()?);
+            let nlo = u16::from(br.read_aligned_byte()?);
+            let nhi = u16::from(br.read_aligned_byte()?);
+            let len = lo | (hi << 8);
+            let nlen = nlo | (nhi << 8);
+            if len != !nlen {
+                return None;
+            }
+            if out.len().saturating_add(usize::from(len)) > max_out {
+                return None;
+            }
+            let mut k = 0u16;
+            while k < len {
+                out.push(br.read_aligned_byte()?);
+                k = k.wrapping_add(1);
+            }
+        } else if btype == 1 || btype == 2 {
+            let (lit_tbl, dist_tbl) = if btype == 1 {
+                let mut lit_lens = vec![0u8; 288];
+                let mut i = 0usize;
+                while i < 288 {
+                    let lv = if i <= 143 { 8u8 } else if i <= 255 { 9 } else if i <= 279 { 7 } else { 8 };
+                    set_u8(&mut lit_lens, i, lv);
+                    i = i.wrapping_add(1);
+                }
+                let dist_lens = vec![5u8; 32];
+                (build_huffman(&lit_lens)?, build_huffman(&dist_lens)?)
+            } else {
+                let hlit = usize::try_from(br.read_bits(5)?).ok()?.wrapping_add(257);
+                let hdist = usize::try_from(br.read_bits(5)?).ok()?.wrapping_add(1);
+                let hclen = usize::try_from(br.read_bits(4)?).ok()?.wrapping_add(4);
+                if hlit > 286 || hdist > 30 || hclen > 19 {
+                    return None;
+                }
+                let mut cl_lens = [0u8; 19];
+                let mut i = 0usize;
+                while i < hclen {
+                    let ord = match cl_order.get(i) {
+                        Some(&v) => v,
+                        None => return None,
+                    };
+                    set_u8(&mut cl_lens, ord, u8::try_from(br.read_bits(3)?).unwrap_or(0));
+                    i = i.wrapping_add(1);
+                }
+                let cl_tbl = build_huffman(&cl_lens)?;
+                let mut all_lens = Vec::new();
+                let need_lens = hlit.wrapping_add(hdist);
+                while all_lens.len() < need_lens {
+                    let sym = decode_huffman(&mut br, &cl_tbl)?;
+                    if sym <= 15 {
+                        all_lens.push(u8::try_from(sym).unwrap_or(0));
+                    } else if sym == 16 {
+                        let &prev = all_lens.last()?;
+                        let rep = usize::try_from(br.read_bits(2)?).ok()?.wrapping_add(3);
+                        let mut k = 0usize;
+                        while k < rep {
+                            all_lens.push(prev);
+                            k = k.wrapping_add(1);
+                        }
+                    } else if sym == 17 {
+                        let rep = usize::try_from(br.read_bits(3)?).ok()?.wrapping_add(3);
+                        let mut k = 0usize;
+                        while k < rep {
+                            all_lens.push(0);
+                            k = k.wrapping_add(1);
+                        }
+                    } else if sym == 18 {
+                        let rep = usize::try_from(br.read_bits(7)?).ok()?.wrapping_add(11);
+                        let mut k = 0usize;
+                        while k < rep {
+                            all_lens.push(0);
+                            k = k.wrapping_add(1);
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                if all_lens.len() != need_lens {
+                    return None;
+                }
+                (build_huffman(all_lens.get(..hlit)?)?, build_huffman(all_lens.get(hlit..)?)?)
+            };
+            loop {
+                let sym = decode_huffman(&mut br, &lit_tbl)?;
+                if sym < 256 {
+                    if out.len() >= max_out {
+                        return None;
+                    }
+                    out.push(u8::try_from(sym).unwrap_or(0));
+                } else if sym == 256 {
+                    break;
+                } else if sym <= 285 {
+                    let lidx = usize::from(sym.wrapping_sub(257));
+                    let lb = usize::from(get_u16(&len_base, lidx));
+                    let le = u32::from(byte(&len_extra, lidx));
+                    let length = lb.wrapping_add(usize::try_from(br.read_bits(le)?).ok()?);
+                    let dsym = usize::from(decode_huffman(&mut br, &dist_tbl)?);
+                    if dsym >= 30 {
+                        return None;
+                    }
+                    let db = usize::from(get_u16(&dist_base, dsym));
+                    let de = u32::from(byte(&dist_extra, dsym));
+                    let dist = db.wrapping_add(usize::try_from(br.read_bits(de)?).ok()?);
+                    if dist == 0 || dist > out.len() || out.len().saturating_add(length) > max_out {
+                        return None;
+                    }
+                    let mut k = 0usize;
+                    while k < length {
+                        let b = byte(&out, out.len().saturating_sub(dist));
+                        out.push(b);
+                        k = k.wrapping_add(1);
+                    }
+                } else {
+                    return None;
+                }
+            }
+        } else {
+            return None;
+        }
+        if bfinal != 0 {
+            break;
+        }
+    }
+    br.align_byte();
+    let b0 = u32::from(br.read_aligned_byte()?);
+    let b1 = u32::from(br.read_aligned_byte()?);
+    let b2 = u32::from(br.read_aligned_byte()?);
+    let b3 = u32::from(br.read_aligned_byte()?);
+    let expected = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+    if adler32(&out) != expected {
+        return None;
+    }
+    Some((out, br.byte_offset()))
+}
+
+// ---- Git Config Parser
+
+#[derive(Clone, Drop)]
+struct ConfigEntry {
+    section: Vec<u8>,
+    subsection: Vec<u8>,
+    key: Vec<u8>,
+    value: Vec<u8>,
+}
+
+#[partial]
+fn parse_config_bytes(data: &[u8], out: &mut Vec<ConfigEntry>) {
+    let mut section = Vec::new();
+    let mut subsection = Vec::new();
+    let mut i = 0usize;
+    let n = data.len();
+    while i < n {
+        while i < n && (byte(data, i) == 32 || byte(data, i) == 9 || byte(data, i) == 10 || byte(data, i) == 13) {
+            i = i.wrapping_add(1);
+        }
+        if i >= n {
+            break;
+        }
+        let ch = byte(data, i);
+        if ch == 35 || ch == 59 {
+            while i < n && byte(data, i) != 10 {
+                i = i.wrapping_add(1);
+            }
+            continue;
+        }
+        if ch == 91 {
+            i = i.wrapping_add(1);
+            let mut sec = Vec::new();
+            let mut sub = Vec::new();
+            while i < n && byte(data, i) != 93 && byte(data, i) != 32 && byte(data, i) != 9 && byte(data, i) != 10 {
+                let c = byte(data, i);
+                sec.push(if 65 <= c && c <= 90 { c.wrapping_add(32) } else { c });
+                i = i.wrapping_add(1);
+            }
+            while i < n && (byte(data, i) == 32 || byte(data, i) == 9) {
+                i = i.wrapping_add(1);
+            }
+            if i < n && byte(data, i) == 34 {
+                i = i.wrapping_add(1);
+                while i < n && byte(data, i) != 34 && byte(data, i) != 10 {
+                    if byte(data, i) == 92 && i.wrapping_add(1) < n {
+                        i = i.wrapping_add(1);
+                        sub.push(byte(data, i));
+                    } else {
+                        sub.push(byte(data, i));
+                    }
+                    i = i.wrapping_add(1);
+                }
+                if i < n && byte(data, i) == 34 {
+                    i = i.wrapping_add(1);
+                }
+            }
+            while i < n && byte(data, i) != 93 && byte(data, i) != 10 {
+                i = i.wrapping_add(1);
+            }
+            if i < n && byte(data, i) == 93 {
+                i = i.wrapping_add(1);
+            }
+            section = sec;
+            subsection = sub;
+            continue;
+        }
+        let mut key = Vec::new();
+        while i < n
+            && byte(data, i) != 61
+            && byte(data, i) != 10
+            && byte(data, i) != 13
+            && byte(data, i) != 35
+            && byte(data, i) != 59
+        {
+            let c = byte(data, i);
+            key.push(if 65 <= c && c <= 90 { c.wrapping_add(32) } else { c });
+            i = i.wrapping_add(1);
+        }
+        let key = trim_ascii(&key).to_vec();
+        let val = if i < n && byte(data, i) == 61 {
+            i = i.wrapping_add(1);
+            let mut v = Vec::new();
+            let mut in_quote = false;
+            let mut trailing_ws = 0usize;
+            while i < n {
+                let c = byte(data, i);
+                if c == 10 {
+                    i = i.wrapping_add(1);
+                    break;
+                }
+                if c == 13 && i.wrapping_add(1) < n && byte(data, i.wrapping_add(1)) == 10 {
+                    i = i.wrapping_add(2);
+                    break;
+                }
+                if !in_quote && (c == 35 || c == 59) {
+                    while i < n && byte(data, i) != 10 {
+                        i = i.wrapping_add(1);
+                    }
+                    break;
+                }
+                if c == 92 {
+                    if i.wrapping_add(1) < n && byte(data, i.wrapping_add(1)) == 10 {
+                        i = i.wrapping_add(2);
+                        continue;
+                    }
+                    if i.wrapping_add(2) < n
+                        && byte(data, i.wrapping_add(1)) == 13
+                        && byte(data, i.wrapping_add(2)) == 10
+                    {
+                        i = i.wrapping_add(3);
+                        continue;
+                    }
+                    if i.wrapping_add(1) < n {
+                        i = i.wrapping_add(1);
+                        let esc = byte(data, i);
+                        let mapped = match esc {
+                            110 => 10,
+                            116 => 9,
+                            98 => 8,
+                            _ => esc,
+                        };
+                        v.push(mapped);
+                        trailing_ws = 0;
+                        i = i.wrapping_add(1);
+                        continue;
+                    }
+                }
+                if c == 34 {
+                    in_quote = !in_quote;
+                    trailing_ws = 0;
+                    i = i.wrapping_add(1);
+                    continue;
+                }
+                if !in_quote && (c == 32 || c == 9) {
+                    if v.len() > 0 {
+                        v.push(c);
+                        trailing_ws = trailing_ws.saturating_add(1);
+                    }
+                } else {
+                    v.push(c);
+                    trailing_ws = 0;
+                }
+                i = i.wrapping_add(1);
+            }
+            if trailing_ws > 0 && trailing_ws <= v.len() {
+                v.truncate(v.len().saturating_sub(trailing_ws));
+            }
+            v
+        } else {
+            while i < n && byte(data, i) != 10 {
+                i = i.wrapping_add(1);
+            }
+            b"true".to_vec()
+        };
+        if key.len() > 0 && section.len() > 0 {
+            out.push(ConfigEntry {
+                section: section.clone(),
+                subsection: subsection.clone(),
+                key,
+                value: val,
+            });
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn parse_config_file(path: &Path, out: &mut Vec<ConfigEntry>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    let Ok(raw) = fs::read(path) else {
+        return;
+    };
+    let mut local = Vec::new();
+    parse_config_bytes(&raw, &mut local);
+    let base_dir = path.parent();
+    for entry in local {
+        let is_include = is_same(&entry.section, b"include")
+            && entry.subsection.len() == 0
+            && is_same(&entry.key, b"path");
+        if is_include {
+            let inc_str = OsStr::from_bytes(&entry.value);
+            let inc_path = if starts_with(&entry.value, b"~/") {
+                if let Some(home) = env::var_os("HOME") {
+                    PathBuf::from(home).join(OsStr::from_bytes(entry.value.get(2..).unwrap_or(b"")))
+                } else {
+                    PathBuf::from(inc_str)
+                }
+            } else if byte(&entry.value, 0) == 47 {
+                PathBuf::from(inc_str)
+            } else if let Some(dir) = base_dir {
+                dir.join(inc_str)
+            } else {
+                PathBuf::from(inc_str)
+            };
+            parse_config_file(&inc_path, out, depth.wrapping_add(1));
+        } else {
+            out.push(entry);
+        }
+    }
+}
+
+#[partial]
+fn config_get<'a>(entries: &'a [ConfigEntry], section: &[u8], key: &[u8]) -> Option<&'a [u8]> {
+    let mut found = None;
+    for e in entries {
+        if is_same(&e.section, section) && e.subsection.len() == 0 && is_same(&e.key, key) {
+            found = Some(e.value.as_slice());
+        }
+    }
+    found
+}
+
+#[partial]
+fn parse_git_bool(val: &[u8]) -> Option<bool> {
+    let low = lowered(trim_ascii(val));
+    if is_same(&low, b"true") || is_same(&low, b"yes") || is_same(&low, b"on") || is_same(&low, b"1") {
+        Some(true)
+    } else if is_same(&low, b"false") || is_same(&low, b"no") || is_same(&low, b"off") || is_same(&low, b"0") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+#[unconfined]
+#[partial]
+fn load_effective_config(common_dir: &Path, git_dir: &Path, has_wt_cfg: bool) -> Vec<ConfigEntry> {
+    let mut entries = Vec::new();
+    let no_sys = match env::var("GIT_CONFIG_NOSYSTEM") {
+        Ok(v) => parse_git_bool(v.as_bytes()).unwrap_or(false),
+        Err(_) => false,
+    };
+    if !no_sys {
+        if let Some(p) = env::var_os("GIT_CONFIG_SYSTEM") {
+            if !p.is_empty() {
+                parse_config_file(Path::new(&p), &mut entries, 0);
+            }
+        } else {
+            parse_config_file(Path::new("/etc/gitconfig"), &mut entries, 0);
+        }
+    }
+    if let Some(p) = env::var_os("GIT_CONFIG_GLOBAL") {
+        if !p.is_empty() {
+            parse_config_file(Path::new(&p), &mut entries, 0);
+        }
+    } else {
+        if let Some(xdg) = env::var_os("XDG_CONFIG_HOME") {
+            if !xdg.is_empty() {
+                parse_config_file(&PathBuf::from(xdg).join("git/config"), &mut entries, 0);
+            }
+        } else if let Some(home) = env::var_os("HOME") {
+            parse_config_file(&PathBuf::from(&home).join(".config/git/config"), &mut entries, 0);
+        }
+        if let Some(home) = env::var_os("HOME") {
+            parse_config_file(&PathBuf::from(home).join(".gitconfig"), &mut entries, 0);
+        }
+    }
+    parse_config_file(&common_dir.join("config"), &mut entries, 0);
+    if has_wt_cfg {
+        parse_config_file(&git_dir.join("config.worktree"), &mut entries, 0);
+    }
+    if let Ok(cnt_s) = env::var("GIT_CONFIG_COUNT") {
+        if let Some(cnt) = parse_usize_ascii(cnt_s.as_bytes()) {
+            let mut idx = 0usize;
+            while idx < cnt {
+                if let (Ok(k), Ok(v)) = (
+                    env::var(format!("GIT_CONFIG_KEY_{idx}")),
+                    env::var(format!("GIT_CONFIG_VALUE_{idx}")),
+                ) {
+                    let kb = k.as_bytes();
+                    if let Some(dot) = kb.iter().position(|&b| b == 46) {
+                        if let Some(rdot) = kb.iter().rposition(|&b| b == 46) {
+                            let sec = lowered(kb.get(..dot).unwrap_or(b""));
+                            let sub = if dot < rdot {
+                                kb.get(dot.wrapping_add(1)..rdot).unwrap_or(b"").to_vec()
+                            } else {
+                                Vec::new()
+                            };
+                            let key = lowered(kb.get(rdot.wrapping_add(1)..).unwrap_or(b""));
+                            entries.push(ConfigEntry {
+                                section: sec,
+                                subsection: sub,
+                                key,
+                                value: v.into_bytes(),
+                            });
+                        }
+                    }
+                }
+                idx = idx.wrapping_add(1);
+            }
+        }
+    }
+    entries
+}
+
+// ---- Packfiles v2 + `.idx` v2
+
+#[derive(Drop)]
+struct PackIndex {
+    idx_data: Vec<u8>,
+    pack_path: PathBuf,
+    pack_data: Option<Vec<u8>>,
+    total: usize,
+    hash_len: usize,
+}
+
+#[derive(Drop)]
+struct GitRepo {
+    work_tree: Option<PathBuf>,
+    repo_root: Option<PathBuf>,
+    git_dir: PathBuf,
+    common_dir: PathBuf,
+    is_bare: bool,
+    is_sha256: bool,
+    hash_len: usize,
+    has_wt_cfg: bool,
+    core_abbrev: Option<usize>,
+    repo_config: Vec<ConfigEntry>,
+    alt_obj_dirs: Vec<PathBuf>,
+    packs_loaded: bool,
+    packs: Vec<PackIndex>,
+    obj_cache: HashMap<Vec<u8>, (u8, Vec<u8>)>,
+}
+
+#[derive(Drop)]
+enum RepoFind {
+    NotFound,
+    Broken,
+    Unsupported,
+    Valid(GitRepo),
+}
+
+#[unconfined]
+#[partial]
+fn is_valid_head_file(git_dir: &Path) -> bool {
+    let Ok(raw) = fs::read(git_dir.join("HEAD")) else {
+        return false;
+    };
+    let trimmed = trim_ascii(&raw);
+    if trimmed.len() == 0 {
+        return false;
+    }
+    if starts_with(trimmed, b"ref:") {
+        let target = trim_ascii(trimmed.get(4..).unwrap_or(b""));
+        return target.len() > 0;
+    }
+    if trimmed.len() != 40 && trimmed.len() != 64 {
+        return false;
+    }
+    for &b in trimmed {
+        if hex_nibble(b).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+#[unconfined]
+#[partial]
+fn open_git_dir(git_dir: PathBuf, work_tree_opt: Option<PathBuf>, from_env: bool) -> RepoFind {
+    let Ok(git_dir) = fs::canonicalize(&git_dir) else {
+        return RepoFind::Broken;
+    };
+    let common_dir = match fs::read(git_dir.join("commondir")) {
+        Ok(raw) => {
+            let t = trim_ascii(&raw);
+            if t.len() == 0 {
+                git_dir.clone()
+            } else {
+                let p = PathBuf::from(OsStr::from_bytes(t));
+                let joined = if p.is_absolute() { p } else { git_dir.join(p) };
+                match fs::canonicalize(&joined) {
+                    Ok(c) => c,
+                    Err(_) => return RepoFind::Broken,
+                }
+            }
+        }
+        Err(_) => git_dir.clone(),
+    };
+
+    if !is_valid_head_file(&git_dir) || !common_dir.join("objects").is_dir() {
+        return RepoFind::Broken;
+    }
+    let mut repo_config = Vec::new();
+    parse_config_file(&common_dir.join("config"), &mut repo_config, 0);
+
+    let mut is_sha256 = false;
+    let mut has_wt_cfg = false;
+    let fmt_ver = match config_get(&repo_config, b"core", b"repositoryformatversion") {
+        Some(v) => match parse_usize_ascii(trim_ascii(v)) {
+            Some(n) => n,
+            None => return RepoFind::Broken,
+        },
+        None => 0,
+    };
+    if fmt_ver > 1 {
+        return RepoFind::Unsupported;
+    }
+    if fmt_ver == 1 {
+        for e in &repo_config {
+            if is_same(&e.section, b"extensions") && e.subsection.len() == 0 {
+                if is_same(&e.key, b"objectformat") {
+                    let v = lowered(trim_ascii(&e.value));
+                    if is_same(&v, b"sha256") {
+                        is_sha256 = true;
+                    } else if is_same(&v, b"sha1") {
+                        is_sha256 = false;
+                    } else {
+                        return RepoFind::Unsupported;
+                    }
+                } else if is_same(&e.key, b"refstorage") {
+                    let v = lowered(trim_ascii(&e.value));
+                    if !is_same(&v, b"files") {
+                        return RepoFind::Unsupported;
+                    }
+                } else if is_same(&e.key, b"worktreeconfig") {
+                    has_wt_cfg = parse_git_bool(&e.value).unwrap_or(false);
+                } else if is_same(&e.key, b"noop") || is_same(&e.key, b"relativeworktrees") {
+                } else {
+                    return RepoFind::Unsupported;
+                }
+            }
+        }
+    }
+    if has_wt_cfg {
+        parse_config_file(&git_dir.join("config.worktree"), &mut repo_config, 0);
+    }
+    if !common_dir.join("refs").is_dir() && !git_dir.join("refs").is_dir() {
+        return RepoFind::Broken;
+    }
+
+    let is_bare = match config_get(&repo_config, b"core", b"bare") {
+        Some(v) => parse_git_bool(v).unwrap_or(false),
+        None => false,
+    };
+    let core_abbrev = match config_get(&repo_config, b"core", b"abbrev") {
+        Some(v) => parse_usize_ascii(trim_ascii(v)),
+        None => None,
+    };
+    let canon_root = work_tree_opt.and_then(|p| fs::canonicalize(p).ok());
+    let work_tree = if is_bare {
+        None
+    } else {
+        canon_root.clone()
+    };
+    let repo_root = if from_env && is_bare {
+        None
+    } else {
+        canon_root
+    };
+
+    let mut alt_obj_dirs = Vec::new();
+    let base_objs = common_dir.join("objects");
+    if let Ok(raw) = fs::read(base_objs.join("info/alternates")) {
+        for line in raw.split(|&b| b == 10) {
+            let line = trim_ascii(line);
+            if line.len() == 0 || byte(line, 0) == 35 {
+                continue;
+            }
+            let p = PathBuf::from(OsStr::from_bytes(line));
+            let resolved = if p.is_absolute() { p } else { base_objs.join(p) };
+            if resolved.is_dir() {
+                alt_obj_dirs.push(resolved);
+            }
+        }
+    }
+
+    let hash_len = if is_sha256 { 32 } else { 20 };
+    RepoFind::Valid(GitRepo {
+        work_tree,
+        repo_root,
+        git_dir,
+        common_dir,
+        is_bare,
+        is_sha256,
+        hash_len,
+        has_wt_cfg,
+        core_abbrev,
+        repo_config,
+        alt_obj_dirs,
+        packs_loaded: false,
+        packs: Vec::new(),
+        obj_cache: HashMap::new(),
+    })
+}
+
+#[unconfined]
+#[partial]
+fn discover_repo(start: &Path, respect_env: bool) -> RepoFind {
+    if respect_env {
+        if let Some(gd) = env::var_os("GIT_DIR") {
+            if !gd.is_empty() {
+                let wt = match env::var_os("GIT_WORK_TREE") {
+                    Some(w) if !w.is_empty() => Some(PathBuf::from(w)),
+                    _ => env::current_dir().ok(),
+                };
+                return open_git_dir(PathBuf::from(gd), wt, true);
+            }
+        }
+    }
+    let mut cur = match fs::canonicalize(start) {
+        Ok(p) => p,
+        Err(_) => start.to_path_buf(),
+    };
+    loop {
+        let dot_git = cur.join(".git");
+        match fs::symlink_metadata(&dot_git) {
+            Ok(_) => {
+                if dot_git.is_dir() {
+                    return open_git_dir(dot_git, Some(cur), false);
+                }
+                if dot_git.is_file() {
+                    let Ok(raw) = fs::read(&dot_git) else {
+                        return RepoFind::Broken;
+                    };
+                    let trimmed = trim_ascii(&raw);
+                    if !starts_with(trimmed, b"gitdir:") {
+                        return RepoFind::Broken;
+                    }
+                    let rest = trim_ascii(trimmed.get(7..).unwrap_or(b""));
+                    if rest.len() == 0 {
+                        return RepoFind::Broken;
+                    }
+                    let p = PathBuf::from(OsStr::from_bytes(rest));
+                    let target = if p.is_absolute() { p } else { cur.join(p) };
+                    return open_git_dir(target, Some(cur), false);
+                }
+                return RepoFind::Broken;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return RepoFind::Broken,
+        }
+        if !cur.pop() {
+            return RepoFind::NotFound;
+        }
+    }
+}
+
+// ---- Object Store Reading
+
+impl GitRepo {
+    #[unconfined]
+    #[partial]
+    fn load_packs(&mut self) -> Result<(), ()> {
+        if self.packs_loaded {
+            return Ok(());
+        }
+        self.packs_loaded = true;
+        let mut obj_dirs = Vec::new();
+        obj_dirs.push(self.common_dir.join("objects"));
+        if self.git_dir != self.common_dir {
+            obj_dirs.push(self.git_dir.join("objects"));
+        }
+        for d in &self.alt_obj_dirs {
+            obj_dirs.push(d.clone());
+        }
+        for odir in obj_dirs {
+            let pdir = odir.join("pack");
+            let Ok(entries) = fs::read_dir(&pdir) else {
+                continue;
+            };
+            let mut names = Vec::new();
+            for entry in entries {
+                if let Ok(e) = entry {
+                    names.push(e.file_name());
+                }
+            }
+            names.sort();
+            for name in names {
+                let nb = name.as_bytes();
+                if !ends_with(nb, b".idx") {
+                    continue;
+                }
+                let stem = nb.get(..nb.len().saturating_sub(4)).unwrap_or(b"");
+                let mut pack_name = stem.to_vec();
+                pack_name.extend_from_slice(b".pack");
+                let idx_path = pdir.join(&name);
+                let pack_path = pdir.join(OsStr::from_bytes(&pack_name));
+                if !pack_path.is_file() {
+                    continue;
+                }
+                let Ok(idx_data) = fs::read(&idx_path) else {
+                    continue;
+                };
+                let hdr_min = 1032usize.saturating_add(self.hash_len.saturating_mul(2));
+                if idx_data.len() < hdr_min {
+                    return Err(());
+                }
+                if !is_same(idx_data.get(0..4).unwrap_or(b""), b"\xfftOc") || u32_be(&idx_data, 4) != 2 {
+                    return Err(());
+                }
+                let total = match usize::try_from(u32_be(&idx_data, 1028)) {
+                    Ok(v) => v,
+                    Err(_) => return Err(()),
+                };
+                let per_entry = self.hash_len.saturating_add(8);
+                let min_len = match total.checked_mul(per_entry).and_then(|v| v.checked_add(hdr_min)) {
+                    Some(v) => v,
+                    None => return Err(()),
+                };
+                if idx_data.len() < min_len {
+                    return Err(());
+                }
+                self.packs.push(PackIndex {
+                    idx_data,
+                    pack_path,
+                    pack_data: None,
+                    total,
+                    hash_len: self.hash_len,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[partial]
+    fn idx_lookup(p: &PackIndex, oid: &[u8]) -> Option<u64> {
+        if oid.len() != p.hash_len {
+            return None;
+        }
+        let b0 = usize::from(byte(oid, 0));
+        let lo = if b0 == 0 {
+            0usize
+        } else {
+            usize::try_from(u32_be(&p.idx_data, 8usize.wrapping_add(b0.wrapping_sub(1).wrapping_mul(4)))).ok()?
+        };
+        let hi = usize::try_from(u32_be(&p.idx_data, 8usize.wrapping_add(b0.wrapping_mul(4)))).ok()?;
+        if hi > p.total || lo > hi {
+            return None;
+        }
+        let names_off = 1032usize;
+        let mut l = lo;
+        let mut r = hi;
+        while l < r {
+            let m = l.wrapping_add(r.wrapping_sub(l) / 2);
+            let start = names_off.checked_add(m.checked_mul(p.hash_len)?)?;
+            let cand = p.idx_data.get(start..start.checked_add(p.hash_len)?)?;
+            if cand == oid {
+                let off4_base = names_off
+                    .checked_add(p.total.checked_mul(p.hash_len)?)?
+                    .checked_add(p.total.checked_mul(4)?)?;
+                let off4 = u32_be(&p.idx_data, off4_base.checked_add(m.checked_mul(4)?)?);
+                if (off4 & 0x80000000) == 0 {
+                    return Some(u64::from(off4));
+                }
+                let off8_idx = usize::try_from(off4 & 0x7fffffff).ok()?;
+                let off8_base = off4_base.checked_add(p.total.checked_mul(4)?)?;
+                return Some(u64_be(&p.idx_data, off8_base.checked_add(off8_idx.checked_mul(8)?)?));
+            }
+            if cand < oid {
+                l = m.wrapping_add(1);
+            } else {
+                r = m;
+            }
+        }
+        None
+    }
+
+    #[unconfined]
+    #[partial]
+    fn read_pack_entry(&mut self, pack_idx: usize, offset: u64, depth: usize) -> Result<Option<(u8, Vec<u8>)>, ()> {
+        if depth > MAX_DELTA_DEPTH {
+            return Err(());
+        }
+        {
+            let Some(slot) = self.packs.get_mut(pack_idx) else {
+                return Err(());
+            };
+            if slot.pack_data.is_none() {
+                let Ok(raw) = fs::read(&slot.pack_path) else {
+                    return Err(());
+                };
+                if raw.len() < 12 || !is_same(raw.get(0..4).unwrap_or(b""), b"PACK") || u32_be(&raw, 4) != 2 {
+                    return Err(());
+                }
+                slot.pack_data = Some(raw);
+            }
+        }
+        let pos0 = match usize::try_from(offset) {
+            Ok(v) => v,
+            Err(_) => return Err(()),
+        };
+        let (obj_type, expected_size, ofs_delta_base, ref_delta_oid, inflated) = {
+            let Some(slot) = self.packs.get(pack_idx) else {
+                return Err(());
+            };
+            let Some(pack) = &slot.pack_data else {
+                return Err(());
+            };
+            if pos0 >= pack.len() {
+                return Err(());
+            }
+            let mut pos = pos0;
+            let mut b = byte(pack, pos);
+            pos = pos.wrapping_add(1);
+            let obj_type = (b >> 4) & 7;
+            let mut size = usize::from(b & 0x0f);
+            let mut shift = 4u32;
+            while (b & 0x80) != 0 {
+                if pos >= pack.len() || shift >= 56 {
+                    return Err(());
+                }
+                b = byte(pack, pos);
+                pos = pos.wrapping_add(1);
+                size |= usize::from(b & 0x7f).wrapping_shl(shift);
+                shift = shift.wrapping_add(7);
+            }
+            let mut ofs_base: Option<u64> = None;
+            let mut ref_oid: Option<Vec<u8>> = None;
+            if obj_type == 6 {
+                if pos >= pack.len() {
+                    return Err(());
+                }
+                let mut db = byte(pack, pos);
+                pos = pos.wrapping_add(1);
+                let mut neg = u64::from(db & 0x7f);
+                while (db & 0x80) != 0 {
+                    if pos >= pack.len() {
+                        return Err(());
+                    }
+                    db = byte(pack, pos);
+                    pos = pos.wrapping_add(1);
+                    neg = (neg.wrapping_add(1).wrapping_shl(7)) | u64::from(db & 0x7f);
+                }
+                if neg == 0 || neg > offset {
+                    return Err(());
+                }
+                ofs_base = Some(offset.wrapping_sub(neg));
+            } else if obj_type == 7 {
+                let end = match pos.checked_add(self.hash_len) {
+                    Some(v) if v <= pack.len() => v,
+                    _ => return Err(()),
+                };
+                ref_oid = Some(pack.get(pos..end).unwrap_or(b"").to_vec());
+                pos = end;
+            } else if obj_type < 1 || obj_type > 4 {
+                return Err(());
+            }
+            let Some((data, _)) = zlib_inflate(pack.get(pos..).unwrap_or(b""), MAX_INFLATE) else {
+                return Err(());
+            };
+            (obj_type, size, ofs_base, ref_oid, data)
+        };
+        if inflated.len() != expected_size {
+            return Err(());
+        }
+        if obj_type >= 1 && obj_type <= 4 {
+            return Ok(Some((obj_type, inflated)));
+        }
+        let next_depth = depth.wrapping_add(1);
+        let (base_kind, base_data) = if let Some(base_off) = ofs_delta_base {
+            match self.read_pack_entry(pack_idx, base_off, next_depth)? {
+                Some(v) => v,
+                None => return Err(()),
+            }
+        } else if let Some(base_oid) = ref_delta_oid {
+            match self.read_object_depth(&base_oid, next_depth)? {
+                Some(v) => v,
+                None => return Err(()),
+            }
+        } else {
+            return Err(());
+        };
+        let Some(rebuilt) = apply_delta(&base_data, &inflated) else {
+            return Err(());
+        };
+        Ok(Some((base_kind, rebuilt)))
+    }
+
+    #[unconfined]
+    #[partial]
+    fn read_loose(&self, oid: &[u8]) -> Option<(u8, Vec<u8>)> {
+        let hex = bytes_to_hex(oid);
+        let dir_name = OsStr::from_bytes(hex.get(..2)?);
+        let file_name = OsStr::from_bytes(hex.get(2..)?);
+        let mut candidates = Vec::new();
+        candidates.push(self.git_dir.join("objects").join(dir_name).join(file_name));
+        if self.common_dir != self.git_dir {
+            candidates.push(self.common_dir.join("objects").join(dir_name).join(file_name));
+        }
+        for alt in &self.alt_obj_dirs {
+            candidates.push(alt.join(dir_name).join(file_name));
+        }
+        for path in candidates {
+            let Ok(raw) = fs::read(&path) else {
+                continue;
+            };
+            let (data, _) = zlib_inflate(&raw, MAX_INFLATE)?;
+            let nul = data.iter().position(|&b| b == 0)?;
+            let hdr = data.get(..nul)?;
+            let sp = hdr.iter().position(|&b| b == 32)?;
+            let kind_bytes = hdr.get(..sp)?;
+            let size = parse_usize_ascii(hdr.get(sp.wrapping_add(1)..)?)?;
+            let body = data.get(nul.wrapping_add(1)..)?;
+            if body.len() != size {
+                return None;
+            }
+            let kind = if is_same(kind_bytes, b"commit") {
+                1u8
+            } else if is_same(kind_bytes, b"tree") {
+                2u8
+            } else if is_same(kind_bytes, b"blob") {
+                3u8
+            } else if is_same(kind_bytes, b"tag") {
+                4u8
+            } else {
+                return None;
+            };
+            return Some((kind, body.to_vec()));
+        }
+        None
+    }
+
+    #[unconfined]
+    #[partial]
+    fn read_object_depth(&mut self, oid: &[u8], depth: usize) -> Result<Option<(u8, Vec<u8>)>, ()> {
+        if oid.len() != self.hash_len {
+            return Ok(None);
+        }
+        if let Some(hit) = self.obj_cache.get(oid) {
+            return Ok(Some((hit.0, hit.1.clone())));
+        }
+        if let Some(obj) = self.read_loose(oid) {
+            self.obj_cache.insert(oid.to_vec(), (obj.0, obj.1.clone()));
+            return Ok(Some(obj));
+        }
+        self.load_packs()?;
+        let mut found: Option<(usize, u64)> = None;
+        let mut idx = 0usize;
+        while idx < self.packs.len() {
+            if let Some(p) = self.packs.get(idx) {
+                if let Some(off) = Self::idx_lookup(p, oid) {
+                    found = Some((idx, off));
+                    break;
+                }
+            }
+            idx = idx.wrapping_add(1);
+        }
+        if let Some((pi, off)) = found {
+            if let Some(obj) = self.read_pack_entry(pi, off, depth)? {
+                self.obj_cache.insert(oid.to_vec(), (obj.0, obj.1.clone()));
+                return Ok(Some(obj));
+            }
+        }
+        Ok(None)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn read_object(&mut self, oid: &[u8]) -> Result<Option<(u8, Vec<u8>)>, ()> {
+        self.read_object_depth(oid, 0)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn resolve_short_oid(&mut self, prefix_hex: &[u8]) -> Result<Option<Vec<u8>>, ()> {
+        let full_hex_len = self.hash_len.wrapping_mul(2);
+        if prefix_hex.len() < 4 || prefix_hex.len() > full_hex_len {
+            return Ok(None);
+        }
+        let low = lowered(prefix_hex);
+        for &b in &low {
+            if hex_nibble(b).is_none() {
+                return Ok(None);
+            }
+        }
+        if low.len() == full_hex_len {
+            let Some(oid) = hex_to_bytes(&low) else {
+                return Ok(None);
+            };
+            return match self.read_object(&oid)? {
+                Some(_) => Ok(Some(oid)),
+                None => Ok(None),
+            };
+        }
+        let mut matches: Vec<Vec<u8>> = Vec::new();
+        let b0 = usize::from((hex_nibble(byte(&low, 0)).unwrap_or(0) << 4) | hex_nibble(byte(&low, 1)).unwrap_or(0));
+        let fan_dir = OsStr::from_bytes(low.get(..2).unwrap_or(b""));
+        let rest_pre = low.get(2..).unwrap_or(b"");
+        let mut obj_dirs = Vec::new();
+        obj_dirs.push(self.git_dir.join("objects"));
+        if self.common_dir != self.git_dir {
+            obj_dirs.push(self.common_dir.join("objects"));
+        }
+        for alt in &self.alt_obj_dirs {
+            obj_dirs.push(alt.clone());
+        }
+        let tail_len = full_hex_len.saturating_sub(2);
+        for odir in obj_dirs {
+            if let Ok(entries) = fs::read_dir(odir.join(fan_dir)) {
+                for entry in entries {
+                    if let Ok(e) = entry {
+                        let name = e.file_name();
+                        let nb = name.as_bytes();
+                        if nb.len() == tail_len && starts_with(nb, rest_pre) {
+                            let mut full_hex = low.get(..2).unwrap_or(b"").to_vec();
+                            full_hex.extend_from_slice(nb);
+                            if let Some(oid) = hex_to_bytes(&full_hex) {
+                                if !matches.iter().any(|m| is_same(m, &oid)) {
+                                    matches.push(oid);
+                                    if matches.len() > 1 {
+                                        return Ok(None);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.load_packs()?;
+        for p in &self.packs {
+            let lo = if b0 == 0 {
+                0usize
+            } else {
+                usize::try_from(u32_be(&p.idx_data, 8usize.wrapping_add(b0.wrapping_sub(1).wrapping_mul(4)))).unwrap_or(0)
+            };
+            let hi = usize::try_from(u32_be(&p.idx_data, 8usize.wrapping_add(b0.wrapping_mul(4)))).unwrap_or(0);
+            let names_off = 1032usize;
+            let mut m = lo;
+            while m < hi && m < p.total {
+                if let Some(start) = m.checked_mul(p.hash_len).and_then(|v| v.checked_add(names_off)) {
+                    if let Some(end) = start.checked_add(p.hash_len) {
+                        if let Some(cand) = p.idx_data.get(start..end) {
+                            let cand_hex = bytes_to_hex(cand);
+                            if starts_with(&cand_hex, &low) {
+                                if !matches.iter().any(|x| is_same(x, cand)) {
+                                    matches.push(cand.to_vec());
+                                    if matches.len() > 1 {
+                                        return Ok(None);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                m = m.wrapping_add(1);
+            }
+        }
+        if matches.len() == 1 {
+            Ok(matches.pop())
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn abbreviate_oid(&mut self, oid: &[u8]) -> Vec<u8> {
+        let hex = bytes_to_hex(oid);
+        let max_len = hex.len();
+        let mut min_len = match self.core_abbrev {
+            Some(n) if n >= 4 => n.min(max_len),
+            _ => 7usize.min(max_len),
+        };
+        let _ = self.load_packs();
+        let b0 = usize::from(byte(oid, 0));
+        let mut peers: Vec<Vec<u8>> = Vec::new();
+        let fan_dir = OsStr::from_bytes(hex.get(..2).unwrap_or(b""));
+        let mut obj_dirs = Vec::new();
+        obj_dirs.push(self.git_dir.join("objects"));
+        if self.common_dir != self.git_dir {
+            obj_dirs.push(self.common_dir.join("objects"));
+        }
+        for alt in &self.alt_obj_dirs {
+            obj_dirs.push(alt.clone());
+        }
+        let tail_len = max_len.saturating_sub(2);
+        for odir in obj_dirs {
+            if let Ok(entries) = fs::read_dir(odir.join(fan_dir)) {
+                for entry in entries {
+                    if let Ok(e) = entry {
+                        let name = e.file_name();
+                        let nb = name.as_bytes();
+                        if nb.len() == tail_len {
+                            let mut h = hex.get(..2).unwrap_or(b"").to_vec();
+                            h.extend_from_slice(nb);
+                            if !is_same(&h, &hex) {
+                                peers.push(h);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for p in &self.packs {
+            let lo = if b0 == 0 {
+                0usize
+            } else {
+                usize::try_from(u32_be(&p.idx_data, 8usize.wrapping_add(b0.wrapping_sub(1).wrapping_mul(4)))).unwrap_or(0)
+            };
+            let hi = usize::try_from(u32_be(&p.idx_data, 8usize.wrapping_add(b0.wrapping_mul(4)))).unwrap_or(0);
+            let names_off = 1032usize;
+            let mut m = lo;
+            while m < hi && m < p.total {
+                if let Some(start) = m.checked_mul(p.hash_len).and_then(|v| v.checked_add(names_off)) {
+                    if let Some(end) = start.checked_add(p.hash_len) {
+                        if let Some(cand) = p.idx_data.get(start..end) {
+                            if !is_same(cand, oid) {
+                                peers.push(bytes_to_hex(cand));
+                            }
+                        }
+                    }
+                }
+                m = m.wrapping_add(1);
+            }
+        }
+        while min_len < max_len {
+            let pre = hex.get(..min_len).unwrap_or(b"");
+            if !peers.iter().any(|p| starts_with(p, pre)) {
+                break;
+            }
+            min_len = min_len.wrapping_add(1);
+        }
+        hex.get(..min_len).unwrap_or(&hex).to_vec()
+    }
+}
+
+#[partial]
+fn read_delta_varint(data: &[u8], pos: &mut usize) -> Option<usize> {
+    let mut val = 0usize;
+    let mut shift = 0u32;
+    loop {
+        let &b = data.get(*pos)?;
+        *pos = (*pos).wrapping_add(1);
+        val |= usize::from(b & 0x7f).wrapping_shl(shift);
+        if (b & 0x80) == 0 {
+            return Some(val);
+        }
+        shift = shift.wrapping_add(7);
+        if shift >= 56 {
+            return None;
+        }
+    }
+}
+
+#[partial]
+fn apply_delta(base: &[u8], delta: &[u8]) -> Option<Vec<u8>> {
+    let mut pos = 0usize;
+    let src_size = read_delta_varint(delta, &mut pos)?;
+    let dst_size = read_delta_varint(delta, &mut pos)?;
+    if src_size != base.len() || dst_size > MAX_INFLATE {
+        return None;
+    }
+    let mut out = Vec::new();
+    while pos < delta.len() {
+        let cmd = byte(delta, pos);
+        pos = pos.wrapping_add(1);
+        if (cmd & 0x80) != 0 {
+            let mut cp_off = 0usize;
+            let mut cp_size = 0usize;
+            if (cmd & 0x01) != 0 { cp_off |= usize::from(*delta.get(pos)?); pos = pos.wrapping_add(1); }
+            if (cmd & 0x02) != 0 { cp_off |= usize::from(*delta.get(pos)?).wrapping_shl(8); pos = pos.wrapping_add(1); }
+            if (cmd & 0x04) != 0 { cp_off |= usize::from(*delta.get(pos)?).wrapping_shl(16); pos = pos.wrapping_add(1); }
+            if (cmd & 0x08) != 0 { cp_off |= usize::from(*delta.get(pos)?).wrapping_shl(24); pos = pos.wrapping_add(1); }
+            if (cmd & 0x10) != 0 { cp_size |= usize::from(*delta.get(pos)?); pos = pos.wrapping_add(1); }
+            if (cmd & 0x20) != 0 { cp_size |= usize::from(*delta.get(pos)?).wrapping_shl(8); pos = pos.wrapping_add(1); }
+            if (cmd & 0x40) != 0 { cp_size |= usize::from(*delta.get(pos)?).wrapping_shl(16); pos = pos.wrapping_add(1); }
+            if cp_size == 0 {
+                cp_size = 0x10000;
+            }
+            let slice = base.get(cp_off..cp_off.checked_add(cp_size)?)?;
+            out.extend_from_slice(slice);
+        } else if cmd != 0 {
+            let n = usize::from(cmd);
+            let end = pos.checked_add(n)?;
+            let slice = delta.get(pos..end)?;
+            out.extend_from_slice(slice);
+            pos = end;
+        } else {
+            return None;
+        }
+    }
+    if out.len() != dst_size {
+        return None;
+    }
+    Some(out)
+}
+
+// ---- Refs, Commits, Trees, Tags, and Revisions
+
+#[derive(Drop)]
+struct CommitObj {
+    tree: Vec<u8>,
+    parents: Vec<Vec<u8>>,
+    committer_ts: i64,
+    subject: Vec<u8>,
+}
+
+#[derive(Drop)]
+struct TagObj {
+    target: Vec<u8>,
+    target_type: Vec<u8>,
+    tagger_ts: Option<i64>,
+}
+
+#[partial]
+fn parse_ident_ts(line: &[u8]) -> Option<i64> {
+    let trimmed = trim_ascii(line);
+    let sp_tz = trimmed.iter().rposition(|&b| b == 32)?;
+    let before_tz = trim_ascii(trimmed.get(..sp_tz)?);
+    let sp_ts = before_tz.iter().rposition(|&b| b == 32)?;
+    parse_i64_ascii(before_tz.get(sp_ts.wrapping_add(1)..)?)
+}
+
+#[partial]
+fn extract_commit_subject(msg: &[u8]) -> Vec<u8> {
+    let mut lines: Vec<&[u8]> = Vec::new();
+    let mut started = false;
+    for raw_line in msg.split(|&b| b == 10) {
+        let line = if ends_with(raw_line, b"\r") {
+            raw_line.get(..raw_line.len().saturating_sub(1)).unwrap_or(b"")
+        } else {
+            raw_line
+        };
+        let is_empty = trim_ascii(line).len() == 0;
+        if !started {
+            if is_empty {
+                continue;
+            }
+            started = true;
+            lines.push(line);
+        } else {
+            if is_empty {
+                break;
+            }
+            lines.push(line);
+        }
+    }
+    let mut out = Vec::new();
+    let mut first = true;
+    for line in lines {
+        if !first {
+            out.push(32);
+        }
+        first = false;
+        out.extend_from_slice(line);
+    }
+    out
+}
+
+#[partial]
+fn parse_commit(data: &[u8], hash_len: usize) -> Option<CommitObj> {
+    let mut tree: Option<Vec<u8>> = None;
+    let mut parents = Vec::new();
+    let mut committer_ts: Option<i64> = None;
+    let mut pos = 0usize;
+    let n = data.len();
+    let mut msg_start = n;
+    while pos < n {
+        let line_end = match data.get(pos..).and_then(|s| s.iter().position(|&b| b == 10)) {
+            Some(rel) => pos.wrapping_add(rel),
+            None => n,
+        };
+        let line = data.get(pos..line_end).unwrap_or(b"");
+        pos = if line_end < n { line_end.wrapping_add(1) } else { n };
+        if line.len() == 0 {
+            msg_start = pos;
+            break;
+        }
+        if starts_with(line, b"tree ") {
+            let oid = hex_to_bytes(trim_ascii(line.get(5..).unwrap_or(b"")))?;
+            if oid.len() == hash_len {
+                tree = Some(oid);
+            }
+        } else if starts_with(line, b"parent ") {
+            let oid = hex_to_bytes(trim_ascii(line.get(7..).unwrap_or(b"")))?;
+            if oid.len() == hash_len {
+                parents.push(oid);
+            }
+        } else if starts_with(line, b"committer ") {
+            committer_ts = parse_ident_ts(line.get(10..).unwrap_or(b""));
+        }
+    }
+    let tree = tree?;
+    let committer_ts = committer_ts?;
+    let subject = extract_commit_subject(data.get(msg_start..).unwrap_or(b""));
+    Some(CommitObj { tree, parents, committer_ts, subject })
+}
+
+#[partial]
+fn parse_tag(data: &[u8], hash_len: usize) -> Option<TagObj> {
+    let mut target: Option<Vec<u8>> = None;
+    let mut target_type: Option<Vec<u8>> = None;
+    let mut tagger_ts: Option<i64> = None;
+    let mut pos = 0usize;
+    let n = data.len();
+    while pos < n {
+        let line_end = match data.get(pos..).and_then(|s| s.iter().position(|&b| b == 10)) {
+            Some(rel) => pos.wrapping_add(rel),
+            None => n,
+        };
+        let line = data.get(pos..line_end).unwrap_or(b"");
+        pos = if line_end < n { line_end.wrapping_add(1) } else { n };
+        if line.len() == 0 {
+            break;
+        }
+        if starts_with(line, b"object ") {
+            let oid = hex_to_bytes(trim_ascii(line.get(7..).unwrap_or(b"")))?;
+            if oid.len() == hash_len {
+                target = Some(oid);
+            }
+        } else if starts_with(line, b"type ") {
+            target_type = Some(trim_ascii(line.get(5..).unwrap_or(b"")).to_vec());
+        } else if starts_with(line, b"tagger ") {
+            tagger_ts = parse_ident_ts(line.get(7..).unwrap_or(b""));
+        }
+    }
+    Some(TagObj {
+        target: target?,
+        target_type: target_type?,
+        tagger_ts,
+    })
+}
+
+impl GitRepo {
+    #[unconfined]
+    #[partial]
+    fn read_packed_refs(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, ()> {
+        let path = self.common_dir.join("packed-refs");
+        let raw = match fs::read(&path) {
+            Ok(d) => d,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(_) => return Err(()),
+        };
+        let mut out = Vec::new();
+        let mut first = true;
+        for line in raw.split(|&b| b == 10) {
+            let t = trim_ascii(line);
+            if first {
+                first = false;
+                if starts_with(t, b"# pack-refs") && !starts_with(t, b"# pack-refs with:") {
+                    return Err(());
+                }
+            }
+            if t.len() == 0 || byte(t, 0) == 35 || byte(t, 0) == 94 {
+                continue;
+            }
+            if let Some(sp) = t.iter().position(|&b| b == 32 || b == 9) {
+                let hex = t.get(..sp).unwrap_or(b"");
+                let rname = trim_ascii(t.get(sp.wrapping_add(1)..).unwrap_or(b""));
+                if let Some(oid) = hex_to_bytes(hex) {
+                    if oid.len() == self.hash_len && rname.len() > 0 {
+                        out.push((rname.to_vec(), oid));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn read_loose_ref_raw(&self, name: &[u8]) -> Option<Vec<u8>> {
+        for seg in name.split(|&b| b == 47) {
+            if seg.len() == 0 || is_same(seg, b".") || is_same(seg, b"..") {
+                return None;
+            }
+        }
+        let rel = OsStr::from_bytes(name);
+        if let Ok(raw) = fs::read(self.git_dir.join(rel)) {
+            return Some(raw);
+        }
+        if self.common_dir != self.git_dir {
+            if let Ok(raw) = fs::read(self.common_dir.join(rel)) {
+                return Some(raw);
+            }
+        }
+        None
+    }
+
+    #[unconfined]
+    #[partial]
+    fn resolve_ref_depth(&self, name: &[u8], depth: usize) -> Result<Option<Vec<u8>>, ()> {
+        if depth > MAX_SYMREF_DEPTH {
+            return Ok(None);
+        }
+        if let Some(raw) = self.read_loose_ref_raw(name) {
+            let t = trim_ascii(&raw);
+            if starts_with(t, b"ref:") {
+                let target = trim_ascii(t.get(4..).unwrap_or(b""));
+                return self.resolve_ref_depth(target, depth.wrapping_add(1));
+            }
+            if let Some(oid) = hex_to_bytes(t) {
+                if oid.len() == self.hash_len {
+                    return Ok(Some(oid));
+                }
+            }
+            return Ok(None);
+        }
+        let packed = self.read_packed_refs()?;
+        for (rname, oid) in packed {
+            if is_same(&rname, name) {
+                return Ok(Some(oid));
+            }
+        }
+        Ok(None)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn resolve_ref(&self, name: &[u8]) -> Result<Option<Vec<u8>>, ()> {
+        self.resolve_ref_depth(name, 0)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn head_symbolic_branch(&self) -> Option<Vec<u8>> {
+        let raw = fs::read(self.git_dir.join("HEAD")).ok()?;
+        let t = trim_ascii(&raw);
+        if !starts_with(t, b"ref:") {
+            return None;
+        }
+        let target = trim_ascii(t.get(4..).unwrap_or(b""));
+        if starts_with(target, b"refs/heads/") && target.len() > 11 {
+            Some(target.to_vec())
+        } else {
+            None
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn collect_loose_refs_dir(&self, dir: &Path, prefix: &[u8], out: &mut Vec<(Vec<u8>, Vec<u8>)>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            if let Ok(e) = entry {
+                names.push(e.file_name());
+            }
+        }
+        names.sort();
+        for name in names {
+            let nb = name.as_bytes();
+            let mut full = prefix.to_vec();
+            if full.len() > 0 {
+                full.push(47);
+            }
+            full.extend_from_slice(nb);
+            let p = dir.join(&name);
+            if p.is_dir() {
+                self.collect_loose_refs_dir(&p, &full, out);
+            } else if p.is_file() {
+                if let Ok(Some(oid)) = self.resolve_ref(&full) {
+                    out.push((full, oid));
+                }
+            }
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn all_ref_tips(&self) -> Result<Vec<Vec<u8>>, ()> {
+        let mut ref_map: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+        let packed = self.read_packed_refs()?;
+        for (rname, oid) in packed {
+            ref_map.insert(rname, oid);
+        }
+        let mut loose = Vec::new();
+        self.collect_loose_refs_dir(&self.common_dir.join("refs"), b"refs", &mut loose);
+        if self.git_dir != self.common_dir {
+            self.collect_loose_refs_dir(&self.git_dir.join("refs"), b"refs", &mut loose);
+        }
+        for (rname, oid) in loose {
+            ref_map.insert(rname, oid);
+        }
+        let mut keys: Vec<Vec<u8>> = ref_map.keys().cloned().collect();
+        keys.sort();
+        let mut tips = Vec::new();
+        if let Ok(Some(head_oid)) = self.resolve_ref(b"HEAD") {
+            tips.push(head_oid);
+        }
+        for k in keys {
+            if let Some(oid) = ref_map.get(&k) {
+                if !tips.iter().any(|t| is_same(t, oid)) {
+                    tips.push(oid.clone());
+                }
+            }
+        }
+        Ok(tips)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn peel_tags(&mut self, start_oid: &[u8]) -> Result<Option<(u8, Vec<u8>, Vec<u8>)>, ()> {
+        let mut oid = start_oid.to_vec();
+        let mut depth = 0usize;
+        while depth < MAX_SYMREF_DEPTH {
+            let Some((kind, data)) = self.read_object(&oid)? else {
+                return Ok(None);
+            };
+            if kind != 4 {
+                return Ok(Some((kind, oid, data)));
+            }
+            let Some(tag) = parse_tag(&data, self.hash_len) else {
+                return Ok(None);
+            };
+            oid = tag.target;
+            depth = depth.wrapping_add(1);
+        }
+        Ok(None)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn tree_lookup(&mut self, tree_oid: &[u8], rel_path: &[u8]) -> Result<Option<GitIdentity>, ()> {
+        let mut segs: Vec<&[u8]> = Vec::new();
+        for seg in rel_path.split(|&b| b == 47) {
+            if seg.len() > 0 {
+                segs.push(seg);
+            }
+        }
+        if segs.len() == 0 {
+            return Ok(None);
+        }
+        let mut cur_tree = tree_oid.to_vec();
+        let mut si = 0usize;
+        while si < segs.len() {
+            let Some(&want) = segs.get(si) else {
+                return Ok(None);
+            };
+            let Some((kind, data)) = self.read_object(&cur_tree)? else {
+                return Err(());
+            };
+            if kind != 2 {
+                return Err(());
+            }
+            let mut pos = 0usize;
+            let mut found: Option<(Vec<u8>, Vec<u8>)> = None;
+            while pos < data.len() {
+                let sp = match data.get(pos..).and_then(|s| s.iter().position(|&b| b == 32)) {
+                    Some(rel) => pos.wrapping_add(rel),
+                    None => return Err(()),
+                };
+                let mode_raw = data.get(pos..sp).unwrap_or(b"");
+                let after_sp = sp.wrapping_add(1);
+                let nul = match data.get(after_sp..).and_then(|s| s.iter().position(|&b| b == 0)) {
+                    Some(rel) => after_sp.wrapping_add(rel),
+                    None => return Err(()),
+                };
+                let name = data.get(after_sp..nul).unwrap_or(b"");
+                let oid_start = nul.wrapping_add(1);
+                let oid_end = match oid_start.checked_add(self.hash_len) {
+                    Some(v) if v <= data.len() => v,
+                    _ => return Err(()),
+                };
+                let entry_oid = data.get(oid_start..oid_end).unwrap_or(b"");
+                pos = oid_end;
+                if is_same(name, want) {
+                    let Some(mval) = parse_octal_u32(mode_raw) else {
+                        return Err(());
+                    };
+                    found = Some((mode_to_six_octal(mval), entry_oid.to_vec()));
+                    break;
+                }
+            }
+            let Some((mode_str, entry_oid)) = found else {
+                return Ok(None);
+            };
+            if si.wrapping_add(1) == segs.len() {
+                let obj_type = if is_same(&mode_str, b"040000") {
+                    b"tree".to_vec()
+                } else if is_same(&mode_str, b"160000") {
+                    b"commit".to_vec()
+                } else {
+                    b"blob".to_vec()
+                };
+                return Ok(Some(GitIdentity {
+                    mode: mode_str,
+                    obj_type,
+                    obj_id: bytes_to_hex(&entry_oid),
+                }));
+            }
+            if !is_same(&mode_str, b"040000") {
+                return Ok(None);
+            }
+            cur_tree = entry_oid;
+            si = si.wrapping_add(1);
+        }
+        Ok(None)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn blob_at_commit(&mut self, commit_tree: &[u8], rel_path: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>, ()> {
+        let Some(id) = self.tree_lookup(commit_tree, rel_path)? else {
+            return Ok(None);
+        };
+        if !is_same(&id.obj_type, b"blob") {
+            return Ok(None);
+        }
+        let Some(oid) = hex_to_bytes(&id.obj_id) else {
+            return Ok(None);
+        };
+        let Some((kind, data)) = self.read_object(&oid)? else {
+            return Err(());
+        };
+        if kind != 3 {
+            return Ok(None);
+        }
+        Ok(Some((oid, data)))
+    }
+
+    #[unconfined]
+    #[partial]
+    fn resolve_base_ref(&mut self, base: &[u8]) -> Result<Option<Vec<u8>>, ()> {
+        if base.len() == 0 {
+            return Ok(None);
+        }
+        if is_same(base, b"HEAD") || starts_with(base, b"refs/") {
+            if let Some(oid) = self.resolve_ref(base)? {
+                return Ok(Some(oid));
+            }
+        }
+        for pre in [b"refs/".as_slice(), b"refs/tags/".as_slice(), b"refs/heads/".as_slice(), b"refs/remotes/".as_slice()] {
+            let mut full = pre.to_vec();
+            full.extend_from_slice(base);
+            if let Some(oid) = self.resolve_ref(&full)? {
+                return Ok(Some(oid));
+            }
+        }
+        let mut rem_head = b"refs/remotes/".to_vec();
+        rem_head.extend_from_slice(base);
+        rem_head.extend_from_slice(b"/HEAD");
+        if let Some(oid) = self.resolve_ref(&rem_head)? {
+            return Ok(Some(oid));
+        }
+        self.resolve_short_oid(base)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn resolve_revision(&mut self, spec: &[u8]) -> Result<Option<Vec<u8>>, ()> {
+        if spec.len() == 0 {
+            return Ok(None);
+        }
+        let split_at = spec.iter().position(|&b| b == 126 || b == 94).unwrap_or(spec.len());
+        let base = spec.get(..split_at).unwrap_or(b"");
+        let mut oid = match self.resolve_base_ref(base)? {
+            Some(o) => o,
+            None => return Ok(None),
+        };
+        let mut pos = split_at;
+        while pos < spec.len() {
+            let op = byte(spec, pos);
+            pos = pos.wrapping_add(1);
+            if op == 126 {
+                let start = pos;
+                while pos < spec.len() && 48 <= byte(spec, pos) && byte(spec, pos) <= 57 {
+                    pos = pos.wrapping_add(1);
+                }
+                let n = if pos == start {
+                    1usize
+                } else {
+                    match parse_usize_ascii(spec.get(start..pos).unwrap_or(b"")) {
+                        Some(v) => v,
+                        None => return Ok(None),
+                    }
+                };
+                let Some((kind, peeled_oid, mut data)) = self.peel_tags(&oid)? else {
+                    return Ok(None);
+                };
+                if kind != 1 {
+                    return Ok(None);
+                }
+                oid = peeled_oid;
+                let mut k = 0usize;
+                while k < n {
+                    let Some(c) = parse_commit(&data, self.hash_len) else {
+                        return Ok(None);
+                    };
+                    let Some(parent) = c.parents.first() else {
+                        return Ok(None);
+                    };
+                    oid = parent.clone();
+                    let Some((pk, pdata)) = self.read_object(&oid)? else {
+                        return Ok(None);
+                    };
+                    if pk != 1 {
+                        return Ok(None);
+                    }
+                    data = pdata;
+                    k = k.wrapping_add(1);
+                }
+            } else if op == 94 {
+                if pos < spec.len() && byte(spec, pos) == 123 {
+                    pos = pos.wrapping_add(1);
+                    let close = match spec.get(pos..).and_then(|s| s.iter().position(|&b| b == 125)) {
+                        Some(rel) => pos.wrapping_add(rel),
+                        None => return Ok(None),
+                    };
+                    let want = spec.get(pos..close).unwrap_or(b"");
+                    pos = close.wrapping_add(1);
+                    let Some((kind, peeled_oid, _)) = self.peel_tags(&oid)? else {
+                        return Ok(None);
+                    };
+                    if want.len() == 0 {
+                        oid = peeled_oid;
+                    } else if is_same(want, b"commit") {
+                        if kind != 1 {
+                            return Ok(None);
+                        }
+                        oid = peeled_oid;
+                    } else if is_same(want, b"tree") {
+                        if kind == 2 {
+                            oid = peeled_oid;
+                        } else if kind == 1 {
+                            let Some((_, cdata)) = self.read_object(&peeled_oid)? else {
+                                return Ok(None);
+                            };
+                            let Some(c) = parse_commit(&cdata, self.hash_len) else {
+                                return Ok(None);
+                            };
+                            oid = c.tree;
+                        } else {
+                            return Ok(None);
+                        }
+                    } else {
+                        return Ok(None);
+                    }
+                } else {
+                    let start = pos;
+                    while pos < spec.len() && 48 <= byte(spec, pos) && byte(spec, pos) <= 57 {
+                        pos = pos.wrapping_add(1);
+                    }
+                    let n = if pos == start {
+                        1usize
+                    } else {
+                        match parse_usize_ascii(spec.get(start..pos).unwrap_or(b"")) {
+                            Some(v) => v,
+                            None => return Ok(None),
+                        }
+                    };
+                    let Some((kind, peeled_oid, data)) = self.peel_tags(&oid)? else {
+                        return Ok(None);
+                    };
+                    if kind != 1 {
+                        return Ok(None);
+                    }
+                    if n == 0 {
+                        oid = peeled_oid;
+                    } else {
+                        let Some(c) = parse_commit(&data, self.hash_len) else {
+                            return Ok(None);
+                        };
+                        let Some(parent) = c.parents.get(n.wrapping_sub(1)) else {
+                            return Ok(None);
+                        };
+                        oid = parent.clone();
+                    }
+                }
+            } else {
+                return Ok(None);
+            }
+        }
+        Ok(Some(oid))
+    }
+}
+
+// ---- Git Index Parser (.git/index v2, v3, v4)
+
+#[derive(Clone, Drop)]
+struct IndexEntry {
+    path: Vec<u8>,
+    mode: u32,
+    oid: Vec<u8>,
+    stage: u8,
+    assume_valid: bool,
+    skip_worktree: bool,
+}
+
+#[derive(Drop)]
+enum IndexRead {
+    Ok(Vec<IndexEntry>),
+    Corrupt,
+    Unsupported,
+}
+
+#[unconfined]
+#[partial]
+fn read_git_index(repo: &GitRepo) -> IndexRead {
+    let idx_path = repo.git_dir.join("index");
+    let data = match fs::read(&idx_path) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return IndexRead::Ok(Vec::new()),
+        Err(_) => return IndexRead::Corrupt,
+    };
+    let min_hdr = 12usize.saturating_add(repo.hash_len);
+    if data.len() < min_hdr || !is_same(data.get(0..4).unwrap_or(b""), b"DIRC") {
+        return IndexRead::Corrupt;
+    }
+    let version = u32_be(&data, 4);
+    if version < 2 {
+        return IndexRead::Corrupt;
+    }
+    if version > 4 {
+        return IndexRead::Unsupported;
+    }
+    let body_len = data.len().saturating_sub(repo.hash_len);
+    let computed = hash_raw(data.get(..body_len).unwrap_or(b""), repo.is_sha256);
+    if !is_same(&computed, data.get(body_len..).unwrap_or(b"")) {
+        return IndexRead::Corrupt;
+    }
+    let count = match usize::try_from(u32_be(&data, 8)) {
+        Ok(v) => v,
+        Err(_) => return IndexRead::Corrupt,
+    };
+    let mut entries = Vec::new();
+    let mut pos = 12usize;
+    let mut prev_path = Vec::new();
+    let mut i = 0usize;
+    let fixed_len = 42usize.saturating_add(repo.hash_len);
+    while i < count {
+        let entry_start = pos;
+        let next_pos = match pos.checked_add(fixed_len) {
+            Some(v) if v <= body_len => v,
+            _ => return IndexRead::Corrupt,
+        };
+        let mode = u32_be(&data, pos.wrapping_add(24));
+        let oid_start = pos.wrapping_add(40);
+        let oid_end = oid_start.wrapping_add(repo.hash_len);
+        let oid = data.get(oid_start..oid_end).unwrap_or(b"").to_vec();
+        let flags = u16_be(&data, oid_end);
+        let assume_valid = (flags & 0x8000) != 0;
+        let extended = (flags & 0x4000) != 0;
+        let stage = u8::try_from((flags >> 12) & 3).unwrap_or(0);
+        pos = next_pos;
+        let mut skip_worktree = false;
+        if extended {
+            if version < 3 || pos.saturating_add(2) > body_len {
+                return IndexRead::Corrupt;
+            }
+            let ext_flags = u16_be(&data, pos);
+            skip_worktree = (ext_flags & 0x4000) != 0;
+            pos = pos.wrapping_add(2);
+        }
+        let path = if version < 4 {
+            let nul = match data.get(pos..body_len).and_then(|s| s.iter().position(|&b| b == 0)) {
+                Some(rel) => pos.wrapping_add(rel),
+                None => return IndexRead::Corrupt,
+            };
+            let p = data.get(pos..nul).unwrap_or(b"").to_vec();
+            pos = nul.wrapping_add(1);
+            while pos < body_len && pos.wrapping_sub(entry_start) % 8 != 0 {
+                pos = pos.wrapping_add(1);
+            }
+            p
+        } else {
+            if pos >= body_len {
+                return IndexRead::Corrupt;
+            }
+            let mut b = byte(&data, pos);
+            pos = pos.wrapping_add(1);
+            let mut strip_len = usize::from(b & 0x7f);
+            while (b & 0x80) != 0 {
+                if pos >= body_len {
+                    return IndexRead::Corrupt;
+                }
+                b = byte(&data, pos);
+                pos = pos.wrapping_add(1);
+                strip_len = (strip_len.wrapping_add(1).wrapping_shl(7)) | usize::from(b & 0x7f);
+            }
+            if strip_len > prev_path.len() {
+                return IndexRead::Corrupt;
+            }
+            let nul = match data.get(pos..body_len).and_then(|s| s.iter().position(|&b| b == 0)) {
+                Some(rel) => pos.wrapping_add(rel),
+                None => return IndexRead::Corrupt,
+            };
+            let mut p = prev_path.get(..prev_path.len().saturating_sub(strip_len)).unwrap_or(b"").to_vec();
+            p.extend_from_slice(data.get(pos..nul).unwrap_or(b""));
+            pos = nul.wrapping_add(1);
+            prev_path = p.clone();
+            p
+        };
+        entries.push(IndexEntry {
+            path,
+            mode,
+            oid,
+            stage,
+            assume_valid,
+            skip_worktree,
+        });
+        i = i.wrapping_add(1);
+    }
+    IndexRead::Ok(entries)
+}
+
+// ---- Glob, `.gitignore`, and `.gitattributes` Matchers
+
+#[partial]
+fn match_char_class(pat: &[u8], pi: usize, ch: u8) -> Option<(bool, usize)> {
+    let mut i = pi.wrapping_add(1);
+    if i >= pat.len() {
+        return None;
+    }
+    let neg = byte(pat, i) == 33 || byte(pat, i) == 94;
+    if neg {
+        i = i.wrapping_add(1);
+    }
+    let mut matched = false;
+    let mut first = true;
+    while i < pat.len() {
+        let c = byte(pat, i);
+        if c == 93 && !first {
+            return Some((if neg { !matched } else { matched }, i.wrapping_add(1)));
+        }
+        first = false;
+        let lo = if c == 92 && i.wrapping_add(1) < pat.len() {
+            i = i.wrapping_add(1);
+            byte(pat, i)
+        } else {
+            c
+        };
+        if i.wrapping_add(2) < pat.len()
+            && byte(pat, i.wrapping_add(1)) == 45
+            && byte(pat, i.wrapping_add(2)) != 93
+        {
+            i = i.wrapping_add(2);
+            let hi = if byte(pat, i) == 92 && i.wrapping_add(1) < pat.len() {
+                i = i.wrapping_add(1);
+                byte(pat, i)
+            } else {
+                byte(pat, i)
+            };
+            if lo <= ch && ch <= hi {
+                matched = true;
+            }
+        } else if ch == lo {
+            matched = true;
+        }
+        i = i.wrapping_add(1);
+    }
+    None
+}
+
+#[partial]
+fn glob_match_inner(pat: &[u8], text: &[u8], slash_special: bool) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_p: Option<usize> = None;
+    let mut star_t: usize = 0;
+    let mut star_double = false;
+    while ti < text.len() {
+        if pi < pat.len() {
+            let pc = byte(pat, pi);
+            if pc == 42 {
+                if slash_special && pi.wrapping_add(1) < pat.len() && byte(pat, pi.wrapping_add(1)) == 42 {
+                    let at_seg_start = pi == 0 || byte(pat, pi.saturating_sub(1)) == 47;
+                    let after = pi.wrapping_add(2);
+                    let at_seg_end = after == pat.len() || byte(pat, after) == 47;
+                    if at_seg_start && at_seg_end {
+                        if after == pat.len() {
+                            return true;
+                        }
+                        let rest_pat = pat.get(after.wrapping_add(1)..).unwrap_or(b"");
+                        if glob_match_inner(rest_pat, text.get(ti..).unwrap_or(b""), slash_special) {
+                            return true;
+                        }
+                        let mut scan = ti;
+                        while scan < text.len() {
+                            if byte(text, scan) == 47 {
+                                if glob_match_inner(rest_pat, text.get(scan.wrapping_add(1)..).unwrap_or(b""), slash_special) {
+                                    return true;
+                                }
+                            }
+                            scan = scan.wrapping_add(1);
+                        }
+                        return false;
+                    }
+                }
+                star_double = !slash_special;
+                star_p = Some(pi.wrapping_add(1));
+                star_t = ti;
+                pi = pi.wrapping_add(1);
+                continue;
+            }
+            if pc == 63 {
+                if !slash_special || byte(text, ti) != 47 {
+                    pi = pi.wrapping_add(1);
+                    ti = ti.wrapping_add(1);
+                    continue;
+                }
+            } else if pc == 91 {
+                if let Some((ok, next_pi)) = match_char_class(pat, pi, byte(text, ti)) {
+                    if ok && (!slash_special || byte(text, ti) != 47) {
+                        pi = next_pi;
+                        ti = ti.wrapping_add(1);
+                        continue;
+                    }
+                } else if byte(text, ti) == 91 {
+                    pi = pi.wrapping_add(1);
+                    ti = ti.wrapping_add(1);
+                    continue;
+                }
+            } else if pc == 92 && pi.wrapping_add(1) < pat.len() {
+                if byte(pat, pi.wrapping_add(1)) == byte(text, ti) {
+                    pi = pi.wrapping_add(2);
+                    ti = ti.wrapping_add(1);
+                    continue;
+                }
+            } else if pc == byte(text, ti) {
+                pi = pi.wrapping_add(1);
+                ti = ti.wrapping_add(1);
+                continue;
+            }
+        }
+        if let Some(sp) = star_p {
+            if !star_double && byte(text, star_t) == 47 {
+                return false;
+            }
+            star_t = star_t.wrapping_add(1);
+            ti = star_t;
+            pi = sp;
+            continue;
+        }
+        return false;
+    }
+    while pi < pat.len() {
+        if byte(pat, pi) == 42 {
+            pi = pi.wrapping_add(1);
+        } else if slash_special
+            && pi.wrapping_add(3) == pat.len()
+            && is_same(pat.get(pi..pi.wrapping_add(3)).unwrap_or(b""), b"/**")
+        {
+            pi = pi.wrapping_add(3);
+        } else {
+            break;
+        }
+    }
+    pi == pat.len()
+}
+
+#[partial]
+fn strip_gitignore_trailing_spaces(line: &[u8]) -> &[u8] {
+    let mut end = line.len();
+    if end > 0 && byte(line, end.saturating_sub(1)) == 13 {
+        end = end.saturating_sub(1);
+    }
+    while end > 0 && byte(line, end.saturating_sub(1)) == 32 {
+        let mut bs = 0usize;
+        let mut k = end.saturating_sub(1);
+        while k > 0 && byte(line, k.saturating_sub(1)) == 92 {
+            bs = bs.wrapping_add(1);
+            k = k.saturating_sub(1);
+        }
+        if bs % 2 == 1 {
+            break;
+        }
+        end = end.saturating_sub(1);
+    }
+    line.get(..end).unwrap_or(b"")
+}
+
+#[derive(Drop)]
+struct IgnoreFile {
+    base_prefix: Vec<u8>,
+    lines: Vec<Vec<u8>>,
+}
+
+#[partial]
+fn eval_ignore_candidate(files: &[IgnoreFile], cand: &[u8], is_dir: bool) -> bool {
+    let mut ignored = false;
+    for f in files {
+        if !starts_with(cand, &f.base_prefix) {
+            continue;
+        }
+        let rel = cand.get(f.base_prefix.len()..).unwrap_or(b"");
+        if rel.len() == 0 {
+            continue;
+        }
+        let basename = match rel.iter().rposition(|&b| b == 47) {
+            Some(at) => rel.get(at.wrapping_add(1)..).unwrap_or(rel),
+            None => rel,
+        };
+        for raw_line in &f.lines {
+            let line = strip_gitignore_trailing_spaces(raw_line);
+            if line.len() == 0 || byte(line, 0) == 35 {
+                continue;
+            }
+            let (negated, mut pat) = if byte(line, 0) == 33 {
+                (true, line.get(1..).unwrap_or(b""))
+            } else {
+                (false, line)
+            };
+            if pat.len() == 0 {
+                continue;
+            }
+            let dir_only = byte(pat, pat.len().saturating_sub(1)) == 47;
+            if dir_only {
+                pat = pat.get(..pat.len().saturating_sub(1)).unwrap_or(b"");
+                if !is_dir {
+                    continue;
+                }
+            }
+            if pat.len() == 0 {
+                continue;
+            }
+            let leading_slash = byte(pat, 0) == 47;
+            if leading_slash {
+                pat = pat.get(1..).unwrap_or(b"");
+            }
+            let anchored = leading_slash || pat.contains(&47);
+            let matched = if anchored {
+                glob_match_inner(pat, rel, true)
+            } else {
+                glob_match_inner(pat, basename, true)
+            };
+            if matched {
+                ignored = !negated;
+            }
+        }
+    }
+    ignored
+}
+
+#[unconfined]
+#[partial]
+fn is_path_ignored(repo: &GitRepo, rel_path: &[u8]) -> bool {
+    let Some(work_tree) = &repo.work_tree else {
+        return false;
+    };
+    let mut files: Vec<IgnoreFile> = Vec::new();
+    if let Some(exc) = config_get(&repo.repo_config, b"core", b"excludesfile") {
+        let p = PathBuf::from(OsStr::from_bytes(exc));
+        if let Ok(raw) = fs::read(&p) {
+            let lines = raw.split(|&b| b == 10).map(|s| s.to_vec()).collect();
+            files.push(IgnoreFile { base_prefix: Vec::new(), lines });
+        }
+    }
+    if let Ok(raw) = fs::read(repo.common_dir.join("info/exclude")) {
+        let lines = raw.split(|&b| b == 10).map(|s| s.to_vec()).collect();
+        files.push(IgnoreFile { base_prefix: Vec::new(), lines });
+    }
+    if let Ok(raw) = fs::read(work_tree.join(".gitignore")) {
+        let lines = raw.split(|&b| b == 10).map(|s| s.to_vec()).collect();
+        files.push(IgnoreFile { base_prefix: Vec::new(), lines });
+    }
+    let mut prefix = Vec::new();
+    let mut cur_dir = work_tree.clone();
+    let segs: Vec<&[u8]> = rel_path.split(|&b| b == 47).collect();
+    let mut i = 0usize;
+    while i.wrapping_add(1) < segs.len() {
+        let Some(&seg) = segs.get(i) else {
+            break;
+        };
+        if prefix.len() > 0 {
+            prefix.push(47);
+        }
+        prefix.extend_from_slice(seg);
+        if eval_ignore_candidate(&files, &prefix, true) {
+            return true;
+        }
+        cur_dir = cur_dir.join(OsStr::from_bytes(seg));
+        if let Ok(raw) = fs::read(cur_dir.join(".gitignore")) {
+            let mut bp = prefix.clone();
+            bp.push(47);
+            let lines = raw.split(|&b| b == 10).map(|s| s.to_vec()).collect();
+            files.push(IgnoreFile { base_prefix: bp, lines });
+        }
+        i = i.wrapping_add(1);
+    }
+    eval_ignore_candidate(&files, rel_path, false)
+}
+
+#[partial]
+fn attr_slot(name: &[u8]) -> Option<usize> {
+    if is_same(name, b"filter") {
+        Some(0)
+    } else if is_same(name, b"text") {
+        Some(1)
+    } else if is_same(name, b"eol") {
+        Some(2)
+    } else if is_same(name, b"working-tree-encoding") {
+        Some(3)
+    } else if is_same(name, b"ident") {
+        Some(4)
+    } else if is_same(name, b"crlf") {
+        Some(5)
+    } else {
+        None
+    }
+}
+
+#[partial]
+fn apply_attr_file(raw: &[u8], base_prefix: &[u8], rel_path: &[u8], state: &mut [u8; 6]) {
+    if !starts_with(rel_path, base_prefix) {
+        return;
+    }
+    let rel = rel_path.get(base_prefix.len()..).unwrap_or(b"");
+    let basename = match rel.iter().rposition(|&b| b == 47) {
+        Some(at) => rel.get(at.wrapping_add(1)..).unwrap_or(rel),
+        None => rel,
+    };
+    for raw_line in raw.split(|&b| b == 10) {
+        let line = trim_ascii(raw_line);
+        if line.len() == 0 || byte(line, 0) == 35 || starts_with(line, b"[attr]") {
+            continue;
+        }
+        let mut tokens: Vec<&[u8]> = Vec::new();
+        let mut p = 0usize;
+        while p < line.len() {
+            while p < line.len() && (byte(line, p) == 32 || byte(line, p) == 9) {
+                p = p.wrapping_add(1);
+            }
+            let start = p;
+            while p < line.len() && byte(line, p) != 32 && byte(line, p) != 9 {
+                p = p.wrapping_add(1);
+            }
+            if start < p {
+                tokens.push(line.get(start..p).unwrap_or(b""));
+            }
+        }
+        if tokens.len() < 2 {
+            continue;
+        }
+        let Some(&first_tok) = tokens.first() else {
+            continue;
+        };
+        let mut pat = first_tok;
+        if pat.len() == 0 || byte(pat, 0) == 33 || byte(pat, pat.len().saturating_sub(1)) == 47 {
+            continue;
+        }
+        let leading_slash = byte(pat, 0) == 47;
+        if leading_slash {
+            pat = pat.get(1..).unwrap_or(b"");
+        }
+        let anchored = leading_slash || pat.contains(&47);
+        let matched = if anchored {
+            glob_match_inner(pat, rel, true)
+        } else {
+            glob_match_inner(pat, basename, true)
+        };
+        if !matched {
+            continue;
+        }
+        let mut ti = 1usize;
+        while ti < tokens.len() {
+            if let Some(&tok) = tokens.get(ti) {
+                if is_same(tok, b"binary") {
+                    set_u8(state, 1, 1);
+                } else if byte(tok, 0) == 33 {
+                    if let Some(slot) = attr_slot(tok.get(1..).unwrap_or(b"")) {
+                        set_u8(state, slot, 0);
+                    }
+                } else if byte(tok, 0) == 45 {
+                    if let Some(slot) = attr_slot(tok.get(1..).unwrap_or(b"")) {
+                        set_u8(state, slot, 1);
+                    }
+                } else {
+                    let name = match tok.iter().position(|&b| b == 61) {
+                        Some(eq) => tok.get(..eq).unwrap_or(b""),
+                        None => tok,
+                    };
+                    if let Some(slot) = attr_slot(name) {
+                        set_u8(state, slot, 2);
+                    }
+                }
+            }
+            ti = ti.wrapping_add(1);
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn has_path_content_transform(repo: &GitRepo, rel_path: &[u8], eff_cfg: &[ConfigEntry]) -> bool {
+    if let Some(af) = config_get(eff_cfg, b"core", b"attributesfile") {
+        if trim_ascii(af).len() > 0 {
+            return true;
+        }
+    }
+    if let Some(ac) = config_get(eff_cfg, b"core", b"autocrlf") {
+        let low = lowered(trim_ascii(ac));
+        if !(is_same(&low, b"false") || is_same(&low, b"no") || is_same(&low, b"off") || is_same(&low, b"0")) {
+            return true;
+        }
+    }
+    let Some(work_tree) = &repo.work_tree else {
+        return false;
+    };
+    let mut state = [0u8; 6];
+    if let Ok(raw) = fs::read(work_tree.join(".gitattributes")) {
+        apply_attr_file(&raw, b"", rel_path, &mut state);
+    }
+    let segs: Vec<&[u8]> = rel_path.split(|&b| b == 47).collect();
+    let mut prefix = Vec::new();
+    let mut cur_dir = work_tree.clone();
+    let mut i = 0usize;
+    while i.wrapping_add(1) < segs.len() {
+        let Some(&seg) = segs.get(i) else {
+            break;
+        };
+        if prefix.len() > 0 {
+            prefix.push(47);
+        }
+        prefix.extend_from_slice(seg);
+        cur_dir = cur_dir.join(OsStr::from_bytes(seg));
+        if let Ok(raw) = fs::read(cur_dir.join(".gitattributes")) {
+            let mut bp = prefix.clone();
+            bp.push(47);
+            apply_attr_file(&raw, &bp, rel_path, &mut state);
+        }
+        i = i.wrapping_add(1);
+    }
+    if let Ok(raw) = fs::read(repo.common_dir.join("info/attributes")) {
+        apply_attr_file(&raw, b"", rel_path, &mut state);
+    }
+    state.iter().any(|&v| v == 2)
+}
+
+// ---- High-level Entry Point 1: `stats` / `status` recent activity (S44.1)
+
+#[derive(Drop)]
+struct RevNode {
+    ts: i64,
+    seq: usize,
+    oid: Vec<u8>,
+}
+
+#[partial]
+fn pop_newest_node(queue: &mut Vec<RevNode>) -> Option<RevNode> {
+    if queue.len() == 0 {
+        return None;
+    }
+    let mut best = 0usize;
+    let mut qi = 1usize;
+    while qi < queue.len() {
+        if let (Some(cand), Some(cur)) = (queue.get(qi), queue.get(best)) {
+            if cand.ts > cur.ts || (cand.ts == cur.ts && cand.seq < cur.seq) {
+                best = qi;
+            }
+        }
+        qi = qi.wrapping_add(1);
+    }
+    if best < queue.len() {
+        Some(queue.swap_remove(best))
+    } else {
+        None
+    }
+}
+
+/// Returns `Ok(None)` when `br` omits `recent_activity`, `Ok(Some(activity))` when included,
+/// or `Err(())` when an unsupported Git extension requires DISC-047 fallback.
+#[unconfined]
+#[partial]
+pub fn collect_stats_activity(jsonl_path: &Path, now_epoch: u64, hours: u64) -> Result<Option<Activity>, ()> {
+    if !jsonl_path.exists() {
+        return Ok(None);
+    }
+    let Some(parent) = jsonl_path.parent() else {
+        return Ok(None);
+    };
+    let mut repo = match discover_repo(parent, true) {
+        RepoFind::Valid(r) => r,
+        RepoFind::NotFound | RepoFind::Broken => return Ok(None),
+        RepoFind::Unsupported => return Err(()),
+    };
+    let Some(work_tree) = repo.repo_root.clone() else {
+        return Ok(None);
+    };
+    let Ok(canon_jsonl) = fs::canonicalize(jsonl_path) else {
+        return Ok(None);
+    };
+    let Ok(rel) = canon_jsonl.strip_prefix(&work_tree) else {
+        return Ok(None);
+    };
+    let rel_bytes = rel.as_os_str().as_bytes().to_vec();
+    let head_oid = match repo.resolve_ref(b"HEAD") {
+        Ok(Some(o)) => o,
+        Ok(None) | Err(()) => return Ok(None),
+    };
+    let head_obj = match repo.read_object(&head_oid) {
+        Ok(Some((1, data))) => data,
+        Ok(_) => return Ok(None),
+        Err(()) => return Err(()),
+    };
+    let Some(head_commit) = parse_commit(&head_obj, repo.hash_len) else {
+        return Ok(None);
+    };
+
+    let now_i64 = i64::try_from(now_epoch).unwrap_or(i64::MAX);
+    let span_u64 = hours.saturating_mul(3600);
+    let span_i64 = i64::try_from(span_u64).unwrap_or(i64::MAX);
+    let cutoff = now_i64.saturating_sub(span_i64);
+
+    let mut visited: HashSet<Vec<u8>> = HashSet::new();
+    let mut queue: Vec<RevNode> = Vec::new();
+    let mut seq = 0usize;
+    visited.insert(head_oid.clone());
+    queue.push(RevNode { ts: head_commit.committer_ts, seq, oid: head_oid });
+    seq = seq.wrapping_add(1);
+
+    let mut diffs: Vec<CommitDiff> = Vec::new();
+    let mut slop = 5usize;
+
+    while let Some(node) = pop_newest_node(&mut queue) {
+        let obj = match repo.read_object(&node.oid)? {
+            Some((1, d)) => d,
+            _ => continue,
+        };
+        let Some(commit) = parse_commit(&obj, repo.hash_len) else {
+            continue;
+        };
+        let in_window = commit.committer_ts >= cutoff;
+        if !in_window {
+            if slop == 0 {
+                break;
+            }
+            slop = slop.saturating_sub(1);
+        }
+
+        let cur_blob = repo.blob_at_commit(&commit.tree, &rel_bytes)?;
+        let cur_oid = cur_blob.as_ref().map(|(o, _)| o.clone());
+
+        if commit.parents.len() == 0 {
+            if in_window {
+                if let Some((_, after_bytes)) = cur_blob {
+                    diffs.push(CommitDiff { before: Vec::new(), after: after_bytes });
+                }
+            }
+        } else if commit.parents.len() == 1 {
+            if let Some(p_oid_ref) = commit.parents.first() {
+                let p_oid = p_oid_ref.clone();
+                let p_blob = match repo.read_object(&p_oid)? {
+                    Some((1, pd)) => match parse_commit(&pd, repo.hash_len) {
+                        Some(pc) => {
+                            if !visited.contains(&p_oid) {
+                                visited.insert(p_oid.clone());
+                                queue.push(RevNode { ts: pc.committer_ts, seq, oid: p_oid.clone() });
+                                seq = seq.wrapping_add(1);
+                            }
+                            repo.blob_at_commit(&pc.tree, &rel_bytes)?
+                        }
+                        None => None,
+                    },
+                    _ => None,
+                };
+                let p_blob_oid = p_blob.as_ref().map(|(o, _)| o.clone());
+                if in_window && cur_oid != p_blob_oid {
+                    let before_bytes = match p_blob {
+                        Some((_, b)) => b,
+                        None => Vec::new(),
+                    };
+                    let after_bytes = match cur_blob {
+                        Some((_, b)) => b,
+                        None => Vec::new(),
+                    };
+                    diffs.push(CommitDiff { before: before_bytes, after: after_bytes });
+                }
+            }
+        } else {
+            let mut treesame_parent: Option<(Vec<u8>, i64)> = None;
+            let mut parsed_parents: Vec<(Vec<u8>, i64)> = Vec::new();
+            for p_oid in &commit.parents {
+                if let Some((1, pd)) = repo.read_object(p_oid)? {
+                    if let Some(pc) = parse_commit(&pd, repo.hash_len) {
+                        let pb = repo.blob_at_commit(&pc.tree, &rel_bytes)?;
+                        let p_blob_oid = pb.as_ref().map(|(o, _)| o.clone());
+                        if treesame_parent.is_none() && cur_oid == p_blob_oid {
+                            treesame_parent = Some((p_oid.clone(), pc.committer_ts));
+                        }
+                        parsed_parents.push((p_oid.clone(), pc.committer_ts));
+                    }
+                }
+            }
+            if let Some((ts_oid, ts_time)) = treesame_parent {
+                if !visited.contains(&ts_oid) {
+                    visited.insert(ts_oid.clone());
+                    queue.push(RevNode { ts: ts_time, seq, oid: ts_oid });
+                    seq = seq.wrapping_add(1);
+                }
+            } else {
+                if in_window {
+                    diffs.push(CommitDiff { before: Vec::new(), after: Vec::new() });
+                }
+                for (p_oid, p_time) in parsed_parents {
+                    if !visited.contains(&p_oid) {
+                        visited.insert(p_oid.clone());
+                        queue.push(RevNode { ts: p_time, seq, oid: p_oid });
+                        seq = seq.wrapping_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(Some(activity_of(hours, &diffs)))
+}
+
+// ---- High-level Entry Point 2: `orphans` commit scan (S44.2)
+
+#[unconfined]
+#[partial]
+pub fn collect_orphan_commits(jsonl_path: &Path, beads_dir: &Path) -> Result<Option<Vec<CommitMsg>>, ()> {
+    let start = jsonl_path.parent().unwrap_or(beads_dir);
+    let mut repo = match discover_repo(start, true) {
+        RepoFind::Valid(r) => r,
+        RepoFind::NotFound | RepoFind::Broken => return Ok(None),
+        RepoFind::Unsupported => return Err(()),
+    };
+    if repo.is_bare || repo.work_tree.is_none() {
+        return Ok(None);
+    }
+    let tips = match repo.all_ref_tips() {
+        Ok(t) => t,
+        Err(()) => return Ok(None),
+    };
+    if tips.len() == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let mut visited: HashSet<Vec<u8>> = HashSet::new();
+    let mut queue: Vec<RevNode> = Vec::new();
+    let mut seq = 0usize;
+    for tip in tips {
+        if let Some((1, c_oid, c_data)) = repo.peel_tags(&tip)? {
+            if let Some(c) = parse_commit(&c_data, repo.hash_len) {
+                if !visited.contains(&c_oid) {
+                    visited.insert(c_oid.clone());
+                    queue.push(RevNode { ts: c.committer_ts, seq, oid: c_oid });
+                    seq = seq.wrapping_add(1);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(node) = pop_newest_node(&mut queue) {
+        let obj = match repo.read_object(&node.oid)? {
+            Some((1, d)) => d,
+            _ => continue,
+        };
+        let Some(commit) = parse_commit(&obj, repo.hash_len) else {
+            continue;
+        };
+        let short_hash = repo.abbreviate_oid(&node.oid);
+        out.push(CommitMsg { hash: short_hash, msg: commit.subject });
+        for p_oid in commit.parents {
+            if !visited.contains(&p_oid) {
+                if let Some((1, pd)) = repo.read_object(&p_oid)? {
+                    if let Some(pc) = parse_commit(&pd, repo.hash_len) {
+                        visited.insert(p_oid.clone());
+                        queue.push(RevNode { ts: pc.committer_ts, seq, oid: p_oid });
+                        seq = seq.wrapping_add(1);
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+// ---- High-level Entry Point 3: `changelog --since-tag` and `--since-commit` (S44.3)
+
+#[unconfined]
+#[partial]
+pub fn resolve_changelog_tag(jsonl_path: &Path, beads_dir: &Path, tag: &[u8]) -> Result<Option<u64>, ()> {
+    if tag.len() == 0 || byte(tag, 0) == 45 {
+        return Ok(None);
+    }
+    let start = jsonl_path.parent().unwrap_or(beads_dir);
+    let mut repo = match discover_repo(start, true) {
+        RepoFind::Valid(r) => r,
+        RepoFind::NotFound | RepoFind::Broken => return Ok(None),
+        RepoFind::Unsupported => return Err(()),
+    };
+    if repo.is_bare || repo.work_tree.is_none() {
+        return Ok(None);
+    }
+    let mut tag_ref = b"refs/tags/".to_vec();
+    tag_ref.extend_from_slice(tag);
+    let oid = match repo.resolve_ref(&tag_ref) {
+        Ok(Some(o)) => o,
+        Ok(None) | Err(()) => return Ok(None),
+    };
+    let Some((kind, data)) = repo.read_object(&oid)? else {
+        return Ok(None);
+    };
+    if kind == 4 {
+        if let Some(t) = parse_tag(&data, repo.hash_len) {
+            if let Some(ts) = t.tagger_ts {
+                return match u64::try_from(ts) {
+                    Ok(v) => Ok(Some(v)),
+                    Err(_) => Err(()),
+                };
+            }
+        }
+        let Some((pk, _, pdata)) = repo.peel_tags(&oid)? else {
+            return Ok(None);
+        };
+        if pk != 1 {
+            return Ok(None);
+        }
+        let Some(c) = parse_commit(&pdata, repo.hash_len) else {
+            return Ok(None);
+        };
+        return match u64::try_from(c.committer_ts) {
+            Ok(v) => Ok(Some(v)),
+            Err(_) => Err(()),
+        };
+    }
+    if kind == 1 {
+        let Some(c) = parse_commit(&data, repo.hash_len) else {
+            return Ok(None);
+        };
+        return match u64::try_from(c.committer_ts) {
+            Ok(v) => Ok(Some(v)),
+            Err(_) => Err(()),
+        };
+    }
+    Ok(None)
+}
+
+#[unconfined]
+#[partial]
+pub fn resolve_changelog_commit(jsonl_path: &Path, beads_dir: &Path, rev: &[u8]) -> Result<Option<u64>, ()> {
+    if rev.len() == 0 || byte(rev, 0) == 45 {
+        return Ok(None);
+    }
+    let start = jsonl_path.parent().unwrap_or(beads_dir);
+    let mut repo = match discover_repo(start, true) {
+        RepoFind::Valid(r) => r,
+        RepoFind::NotFound | RepoFind::Broken => return Ok(None),
+        RepoFind::Unsupported => return Err(()),
+    };
+    if repo.is_bare || repo.work_tree.is_none() {
+        return Ok(None);
+    }
+    let oid = match repo.resolve_revision(rev) {
+        Ok(Some(o)) => o,
+        Ok(None) | Err(()) => return Ok(None),
+    };
+    let Some((kind, data)) = repo.read_object(&oid)? else {
+        return Ok(None);
+    };
+    if kind != 1 {
+        return Ok(None);
+    }
+    let Some(c) = parse_commit(&data, repo.hash_len) else {
+        return Ok(None);
+    };
+    match u64::try_from(c.committer_ts) {
+        Ok(v) => Ok(Some(v)),
+        Err(_) => Err(()),
+    }
+}
+
+// ---- High-level Entry Point 4: `vcs-status` export & `--runtime-files` (S44.4)
+
+#[partial]
+fn unavailable_export(reason: &[u8]) -> VcsExport {
+    VcsExport {
+        unavailable: Some(reason.to_vec()),
+        is_sha256: false,
+        head: None,
+        index: None,
+        unmerged: Vec::new(),
+        wt_present: false,
+        wt_blob: Vec::new(),
+        wt_sha256: Vec::new(),
+        wt_exec: false,
+        core_filemode: true,
+        ignored: false,
+        index_flags_bad: false,
+        content_transform: false,
+    }
+}
+
+#[partial]
+fn index_obj_type(mode_str: &[u8]) -> Option<Vec<u8>> {
+    if is_same(mode_str, b"100644") || is_same(mode_str, b"100755") || is_same(mode_str, b"120000") {
+        Some(b"blob".to_vec())
+    } else if is_same(mode_str, b"160000") {
+        Some(b"commit".to_vec())
+    } else {
+        None
+    }
+}
+
+#[unconfined]
+#[partial]
+pub fn collect_vcs_export(parent: &Path, path: &Path, file_name: &OsStr) -> Result<VcsExport, ()> {
+    if !parent.is_dir() {
+        return Ok(unavailable_export(b"path_unavailable"));
+    }
+    let mut repo = match discover_repo(parent, false) {
+        RepoFind::NotFound => return Ok(unavailable_export(b"not_git_repository")),
+        RepoFind::Broken => return Ok(unavailable_export(b"probe_failed")),
+        RepoFind::Unsupported => return Err(()),
+        RepoFind::Valid(r) => r,
+    };
+    if repo.is_bare {
+        return Ok(unavailable_export(b"not_git_repository"));
+    }
+    let Some(work_tree) = repo.work_tree.clone() else {
+        return Ok(unavailable_export(b"not_git_repository"));
+    };
+    let Ok(rel_parent) = parent.strip_prefix(&work_tree) else {
+        return Ok(unavailable_export(b"not_git_repository"));
+    };
+    let rel_path_buf = rel_parent.join(file_name);
+    let rel_path = rel_path_buf.as_os_str().as_bytes().to_vec();
+
+    let head = match repo.resolve_ref(b"HEAD") {
+        Ok(Some(head_oid)) => {
+            let commit_data = match repo.read_object(&head_oid) {
+                Ok(Some((1, d))) => d,
+                Ok(_) => return Ok(unavailable_export(b"probe_failed")),
+                Err(()) => return Err(()),
+            };
+            let Some(commit) = parse_commit(&commit_data, repo.hash_len) else {
+                return Ok(unavailable_export(b"probe_failed"));
+            };
+            match repo.tree_lookup(&commit.tree, &rel_path) {
+                Ok(id) => id,
+                Err(()) => return Ok(unavailable_export(b"probe_failed")),
+            }
+        }
+        Ok(None) => {
+            if repo.head_symbolic_branch().is_some() {
+                None
+            } else {
+                return Ok(unavailable_export(b"probe_failed"));
+            }
+        }
+        Err(()) => return Ok(unavailable_export(b"probe_failed")),
+    };
+
+    let all_entries = match read_git_index(&repo) {
+        IndexRead::Ok(e) => e,
+        IndexRead::Corrupt => return Ok(unavailable_export(b"probe_failed")),
+        IndexRead::Unsupported => return Err(()),
+    };
+    let mut stage_zero: Option<GitIdentity> = None;
+    let mut unmerged: Vec<GitStage> = Vec::new();
+    let mut index_flags_bad = false;
+    for entry in &all_entries {
+        if !is_same(&entry.path, &rel_path) {
+            continue;
+        }
+        let mode_str = mode_to_six_octal(entry.mode);
+        let Some(obj_type) = index_obj_type(&mode_str) else {
+            return Ok(unavailable_export(b"probe_failed"));
+        };
+        let obj_id = bytes_to_hex(&entry.oid);
+        if entry.stage == 0 {
+            if stage_zero.is_some() || unmerged.len() > 0 {
+                return Ok(unavailable_export(b"probe_failed"));
+            }
+            stage_zero = Some(GitIdentity { mode: mode_str, obj_type, obj_id });
+            index_flags_bad = entry.assume_valid || entry.skip_worktree;
+        } else if entry.stage >= 1 && entry.stage <= 3 {
+            if stage_zero.is_some() {
+                return Ok(unavailable_export(b"probe_failed"));
+            }
+            unmerged.push(GitStage {
+                stage: u64::from(entry.stage),
+                mode: mode_str,
+                obj_type,
+                obj_id,
+            });
+        } else {
+            return Ok(unavailable_export(b"probe_failed"));
+        }
+    }
+    let mut si = 1usize;
+    while si < unmerged.len() {
+        let mut sj = si;
+        while sj > 0 {
+            let need_swap = match (unmerged.get(sj), unmerged.get(sj.wrapping_sub(1))) {
+                (Some(cur), Some(prev)) => cur.stage < prev.stage,
+                _ => false,
+            };
+            if !need_swap {
+                break;
+            }
+            unmerged.swap(sj, sj.wrapping_sub(1));
+            sj = sj.wrapping_sub(1);
+        }
+        si = si.wrapping_add(1);
+    }
+    let mut sk = 1usize;
+    while sk < unmerged.len() {
+        if let (Some(cur), Some(prev)) = (unmerged.get(sk), unmerged.get(sk.wrapping_sub(1))) {
+            if cur.stage == prev.stage {
+                return Ok(unavailable_export(b"probe_failed"));
+            }
+        }
+        sk = sk.wrapping_add(1);
+    }
+
+    let (wt_present, wt_blob, wt_sha256, wt_exec) = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Ok(unavailable_export(b"probe_failed"));
+            }
+            let Ok(bytes) = fs::read(path) else {
+                return Ok(unavailable_export(b"probe_failed"));
+            };
+            let blob = git_blob_hash_hex(&bytes, repo.is_sha256);
+            let s256 = sha256(&bytes);
+            let exec = (meta.permissions().mode() & 0o111) != 0;
+            (true, blob, s256, exec)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (false, Vec::new(), Vec::new(), false),
+        Err(_) => return Ok(unavailable_export(b"probe_failed")),
+    };
+
+    let mut ignored = false;
+    let mut content_transform = false;
+    let mut core_filemode = true;
+    if unmerged.len() == 0 && wt_present {
+        if stage_zero.is_none() {
+            ignored = is_path_ignored(&repo, &rel_path);
+        } else if !index_flags_bad {
+            let eff_cfg = load_effective_config(&repo.common_dir, &repo.git_dir, repo.has_wt_cfg);
+            content_transform = has_path_content_transform(&repo, &rel_path, &eff_cfg);
+            if !content_transform {
+                if let Some(fm) = config_get(&eff_cfg, b"core", b"filemode") {
+                    match parse_git_bool(fm) {
+                        Some(b) => core_filemode = b,
+                        None => return Ok(unavailable_export(b"probe_failed")),
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(VcsExport {
+        unavailable: None,
+        is_sha256: repo.is_sha256,
+        head,
+        index: stage_zero,
+        unmerged,
+        wt_present,
+        wt_blob,
+        wt_sha256,
+        wt_exec,
+        core_filemode,
+        ignored,
+        index_flags_bad,
+        content_transform,
+    })
+}
+
+#[partial]
+fn unavailable_runtime(reason: &[u8]) -> VcsRuntime {
+    VcsRuntime {
+        unavailable: Some(reason.to_vec()),
+        prefix: Vec::new(),
+        database: None,
+        paths: Vec::new(),
+    }
+}
+
+#[unconfined]
+#[partial]
+pub fn collect_vcs_runtime(beads_dir: &Path, db_name: Option<&str>) -> Result<VcsRuntime, ()> {
+    let repo = match discover_repo(beads_dir, false) {
+        RepoFind::NotFound => return Ok(unavailable_runtime(b"not_git_repository")),
+        RepoFind::Broken => return Ok(unavailable_runtime(b"probe_failed")),
+        RepoFind::Unsupported => return Err(()),
+        RepoFind::Valid(r) => r,
+    };
+    if repo.is_bare {
+        return Ok(unavailable_runtime(b"not_git_repository"));
+    }
+    let Some(work_tree) = repo.work_tree.clone() else {
+        return Ok(unavailable_runtime(b"not_git_repository"));
+    };
+    let Ok(rel_beads) = beads_dir.strip_prefix(&work_tree) else {
+        return Ok(unavailable_runtime(b"not_git_repository"));
+    };
+    let mut prefix = rel_beads.as_os_str().as_bytes().to_vec();
+    if prefix.len() > 0 && byte(&prefix, prefix.len().saturating_sub(1)) != 47 {
+        prefix.push(47);
+    }
+    let first_seg = match prefix.iter().position(|&b| b == 47) {
+        Some(at) if at > 0 => prefix.get(..at).unwrap_or(b""),
+        _ => b"",
+    };
+    let mut first_slash = first_seg.to_vec();
+    if first_slash.len() > 0 {
+        first_slash.push(47);
+    }
+
+    let entries = match read_git_index(&repo) {
+        IndexRead::Ok(e) => e,
+        IndexRead::Corrupt => return Ok(unavailable_runtime(b"probe_failed")),
+        IndexRead::Unsupported => return Err(()),
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        if first_seg.len() == 0 || is_same(&entry.path, first_seg) || starts_with(&entry.path, &first_slash) {
+            if std::str::from_utf8(&entry.path).is_err() {
+                return Ok(unavailable_runtime(b"unsupported_path_encoding"));
+            }
+            paths.push(entry.path);
+        }
+    }
+    let database = db_name.map(|s| s.as_bytes().to_vec());
+    Ok(VcsRuntime {
+        unavailable: None,
+        prefix,
+        database,
+        paths,
+    })
+}

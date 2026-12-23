@@ -5,6 +5,33 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Damaged databases, git read by the port, edge numbers and dates, every filter, and `--db`: slices 21, 25, 27, 29 and 30 (2026-12-23)
+
+Joined with the slices below, and checked again as one port: the spec admitted (106 modules, 12,817 declarations, 0 refused; 8,363
+equations from goldens, and 15 facts about DISC-068), `bazel build //...` exit 0, and all 19,037 cases with both programs: 17,541 equal
+to `br`, 1,496 refused as agreed, 0 different. None of the 1,496 is answered by the joined program while still listed as refused.
+
+- Damaged databases and the files beside them (slice 21): 170 of the 209 cases of DISC-026 are answered as `br` answers them. The 39 left
+  depend on how SQLite reacts to corrupt pages and indexes, and keep their number
+- `.git` read by the port itself (slice 25), since Rattle can't start a program: `recent_activity` of `stats` and `status`, `orphans`,
+  `changelog --since-tag` and `--since-commit`, and `vcs-status` beside a repository. Loose objects and packs (both kinds of delta), SHA-1
+  and SHA-256, loose and packed refs, `gitdir:` files, alternates, the index in versions 2 to 4, ignore and attribute files. No case of
+  DISC-047 or 050 is refused now
+- Edge numbers and dates (slice 27): dates as `chrono` reads them (DISC-004), comment numbers over all of `i64` (DISC-014, 011), floats
+  of a dependency's `metadata` to the last bit of `f64` (DISC-010), nesting beyond 126 (DISC-002), a comment's `revision` (DISC-006),
+  `ready` at the edges of the clock (DISC-030), rings of more than 500 issues (DISC-032), and `--agent-context` numbers (DISC-057). No case
+  of those numbers is refused now
+- Every option of filtering, sorting, offset, fields and brief output of `list`, `search`, `ready`, `blocked`, `count` and `stale`, in
+  JSON, TOON, text and CSV (slice 29), and `--db PATH` for every command, reads and writes (slice 30): both were refused under DISC-024
+- Found at the join, and joined by hand:
+  - under `--db`, `orphans` and `changelog --since-tag`/`--since-commit` now read git beside the target's file, and not beside a
+    `.beads` of the working folder. Slices 25 and 30 had changed the same lines, each without the other
+  - slice 27 made the spec's date parser, an `abbrev`, much larger. A loop of slice 25 (the rows of `sync` in a commit, a date in each),
+    proved in its own tree, then failed at the join's build. Its goal is answered by hand in `proofs/GitRead.antt`, from the facts of the
+    calls, with no contract changed
+
+**Not planted** (the owner's order).
+
 ### Text beyond ASCII, and the format variables for the other commands: slices 26 and 19 (2026-12-23)
 
 Joined with the slices below, and checked again as one port: the spec admitted (97 modules, 12,009 declarations, 0 refused; 7,893 equations

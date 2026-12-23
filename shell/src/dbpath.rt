@@ -1,0 +1,437 @@
+//! S49: global `--db PATH` resolution for all commands of the port.
+
+use crate::line::{Key, Line};
+use crate::store::merge::Source;
+use crate::{RULED, SET_UP_OTHERWISE, SHUT, UNSURE, fail, setup, store, write};
+use beads_rattle::dbpath::{DbPlace, beads_dir_of, classify, is_underscore_dir, sibling_jsonl, split_parent_file};
+use std::env;
+use std::ffi::OsStr;
+use std::fs;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+/// Resolved workspace and database target after entering a tracker.
+#[derive(Drop)]
+pub struct Target {
+    pub start: PathBuf,
+    pub has_cli_db: bool,
+    pub derived_from_cli: bool,
+    pub is_standard: bool,
+    pub db_spec: Option<PathBuf>,
+    pub jsonl_path: PathBuf,
+    pub jsonl_dir: PathBuf,
+}
+
+/// Extract the winning (last) `--db` path from the parsed line, recovering exact non-UTF-8 bytes if marked with NUL.
+#[unconfined]
+#[partial]
+pub fn db_arg(line: &Line) -> Option<PathBuf> {
+    let mut last: Option<&str> = None;
+    for one in line.given.iter() {
+        if one.opt.key == Key::Db {
+            last = Some(one.value.as_str());
+        }
+    }
+    let val = last?;
+    if !val.contains('\0') {
+        return Some(PathBuf::from(val));
+    }
+    // Recover raw OS bytes for non-UTF-8 `--db` arguments (S1.10 / S49.1, e.g. `odd_word_db`).
+    let mut found: Option<PathBuf> = None;
+    let mut iter = env::args_os().skip(1);
+    while let Some(arg) = iter.next() {
+        let bytes = arg.as_bytes();
+        if bytes == b"--" {
+            break;
+        }
+        if bytes == b"--db" {
+            if let Some(next) = iter.next() {
+                found = Some(PathBuf::from(next));
+            }
+        } else if bytes.len() > 5 && bytes.get(..5) == Some(b"--db=".as_slice()) {
+            if let Some(rest) = bytes.get(5..) {
+                found = Some(PathBuf::from(OsStr::from_bytes(rest)));
+            }
+        }
+    }
+    found
+}
+
+#[unconfined]
+#[partial]
+fn is_symlink_path(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(info) => info.file_type().is_symlink(),
+        Err(_) => false,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn env_beads_dir_from_db(start: &Path) -> Option<Result<PathBuf, ()>> {
+    for key in ["BD_DB", "BD_DATABASE", "BEADS_DB"] {
+        if let Some(val) = env::var_os(key) {
+            if val.as_bytes().is_empty() {
+                continue;
+            }
+            if let Some(derived) = beads_dir_of(val.as_bytes()) {
+                if is_underscore_dir(&derived) {
+                    return Some(Err(()));
+                }
+                let p = PathBuf::from(OsStr::from_bytes(&derived));
+                let cand = if p.is_absolute() { p } else { start.join(p) };
+                if !cand.is_dir() || is_symlink_path(&cand) || cand.join("redirect").exists() {
+                    return Some(Err(()));
+                }
+                return match fs::canonicalize(&cand) {
+                    Ok(c) if c.file_name() == Some(OsStr::new(".beads")) => Some(Ok(c)),
+                    _ => Some(Err(())),
+                };
+            }
+            return None;
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn env_beads_dir(start: &Path) -> Option<Result<PathBuf, ()>> {
+    let val = env::var("BEADS_DIR").ok()?;
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    let cand = if p.is_absolute() { p.to_path_buf() } else { start.join(p) };
+    if !cand.is_dir() || is_symlink_path(&cand) || cand.join("redirect").exists() {
+        return Some(Err(()));
+    }
+    match fs::canonicalize(&cand) {
+        Ok(c) if c.file_name() == Some(OsStr::new(".beads")) => Some(Ok(c)),
+        _ => Some(Err(())),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn walk_beads_dir(start: &Path) -> Option<PathBuf> {
+    let mut here = start.to_path_buf();
+    loop {
+        let cand = here.join(".beads");
+        if cand.is_dir() {
+            if is_symlink_path(&cand) || cand.join("redirect").exists() {
+                return None;
+            }
+            let canon = fs::canonicalize(&cand).ok()?;
+            if canon.file_name() != Some(OsStr::new(".beads")) {
+                return None;
+            }
+            return Some(canon);
+        }
+        if here.join("_beads").is_dir() || !here.pop() {
+            return None;
+        }
+    }
+}
+
+/// Normalize an explicit `--db` path against `start`, matching `br`'s `normalize_db_override_path`.
+/// Returns `None` if the target is a directory or its parent directory does not exist.
+#[unconfined]
+#[partial]
+fn normalize_db(start: &Path, raw_db: &Path) -> Option<PathBuf> {
+    let abs = if raw_db.is_absolute() {
+        raw_db.to_path_buf()
+    } else {
+        start.join(raw_db)
+    };
+    if fs::symlink_metadata(&abs).is_ok() && abs.is_dir() {
+        return None;
+    }
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        if canon.is_dir() {
+            return None;
+        }
+        return Some(canon);
+    }
+    let parts = split_parent_file(abs.as_os_str().as_bytes())?;
+    let p_path = if parts.parent.is_empty() {
+        start.to_path_buf()
+    } else {
+        PathBuf::from(OsStr::from_bytes(&parts.parent))
+    };
+    if !p_path.is_dir() {
+        return None;
+    }
+    let canon_p = fs::canonicalize(&p_path).ok()?;
+    Some(canon_p.join(OsStr::from_bytes(&parts.file)))
+}
+
+/// Resolve workspace `.beads`, normalized DB path, sibling JSONL, and classification without changing CWD.
+#[unconfined]
+#[partial]
+fn resolve_explicit(start: &Path, raw_db: &Path) -> Option<(PathBuf, PathBuf, PathBuf, PathBuf, bool, bool)> {
+    let raw_bytes = raw_db.as_os_str().as_bytes();
+    let (canon_beads, derived_from_cli) = match beads_dir_of(raw_bytes) {
+        Some(derived) => {
+            if is_underscore_dir(&derived) {
+                return None;
+            }
+            let p = PathBuf::from(OsStr::from_bytes(&derived));
+            let cand = if p.is_absolute() { p } else { start.join(p) };
+            if !cand.is_dir() || is_symlink_path(&cand) || cand.join("redirect").exists() {
+                return None;
+            }
+            let canon = fs::canonicalize(&cand).ok()?;
+            if canon.file_name() != Some(OsStr::new(".beads")) {
+                return None;
+            }
+            (canon, true)
+        }
+        None => {
+            let found = if let Some(r) = env_beads_dir_from_db(start) {
+                r.ok()?
+            } else if let Some(r) = env_beads_dir(start) {
+                r.ok()?
+            } else {
+                walk_beads_dir(start)?
+            };
+            (found, false)
+        }
+    };
+    let norm_db = normalize_db(start, raw_db)?;
+    let place = classify(norm_db.as_os_str().as_bytes(), canon_beads.as_os_str().as_bytes());
+    match place {
+        DbPlace::DirDb => None,
+        DbPlace::StandardDb => Some((
+            canon_beads.clone(),
+            PathBuf::from("beads.db"),
+            PathBuf::from(".beads/issues.jsonl"),
+            PathBuf::from(".beads"),
+            true,
+            derived_from_cli,
+        )),
+        DbPlace::NamedDb => {
+            let parts = split_parent_file(norm_db.as_os_str().as_bytes())?;
+            Some((
+                canon_beads.clone(),
+                PathBuf::from(OsStr::from_bytes(&parts.file)),
+                PathBuf::from(".beads/issues.jsonl"),
+                PathBuf::from(".beads"),
+                false,
+                derived_from_cli,
+            ))
+        }
+        DbPlace::ExternalDb => {
+            let parts = split_parent_file(norm_db.as_os_str().as_bytes())?;
+            let sib = sibling_jsonl(norm_db.as_os_str().as_bytes(), false)?;
+            Some((
+                canon_beads,
+                norm_db,
+                PathBuf::from(OsStr::from_bytes(&sib)),
+                PathBuf::from(OsStr::from_bytes(&parts.parent)),
+                false,
+                derived_from_cli,
+            ))
+        }
+    }
+}
+
+/// Discover optional `.beads` directory for `doctor` and `doctor` subcommands without changing CWD,
+/// matching `br`'s `discover_optional_beads_dir_with_cli`.
+#[unconfined]
+#[partial]
+pub fn discover_doctor_beads_dir(raw_db: &Path) -> Result<Option<PathBuf>, u8> {
+    let Ok(start) = env::current_dir() else {
+        return Err(fail("error: cannot read current directory\n", 7));
+    };
+    let raw_bytes = raw_db.as_os_str().as_bytes();
+    if let Some(derived) = beads_dir_of(raw_bytes) {
+        if is_underscore_dir(&derived) {
+            return Err(fail("error: _beads directory is not supported (DISC-020)\n", 7));
+        }
+        let p = PathBuf::from(OsStr::from_bytes(&derived));
+        let cand = if p.is_absolute() { p } else { start.join(p) };
+        if !cand.is_dir() || is_symlink_path(&cand) || cand.join("redirect").exists() {
+            return Err(fail("error: database override .beads directory not found\n", 7));
+        }
+        return match fs::canonicalize(&cand) {
+            Ok(c) if c.file_name() == Some(OsStr::new(".beads")) => Ok(Some(c)),
+            _ => Err(fail("error: database override .beads directory not found\n", 7)),
+        };
+    }
+    if let Some(r) = env_beads_dir_from_db(&start) {
+        return match r {
+            Ok(c) => Ok(Some(c)),
+            Err(()) => Err(fail("error: database env override .beads directory not found\n", 7)),
+        };
+    }
+    if let Some(r) = env_beads_dir(&start) {
+        return match r {
+            Ok(c) => Ok(Some(c)),
+            Err(()) => Err(fail("error: BEADS_DIR directory not found\n", 7)),
+        };
+    }
+    Ok(walk_beads_dir(&start))
+}
+
+/// Normalize and classify `--db` against a discovered `beads_dir` for flat `doctor`,
+/// returning `(abs_db, abs_jsonl, is_standard)` or `None` if `normalize_db` fails.
+#[unconfined]
+#[partial]
+pub fn resolve_doctor_db(beads_dir: &Path, raw_db: &Path) -> Option<(PathBuf, PathBuf, bool)> {
+    let start = env::current_dir().ok()?;
+    let norm_db = normalize_db(&start, raw_db)?;
+    let place = classify(norm_db.as_os_str().as_bytes(), beads_dir.as_os_str().as_bytes());
+    match place {
+        DbPlace::DirDb => None,
+        DbPlace::StandardDb => Some((beads_dir.join("beads.db"), beads_dir.join("issues.jsonl"), true)),
+        DbPlace::NamedDb => Some((norm_db, beads_dir.join("issues.jsonl"), false)),
+        DbPlace::ExternalDb => {
+            let sib = sibling_jsonl(norm_db.as_os_str().as_bytes(), false)?;
+            Some((norm_db, PathBuf::from(OsStr::from_bytes(&sib)), false))
+        }
+    }
+}
+
+/// Enter the workspace for `db` (or discover via `setup::go_to_tracker` when `db` is `None`).
+#[unconfined]
+#[partial]
+pub fn enter(db: Option<&Path>) -> Option<Target> {
+    let Some(raw_db) = db else {
+        let start = setup::go_to_tracker()?;
+        return Some(Target {
+            start,
+            has_cli_db: false,
+            derived_from_cli: false,
+            is_standard: true,
+            db_spec: None,
+            jsonl_path: PathBuf::from(".beads/issues.jsonl"),
+            jsonl_dir: PathBuf::from(".beads"),
+        });
+    };
+    let start = env::current_dir().ok()?;
+    let (canon_beads, db_spec, jsonl_path, jsonl_dir, is_standard, derived_from_cli) = resolve_explicit(&start, raw_db)?;
+    let ws_root = canon_beads.parent()?.to_path_buf();
+    env::set_current_dir(&ws_root).ok()?;
+    Some(Target {
+        start,
+        has_cli_db: true,
+        derived_from_cli,
+        is_standard,
+        db_spec: Some(db_spec),
+        jsonl_path,
+        jsonl_dir,
+    })
+}
+
+/// The database selector string for `store::*` / `write::*`, or `None` if unavailable or non-UTF-8.
+#[unconfined]
+#[partial]
+pub fn db_name_of(target: &Target) -> Option<String> {
+    if target.has_cli_db {
+        match target.db_spec.as_ref()?.to_str() {
+            Some(s) => Some(s.to_string()),
+            None => None,
+        }
+    } else {
+        setup::database_name()
+    }
+}
+
+/// True when CLI `--db` is a non-UTF-8 path whose file does not exist on disk (e.g. `odd_word_db`).
+#[unconfined]
+#[partial]
+pub fn is_absent_non_utf8_db(target: &Target) -> bool {
+    if !target.has_cli_db {
+        return false;
+    }
+    let Some(spec) = &target.db_spec else {
+        return false;
+    };
+    spec.to_str().is_none() && fs::symlink_metadata(spec).is_err()
+}
+
+/// Read source issues for a named DB and JSONL path (generalizing `shell::source`).
+#[unconfined]
+#[partial]
+pub fn source_named(name: &str, jsonl_path: &Path, file: Option<&[u8]>, how: store::Use, no_import: bool, is_fixed: bool) -> Result<Source, &'static str> {
+    if !store::is_there(name) {
+        return Ok(Source::File(Vec::new()));
+    }
+    if is_fixed && store::is_unindexed(name) {
+        return Err(SHUT);
+    }
+    let mut state = store::facts_fixed(name, how, is_fixed).ok_or(UNSURE)?;
+    let is_loose = store::is_loose(name);
+    if state.is_aged && (is_loose || write::is_fixed(name)) {
+        return Err(SHUT);
+    }
+    if state.olds.is_some() && write::is_unrenewable_at(name, jsonl_path) {
+        return Err(UNSURE);
+    }
+    let no_import = no_import || is_loose;
+    if let Some(file) = file {
+        store::compare(&mut state, file);
+        if store::merge::is_importing(&state, no_import) && write::is_shut_to_import(name, file) {
+            return Err(SHUT);
+        }
+    }
+    store::merge::source(&state, file, how, no_import).ok_or(UNSURE)
+}
+
+/// Read issues for a read command using a resolved `Target`.
+#[unconfined]
+#[partial]
+pub fn read_target_issues(
+    target: &Target,
+    kind: setup::Kind,
+    how: store::Use,
+    is_routed: bool,
+    no_db: bool,
+    no_import: bool,
+    is_fixed: bool,
+) -> Result<(Vec<u8>, Vec<u64>), u8> {
+    if setup::is_set_up_otherwise_db(kind, target.has_cli_db, target.derived_from_cli, Some(&target.jsonl_dir))
+        || setup::is_prefix_unusable()
+        || store::is_no_file_path(&target.jsonl_path)
+    {
+        return Err(fail(SET_UP_OTHERWISE, 7));
+    }
+    if setup::is_ruled(is_routed) {
+        return Err(fail(RULED, 7));
+    }
+    let absent_non_utf8 = is_absent_non_utf8_db(target);
+    if store::is_shared() {
+        return Err(fail(SHUT, 7));
+    }
+    let db_name = if !no_db && !absent_non_utf8 {
+        let Some(name) = db_name_of(target) else {
+            return Err(fail(SHUT, 7));
+        };
+        if write::is_shut_to_a_read_at(name.as_str(), &target.jsonl_path) {
+            return Err(fail(SHUT, 7));
+        }
+        Some(name)
+    } else {
+        if !no_db && absent_non_utf8 && (store::is_folder_shut(".beads") || store::is_folder_shut_path(&target.jsonl_dir)) {
+            return Err(fail(SHUT, 7));
+        }
+        None
+    };
+    let file = match fs::read(&target.jsonl_path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return Err(fail("error: cannot read issues.jsonl\n", 7)),
+    };
+    let found = match db_name {
+        Some(name) => source_named(name.as_str(), &target.jsonl_path, file.as_deref(), how, no_import, is_fixed),
+        None => Ok(Source::File(Vec::new())),
+    };
+    match found {
+        Ok(Source::File(own)) => Ok((file.unwrap_or(Vec::new()), own)),
+        Ok(Source::Rows(text, own)) => Ok((text, own)),
+        Err(why) => Err(fail(why, 7)),
+    }
+}

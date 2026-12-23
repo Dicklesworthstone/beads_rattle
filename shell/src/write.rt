@@ -6,7 +6,7 @@
 use crate::setup::prefix_in;
 use crate::store;
 use crate::store::merge::is_importing;
-use crate::store::{compare, facts, is_database, is_folder_shut, is_hidden, is_loose, is_no_file, is_of_one_format, is_open, is_orphaned,
+use crate::store::{compare, db_file, facts, is_database, is_folder_shut, is_folder_shut_path, is_hidden, is_loose, is_no_file, is_of_one_format, is_open, is_orphaned,
                    is_shared, is_shut, is_there, is_uncertified, is_unmakeable, opened, Opened, State, Use};
 use beads_rattle::dates::date;
 use beads_rattle::fields::{find, flag_in, text_in};
@@ -66,40 +66,139 @@ pub fn now(asked: Option<Moment>) -> Moment {
     }
 }
 
-/// `top` by `bottom` to the nearest whole number, and halfway between two to the even one, as floats round.
-fn nearest(top: u64, bottom: u64) -> u64 {
-    if bottom == 0 {
-        return 0;
+/// Exact positive finite IEEE-754 `f64` as `(sig, exp)` representing `sig * 2^exp` with `2^52 <= sig < 2^53` (or `(0, 0)`).
+fn f64_from_u128_pow2(val: u128, exp_in: i32) -> (u64, i32) {
+    if val == 0 {
+        return (0, 0);
     }
-    let (low, twice) = (top / bottom, (top % bottom).saturating_mul(2));
-    if bottom < twice || (twice == bottom && low % 2 == 1) { low.saturating_add(1) } else { low }
+    let lz = val.leading_zeros();
+    if 128 <= lz {
+        return (0, 0);
+    }
+    let bits = 128u32 - lz;
+    if bits <= 53 {
+        let sh = 53 - bits;
+        let shifted = val << sh;
+        if (1u128 << 64) <= shifted {
+            return (0, 0);
+        }
+        return (shifted as u64, exp_in.wrapping_sub(sh as i32));
+    }
+    let sh = bits - 53;
+    let q = val >> sh;
+    let half = 1u128 << (sh - 1);
+    let mask = (1u128 << sh).wrapping_sub(1);
+    let rem = val & mask;
+    let up = rem > half || (rem == half && (q & 1) == 1);
+    let mut q1 = q.wrapping_add(if up { 1 } else { 0 });
+    let mut e = exp_in.wrapping_add(sh as i32);
+    if q1 == (1u128 << 53) {
+        q1 >>= 1;
+        e = e.wrapping_add(1);
+    }
+    if (1u128 << 64) <= q1 {
+        return (0, 0);
+    }
+    (q1 as u64, e)
 }
 
-/// The second that `datetime('now')` gives in `br`'s database, for which `ready` asks it. That counts days since noon of 1 January
-/// 4713 BC in an `f64`, whose steps are 40 microseconds, and rounds what it is of a day to the millisecond. So the last half
-/// millisecond of a second, more or less one step, belongs to the next one, but for the last second of a day: there it says
-/// 24:00:00 of the same day. This does the same in whole numbers. A float has 53 bits: seconds have steps of 2^-22 until 2038, the
-/// days since 1970 2^-38 from 2014 to 2059, and those since 4713 BC 2^-31. Outside of 2014 to 2106 there is no answer.
+fn f64_add(a: (u64, i32), b: (u64, i32)) -> (u64, i32) {
+    if a.0 == 0 {
+        return b;
+    }
+    if b.0 == 0 {
+        return a;
+    }
+    let (hi, lo) = if a.1 >= b.1 { (a, b) } else { (b, a) };
+    let diff = (hi.1 as i64) - (lo.1 as i64);
+    if diff < 0 || 54 <= diff {
+        return hi;
+    }
+    let sum = ((hi.0 as u128) << (diff as u32)).wrapping_add(lo.0 as u128);
+    f64_from_u128_pow2(sum, lo.1)
+}
+
+fn f64_div_u64(a: (u64, i32), d: u64) -> (u64, i32) {
+    if a.0 == 0 || d == 0 {
+        return (0, 0);
+    }
+    let n = a.0 as u128;
+    let den = d as u128;
+    let lzn = n.leading_zeros();
+    let lzd = den.leading_zeros();
+    if 128 <= lzn || 128 <= lzd {
+        return (0, 0);
+    }
+    let bn = (128u32 - lzn) as i32;
+    let bd = (128u32 - lzd) as i32;
+    let sh_i = 52i32 + bd - bn;
+    if sh_i < 0 || 127 <= sh_i {
+        return (0, 0);
+    }
+    let mut sh = sh_i as u32;
+    let mut e = a.1.wrapping_sub(sh as i32);
+    let mut ns = n << sh;
+    let mut q = ns / den;
+    let mut r = ns % den;
+    if q < (1u128 << 52) {
+        sh += 1;
+        e = e.wrapping_sub(1);
+        ns = n << sh;
+        q = ns / den;
+        r = ns % den;
+    }
+    let twice = r.wrapping_mul(2);
+    let up = twice > den || (twice == den && (q & 1) == 1);
+    let mut q1 = q.wrapping_add(if up { 1 } else { 0 });
+    if q1 == (1u128 << 53) {
+        q1 >>= 1;
+        e = e.wrapping_add(1);
+    }
+    if (1u128 << 64) <= q1 {
+        return (0, 0);
+    }
+    (q1 as u64, e)
+}
+
+/// The second that `datetime('now')` gives in `br`'s database, for which `ready` asks it (S7.3).
+/// Emulates SQLite's Julian-day IEEE-754 `f64` arithmetic bit-for-bit in `u128` across years 1970..9999.
 pub fn database_second(at: Moment) -> Option<u64> {
     if at.nanos < 999000000 {
         return Some(at.seconds);
     }
-    if at.seconds < 1415577600 || 4294967296 <= at.seconds {
+    if 253402300799 < at.seconds {
         return None;
     }
-    let (steps, by, left) = if at.seconds < 2147483648 {
-        (4194304u64, 512u64, 128u64)
-    } else if at.seconds < 2831155200 {
-        (2097152, 1024, 128)
+    let secs_f = f64_from_u128_pow2(at.seconds as u128, 0);
+    let nanos_f = f64_div_u64(f64_from_u128_pow2(at.nanos as u128, 0), 1000000000);
+    let s = f64_add(secs_f, nanos_f);
+    let days = f64_div_u64(s, 86400);
+    // 2440587.5 = 4881175 * 2^-1, 0.5 = 1 * 2^-1
+    let jd_epoch = f64_from_u128_pow2(4881175u128, -1);
+    let half = f64_from_u128_pow2(1u128, -1);
+    let jd = f64_add(days, jd_epoch);
+    let jd_m = f64_add(jd, half);
+    if jd_m.1 >= 0 || jd_m.1 <= -63 {
+        return None;
+    }
+    let k = (-jd_m.1) as u32;
+    let day_jd = jd_m.0 >> k;
+    let frac_sig = jd_m.0 & (1u64 << k).wrapping_sub(1);
+    let of_day = f64_from_u128_pow2((frac_sig as u128).wrapping_mul(86400000u128), jd_m.1);
+    let thousandths = if of_day.0 == 0 {
+        0u64
+    } else if of_day.1 >= 0 {
+        if 64 <= of_day.1 {
+            return None;
+        }
+        of_day.0 << (of_day.1 as u32)
+    } else if of_day.1 <= -64 {
+        0u64
     } else {
-        (2097152, 512, 64)
+        let mk = (-of_day.1) as u32;
+        (of_day.0 >> mk).wrapping_add((of_day.0 >> (mk - 1)) & 1)
     };
-    let parts = at.seconds.saturating_mul(steps).saturating_add(nearest(u64::from(at.nanos).saturating_mul(steps), 1000000000));
-    let days = nearest(nearest(parts.saturating_mul(by), 675), left);
-    // From midnight, and not from noon
-    let since = days.saturating_add(4881176 * 1073741824);
-    let thousandths = (since % 2147483648).saturating_mul(86400000).saturating_add(1073741824) / 2147483648;
-    let day = (since / 2147483648).saturating_sub(2440588);
+    let day = day_jd.saturating_sub(2440588);
     let second = thousandths / 1000;
     Some(day.saturating_mul(86400).saturating_add(if second < 86400 { second } else { 86399 }))
 }
@@ -718,10 +817,23 @@ pub struct Locks {
     pub state: Option<State>,
 }
 
-/// `br`'s name for the lock on a file of `.beads/`: SHA-256 of a tag and the file's path.
+/// `br`'s name for the lock on a file of `.beads/` (or an explicit path containing `/`): SHA-256 of a tag and the file's path.
 #[unconfined]
 #[partial]
 fn authority(tag: &[u8], name: &str, form: &str) -> Option<String> {
+    if name.contains('/') {
+        let p = Path::new(name);
+        let parent = p.parent()?;
+        let fname = p.file_name()?;
+        let folder = fs::canonicalize(parent).ok()?;
+        let mut key = tag.to_vec();
+        key.extend_from_slice(folder.as_os_str().as_bytes());
+        key.push(47);
+        key.extend_from_slice(fname.as_bytes());
+        let digest = String::from_utf8(sha256(&key).get(..24)?.to_vec()).ok()?;
+        let lock_path = folder.join(format!("{form}{digest}.lock"));
+        return lock_path.to_str().map(|s| s.to_string());
+    }
     let folder = fs::canonicalize(".beads").ok()?;
     let mut key = tag.to_vec();
     key.extend_from_slice(folder.as_os_str().as_bytes());
@@ -825,8 +937,13 @@ fn are_locks_open(name: &str) -> bool {
 /// Whether `br` could take the lock of the file, which it needs to make its database from it.
 #[unconfined]
 #[partial]
-fn is_file_lock_open() -> bool {
-    match file_lock() {
+fn is_file_lock_open_at(jsonl_path: &Path) -> bool {
+    let lock_path = match jsonl_path.to_str() {
+        Some(".beads/issues.jsonl") => file_lock(),
+        Some(s) if s.contains('/') => authority(b"beads-rust-jsonl-write-authority-v1\0", s, ".br-jsonl-write-"),
+        _ => file_lock(),
+    };
+    match lock_path {
         Some(file) => !is_no_file(file.as_str()) && is_open(file.as_str()),
         None => false,
     }
@@ -836,7 +953,15 @@ fn is_file_lock_open() -> bool {
 #[unconfined]
 #[partial]
 pub fn is_fixed(name: &str) -> bool {
-    !are_locks_open(name) || !is_open(format!(".beads/{name}").as_str())
+    !are_locks_open(name) || !is_open(db_file(name).as_str())
+}
+
+/// Whether `file` holds any dependency row (or cannot be read as JSONL).
+fn file_has_links(file: &[u8]) -> bool {
+    let Ok(all) = beads_rattle::fast::read(file) else {
+        return true;
+    };
+    all.iter().any(|it| !it.edges.is_empty())
 }
 
 /// Whether `br` fails to import the file into its database `name`, which is there, before a read: that is a write, and needs
@@ -851,19 +976,47 @@ pub fn is_shut_to_an_import(name: &str) -> bool {
     wal == Opened::Shut || (wal == Opened::Settled && is_uncertified(name)) || facts(name, Use::Write).is_none()
 }
 
+/// Like `is_shut_to_an_import`, using `Use::Import` (tolerates damaged `config`/`capacity_occupancy` and empty-table dep indexes).
+#[unconfined]
+#[partial]
+pub fn is_shut_to_import(name: &str, file: &[u8]) -> bool {
+    if is_fixed(name) || !is_open(".beads/.sync.lock") {
+        return true;
+    }
+    let wal = opened(name, false, false);
+    if wal == Opened::Shut || (wal == Opened::Settled && is_uncertified(name)) {
+        return true;
+    }
+    let Some(state) = facts(name, Use::Import) else {
+        return true;
+    };
+    state.late || state.is_unsure_of_changes || (state.has_bad_dep_idx && (store::has_links(&state) || file_has_links(file)))
+}
+
 /// Whether `br` fails to open its database `name` for a read, or to make it where there is none (S13.7), but for the two
 /// variables. What the index of its WAL has to say, and the database itself, `store::facts` checks.
 #[unconfined]
 #[partial]
 pub fn is_shut_to_a_read(name: &str) -> bool {
-    if is_folder_shut(".beads") || is_hidden(name) {
+    is_shut_to_a_read_at(name, Path::new(FILE))
+}
+
+#[unconfined]
+#[partial]
+pub fn is_shut_to_a_read_at(name: &str, jsonl_path: &Path) -> bool {
+    let main = db_file(name);
+    let db_dir_shut = match Path::new(main.as_str()).parent() {
+        Some(parent) => is_folder_shut_path(parent),
+        None => is_folder_shut(".beads"),
+    };
+    if is_folder_shut(".beads") || db_dir_shut || is_hidden(name) {
         return true;
     }
     if is_there(name) {
         return is_opener_shut(name, false) || is_shut(name);
     }
-    let has_file = fs::metadata(FILE).is_ok();
-    if !are_locks_open(name) || (has_file && !is_file_lock_open()) {
+    let has_file = fs::metadata(jsonl_path).is_ok();
+    if !are_locks_open(name) || (has_file && !is_file_lock_open_at(jsonl_path)) {
         return true;
     }
     is_orphaned(name) || is_opener_shut(name, has_file) || is_unmakeable(name, has_file)
@@ -874,7 +1027,13 @@ pub fn is_shut_to_a_read(name: &str) -> bool {
 #[unconfined]
 #[partial]
 pub fn is_unrenewable(name: &str) -> bool {
-    !is_file_lock_open() || is_opener_shut(name, true) || is_unmakeable(name, true)
+    is_unrenewable_at(name, Path::new(FILE))
+}
+
+#[unconfined]
+#[partial]
+pub fn is_unrenewable_at(name: &str, jsonl_path: &Path) -> bool {
+    !is_file_lock_open_at(jsonl_path) || is_opener_shut(name, true) || is_unmakeable(name, true)
 }
 
 /// Then the database's lock and the file's, as `br` takes them, the second only if the file is there and is no link. Their
@@ -885,6 +1044,22 @@ pub fn is_unrenewable(name: &str) -> bool {
 #[unconfined]
 #[partial]
 pub fn locked(workspace: File, wait: u64, no_db: bool, no_import: bool, is_flush: bool, is_wrong: bool) -> Option<Locks> {
+    let how = if is_flush { Use::Flush } else { Use::Write };
+    locked_for(workspace, wait, no_db, no_import, is_flush, is_wrong, how)
+}
+
+/// Like `locked`, letting `comments add` pass `Use::Add` while other writes keep `Use::Write`.
+#[unconfined]
+#[partial]
+pub fn locked_for(
+    workspace: File,
+    wait: u64,
+    no_db: bool,
+    no_import: bool,
+    is_flush: bool,
+    is_wrong: bool,
+    how: Use,
+) -> Option<Locks> {
     let name = "beads.db";
     let database = lock(&database_lock(name)?, wait)?;
     let is_old = is_there(name);
@@ -902,12 +1077,12 @@ pub fn locked(workspace: File, wait: u64, no_db: bool, no_import: bool, is_flush
                 return None;
             }
             wal = opened(name, no_db, is_flush);
-            let found = if wal == Opened::Shut { None } else { facts(name, if no_db { Use::Without } else { Use::Write }) };
+            let found = if wal == Opened::Shut { None } else { facts(name, if no_db { Use::Without } else { how }) };
             let Some(found) = found else {
                 // `sync --flush-only` at first reads `metadata` alone, and takes the file's lock before it looks into the rows. A trigger
                 // stops it before that.
                 let is_opened = wal != Opened::Shut && is_of_one_format(name) && !is_opener_shut(name, false);
-                if is_flush && is_opened && facts(name, Use::Without).is_some() && facts(name, Use::Schema).is_some() {
+                if is_flush && is_opened && facts(name, Use::FlushMeta).is_some() && facts(name, Use::Schema).is_some() {
                     lock(&file_lock()?, wait)?;
                 }
                 return None;
@@ -935,10 +1110,18 @@ pub fn locked(workspace: File, wait: u64, no_db: bool, no_import: bool, is_flush
     }
     // `br` imports a file that the database hasn't seen as soon as it holds the two locks, and what it would find later it
     // finds then.
-    if let (true, Some(state)) = (is_late, &mut state) {
-        compare(state, &fs::read(FILE).unwrap_or(Vec::new()));
-        if is_importing(state, no_import) {
-            return None;
+    if let Some(state) = &mut state {
+        if is_late || state.has_bad_add_import_idx || state.has_bad_dep_idx {
+            let bytes = fs::read(FILE).unwrap_or(Vec::new());
+            compare(state, &bytes);
+            if is_importing(state, no_import) {
+                if is_late
+                    || state.has_bad_add_import_idx
+                    || (state.has_bad_dep_idx && (store::has_links(state) || file_has_links(&bytes)))
+                {
+                    return None;
+                }
+            }
         }
     }
     // `br` compares the file with a database of an older schema, and makes a new one from it (S13.3.9).
@@ -1325,7 +1508,7 @@ fn is_foreign(path: &str) -> bool {
 #[unconfined]
 #[partial]
 pub fn beside(name: &str, has_file: bool, it: &mut Standing) {
-    let main = format!(".beads/{name}");
+    let main = db_file(name);
     it.missing = !is_file(main.as_str()) && has_file;
     it.foreign = is_file(main.as_str()) && is_foreign(main.as_str());
     let wal = format!("{main}-wal");
@@ -1341,7 +1524,7 @@ pub fn beside(name: &str, has_file: bool, it: &mut Standing) {
 #[unconfined]
 #[partial]
 pub fn is_held(name: &str) -> bool {
-    let main = format!(".beads/{name}");
+    let main = db_file(name);
     let Some(folder) = Path::new(main.as_str()).parent() else {
         return false;
     };

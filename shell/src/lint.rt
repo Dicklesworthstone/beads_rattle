@@ -1,16 +1,19 @@
 //! `br lint`, `br orphans`, `br changelog`, and `br vcs-status` (S28).
 
+use crate::gitread;
 use crate::line::{Key, Level, Line, More};
 use crate::store::merge::Source;
 use crate::{
-    LOCKED, RULED, SET_UP_OTHERWISE, SHUT, USAGE, amount, asked, fail, is_database_shut, issues, setup, source, store,
-    write, zone,
+    LOCKED, RULED, SET_UP_OTHERWISE, SHUT, USAGE, amount, asked, dbpath, fail, issues, setup, store, write, zone,
 };
+use beads_rattle::gitread::{orphans_rows_of, CommitMsg, VcsExport, VcsRuntime};
+use beads_rattle::issues as core_issues;
 use beads_rattle::text::{is_same, lowered};
+use beads_rattle::update::push_clean;
 use beads_rattle::{Answer, Date};
 use std::env;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, BufRead as _, Write as _};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -67,29 +70,6 @@ fn has_underscore_beads() -> bool {
             return false;
         }
     }
-}
-
-/// Whether a `.git` entry exists at `start` or any ancestor directory.
-#[unconfined]
-#[partial]
-fn has_git_marker(start: &Path) -> bool {
-    let mut cur = start.to_path_buf();
-    loop {
-        match fs::symlink_metadata(cur.join(".git")) {
-            Ok(_) => return true,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return true,
-        }
-        if !cur.pop() {
-            return false;
-        }
-    }
-}
-
-#[unconfined]
-#[partial]
-fn has_git_repo(start: &Path) -> bool {
-    has_nonempty_env("GIT_DIR") || has_nonempty_env("GIT_WORK_TREE") || has_git_marker(start)
 }
 
 fn is_abs_bytes(path: &[u8]) -> bool {
@@ -175,28 +155,50 @@ fn write_out(out: &[u8], status: u8) -> u8 {
     }
 }
 
+#[unconfined]
+#[partial]
+fn configured_default_prefix() -> Vec<u8> {
+    if let Ok(cfg) = fs::read(".beads/config.yaml") {
+        if let Ok(Some(p)) = setup::prefix_in(&cfg) {
+            if p.len() > 0 {
+                return p;
+            }
+        }
+    }
+    b"br".to_vec()
+}
+
 /// `None` if the line asks for another command.
 #[unconfined]
 #[partial]
-pub fn run<L, O, C, T, V>(
+pub fn run<L, O, OG, C, CG, T, VE, VR>(
     line: &Line,
     lint: L,
     orphans: O,
+    orphans_git: OG,
     changelog: C,
+    changelog_git: CG,
     is_valid_timeout: T,
-    vcs_status: V,
+    vcs_export_git: VE,
+    vcs_runtime_git: VR,
 ) -> Option<u8>
 where
     L: Fn(bool, bool, &Option<Vec<u8>>, &Option<Vec<u8>>, &[Vec<u8>], &[u8]) -> Result<Answer, usize> + Drop,
     O: Fn(bool, bool, bool, &Option<Vec<u8>>) -> Result<Vec<u8>, usize> + Drop,
+    OG: Fn(bool, bool, bool, &[u8], &[CommitMsg], &[u8]) -> Result<Vec<u8>, usize> + Drop,
     C: Fn(&Date, bool, bool, bool, &Option<Vec<u8>>, &[u8]) -> Result<Vec<u8>, usize> + Drop,
+    CG: Fn(&Date, &Date, bool, bool, &[u8], &[u8]) -> Result<Vec<u8>, usize> + Drop,
     T: Fn(u64) -> bool + Drop,
-    V: Fn(bool, bool, bool, bool, bool, bool, u64, &[u8]) -> Result<Vec<u8>, usize> + Drop,
+    VE: Fn(bool, bool, bool, u64, &[u8], &VcsExport) -> Result<Vec<u8>, usize> + Drop,
+    VR: Fn(bool, bool, u64, &[u8], &VcsRuntime) -> Result<Vec<u8>, usize> + Drop,
     requires lints_any { (arguments : _) → L-Fn.pre lint arguments }
     requires orphans_any { (arguments : _) → O-Fn.pre orphans arguments }
+    requires orphans_git_any { (arguments : _) → OG-Fn.pre orphans_git arguments }
     requires changelogs_any { (arguments : _) → C-Fn.pre changelog arguments }
+    requires changelogs_git_any { (arguments : _) → CG-Fn.pre changelog_git arguments }
     requires timeouts_any { (arguments : _) → T-Fn.pre is_valid_timeout arguments }
-    requires vcs_any { (arguments : _) → V-Fn.pre vcs_status arguments }
+    requires vcs_export_any { (arguments : _) → VE-Fn.pre vcs_export_git arguments }
+    requires vcs_runtime_any { (arguments : _) → VR-Fn.pre vcs_runtime_git arguments }
 {
     let more = match line.level {
         Level::More(more) => more,
@@ -252,27 +254,103 @@ where
                 7,
             ));
         }
-        if has_nonempty_env("BEADS_DIR") || has_underscore_beads() {
-            return Some(fail(SET_UP_OTHERWISE, 7));
+        // Joined by hand (join-11): slice 30's --db branch around slice 25's reading of git, which is given the target's files.
+        let (text, jsonl_path, jsonl_dir) = if it.db.is_some() {
+            let Some(target) = dbpath::enter(it.db.as_deref()) else {
+                return Some(fail("error: database override .beads directory or path not found\n", 7));
+            };
+            let (text, _) = match dbpath::read_target_issues(
+                &target,
+                setup::Kind::Read,
+                store::Use::Read,
+                false,
+                it.no_db,
+                it.no_import,
+                it.is_fixed && it.no_flush,
+            ) {
+                Ok(found) => found,
+                Err(code) => return Some(code),
+            };
+            (text, target.jsonl_path, target.jsonl_dir)
+        } else {
+            if has_nonempty_env("BEADS_DIR") || has_underscore_beads() {
+                return Some(fail(SET_UP_OTHERWISE, 7));
+            }
+            let Some(_start) = setup::go_to_tracker() else {
+                return Some(match orphans(it.json || it.toon, it.quiet, false, &None) {
+                    Ok(out) if it.toon => crate::toon::print_plain(&out),
+                    Ok(out) => write_out(&out, 0),
+                    Err(_) => fail("error: orphans refused\n", 7),
+                });
+            };
+            let (text, _) = match issues(&it, setup::Kind::Read, store::Use::Read, false) {
+                Ok(found) => found,
+                Err(code) => return Some(code),
+            };
+            (text, PathBuf::from(".beads/issues.jsonl"), PathBuf::from(".beads"))
+        };
+        let details = own_flag(line, "--details");
+        let default_prefix = configured_default_prefix();
+        let commits = match gitread::collect_orphan_commits(&jsonl_path, &jsonl_dir) {
+            Ok(Some(c)) => c,
+            Ok(None) => Vec::new(),
+            Err(()) => {
+                return Some(fail(
+                    "error: br orphans needs git to scan commits in this unsupported git repository format (DISC-050)\n",
+                    7,
+                ));
+            }
+        };
+        let out = match orphans_git(it.json || it.toon, it.quiet, details, &default_prefix, &commits, &text) {
+            Ok(out) => out,
+            Err(at) => return Some(fail(&format!("error: line {at} of .beads/issues.jsonl is refused\n"), 7)),
+        };
+        if it.toon {
+            return Some(crate::toon::print_plain(&out));
         }
-        let Some(start) = setup::go_to_tracker() else {
-            return Some(match orphans(it.json || it.toon, it.quiet, false, &None) {
-                Ok(out) if it.toon => crate::toon::print_plain(&out),
-                Ok(out) => write_out(&out, 0),
-                Err(_) => fail("error: orphans refused\n", 7),
-            });
+        let status = write_out(&out, 0);
+        if status != 0 || !fix {
+            return Some(status);
+        }
+        let rows = match core_issues::read(&text) {
+            Ok(all) => orphans_rows_of(&default_prefix, &commits, &core_issues::kept(all)),
+            Err(_) => Vec::new(),
         };
-        let (text, _) = match issues(&it, setup::Kind::Read, store::Use::Read, false) {
-            Ok(found) => found,
-            Err(code) => return Some(code),
-        };
-        let has_git = has_git_repo(&start);
-        return Some(match orphans(it.json || it.toon, it.quiet, has_git, &Some(text)) {
-            Ok(out) if it.toon => crate::toon::print_plain(&out),
-            Ok(out) => write_out(&out, 0),
-            Err(0) => fail("error: br orphans needs git to scan commits beside a .git repository (DISC-050)\n", 7),
-            Err(at) => fail(&format!("error: line {at} of .beads/issues.jsonl is refused\n"), 7),
-        });
+        if rows.len() == 0 {
+            return Some(0);
+        }
+        if write_out(b"\nInteractive close mode:\n", 0) != 0 {
+            return Some(1);
+        }
+        let stdin = io::stdin();
+        let mut reader = stdin.lock();
+        for row in &rows {
+            let mut prompt = b"Close ".to_vec();
+            push_clean(&mut prompt, &row.id);
+            prompt.extend_from_slice(b" (");
+            push_clean(&mut prompt, &row.title);
+            prompt.extend_from_slice(b")? [y/N] ");
+            if io::stdout().write_all(&prompt).is_err() || io::stdout().flush().is_err() {
+                return Some(1);
+            }
+            let mut ans = String::new();
+            if reader.read_line(&mut ans).is_ok() {
+                let norm = ans.trim().to_ascii_lowercase();
+                if norm == "y" || norm == "yes" {
+                    return Some(fail(
+                        "error: interactive close via orphans --fix (answering yes) is not supported by the port (DISC-050)\n",
+                        7,
+                    ));
+                }
+                let mut skipped = b"  Skipped ".to_vec();
+                push_clean(&mut skipped, &row.id);
+                skipped.push(10);
+                if write_out(&skipped, 0) != 0 {
+                    return Some(1);
+                }
+            }
+        }
+        return Some(0);
     }
 
     if more == More::Changelog {
@@ -285,24 +363,41 @@ where
         let since = own_value(line, "--since");
         let since_tag = own_value(line, "--since-tag");
         let since_commit = own_value(line, "--since-commit");
-        let Some(start) = setup::go_to_tracker() else {
+        // Joined by hand (join-11): slice 30's target; slice 25's reading of git below is given its files.
+        let Some(target) = dbpath::enter(it.db.as_deref()) else {
             return Some(fail("error: no .beads/ here or in a folder above\n", 7));
         };
-        if setup::is_set_up_otherwise(setup::Kind::Read)
+        if setup::is_set_up_otherwise_db(setup::Kind::Read, target.has_cli_db, target.derived_from_cli, Some(&target.jsonl_dir))
             || setup::is_prefix_unusable()
-            || store::is_no_file(".beads/issues.jsonl")
+            || store::is_no_file_path(&target.jsonl_path)
         {
             return Some(fail(SET_UP_OTHERWISE, 7));
         }
-        let Some(name) = setup::database_name() else {
+        let absent_non_utf8 = dbpath::is_absent_non_utf8_db(&target);
+        if !it.no_db && absent_non_utf8 {
             return Some(fail(SHUT, 7));
+        }
+        let db_name = if !it.no_db {
+            let Some(name) = dbpath::db_name_of(&target) else {
+                return Some(fail(SHUT, 7));
+            };
+            Some(name)
+        } else {
+            None
         };
         // Without a database and without --no-db, br creates its database on startup and leaves these locks.
-        let is_alone = !it.no_db && !store::is_there(name.as_str());
+        let is_alone = match &db_name {
+            Some(name) => !store::is_there(name.as_str()),
+            None => false,
+        };
         let wait = it.lock_timeout.unwrap_or(30000);
         let mut locks = None;
         if is_alone {
-            if !is_same(name.as_bytes(), b"beads.db") {
+            let ok_std = match &db_name {
+                Some(name) => target.is_standard && is_same(name.as_bytes(), b"beads.db"),
+                None => false,
+            };
+            if !ok_std {
                 return Some(fail(SHUT, 7));
             }
             let Some(workspace) = write::workspace_locked(wait) else {
@@ -312,21 +407,24 @@ where
             if locks.is_none() || store::is_folder_shut(".beads") {
                 return Some(fail(LOCKED, 7));
             }
-        } else if store::is_shared() || (!it.no_db && is_database_shut()) {
+        } else if store::is_shared() {
             return Some(fail(SHUT, 7));
+        } else if let Some(ref name) = db_name {
+            if write::is_shut_to_a_read_at(name.as_str(), &target.jsonl_path) {
+                return Some(fail(SHUT, 7));
+            }
         }
         if setup::is_ruled(false) {
             return Some(fail(RULED, 7));
         }
-        let file = match fs::read(".beads/issues.jsonl") {
+        let file = match fs::read(&target.jsonl_path) {
             Ok(text) => Some(text),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(_) => return Some(fail("error: cannot read .beads/issues.jsonl\n", 7)),
+            Err(_) => return Some(fail("error: cannot read issues.jsonl\n", 7)),
         };
-        let found = if it.no_db {
-            Ok(Source::File(Vec::new()))
-        } else {
-            source(file.as_deref(), store::Use::Read, it.no_import, it.is_fixed && it.no_flush)
+        let found = match &db_name {
+            Some(name) => dbpath::source_named(name.as_str(), &target.jsonl_path, file.as_deref(), store::Use::Read, it.no_import, it.is_fixed && it.no_flush),
+            None => Ok(Source::File(Vec::new())),
         };
         let text = match found {
             Ok(Source::File(_)) => file.unwrap_or(Vec::new()),
@@ -334,18 +432,50 @@ where
             Err(why) => return Some(fail(why, 7)),
         };
         drop(locks);
-        if since_tag.is_some() || since_commit.is_some() {
-            if has_git_repo(&start) {
-                return Some(fail(
-                    "error: br changelog --since-tag/--since-commit needs git beside a .git repository (DISC-050)\n",
-                    7,
-                ));
-            }
-            return Some(fail("error: --since-tag/--since-commit requires a git repository\n", 7));
-        }
         let Some(clock) = write::clock_of(write::now(it.now)) else {
             return Some(fail("error: the clock is outside 0000 to 9999\n", 7));
         };
+        if let Some(tag) = since_tag {
+            let ts = match gitread::resolve_changelog_tag(&target.jsonl_path, &target.jsonl_dir, &tag) {
+                Ok(Some(ts)) => ts,
+                Ok(None) => return Some(fail("error: failed to resolve git tag for --since-tag\n", 7)),
+                Err(()) => {
+                    return Some(fail(
+                        "error: br changelog --since-tag encountered an unsupported git repository format (DISC-050)\n",
+                        7,
+                    ));
+                }
+            };
+            let Some(cutoff) = write::clock_of(write::Moment { seconds: ts, nanos: 0 }) else {
+                return Some(fail("error: git tag timestamp is outside 1970 to 9999\n", 7));
+            };
+            return Some(match changelog_git(&clock, &cutoff, it.json || it.toon, it.quiet, &tag, &text) {
+                Ok(out) if it.toon => crate::toon::print_plain(&out),
+                Ok(out) => write_out(&out, 0),
+                Err(at) => fail(&format!("error: line {at} of .beads/issues.jsonl is refused\n"), 7),
+            });
+        }
+        if let Some(rev) = since_commit {
+            let ts = match gitread::resolve_changelog_commit(&target.jsonl_path, &target.jsonl_dir, &rev) {
+                Ok(Some(ts)) => ts,
+                Ok(None) => return Some(fail("error: failed to resolve git reference for --since-commit\n", 7)),
+                Err(()) => {
+                    return Some(fail(
+                        "error: br changelog --since-commit encountered an unsupported git repository format (DISC-050)\n",
+                        7,
+                    ));
+                }
+            };
+            let Some(cutoff) = write::clock_of(write::Moment { seconds: ts, nanos: 0 }) else {
+                return Some(fail("error: git commit timestamp is outside 1970 to 9999\n", 7));
+            };
+            let label = gitread::short_ref_label(&rev);
+            return Some(match changelog_git(&clock, &cutoff, it.json || it.toon, it.quiet, &label, &text) {
+                Ok(out) if it.toon => crate::toon::print_plain(&out),
+                Ok(out) => write_out(&out, 0),
+                Err(at) => fail(&format!("error: line {at} of .beads/issues.jsonl is refused\n"), 7),
+            });
+        }
         let is_utc = zone::is_utc();
         return Some(match changelog(&clock, is_utc, it.json || it.toon, it.quiet, &since, &text) {
             Ok(out) if it.toon => crate::toon::print_plain(&out),
@@ -369,12 +499,13 @@ where
     if !is_valid_timeout(timeout_ms) {
         return Some(fail("error: --timeout-ms must be between 25 and 30000\n", 7));
     }
-    if has_nonempty_env("BEADS_DIR") || has_nonempty_env("BEADS_JSONL") || has_underscore_beads() {
+    if has_nonempty_env("BEADS_JSONL") || (it.db.is_none() && (has_nonempty_env("BEADS_DIR") || has_underscore_beads())) {
         return Some(fail(SET_UP_OTHERWISE, 7));
     }
-    let Some(raw_start) = setup::go_to_tracker() else {
+    let Some(target) = dbpath::enter(it.db.as_deref()) else {
         return Some(fail("error: no .beads/ here or in a folder above\n", 7));
     };
+    let raw_start = target.start.clone();
     if setup::is_link(".beads") || fs::metadata(".beads/redirect").is_ok() {
         return Some(fail(SET_UP_OTHERWISE, 7));
     }
@@ -387,6 +518,9 @@ where
     };
 
     if runtime {
+        if jsonl_arg.is_some() || allow_ext {
+            return Some(fail("error: runtime-file diagnostics cannot select an external or alternate JSONL\n", 7));
+        }
         if has_git_component(beads_dir.as_os_str().as_bytes()) {
             return Some(fail("error: VCS diagnostics refuse directories inside Git metadata\n", 7));
         }
@@ -394,11 +528,20 @@ where
             Some(name) => name.as_bytes().to_vec(),
             None => b".beads".to_vec(),
         };
-        let has_git = has_git_marker(&beads_dir);
-        return Some(match vcs_status(it.json || it.toon, it.quiet, true, false, false, has_git, timeout_ms, &label) {
+        let db_name = setup::database_name();
+        let info = match gitread::collect_vcs_runtime(&beads_dir, db_name.as_deref()) {
+            Ok(info) => info,
+            Err(()) => {
+                return Some(fail(
+                    "error: br vcs-status --runtime-files encountered an unsupported git repository format (DISC-050)\n",
+                    7,
+                ));
+            }
+        };
+        return Some(match vcs_runtime_git(it.json || it.toon, it.quiet, timeout_ms, &label, &info) {
             Ok(out) if it.toon => crate::toon::print_plain(&out),
             Ok(out) => write_out(&out, 0),
-            Err(_) => fail("error: br vcs-status --runtime-files needs git beside a .git repository (DISC-050)\n", 7),
+            Err(_) => fail("error: --timeout-ms must be between 25 and 30000\n", 7),
         });
     }
 
@@ -410,7 +553,13 @@ where
                 start.join(raw)
             }
         }
-        None => beads_dir.join("issues.jsonl"),
+        None => {
+            if target.jsonl_path.is_absolute() {
+                target.jsonl_path.clone()
+            } else {
+                beads_dir.join("issues.jsonl")
+            }
+        }
     };
     if has_git_component(anchored.as_os_str().as_bytes()) {
         return Some(fail("error: VCS diagnostics refuse targets inside Git metadata\n", 7));
@@ -469,10 +618,18 @@ where
             Err(_) => return Some(fail("error: cannot inspect target JSONL metadata\n", 7)),
         }
     }
-    let has_git = if parent_exists { has_git_marker(&parent) } else { false };
-    Some(match vcs_status(it.json || it.toon, it.quiet, false, external, !parent_exists, has_git, timeout_ms, &label) {
+    let info = match gitread::collect_vcs_export(&parent, &path, file_name) {
+        Ok(info) => info,
+        Err(()) => {
+            return Some(fail(
+                "error: br vcs-status encountered an unsupported git repository format (DISC-050)\n",
+                7,
+            ));
+        }
+    };
+    Some(match vcs_export_git(it.json || it.toon, it.quiet, external, timeout_ms, &label, &info) {
         Ok(out) if it.toon => crate::toon::print_plain(&out),
         Ok(out) => write_out(&out, 0),
-        Err(_) => fail("error: br vcs-status needs git beside a .git repository (DISC-050)\n", 7),
+        Err(_) => fail("error: --timeout-ms must be between 25 and 30000\n", 7),
     })
 }

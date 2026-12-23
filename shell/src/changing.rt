@@ -6,10 +6,10 @@ use crate::{
     asked, bytes_of, fail, finished, folder_here, opened, refused, setup, store, write, zone,
     SET_UP_OTHERWISE, SHUT,
 };
-use beads_rattle::answer::push_quoted;
+use beads_rattle::answer::{push_number, push_quoted};
 use beads_rattle::text::is_same;
 use beads_rattle::{Creation, Date, Imported, Named};
-use std::env;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -257,14 +257,131 @@ fn is_yaml_indicator(b: u8) -> bool {
     false
 }
 
-/// Converts a plain YAML scalar to a JSON token. Refuses floats, `-0`, octals/hex, and YAML indicators (DISC-057).
+fn hex_val(b: u8) -> Option<u64> {
+    if 48 <= b && b <= 57 {
+        Some((b - 48) as u64)
+    } else if 65 <= b && b <= 70 {
+        Some((b - 55) as u64)
+    } else if 97 <= b && b <= 102 {
+        Some((b - 87) as u64)
+    } else {
+        None
+    }
+}
+
+/// Normalizes a YAML 1.2 core-schema decimal integer or float to a valid JSON number token.
+/// Returns `None` if `s` is not a YAML 1.2 number (e.g. a date, leading-zero integer, or string).
+#[partial]
+fn normalize_yaml_number(s: &[u8]) -> Option<Vec<u8>> {
+    let mut i = 0usize;
+    let neg = if byte(s, 0) == 45 {
+        i = 1;
+        true
+    } else if byte(s, 0) == 43 {
+        i = 1;
+        false
+    } else {
+        false
+    };
+    if i >= s.len() {
+        return None;
+    }
+    let int_start = i;
+    while i < s.len() && is_ascii_digit(byte(s, i)) {
+        i += 1;
+    }
+    let int_part = s.get(int_start..i).unwrap_or(b"");
+    let mut has_dot = false;
+    let mut frac_part: &[u8] = b"";
+    if i < s.len() && byte(s, i) == 46 {
+        has_dot = true;
+        i += 1;
+        let frac_start = i;
+        while i < s.len() && is_ascii_digit(byte(s, i)) {
+            i += 1;
+        }
+        frac_part = s.get(frac_start..i).unwrap_or(b"");
+    }
+    if int_part.len() == 0 && frac_part.len() == 0 {
+        return None;
+    }
+    let mut has_exp = false;
+    let mut exp_neg = false;
+    let mut exp_part: &[u8] = b"";
+    if i < s.len() && (byte(s, i) == 101 || byte(s, i) == 69) {
+        has_exp = true;
+        i += 1;
+        if i < s.len() && byte(s, i) == 45 {
+            exp_neg = true;
+            i += 1;
+        } else if i < s.len() && byte(s, i) == 43 {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < s.len() && is_ascii_digit(byte(s, i)) {
+            i += 1;
+        }
+        exp_part = s.get(exp_start..i).unwrap_or(b"");
+        if exp_part.len() == 0 {
+            return None;
+        }
+    }
+    if i != s.len() {
+        return None;
+    }
+    // Pure integer (no `.` and no `e`/`E`): YAML 1.2 rejects leading zeros like `010` as integers (they are strings).
+    if !has_dot && !has_exp {
+        if int_part.len() > 1 && byte(int_part, 0) == 48 {
+            return None;
+        }
+        let mut out = Vec::new();
+        if neg {
+            out.push(45);
+        }
+        out.extend_from_slice(int_part);
+        return Some(out);
+    }
+    // Float / scientific: normalize to valid RFC 8259 JSON number (core `EdgeNum.canon_number` formats it via zmij).
+    let mut out = Vec::new();
+    if neg {
+        out.push(45);
+    }
+    let mut k = 0usize;
+    while k < int_part.len().saturating_sub(1) && byte(int_part, k) == 48 {
+        k += 1;
+    }
+    if int_part.len() == 0 {
+        out.push(48);
+    } else {
+        out.extend_from_slice(int_part.get(k..).unwrap_or(b"0"));
+    }
+    if has_dot {
+        out.push(46);
+        if frac_part.len() == 0 {
+            out.push(48);
+        } else {
+            out.extend_from_slice(frac_part);
+        }
+    }
+    if has_exp {
+        out.push(101);
+        if exp_neg {
+            out.push(45);
+        }
+        out.extend_from_slice(exp_part);
+    }
+    Some(out)
+}
+
+/// Converts a plain YAML 1.2 scalar to a JSON token (including floats, `-0`, `0x`/`0o`, `.inf`/`.nan` -> `null`,
+/// and leading-zero `010` -> `"010"`).
 fn plain_scalar_to_json(raw: &[u8]) -> Option<Vec<u8>> {
     let s = trim_ascii_spaces(raw);
     if s.len() == 0 {
         return Some(b"null".to_vec());
     }
     let first = byte(s, 0);
-    if is_yaml_indicator(first) && !(first == 45 && 2 <= s.len() && is_ascii_digit(byte(s, 1))) {
+    if is_yaml_indicator(first) && !(first == 45 && 2 <= s.len() && (is_ascii_digit(byte(s, 1)) || byte(s, 1) == 46)) {
         return None;
     }
     if s.contains(&44) || s.contains(&91) || s.contains(&93) || s.contains(&123) || s.contains(&125) {
@@ -287,20 +404,40 @@ fn plain_scalar_to_json(raw: &[u8]) -> Option<Vec<u8>> {
         || eq_ascii_ci(s, b"-.inf")
         || eq_ascii_ci(s, b".nan")
     {
-        return None;
+        return Some(b"null".to_vec());
+    }
+    // YAML 1.2 unsigned hex (`0x...`) and octal (`0o...`).
+    if 3 <= s.len() && first == 48 && byte(s, 1) == 120 {
+        let mut val = 0u64;
+        for &b in s.get(2..).unwrap_or(b"") {
+            let d = hex_val(b)?;
+            val = val.checked_mul(16)?.checked_add(d)?;
+        }
+        let mut out = Vec::new();
+        push_number(&mut out, val);
+        return Some(out);
+    }
+    if 3 <= s.len() && first == 48 && byte(s, 1) == 111 {
+        let mut val = 0u64;
+        for &b in s.get(2..).unwrap_or(b"") {
+            if !(48 <= b && b <= 55) {
+                return None;
+            }
+            val = val.checked_mul(8)?.checked_add((b - 48) as u64)?;
+        }
+        let mut out = Vec::new();
+        push_number(&mut out, val);
+        return Some(out);
     }
     if first == 43 || first == 45 || first == 46 || is_ascii_digit(first) {
-        if is_same(s, b"0") {
-            return Some(b"0".to_vec());
+        if let Some(num) = normalize_yaml_number(s) {
+            return Some(num);
         }
-        let digits = if first == 45 { s.get(1..).unwrap_or(b"") } else { s };
-        let is_pure_int = first != 43
-            && first != 46
-            && digits.len() != 0
-            && byte(digits, 0) != 48
-            && digits.iter().all(|b| is_ascii_digit(*b));
-        if is_pure_int {
-            return Some(s.to_vec());
+        // In YAML 1.2 core schema, leading-zero decimal digits like `010` are strings.
+        if first == 48 && s.len() >= 2 && s.iter().all(|b| is_ascii_digit(*b)) {
+            let mut out = Vec::new();
+            push_quoted(&mut out, s);
+            return Some(out);
         }
         return None;
     }
@@ -309,7 +446,7 @@ fn plain_scalar_to_json(raw: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Parses a mapping key into its JSON-quoted form (`"..."`).
+/// Parses a mapping key into its JSON-quoted form (`"..."`). Treats `<<` as a literal key, matching `serde_yml`.
 fn yaml_key_to_json(raw: &[u8]) -> Option<Vec<u8>> {
     let s = trim_ascii_spaces(raw);
     if s.len() == 0 {
@@ -332,7 +469,12 @@ fn yaml_key_to_json(raw: &[u8]) -> Option<Vec<u8>> {
         push_quoted(&mut out, &raw_bytes);
         return Some(out);
     }
-    if is_same(s, b"<<") || is_yaml_indicator(first) {
+    if is_same(s, b"<<") {
+        let mut out = Vec::new();
+        push_quoted(&mut out, s);
+        return Some(out);
+    }
+    if is_yaml_indicator(first) {
         return None;
     }
     if s.contains(&44) || s.contains(&91) || s.contains(&93) || s.contains(&123) || s.contains(&125) {
@@ -368,9 +510,34 @@ fn skip_ws(s: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// Parses one flow value (scalar, `[...]`, or `{...}`) starting at `pos`, returning JSON bytes and new offset.
+fn is_anchor_char(b: u8) -> bool {
+    b != 0 && b != 32 && b != 9 && b != 44 && b != 91 && b != 93 && b != 123 && b != 125
+}
+
+/// Splits an optional leading `&anchor` from a value expression.
+fn split_anchor(s: &[u8]) -> Option<(Option<Vec<u8>>, &[u8])> {
+    let trimmed = trim_ascii_spaces(s);
+    if byte(trimmed, 0) != 38 {
+        return Some((None, trimmed));
+    }
+    let mut i = 1usize;
+    while i < trimmed.len() && is_anchor_char(byte(trimmed, i)) {
+        i += 1;
+    }
+    if i == 1 {
+        return None;
+    }
+    let name = trimmed.get(1..i)?.to_vec();
+    let rest = trimmed.get(i..).unwrap_or(b"");
+    if rest.len() != 0 && byte(rest, 0) != 32 && byte(rest, 0) != 9 {
+        return None;
+    }
+    Some((Some(name), trim_ascii_spaces(rest)))
+}
+
+/// Parses one flow value (scalar, alias `*a`, anchor `&a v`, `[...]`, or `{...}`) starting at `pos`.
 #[partial]
-fn parse_flow_value(s: &[u8], start: usize, depth: usize) -> Option<(Vec<u8>, usize)> {
+fn parse_flow_value(s: &[u8], start: usize, depth: usize, anchors: &mut HashMap<Vec<u8>, Vec<u8>>) -> Option<(Vec<u8>, usize)> {
     if MAX_YAML_DEPTH < depth {
         return None;
     }
@@ -379,6 +546,32 @@ fn parse_flow_value(s: &[u8], start: usize, depth: usize) -> Option<(Vec<u8>, us
         return None;
     }
     let first = byte(s, i);
+    if first == 42 {
+        let mut end = i.wrapping_add(1);
+        while end < s.len() && is_anchor_char(byte(s, end)) {
+            end += 1;
+        }
+        if end == i.wrapping_add(1) {
+            return None;
+        }
+        let name = s.get(i.wrapping_add(1)..end)?.to_vec();
+        let found = anchors.get(&name)?.clone();
+        return Some((found, end));
+    }
+    if first == 38 {
+        let mut end = i.wrapping_add(1);
+        while end < s.len() && is_anchor_char(byte(s, end)) {
+            end += 1;
+        }
+        if end == i.wrapping_add(1) {
+            return None;
+        }
+        let name = s.get(i.wrapping_add(1)..end)?.to_vec();
+        let next = skip_ws(s, end);
+        let (val, after) = parse_flow_value(s, next, depth + 1, anchors)?;
+        anchors.insert(name, val.clone());
+        return Some((val, after));
+    }
     if first == 34 {
         return take_double_quoted(s, i);
     }
@@ -401,7 +594,7 @@ fn parse_flow_value(s: &[u8], start: usize, depth: usize) -> Option<(Vec<u8>, us
                 out.push(44);
             }
             first_item = false;
-            let (val, next) = parse_flow_value(s, cur, depth + 1)?;
+            let (val, next) = parse_flow_value(s, cur, depth + 1, anchors)?;
             out.extend_from_slice(&val);
             cur = skip_ws(s, next);
             let sep = byte(s, cur);
@@ -449,7 +642,6 @@ fn parse_flow_value(s: &[u8], start: usize, depth: usize) -> Option<(Vec<u8>, us
             if byte(s, cur) != 58 {
                 return None;
             }
-            // In YAML 1.2 flow maps, an unquoted key requires whitespace after `:` (or else `a:1` is one scalar key).
             if !is_quoted_key {
                 let next_b = byte(s, cur.wrapping_add(1));
                 if next_b != 32 && next_b != 9 {
@@ -457,7 +649,7 @@ fn parse_flow_value(s: &[u8], start: usize, depth: usize) -> Option<(Vec<u8>, us
                 }
             }
             cur = skip_ws(s, cur.wrapping_add(1));
-            let (val, next) = parse_flow_value(s, cur, depth + 1)?;
+            let (val, next) = parse_flow_value(s, cur, depth + 1, anchors)?;
             if !first_item {
                 out.push(44);
             }
@@ -493,12 +685,12 @@ fn parse_flow_value(s: &[u8], start: usize, depth: usize) -> Option<(Vec<u8>, us
 }
 
 #[partial]
-fn parse_inline_value(raw: &[u8], depth: usize) -> Option<Vec<u8>> {
+fn parse_inline_value(raw: &[u8], depth: usize, anchors: &mut HashMap<Vec<u8>, Vec<u8>>) -> Option<Vec<u8>> {
     let s = trim_ascii_spaces(raw);
     if s.len() == 0 {
         return Some(b"null".to_vec());
     }
-    let (val, end) = parse_flow_value(s, 0, depth)?;
+    let (val, end) = parse_flow_value(s, 0, depth, anchors)?;
     if skip_ws(s, end) != s.len() {
         return None;
     }
@@ -507,71 +699,268 @@ fn parse_inline_value(raw: &[u8], depth: usize) -> Option<Vec<u8>> {
 
 #[derive(Drop)]
 struct YLine {
+    line_idx: usize,
     indent: usize,
     content: Vec<u8>,
 }
 
-#[partial]
-fn parse_block_seq(lines: &[YLine], pos: &mut usize, base: usize, depth: usize) -> Option<Vec<u8>> {
-    if MAX_YAML_DEPTH < depth {
+/// Parses a block scalar header (`|`, `>`, `|-`, `|+`, `>-`, `>+`, with optional explicit indent `1..=9`).
+/// Returns `Some((is_folded, chomp, explicit_indent))` where `chomp` is 0=clip, 1=strip, 2=keep.
+fn parse_block_scalar_header(s: &[u8]) -> Option<(bool, u8, Option<usize>)> {
+    if s.len() == 0 || s.len() > 3 {
         return None;
     }
-    let mut out = vec![91];
-    let mut first = true;
-    while let Some(line) = lines.get(*pos) {
-        if line.indent != base || !is_seq_item(&line.content) {
-            break;
-        }
-        *pos += 1;
-        if !first {
-            out.push(44);
-        }
-        first = false;
-        let after = line.content.get(1..).unwrap_or(b"");
-        if byte(after, 0) == 9 {
-            return None;
-        }
-        let rest = trim_ascii_spaces(after);
-        if rest.len() == 0 {
-            if let Some(next) = lines.get(*pos) {
-                if base < next.indent {
-                    let val = parse_block(lines, pos, base + 1, depth + 1)?;
-                    out.extend_from_slice(&val);
-                    continue;
-                }
-            }
-            out.extend_from_slice(b"null");
-            continue;
-        }
-        if is_seq_item(rest) || find_mapping_colon(rest).is_some() {
-            // Compact nested collections on the `- ` line are outside the basic YAML subset (DISC-057).
-            return None;
-        }
-        if let Some(next) = lines.get(*pos) {
-            if base < next.indent {
+    let first = byte(s, 0);
+    if first != 124 && first != 62 {
+        return None;
+    }
+    let is_folded = first == 62;
+    let (mut chomp, mut explicit): (Option<u8>, Option<usize>) = (None, None);
+    let mut i = 1usize;
+    while i < s.len() {
+        let c = byte(s, i);
+        if c == 45 {
+            if chomp.is_some() {
                 return None;
             }
-        }
-        let val = parse_inline_value(rest, depth + 1)?;
-        out.extend_from_slice(&val);
-    }
-    if let Some(next) = lines.get(*pos) {
-        if base < next.indent {
+            chomp = Some(1);
+        } else if c == 43 {
+            if chomp.is_some() {
+                return None;
+            }
+            chomp = Some(2);
+        } else if 49 <= c && c <= 57 {
+            if explicit.is_some() {
+                return None;
+            }
+            explicit = Some((c - 48) as usize);
+        } else {
             return None;
         }
+        i += 1;
     }
-    out.push(93);
+    Some((is_folded, chomp.unwrap_or(0), explicit))
+}
+
+fn line_spaces(s: &[u8]) -> usize {
+    let mut i = 0usize;
+    while i < s.len() && byte(s, i) == 32 {
+        i += 1;
+    }
+    i
+}
+
+/// Parses a YAML literal (`|`) or folded (`>`) block scalar from `raw_lines` starting after `header_line`,
+/// advancing `pos` past any consumed `YLine` entries.
+#[partial]
+fn parse_block_scalar(
+    raw_lines: &[Vec<u8>], lines: &[YLine], pos: &mut usize, header_line: usize, parent_indent: usize,
+    is_folded: bool, chomp: u8, explicit: Option<usize>,
+) -> Option<Vec<u8>> {
+    let mut r_idx = header_line.wrapping_add(1);
+    let mut content_indent: Option<usize> = match explicit {
+        Some(e) => Some(parent_indent.wrapping_add(e)),
+        None => None,
+    };
+    let mut max_empty_spaces = 0usize;
+    if content_indent.is_none() {
+        let mut scan = r_idx;
+        while let Some(raw) = raw_lines.get(scan) {
+            let sp = line_spaces(raw);
+            if sp == raw.len() {
+                if sp > max_empty_spaces {
+                    max_empty_spaces = sp;
+                }
+                scan = scan.wrapping_add(1);
+                continue;
+            }
+            if sp > parent_indent {
+                if sp < max_empty_spaces {
+                    return None;
+                }
+                content_indent = Some(sp);
+            }
+            break;
+        }
+    }
+    let Some(ci) = content_indent else {
+        // Empty block scalar (only blank lines before dedent/EOF).
+        let mut trail = 0usize;
+        while let Some(raw) = raw_lines.get(r_idx) {
+            if line_spaces(raw) == raw.len() {
+                trail = trail.wrapping_add(1);
+                r_idx = r_idx.wrapping_add(1);
+            } else {
+                break;
+            }
+        }
+        while let Some(yl) = lines.get(*pos) {
+            if yl.line_idx < r_idx {
+                *pos = (*pos).wrapping_add(1);
+            } else {
+                break;
+            }
+        }
+        let mut body = Vec::new();
+        if chomp == 2 {
+            let mut t = 0usize;
+            while t < trail {
+                body.push(10);
+                t = t.wrapping_add(1);
+            }
+        }
+        let mut out = Vec::new();
+        push_quoted(&mut out, &body);
+        return Some(out);
+    };
+    let mut collected: Vec<Vec<u8>> = Vec::new();
+    while let Some(raw) = raw_lines.get(r_idx) {
+        let sp = line_spaces(raw);
+        if sp == raw.len() {
+            if sp > ci {
+                collected.push(raw.get(ci..).unwrap_or(b"").to_vec());
+            } else {
+                collected.push(Vec::new());
+            }
+            r_idx = r_idx.wrapping_add(1);
+            continue;
+        }
+        if sp < ci {
+            break;
+        }
+        collected.push(raw.get(ci..).unwrap_or(b"").to_vec());
+        r_idx = r_idx.wrapping_add(1);
+    }
+    while let Some(yl) = lines.get(*pos) {
+        if yl.line_idx < r_idx {
+            *pos = (*pos).wrapping_add(1);
+        } else {
+            break;
+        }
+    }
+    let mut trail_empty = 0usize;
+    while collected.len() > 0 {
+        let is_empty_last = match collected.last() {
+            Some(l) => l.len() == 0,
+            None => false,
+        };
+        if !is_empty_last {
+            break;
+        }
+        collected.pop();
+        trail_empty = trail_empty.wrapping_add(1);
+    }
+    let mut body = Vec::new();
+    if collected.len() != 0 {
+        if !is_folded {
+            let mut i = 0usize;
+            while i < collected.len() {
+                if i != 0 {
+                    body.push(10);
+                }
+                body.extend_from_slice(&collected[i]);
+                i += 1;
+            }
+        } else {
+            // YAML 1.2 folded scalar rules.
+            let mut i = 0usize;
+            while i < collected.len() {
+                let cur = &collected[i];
+                let cur_more = cur.len() != 0 && (byte(cur, 0) == 32 || byte(cur, 0) == 9);
+                body.extend_from_slice(cur);
+                if i + 1 < collected.len() {
+                    let next = &collected[i + 1];
+                    let next_more = next.len() != 0 && (byte(next, 0) == 32 || byte(next, 0) == 9);
+                    if cur.len() == 0 || cur_more || next_more {
+                        body.push(10);
+                    } else if next.len() == 0 {
+                        // Break before empty line(s) is folded away; each empty line itself emits `\n`.
+                    } else {
+                        body.push(32);
+                    }
+                }
+                i += 1;
+            }
+        }
+        if chomp != 1 {
+            body.push(10);
+        }
+    }
+    if chomp == 2 {
+        let mut t = 0usize;
+        while t < trail_empty {
+            body.push(10);
+            t = t.wrapping_add(1);
+        }
+    }
+    let mut out = Vec::new();
+    push_quoted(&mut out, &body);
     Some(out)
 }
 
 #[partial]
-fn parse_block_map(lines: &[YLine], pos: &mut usize, base: usize, depth: usize) -> Option<Vec<u8>> {
+fn parse_value_after_header(
+    raw_lines: &[Vec<u8>], lines: &[YLine], pos: &mut usize, header_line: usize, parent_indent: usize,
+    raw_val: &[u8], allow_same_indent_seq: bool, depth: usize, anchors: &mut HashMap<Vec<u8>, Vec<u8>>,
+) -> Option<Vec<u8>> {
+    if MAX_YAML_DEPTH < depth {
+        return None;
+    }
+    let (anchor, rest) = split_anchor(raw_val)?;
+    let val = if rest.len() == 0 {
+        if let Some(next) = lines.get(*pos) {
+            if parent_indent < next.indent {
+                parse_block(raw_lines, lines, pos, parent_indent + 1, depth + 1, anchors)?
+            } else if allow_same_indent_seq && next.indent == parent_indent && is_seq_item(&next.content) {
+                parse_block_seq(raw_lines, lines, pos, parent_indent, depth + 1, anchors)?
+            } else {
+                b"null".to_vec()
+            }
+        } else {
+            b"null".to_vec()
+        }
+    } else if let Some((is_folded, chomp, explicit)) = parse_block_scalar_header(rest) {
+        parse_block_scalar(raw_lines, lines, pos, header_line, parent_indent, is_folded, chomp, explicit)?
+    } else {
+        if let Some(next) = lines.get(*pos) {
+            if parent_indent < next.indent {
+                return None;
+            }
+        }
+        parse_inline_value(rest, depth + 1, anchors)?
+    };
+    if let Some(name) = anchor {
+        anchors.insert(name, val.clone());
+    }
+    Some(val)
+}
+
+#[partial]
+fn parse_block_map_with_first(
+    raw_lines: &[Vec<u8>], lines: &[YLine], pos: &mut usize, base: usize, depth: usize,
+    first_entry: Option<(usize, &[u8])>, anchors: &mut HashMap<Vec<u8>, Vec<u8>>,
+) -> Option<Vec<u8>> {
     if MAX_YAML_DEPTH < depth {
         return None;
     }
     let mut out = vec![123];
     let mut seen: Vec<Vec<u8>> = Vec::new();
     let mut first = true;
+    if let Some((line_idx, content)) = first_entry {
+        let colon_at = find_mapping_colon(content)?;
+        let key_json = yaml_key_to_json(content.get(..colon_at).unwrap_or(b""))?;
+        seen.push(key_json.clone());
+        let after = content.get(colon_at.wrapping_add(1)..).unwrap_or(b"");
+        if byte(after, 0) == 9 {
+            return None;
+        }
+        let raw_val = trim_ascii_spaces(after);
+        let val = parse_value_after_header(raw_lines, lines, pos, line_idx, base, raw_val, true, depth, anchors)?;
+        first = false;
+        out.extend_from_slice(&key_json);
+        out.push(58);
+        out.extend_from_slice(&val);
+    }
     while let Some(line) = lines.get(*pos) {
         if line.indent != base || is_seq_item(&line.content) {
             break;
@@ -586,7 +975,8 @@ fn parse_block_map(lines: &[YLine], pos: &mut usize, base: usize, depth: usize) 
         if byte(after, 0) == 9 {
             return None;
         }
-        let raw_val = trim_ascii_spaces(after);
+        let raw_val = trim_ascii_spaces(after).to_vec();
+        let line_idx = line.line_idx;
         *pos += 1;
         if !first {
             out.push(44);
@@ -594,28 +984,7 @@ fn parse_block_map(lines: &[YLine], pos: &mut usize, base: usize, depth: usize) 
         first = false;
         out.extend_from_slice(&key_json);
         out.push(58);
-        if raw_val.len() == 0 {
-            if let Some(next) = lines.get(*pos) {
-                if base < next.indent {
-                    let val = parse_block(lines, pos, base + 1, depth + 1)?;
-                    out.extend_from_slice(&val);
-                    continue;
-                }
-                if next.indent == base && is_seq_item(&next.content) {
-                    let val = parse_block_seq(lines, pos, base, depth + 1)?;
-                    out.extend_from_slice(&val);
-                    continue;
-                }
-            }
-            out.extend_from_slice(b"null");
-            continue;
-        }
-        if let Some(next) = lines.get(*pos) {
-            if base < next.indent {
-                return None;
-            }
-        }
-        let val = parse_inline_value(raw_val, depth + 1)?;
+        let val = parse_value_after_header(raw_lines, lines, pos, line_idx, base, &raw_val, true, depth, anchors)?;
         out.extend_from_slice(&val);
     }
     if let Some(next) = lines.get(*pos) {
@@ -628,7 +997,75 @@ fn parse_block_map(lines: &[YLine], pos: &mut usize, base: usize, depth: usize) 
 }
 
 #[partial]
-fn parse_block(lines: &[YLine], pos: &mut usize, min_indent: usize, depth: usize) -> Option<Vec<u8>> {
+fn parse_block_seq(
+    raw_lines: &[Vec<u8>], lines: &[YLine], pos: &mut usize, base: usize, depth: usize,
+    anchors: &mut HashMap<Vec<u8>, Vec<u8>>,
+) -> Option<Vec<u8>> {
+    if MAX_YAML_DEPTH < depth {
+        return None;
+    }
+    let mut out = vec![91];
+    let mut first = true;
+    while let Some(line) = lines.get(*pos) {
+        if line.indent != base || !is_seq_item(&line.content) {
+            break;
+        }
+        let line_idx = line.line_idx;
+        let content = line.content.clone();
+        *pos += 1;
+        if !first {
+            out.push(44);
+        }
+        first = false;
+        let after = content.get(1..).unwrap_or(b"");
+        if byte(after, 0) == 9 {
+            return None;
+        }
+        let mut lead_sp = 0usize;
+        while lead_sp < after.len() && byte(after, lead_sp) == 32 {
+            lead_sp += 1;
+        }
+        let rest = trim_ascii_spaces(after);
+        if rest.len() == 0 {
+            if let Some(next) = lines.get(*pos) {
+                if base < next.indent {
+                    let val = parse_block(raw_lines, lines, pos, base + 1, depth + 1, anchors)?;
+                    out.extend_from_slice(&val);
+                    continue;
+                }
+            }
+            out.extend_from_slice(b"null");
+            continue;
+        }
+        if is_seq_item(rest) {
+            return None;
+        }
+        // Compact sequence-of-mappings (`- a: 1\n  b: 2`).
+        if byte(rest, 0) != 123 && byte(rest, 0) != 91 && find_mapping_colon(rest).is_some() {
+            let entry_indent = base.wrapping_add(1).wrapping_add(lead_sp);
+            let val = parse_block_map_with_first(
+                raw_lines, lines, pos, entry_indent, depth + 1, Some((line_idx, rest)), anchors,
+            )?;
+            out.extend_from_slice(&val);
+            continue;
+        }
+        let val = parse_value_after_header(raw_lines, lines, pos, line_idx, base, rest, false, depth, anchors)?;
+        out.extend_from_slice(&val);
+    }
+    if let Some(next) = lines.get(*pos) {
+        if base < next.indent {
+            return None;
+        }
+    }
+    out.push(93);
+    Some(out)
+}
+
+#[partial]
+fn parse_block(
+    raw_lines: &[Vec<u8>], lines: &[YLine], pos: &mut usize, min_indent: usize, depth: usize,
+    anchors: &mut HashMap<Vec<u8>, Vec<u8>>,
+) -> Option<Vec<u8>> {
     if MAX_YAML_DEPTH < depth {
         return None;
     }
@@ -640,28 +1077,27 @@ fn parse_block(lines: &[YLine], pos: &mut usize, min_indent: usize, depth: usize
     }
     let base = line.indent;
     if is_seq_item(&line.content) {
-        return parse_block_seq(lines, pos, base, depth);
+        return parse_block_seq(raw_lines, lines, pos, base, depth, anchors);
     }
     if find_mapping_colon(&line.content).is_some() {
-        return parse_block_map(lines, pos, base, depth);
+        return parse_block_map_with_first(raw_lines, lines, pos, base, depth, None, anchors);
     }
+    let line_idx = line.line_idx;
+    let content = line.content.clone();
     *pos += 1;
-    if let Some(next) = lines.get(*pos) {
-        if base < next.indent {
-            return None;
-        }
-    }
-    parse_inline_value(&line.content, depth)
+    parse_value_after_header(raw_lines, lines, pos, line_idx, base, &content, false, depth, anchors)
 }
 
-/// Parses a bounded YAML document into JSON bytes. Returns `None` on invalid YAML or unsupported features (DISC-057).
+/// Parses a bounded YAML 1.2 document into JSON bytes. Returns `None` on invalid YAML or unsupported features (DISC-057).
 #[partial]
 pub fn yaml_to_json(text: &[u8]) -> Option<Vec<u8>> {
     if !is_printable_yaml(text) {
         return None;
     }
+    let mut raw_lines: Vec<Vec<u8>> = Vec::new();
     let mut lines: Vec<YLine> = Vec::new();
     let mut seen_doc = false;
+    let mut ended_doc = false;
     let mut rest: &[u8] = text;
     while rest.len() != 0 {
         let mut end = 0usize;
@@ -673,6 +1109,8 @@ pub fn yaml_to_json(text: &[u8]) -> Option<Vec<u8>> {
         if line.len() != 0 && byte(line, line.len() - 1) == 13 {
             line = line.get(..line.len() - 1).unwrap_or(b"");
         }
+        let line_idx = raw_lines.len();
+        raw_lines.push(line.to_vec());
         let mut indent = 0usize;
         while indent < line.len() && byte(line, indent) == 32 {
             indent += 1;
@@ -685,12 +1123,21 @@ pub fn yaml_to_json(text: &[u8]) -> Option<Vec<u8>> {
         if clean.len() == 0 {
             continue;
         }
-        if indent == 0 && (is_same(clean, b"---") || is_same(clean, b"...")) {
-            if is_same(clean, b"---") && lines.len() == 0 && !seen_doc {
+        if ended_doc {
+            return None;
+        }
+        if indent == 0 && is_same(clean, b"---") {
+            if lines.len() == 0 && !seen_doc {
                 seen_doc = true;
                 continue;
             }
             return None;
+        }
+        if indent == 0 && is_same(clean, b"...") {
+            ended_doc = true;
+            // Remove the `...` line from raw_lines so a preceding block scalar stops before it.
+            raw_lines.pop();
+            continue;
         }
         if indent == 0
             && ((4 <= clean.len() && is_same(clean.get(..3).unwrap_or(b""), b"---") && (byte(clean, 3) == 32 || byte(clean, 3) == 9))
@@ -698,13 +1145,14 @@ pub fn yaml_to_json(text: &[u8]) -> Option<Vec<u8>> {
         {
             return None;
         }
-        lines.push(YLine { indent, content: clean.to_vec() });
+        lines.push(YLine { line_idx, indent, content: clean.to_vec() });
     }
     if lines.len() == 0 {
         return Some(b"null".to_vec());
     }
+    let mut anchors: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
     let mut pos = 0usize;
-    let json = parse_block(&lines, &mut pos, 0, 0)?;
+    let json = parse_block(&raw_lines, &lines, &mut pos, 0, 0, &mut anchors)?;
     if pos != lines.len() {
         return None;
     }
@@ -833,9 +1281,6 @@ where
     if !has_import_file(line) {
         return None;
     }
-    let Ok(start) = env::current_dir() else {
-        return Some(fail("error: cannot read the current folder\n", 7));
-    };
     let mut it = match asked(line) {
         Ok(it) => it,
         Err(status) => return Some(status),
@@ -843,10 +1288,11 @@ where
     let Some(import_path) = it.import_file.clone() else {
         return None;
     };
-    if setup::go_to_tracker().is_none() {
-        return Some(fail("error: no .beads/ here or in a folder above\n", 7));
-    }
-    if setup::is_unloadable(setup::Kind::Write) {
+    let start = match crate::enter_write(&mut it) {
+        Ok(start) => start,
+        Err(status) => return Some(status),
+    };
+    if setup::is_unloadable_db(setup::Kind::Write, it.db.is_some(), it.derived_db, None) {
         return Some(fail(SET_UP_OTHERWISE, 7));
     }
     if !it.no_db && store::is_hidden("beads.db") {
