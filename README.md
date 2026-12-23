@@ -44,8 +44,8 @@ br 0.7.6  ==  the spec in AnTT  ==  the code in Rattle
        tested on goldens          proved by the compiler
 ```
 
-- **The spec equals `br`**: a script captures what `br` printed for each of 6,467 cases. Each answer that the core decides
-  becomes an equation about the spec, 1,125 of them, which AnTT checks. The others, about the command line, the folder and
+- **The spec equals `br`**: a script captures what `br` printed for each of 11,342 cases. Each answer that the core decides
+  becomes an equation about the spec, 2,821 of them, which AnTT checks. The others, about the command line, the folder and
   `br`'s database, test the program itself.
 - **The code equals the spec**: every function carries `ensures { result ≡ spec … }`, but for one helper whose result is only a
   hint, and `bazel build //...` exits with 0 only if every proof goes through. The core is `#![total]`, so it is also proved to
@@ -59,7 +59,7 @@ br 0.7.6  ==  the spec in AnTT  ==  the code in Rattle
 |---|---|
 | **Proved, not sampled** | For every input file, and not only for those tested |
 | **The same files** | It reads the `.beads/issues.jsonl` that `br` writes, and answers with the same bytes |
-| **Measured against `br`** | `ready` and `blocked` were 1.6× to 5.6× faster than `br` with its database on three large trackers. On one processor, `ready` loses on the two largest ([docs/REPORT.md](docs/REPORT.md)) |
+| **Measured against `br`** | With `--no-db` it takes a tenth of `br`'s time or less on a large tracker (`ready`, `comments add`). Beside `br`'s database it loses: 1.5 s against 0.1 to 0.3 s on 13,544 issues, since it reads the whole database for each answer ([docs/REPORT.md](docs/REPORT.md)) |
 | **Open about differences** | Every known difference is in [docs/DISCREPANCIES.md](docs/DISCREPANCIES.md) |
 
 ---
@@ -116,12 +116,12 @@ proved. They are short so that a person can read every line, and the goldens tes
 
 | | `br` (beads_rust) | beads_rattle |
 |---|---|---|
-| Commands | All 101 | 8 that read, from `.beads/issues.jsonl`, and `comments add`, which writes it |
+| Commands | All 101 | 8 that read, from `.beads/issues.jsonl`; `comments add`, `create`, `update` and `close`, which write it; and `sync`, where it writes nothing |
 | Storage | SQLite, exported to JSONL | The JSONL file. Beside `br`'s database a read answers from both, as `br` does after its import; a write needs the two to say the same ([DISC-022](docs/DISCREPANCIES.md)) |
 | Correctness | Tests | The core is proved equal to its spec; the spec is tested against `br` |
 | Ends without a panic | Tested | Proved for the core (`#![total]`) |
 | Platforms | Linux, macOS, Windows | x86-64-v3 Linux, as Rattle is |
-| Speed | Its database answers fast once it is filled | Reads the file anew each time; faster on the trackers measured ([docs/REPORT.md](docs/REPORT.md)) |
+| Speed | Its database answers fast once it is filled | Reads the file, and `br`'s database if there is one, anew each time: faster than `br --no-db`, slower than `br` with its database on large trackers ([docs/REPORT.md](docs/REPORT.md)) |
 
 ---
 
@@ -181,6 +181,17 @@ beads_rattle [--jsonl FILE] comments [list] --json ID
 beads_rattle [--jsonl FILE] dep cycles --json [--include-closed] [--blocking-only]
 beads_rattle [--jsonl FILE] search --json [--limit N] [-a|--all] TEXT
 beads_rattle [--now SECONDS] comments add [--json] [--author NAME] [-m TEXT | -f FILE] ID [TEXT]...
+beads_rattle [--now SECONDS] create [--json|--silent] [TITLE | --title TEXT] [-t|--type TYPE] [-p|--priority PRIORITY]
+                 [-d|--description TEXT | --description-file FILE] [--slug TEXT] [--parent ID] [--deps [KIND:]ID,...]...
+                 [-l|--labels LABEL,...]... [-s|--status STATUS] [-a|--assignee NAME] [--owner NAME] [-e|--estimate MINUTES]
+                 [--external-ref TEXT] [--design TEXT] [--acceptance-criteria TEXT] [--prerequisites TEXT] [--notes TEXT]
+beads_rattle [--now SECONDS] update [--json] [-s|--status STATUS] [--claim] [-p|--priority PRIORITY] [--title TEXT]
+                 [--assignee NAME] [--owner NAME] [-d|--description TEXT | --description-file FILE] [--design TEXT]
+                 [--acceptance-criteria TEXT] [--prerequisites TEXT] [--notes TEXT | --append-notes TEXT...]
+                 [--transition-comment TEXT] [--if-unchanged DATE] [--force] [ID]...
+beads_rattle [--now SECONDS] close [--json] [-r|--reason TEXT] [--transition-comment TEXT] [--session ID] [-f|--force]
+                 [--suggest-next] [ID]...
+beads_rattle sync --status|--flush-only [--json]
 All take br's global options before the command or after it: --no-auto-flush, --no-auto-import, --allow-stale,
 --no-daemon, --actor, --lock-timeout, -q, -v and --no-color, and all but show take --no-db. Options are read as clap
 reads them: --limit=5, -sopen, -as open, -- before the words. `comment` is `comments`, and --robot or --format json is
@@ -201,36 +212,44 @@ S6 the order. Each clause names its cases.
 | `dep cycles` | `Cycles.antt` | S4.10 |
 | `search` | `Search.antt` | S4.11 |
 | `comments add` | `Write.antt` | S12 |
+| `create` | `Create.antt` | S17 |
+| `update` | `Update.antt` | S14 |
+| `close` | `Close.antt` | S16 |
+| `sync --status`, and `sync --flush-only` where nothing is to be written | `Sync.antt` | S15 |
 
 All of them read the file with `Json.antt`, `Fields.antt`, `Issues.antt`, `Dates.antt` and `Text.antt`.
 
 [docs/SURFACE.tsv](docs/SURFACE.tsv) lists every command and option of `br` 0.7.6, with how often agents used it in 30 days.
-The 9 commands and 60 options here (12 of them in part) answered 63.5% of 510,875 calls.
+The 13 commands here are 91.1% of 510,875 calls. **That isn't the share that gets an answer.** It counts every call of them, also those
+that the port refuses, and the largest group of these is known: 80,080 calls, 15.7% of all, ask a read for its text, without `--json`.
+So at most three calls in four are answered today. The text comes next. 123 of the 521 options are here, 20 of them in part.
 
 ---
 
 ## How It Is Checked
 
 The gates, and what each said last, are in [docs/STATE.md](docs/STATE.md). The commands come from the skills porting-to-rattle and
-rattle-mega-skill. All nine commands, `comments add` among them:
+rattle-mega-skill. All thirteen commands:
 
 | Gate | Shows | Last |
 |---|---|---|
-| `check-spec.sh` | The spec type-checks with `antt` alone, and each golden that the core decides holds as an equation | ADMITTED, 1,125 equations |
+| `check-spec.sh` | The spec type-checks with `antt` alone, and each golden that the core decides holds as an equation | ADMITTED, 2,821 equations |
 | `bazel build //...` | Every function meets its contract, ends, and doesn't panic | exit 0 |
-| `plant-bugs.sh` | Each wrong spec, wrong program and wrong shell is caught | 221 of 221 specs, 101 of 101 programs, 701 of 701 shells. One shell survived first, and showed a condition that decided nothing |
-| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 5,675 equal, 792 refused as agreed, 0 different |
-| `compare_random.py` | Both programs on random files, and on each field with each kind of value | 6,000 random files and 20,664 fields read, 6,000 random and 13,776 field writes: 0 different |
-| Real trackers | Both programs on the files of 246 private trackers, `br` with a database that has just read the file | 11,233 questions: 0 different but for `search`, where `br` loses issues ([DISC-017](docs/DISCREPANCIES.md)), 0 refused without a number |
-| `store_check.py` | The reader of `br`'s database, on copies of the 147 real ones, against SQLite and `br` | `list` answered on 118, `show` on 101, `comments add` on 85, and on 87 with `--no-db`, all as `br`; 0 wrong |
+| `plant-bugs.sh` | Each wrong spec, wrong program and wrong shell is caught | 487 of 487 specs, 255 of 255 programs, 920 of 920 shells |
+| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 9,889 equal, 1,453 refused as agreed, 0 different. What a refusal leaves is compared, too |
+| `compare_random.py` | Both programs on random files, and on each field with each kind of value | 2,500 random reads and 2,500 writes: 0 differ, 37 are refused. 21,000 of the table for reads and as many for writes: 0 differ |
+| Real trackers | Both programs on the files of private trackers, `br` with a database that has just read the file | 462 real trackers, 20,952 questions: no wrong answer, and no refusal without a number |
+| `store_check.py` | The reader of `br`'s database, on copies of real ones, against SQLite and `br` | copies of 151 databases: no wrong answer; how many get one is below |
+| `merge_check.py` | Reads and writes beside a database and a file that has changed since, on random pairs of the two, against `br` | 500 pairs, and 1,500 on the program before: no answer differs |
 
 What the real trackers hold stays out of this repository. Only counts are recorded. In place, `br` answers from its database,
 which can hold what the file doesn't: changes not yet written out, rows that its export drops, and the folder that each issue
 was made in, which it prints and keeps over the file's. If the file has changed, `br` imports it first. So for a read the port takes
 the rows from the database's file and its WAL, merges the file's lines into them as that import would, writes nothing, and answers
 from the result. It refuses where it can't tell what `br` would do. A write beside a changed file goes the same way, if after that
-import the database would hold the file and nothing else ([DISC-022](docs/DISCREPANCIES.md)). Of the 134 real databases that reach that check, `list` answers on 118, as `br` does
-with its database, and refuses on 16, and on 10 of those `br` fails as well.
+import the database would hold the file and nothing else ([DISC-022](docs/DISCREPANCIES.md)). Of 151 real databases, 10 are refused by
+their setup (DISC-020). Of the other 141, `list` answers on 95, as `br` does with its database, and refuses on 46, and on 37 of those `br`
+fails as well. `comments add` and `create` answer on 54, `update` on 45, `close` on 27.
 
 ---
 
@@ -249,7 +268,7 @@ legacy/                  how br is run for goldens: oracle.py, fixed_clock.c, an
 legacy/databases/        databases that br made for the cases, and make.py, which has br make them
 legacy/yamldiff/         the shell's YAML reader against br's library, on made-up and real files
 store_check.py           the shell's reader of br's database against SQLite and br, on copies of real databases
-merge_check.py           reads beside a database and a changed file against br, on random pairs of the two
+merge_check.py           reads and writes beside a database and a changed file against br, on random pairs of the two
 cases.py, cases.tsv      the cases
 goldens.json             what br printed for each case. Never edited by hand
 vectors.py               turns goldens into equations
@@ -280,7 +299,7 @@ The port has no configuration. When one in `.beads/` could change the answer, it
 
 `br` answers from its database, into which it first imports the file if that has changed. The port reads the database too, and
 puts rows and lines together as that import does. It can't always tell what comes out, for example where `br` takes a line for
-an issue that has another id, and it writes no database, so `comments add` needs one that says what the file says. There it
+an issue that has another id, and it writes no database, so a write needs one that says what the file says. There it
 refuses with status 7 (DISC-022). With `--no-db` both programs use the file alone, and answer the same but for `show` (DISC-015).
 
 ### `bazel build` fails with goals
@@ -296,7 +315,10 @@ Rattle builds only on x86-64-v3 Linux, and needs its compiler built at `3237c149
 
 ## Limitations
 
-- Only 9 of `br`'s 101 commands: 8 that read, with `--json`, and `comments add`, which writes the file as `br` does
+- Only 13 of `br`'s 101 commands: 8 that read, with `--json`; `comments add`, `create`, `update` and `close`, which write the file as `br`
+  does; and two modes of `sync`, which don't write it
+- `close` closes all the issues that it's asked for, or none. `br` closes those that it can (DISC-028)
+- `create` makes one issue at a time, in a tracker that has an `issues.jsonl` already
 - No database of its own. It reads `br`'s, and never writes it: a write is refused where the file and the database differ, and a
   read where the port can't tell what `br`'s import would make of them (DISC-022)
 - No `policy.yaml` or routes, and no setting of `config.yaml`, the environment or the home folder that changes the answer (DISC-020,
@@ -304,6 +326,7 @@ Rattle builds only on x86-64-v3 Linux, and needs its compiler built at `3237c149
 - The text and status of errors differ from `br`'s (DISC-001)
 - Only the core's meaning is proved. The shell's safety is proved and its meaning tested. Nothing about time or memory is proved
 - x86-64-v3 Linux only. Rattle is a research preview, pinned at `3237c149`
+- An argument that isn't UTF-8 ends it with a signal, before it does anything. `br` ends with 2 there, or takes a path
 - On large trackers `br search` loses some issues, through a bug in its SQL engine (DISC-017). The port doesn't, so there they
   differ
 
@@ -323,7 +346,8 @@ whether either would notice a wrong program.
 
 ### Can it replace `br`?
 
-Not yet. It answers eight of `br`'s questions and adds comments, and `br`'s other commands are missing. On those it has, it
+Not yet. It answers eight of `br`'s questions, creates, updates and closes issues, and adds comments. `dep add`, `reopen` and the others
+are missing. On those it has, it
 reads the command line as `br` does (`--status=open`, `-sopen`, `-q`, global options anywhere), and refuses with 7 what it
 doesn't take (`docs/PARITY.md`, rounds 15 and 16).
 

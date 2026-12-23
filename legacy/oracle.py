@@ -24,10 +24,13 @@ Words before the command, for both:
                   a symbolic link to a path that counts from the link's folder, and stays in the case's. `hard:NAME` makes
                   the path a second name of the file NAME of the bundle, in the same folder. `fifo:` makes a named pipe
                   that nothing writes to, which a program that reads it waits on. `mode:444:` before
-                  a text gives the file that mode, and as the text of a path that ends with `/`, the folder
+                  a text gives the file that mode, and as the text of a path that ends with `/`, the folder. `old:` before
+                  a text gives the file the date 2001-01-01, as of a lock that somebody left. `group:` before one of these gives
+                  it to another group of the user's, which has to be in two
     @tty          standard output is a terminal, a new pseudo-terminal, which turns each `\n` into `\r\n`
     @stdin=TEXT   what the program reads from standard input, which is empty otherwise; `hex:` as above. Not with @tty
     @in=FOLDER    the program runs in this folder below the one with .beads. It is made if no file of the bundle did
+    @clock=TIME   seconds since 1970 instead of NOW, and perhaps a dot and up to nine digits: NOW has no fraction, a real clock has
 
 After a command that writes, a byte 0x1e and one line of JSON follow the answer: every file in the folder, as
 [path, mode, text], or [path, "link", where to], but those of the database (DATABASE, below, or the one that
@@ -41,6 +44,7 @@ aborts with signal 6, is such a refusal; another signal is an error of the oracl
 A wrong command line stays status 2, also without its text. `br` has status 2 for a failing database, too, and then
 it reports an error, as JSON or on standard error. That is a refusal. Status 5 of `dep cycles` is an answer in each
 format: there are cycles. It is also the status of a file that is refused, and then `br` reports an error, too.
+Status 3 of `close` is an answer where it closed some of the issues and skipped the others. Where it closed none, it is a refusal.
 
 ORACLE_WS names the folder for all this. Calls of `ready` and `blocked` share its folder `shared`, and wait for each other.
 Both programs look for `.beads` upwards from where they run, so a tracker above the call's folder could answer for a case that
@@ -64,13 +68,15 @@ NOW = "1790000000"  # 2026-09-21T14:13:20Z
 WITHOUT_DATABASE = ("ready", "blocked")
 WRITES = (("comments", "add"), ("update",), ("close",), ("reopen",), ("create",), ("q",), ("dep", "add"), ("dep", "remove"),
           ("label", "add"), ("label", "remove"), ("sync",), ("delete",), ("defer",), ("undefer",))
+OLD = 978307200  # 2001-01-01
 ENVIRONMENT = re.compile(r"USER|LOGNAME|USERNAME|NO_COLOR|TERM|TOON_DEFAULT_FORMAT|FSQLITE_TRUSTED_UNIX_(DATABASE|GID)|"
                          r"(BD|BEADS|BR)_[A-Za-z0-9_.-]*")
 DATABASE = re.compile(r"\.beads/(beads\.db.*|\.br_recovery(/.*)?|\.br-db-openers-[0-9a-f]{24}(\.transition)?\.lock|\.sync\.lock)")
 LOCKS = {"jsonl": (b"beads-rust-jsonl-write-authority-v1\0", ".beads/issues.jsonl", ".br-jsonl-write-%s.lock"),
          "db": (b"beads-rust-database-write-authority-v1\0", ".beads/beads.db", ".br-db-write-%s.lock"),
          "openers": (b"beads-rust-database-openers-v1\0", ".beads/beads.db", ".br-db-openers-%s.lock"),
-         "transition": (b"beads-rust-database-openers-v1\0", ".beads/beads.db", ".br-db-openers-%s.transition.lock")}
+         "transition": (b"beads-rust-database-openers-v1\0", ".beads/beads.db", ".br-db-openers-%s.transition.lock"),
+         "base": (b"beads-rust-jsonl-write-authority-v1\0", ".beads/beads.base.jsonl", ".br-jsonl-write-%s.lock")}
 
 
 @contextlib.contextmanager
@@ -116,30 +122,35 @@ def writes(args):
     return any(found[:len(words)] == words for words in WRITES)
 
 
-def named_database(place):
-    """The database that .beads/metadata.json names, if it names one but beads.db: `br` uses it (Metadata::load)."""
+def named(place, key, usual):
+    """The file in `.beads` that metadata.json names under this key, if it isn't the usual one: `br` uses it (Metadata::load)."""
     try:
         with open(os.path.join(place, ".beads", "metadata.json"), "rb") as f:
-            name = json.loads(f.read()).get("database")
+            name = json.loads(f.read()).get(key)
     except (OSError, ValueError, AttributeError):
         return None
-    if not isinstance(name, str) or not name.strip() or name == "beads.db" or "/" in name:
+    if not isinstance(name, str) or not name.strip() or name == usual or "/" in name:
         return None
     return ".beads/" + name
 
 
+def named_database(place):
+    return named(place, "database", "beads.db")
+
+
 def lock_names(place):
-    """The names that `br` gives the locks of this folder, from src/sync/mod.rs, with the database that metadata.json
-    names too."""
+    """The names that `br` gives the locks of this folder, from src/sync/mod.rs, with the database and the file that
+    metadata.json names too."""
     real = os.path.realpath(place)
     names = {}
     locks = list(LOCKS.values())
-    other = named_database(place)
-    if other:
-        locks += [(tag, other, form) for tag, path, form in LOCKS.values() if path == ".beads/beads.db"]
+    for usual, other in ((".beads/beads.db", named_database(place)),
+                         (".beads/issues.jsonl", named(place, "jsonl_export", "issues.jsonl"))):
+        if other:
+            locks += [(tag, other, form) for tag, path, form in LOCKS.values() if path == usual]
     for tag, path, form in locks:
         digest = hashlib.sha256(tag + os.path.join(real, path).encode()).hexdigest()[:24]
-        names[".beads/" + form % digest] = ".beads/" + form % "<path-hash>"
+        names[".beads/" + form % digest] = ".beads/" + form % ("<base-hash>" if path == ".beads/beads.base.jsonl" else "<path-hash>")
     return names
 
 
@@ -253,6 +264,13 @@ def reports_error(run):
         line.startswith(b"Error:") for line in run.stderr.splitlines())
 
 
+def is_partly_closed(run):
+    """Whether `br close` closed some of the issues, and says so in its error: as JSON on standard output, where a title has its
+    quotes escaped, or as a line on standard error."""
+    return b'"code": "CLOSE_INCOMPLETE"' in run.stdout or any(
+        line.startswith(b"Error: Partially applied: ") for line in run.stderr.splitlines())
+
+
 def main():
     if sys.argv[1:2] == ["--port"]:
         program, clock, rest = os.path.abspath(sys.argv[2]), None, sys.argv[3:]
@@ -273,6 +291,7 @@ def main():
     tty = False
     given = None
     inside = "."
+    now = NOW
     for word in words:
         name, _, value = word[1:].partition("=")
         if ENVIRONMENT.fullmatch(name) and "=" in word:
@@ -289,12 +308,16 @@ def main():
             given = bytes.fromhex(value[4:]) if value.startswith("hex:") else value.encode("utf-8")
         elif name == "in" and value and not value.startswith("/") and ".." not in value.split("/"):
             inside = value
+        elif name == "clock" and re.fullmatch(r"[0-9]+(\.[0-9]{1,9})?", value):
+            now = value
         else:
             sys.exit(f"oracle: unknown word {word}")
     if tty and given is not None:
         sys.exit("oracle: @stdin doesn't go with @tty")
     if clock:
-        env.update({"LD_PRELOAD": clock, "FIXED_CLOCK": NOW})
+        if not os.path.isfile(clock):
+            sys.exit(f"oracle: no {clock}. Build it from fixed_clock.c: the loader skips a missing one, and `br` has today's clock.")
+        env.update({"LD_PRELOAD": clock, "FIXED_CLOCK": now})
     no_db = clock is not None and not (args and args[0] not in WITHOUT_DATABASE)
     fresh = not no_db or bundle is not None or inside != "."
     os.umask(0o022)
@@ -306,7 +329,8 @@ def main():
         env["HOME"] = home
         if ".beads" not in bundle:
             os.makedirs(os.path.join(place, ".beads"), exist_ok=True)
-        modes, hard = [], []
+        modes, hard, old, others = [], [], [], [group for group in os.getgroups() if group != os.getgid()]
+        shared = []
         locks = {shown: mine for mine, shown in lock_names(place).items()}
         for path, data in bundle.items():
             path = locks.get(path.rstrip("/"), path.rstrip("/")) + "/" * path.endswith("/")
@@ -327,11 +351,19 @@ def main():
             if data == "fifo:":
                 os.mkfifo(full)
                 continue
+            if isinstance(data, str) and data.startswith("group:"):
+                if not others:
+                    sys.exit("oracle: the user is in one group alone")
+                data = data[6:]
+                shared.append(full)
             if isinstance(data, str) and data.startswith("mode:"):
                 mode, _, data = data[5:].partition(":")
                 modes.append((full, int(mode, 8)))
                 if path.endswith("/"):
                     continue
+            if isinstance(data, str) and data.startswith("old:"):
+                data = data[4:]
+                old.append(full)
             if isinstance(data, str):
                 if data.startswith("hex:"):
                     data = bytes.fromhex(data[4:])
@@ -347,15 +379,23 @@ def main():
                 f.write(data)
         for source, full in hard:
             os.link(source, full)
-        command = [program, *(["--no-db"] if no_db else []), *args] if clock else [program, "--now", NOW, *args]
+        command = [program, *(["--no-db"] if no_db else []), *args] if clock else [program, "--now", now, *args]
         start = os.path.join(place, inside)
         os.makedirs(start, exist_ok=True)
+        for full in shared:
+            os.chown(full, -1, others[0])
+        for full in old:
+            os.utime(full, (OLD, OLD))
         for full, mode in modes:
             os.chmod(full, mode)
         run = terminal(command, start, env) if tty else subprocess.run(
             command, cwd=start, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
             **({"stdin": subprocess.DEVNULL} if given is None else {"input": given}))
         after = b"\x1e" + json.dumps(files_in(place), ensure_ascii=False).encode() + b"\n" if writes(args) else b""
+        # A new issue has the folder's name, and the answer to `create` its path too. Each run has another one.
+        if command_words(args)[:1] == ("create",):
+            for real, shown in ((os.path.realpath(place), b"<folder>"), (place, b"<folder>"), (os.path.basename(place), b"<name>")):
+                run.stdout, after = run.stdout.replace(real.encode(), shown), after.replace(real.encode(), shown)
     if run.returncode < 0 and not (clock and run.returncode == -signal.SIGABRT):
         sys.exit(f"oracle: {os.path.basename(program)} died of signal {-run.returncode}")
     if clock is None:
@@ -368,6 +408,10 @@ def main():
         sys.stdout.buffer.write(run.stdout)
         sys.stdout.flush()
         sys.exit(5)
+    if run.returncode == 3 and command_words(args)[:1] == ("close",) and is_partly_closed(run):
+        sys.stdout.buffer.write(run.stdout + after)
+        sys.stdout.flush()
+        sys.exit(3)
     if run.returncode:
         sys.stdout.buffer.write(after)
         sys.stdout.flush()

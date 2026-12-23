@@ -3,8 +3,8 @@
 
     python3 -I surface.py docs/surface/br-0.7.6-help.json docs/surface/usage-30d.json > docs/SURFACE.tsv
 
-SURFACE.json lists br's commands and options as its own `--help` gives them (help_walk.py, run on the build machine). USAGE.json has counts of the Bash commands of 30 days of agent sessions,
-counts only. The states are written here by hand, in PORTED. Each option that is called present has to be in some
+SURFACE.json lists br's commands and options as its own `--help` gives them (help_walk.py, run on the build machine). USAGE.json has
+counts of the Bash commands of 30 days of agent sessions, counts only. The states are written here by hand, in PORTED. Each option that is called present has to be in some
 case of cases.tsv, or this stops. The global options are listed once, under no command.
 
 States: present (ported, with goldens), partial (some values of the option, as the note says), missing (to come),
@@ -36,6 +36,24 @@ PORTED = {
                   "--pretty": "present", "--tree": "present", "--wrap": "present", "--stats": "present"},
     ("comments", "add"): {"<ID>": "partial", "[TEXT]...": "present", "--file": "present", "--author": "present",
                           "--message": "present"},
+    # --flush-only where there is nothing to export, and --status.
+    ("sync",): {"--flush-only": "partial", "--status": "present", "--robot": "present", "--error-policy": "present",
+                "--export-parallelism": "present", "--allow-external-jsonl": "present", "--manifest": "present",
+                "--orphans": "present", "--rename-prefix": "present"},
+    ("update",): {"[IDS]...": "partial", "--title": "present", "--description": "present", "--description-file": "present",
+                  "--design": "present", "--acceptance-criteria": "present", "--prerequisites": "present", "--notes": "present",
+                  "--append-notes": "present", "--transition-comment": "present", "--status": "partial", "--priority": "present",
+                  "--assignee": "present", "--owner": "present", "--claim": "present", "--if-unchanged": "present",
+                  "--force": "present", "--session": "present", "--agent-name": "present", "--harness": "present",
+                  "--model": "present"},
+    ("close",): {"[IDS]...": "partial", "--reason": "present", "--transition-comment": "present", "--force": "present",
+                 "--suggest-next": "present", "--session": "present", "--robot": "present", "--agent-name": "present",
+                 "--harness": "present", "--model": "present", "--bypass-policy": "present", "--bypass-reason": "present"},
+    ("create",): {"[TITLE]": "present", "--title": "present", "--type": "present", "--slug": "partial", "--priority": "present",
+                  "--description": "present", "--description-file": "present", "--assignee": "present", "--owner": "present",
+                  "--labels": "present", "--parent": "partial", "--deps": "partial", "--estimate": "present", "--external-ref": "present",
+                  "--status": "partial", "--acceptance-criteria": "present", "--prerequisites": "present", "--silent": "present",
+                  "--agent-name": "present", "--harness": "present", "--model": "present"},
 }
 COMMANDS = {words for words in PORTED if words}
 NOTES = {
@@ -46,8 +64,16 @@ NOTES = {
     ("list", "--status"): "ASCII only (DISC-013)",
     ("comments add", "<ID>"): "whole ids only (DISC-012)",
     ("", "--no-auto-flush"): "a read ignores it; a write refuses it (DISC-019)",
-    ("", "--actor"): "the author of comments add; a read takes it and doesn't use it",
-    ("", "--lock-timeout"): "how long comments add waits; a read takes it and doesn't use it",
+    ("sync", "--flush-only"): "where there is nothing to export; the rest is refused (DISC-027)",
+    ("update", "[IDS]..."): "whole ids only (DISC-012)",
+    ("update", "--status"): "ASCII only (DISC-013)",
+    ("close", "[IDS]..."): "whole ids only (DISC-012); all of them or none (DISC-028)",
+    ("create", "--slug"): "but one that makes the id a wisp's (DISC-029)",
+    ("create", "--parent"): "whole ids only (DISC-012)",
+    ("create", "--deps"): "whole ids only (DISC-012), and none of another project (DISC-007)",
+    ("create", "--status"): "ASCII only (DISC-005), and no tombstone (DISC-029)",
+    ("", "--actor"): "who writes; a read takes it and doesn't use it",
+    ("", "--lock-timeout"): "how long a write waits; a read takes it and doesn't use it",
     ("", "--quiet"): "without JSON it prints nothing (S1.9)",
     ("", "--no-auto-import"): "where the port answers, the database holds the file (S13.3, DISC-022)",
     ("", "--allow-stale"): "where the port answers, the database holds the file (S13.3, DISC-022)",

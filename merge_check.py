@@ -6,7 +6,8 @@
 BR and CLOCK as for legacy/oracle.py. For each of COUNT pairs (200) `br` makes a database of a random file, and mostly works in
 it, sometimes without writing to the file. Some get the number of an old schema. Then the file is changed line by line, as by
 somebody else, or is gone. Each question goes to the port and to `br`, which gets a copy of its own for each, since its import
-changes the database. Where the port answers, `br` has to say the same, and for `comments add` to leave the same file. Where only
+changes the database. Where the port answers, `br` has to say the same, and for a write (`comments add`, an `update`, a `close` and a
+`create` of random_cases.py) and for `sync --flush-only` to leave the same files, `issues.jsonl` and `beads.base.jsonl`. Where only
 the port refuses, a pair is counted apart if by the rule of store_check.py the port could have answered. NUMBERs run those pairs
 alone. WORK is a new empty folder, where all of it stays.
 
@@ -207,31 +208,43 @@ def main():
             else:
                 counts[f"{name}: DIFFERENT"] += 1
                 differing.append(f"{number}: {' '.join(words)}")
-        # And a write, by each on a copy of its own.
-        words = ["comments", "add", rng.choice(names), "one more", "--json", *option]
+        # And what may write, by each on a copy of its own.
+        rows = [{"id": name, "updated_at": LATER[0]} for name in names]
+        if os.path.exists(file):
+            with open(file, encoding="utf-8") as f:
+                rows = [{"id": row["id"], "status": str(row.get("status", "")), "updated_at": str(row.get("updated_at", ""))}
+                        for row in map(json.loads, f)] or rows
+        writes = {"add": ["comments", "add", rng.choice(names), "one more", "--json"], "update": ["update", *random_cases.change(rng, rows)],
+                  "close": ["close", *random_cases.closing(rng, rows)], "create": ["create", *random_cases.creation(rng, rows)], "flush": ["sync", "--flush-only", "--json"],
+                  "status": ["sync", "--status", "--json"]}
 
-        def add(who, command, own, without=()):
+        def write(who, command, own, words, without=()):
             copy = os.path.join(work, str(number), who)
             shutil.copytree(place, copy, ignore=shutil.ignore_patterns(*without))
-            done = store_check.run([*command, *words], copy, own)
-            left = os.path.join(copy, ".beads", "issues.jsonl")
-            if not os.path.exists(left):
-                return done[:2], None
-            with open(left, "rb") as f:
-                return done[:2], f.read()
+            done, left = store_check.run([*command, *words, *option], copy, own), []
+            for name in ("issues.jsonl", "beads.base.jsonl"):
+                path = os.path.join(copy, ".beads", name)
+                left.append(store_check.anywhere(copy, pathlib.Path(path).read_bytes()) if os.path.exists(path) else None)
+            return (done[0], store_check.anywhere(copy, done[1])), left
 
-        mine, theirs = add("add-port", [port, "--now", NOW], env), add("add-br", [br], fixed)
-        if mine[0][0] == 0:
-            counts["add: " + ("equal" if mine == theirs else "DIFFERENT")] += 1
-            differing += [f"{number}: {' '.join(words)}"] * (mine != theirs)
-        elif os.path.exists(file) and mine[1] != pathlib.Path(file).read_bytes():
-            counts["add: refused, and the file is ANOTHER"] += 1
-            differing.append(f"{number}: {' '.join(words)}")
-        elif theirs[0][0] != 0:
-            counts["add: both refuse"] += 1
-        else:
-            alone = add("add-alone", [port, "--now", NOW], env, ("beads.db*",))
-            counts["add: the port refuses" + ", and br answers as with the file alone" * (alone == theirs)] += 1
+        for name, words in writes.items():
+            mine = write(f"{name}-port", [port, "--now", NOW], env, words)
+            theirs = write(f"{name}-br", [br], fixed, words)
+            if mine[0][0] != 7:
+                counts[f"{name}: " + ("equal" if mine == theirs else "DIFFERENT")] += 1
+                differing += [f"{number}: {' '.join(words + option)}"] * (mine != theirs)
+            elif os.path.exists(file) and mine[1][0] != pathlib.Path(file).read_bytes():
+                counts[f"{name}: refused, and the file is ANOTHER"] += 1
+                differing.append(f"{number}: {' '.join(words + option)}")
+            elif name == "close" and theirs[0][0] == 3 and b'"code": "CLOSE_INCOMPLETE"' in theirs[0][1]:
+                counts["close: br closes some (DISC-028)"] += 1
+            elif theirs[0][0] != 0:
+                counts[f"{name}: both refuse"] += 1
+            elif name in ("flush", "status"):
+                counts[f"{name}: the port refuses"] += 1
+            else:
+                alone = write(f"{name}-alone", [port, "--now", NOW], env, words, ("beads.db*",))
+                counts[f"{name}: the port refuses" + ", and br answers as with the file alone" * (alone == theirs)] += 1
         could = False
         # A line that the port never takes, such as one of DISC-009, is reason enough.
         is_read = store_check.run([port, "--jsonl", file, "list", "--json"], place, env)[0] == 0

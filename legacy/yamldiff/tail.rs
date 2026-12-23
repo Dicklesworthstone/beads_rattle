@@ -204,7 +204,11 @@ fn left_of_prefix(text: &str) -> String {
 fn compare_prefix(text: &str, counts: &mut [u64; 4], shown: &mut usize) {
     let takes = yaml_keys(text.as_bytes()).is_some() && is_plain_prefix(text.as_bytes());
     let Ok(value) = serde_yml::from_str::<serde_yml::Value>(text) else {
-        counts[0] += 1;
+        counts[if takes { 3 } else { 0 }] += 1;
+        if takes && *shown < 15 {
+            *shown += 1;
+            println!("BR FAILS, AND THE PREFIX IS TAKEN {text:?}");
+        }
         return;
     };
     let mut out = Vec::new();
@@ -223,6 +227,43 @@ fn compare_prefix(text: &str, counts: &mut [u64; 4], shown: &mut usize) {
             }
         }
         _ => counts[1] += 1,
+    }
+}
+
+/// The prefix that `br create` takes from one file, as it leaves it. Err("fails") if br can't read the file, Err("guess") if a key is
+/// `prefix`, or if two values differ, since br takes the first of a HashMap then.
+fn br_prefix(text: &str) -> Result<Option<String>, &'static str> {
+    let value: serde_yml::Value = serde_yml::from_str(text).map_err(|_| "fails")?;
+    let mut out = Vec::new();
+    flatten_values(&value, "", &mut out);
+    let mut found: Option<String> = None;
+    for (key, value) in out {
+        match key.trim().to_lowercase().replace('_', "-").as_str() {
+            "prefix" => return Err("guess"),
+            "issue-prefix" if found.as_ref().is_some_and(|old| *old != value) => return Err("guess"),
+            "issue-prefix" => found = Some(value),
+            _ => {}
+        }
+    }
+    Ok(found.map(|value| left_of_prefix(&value)))
+}
+
+/// [br fails or guesses and the port refuses, agree, port refuses only, danger].
+fn compare_prefix_value(text: &str, counts: &mut [u64; 4], shown: &mut usize) {
+    let is_let_through = yaml_keys(text.as_bytes()).is_some() && is_plain_prefix(text.as_bytes());
+    let port = if is_let_through { prefix_in(text.as_bytes()).ok() } else { None };
+    let port = port.map(|value| value.map(|value| left_of_prefix(&String::from_utf8(value).unwrap())));
+    let br = br_prefix(text);
+    match (&br, &port) {
+        (_, None) => counts[if br.is_ok() { 2 } else { 0 }] += 1,
+        (Ok(b), Some(p)) if b == p => counts[1] += 1,
+        _ => {
+            counts[3] += 1;
+            if *shown < 15 {
+                *shown += 1;
+                println!("PREFIX'S VALUE DIFFERS {text:?}: br {br:?} port {port:?}");
+            }
+        }
     }
 }
 
@@ -361,6 +402,8 @@ fn main() {
         let mut shown = 0;
         let mut docs = 0;
         let mut refused = Vec::new();
+        // The values, without a word of what they are.
+        let (mut actors, mut prefixes, mut silent) = ([0u64; 4], [0u64; 4], usize::MAX);
         for path in std::io::read_to_string(std::io::stdin()).unwrap().lines() {
             let Ok(text) = std::fs::read_to_string(path) else { continue };
             docs += 1;
@@ -369,8 +412,16 @@ fn main() {
             if counts[2] != before {
                 refused.push(path.to_string());
             }
+            compare_actor(&text, &mut actors, &mut silent);
+            compare_prefix_value(&text, &mut prefixes, &mut silent);
         }
         report("files", docs, &counts);
+        for (mode, counts) in [("actor", actors), ("prefix's value", prefixes)] {
+            println!(
+                "{{\"mode\": \"files, {mode}\", \"br_fails\": {}, \"agree\": {}, \"port_refuses_more\": {}, \"danger\": {}}}",
+                counts[0], counts[1], counts[2], counts[3]
+            );
+        }
         // The shape of each, with every letter and digit as `a`: no names leave the host.
         for path in refused.iter().take(5) {
             let text = std::fs::read_to_string(path).unwrap_or_default();
@@ -427,8 +478,8 @@ fn main() {
     {
         // The prefix of new ids, the same way.
         let mut rng = Lcg(0x9ef1);
-        let mut counts = [0u64; 4];
-        let mut shown = 0;
+        let (mut counts, mut values) = ([0u64; 4], [0u64; 4]);
+        let (mut shown, mut told) = (0, 0);
         for i in 0..2 * structured {
             let mut text = String::new();
             if i % 2 == 0 {
@@ -440,12 +491,15 @@ fn main() {
                 text = mutate(&mut rng, &text);
             }
             compare_prefix(&text, &mut counts, &mut shown);
+            compare_prefix_value(&text, &mut values, &mut told);
         }
         if structured > 0 {
-            println!(
-                "{{\"mode\": \"prefix\", \"docs\": {}, \"br_fails\": {}, \"agree\": {}, \"port_refuses_more\": {}, \"danger\": {}}}",
-                2 * structured, counts[0], counts[1], counts[2], counts[3]
-            );
+            for (mode, counts) in [("prefix", counts), ("prefix's value", values)] {
+                println!(
+                    "{{\"mode\": \"{mode}\", \"docs\": {}, \"br_fails\": {}, \"agree\": {}, \"port_refuses_more\": {}, \"danger\": {}}}",
+                    2 * structured, counts[0], counts[1], counts[2], counts[3]
+                );
+            }
         }
     }
     let count: u64 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(200000);

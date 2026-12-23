@@ -1,9 +1,10 @@
-# Spec of `ready`, `blocked`, `show`, `list`, `comments`, `dep cycles` and `search`, with `--json`
+# Spec of `ready`, `blocked`, `show`, `list`, `comments`, `dep cycles` and `search`, with `--json`, and of `comments add`, `create`,
+`update`, `close` and two modes of `sync`
 
 <!-- Every clause comes from a run of the original or from its source, and names its cases behind "Cases:".
      spec_cases.py compares the names with cases.tsv. -->
 
-Original: br 0.7.6. Goldens: `goldens.json`, 949 cases. `ready` and `blocked` are asked with `--no-db`, and the others with a
+Original: br 0.7.6. Goldens: `goldens.json`. `ready` and `blocked` are asked with `--no-db`, and the others with a
 database that has just read the file. For `show` that makes a difference (DISC-015), and for the other four none is known. The definitions are in `beads_rattle/specs/`, under the same numbers.
 *Refused* means: nothing on standard output, and a status other than 0. `br` says no line number that can be relied on, so the
 goldens don't show which line.
@@ -11,16 +12,17 @@ goldens don't show which line.
 ## S1. The command line
 
 - **S1.1** The line is read as clap 4.6.7 reads `br`'s arguments (`src/cli/mod.rs` at the tag), in `shell/src/line.rt`. The port
-  answers `ready`, `blocked`, `show`, `list`, `search`, `comments` (also as `comment`), `comments list`, `comments add` and
-  `dep cycles`. An option is `--name value` or `--name=value`, and one with a short name also `-n value`, `-nvalue` or `-n=value`.
+  answers `ready`, `blocked`, `show`, `list`, `search`, `comments` (also as `comment`), `comments list`, `comments add`, `create`,
+  `update`, `close`, `sync` with `--flush-only` or `--status`, and `dep cycles`. An option is `--name value` or `--name=value`, and
+  one with a short name also `-n value`, `-nvalue` or `-n=value`.
   Short names go together, and the last of them may take a value (`-as open`). The twelve global options come before the command
   or after it, and in `comments add` the later `--actor` counts. After `--` each word is a word. A value doesn't begin with `-`,
-  but for `-` alone and the text of `-m`. Wrong use, status 2, is each thing that clap refuses: a word that is no command and has
-  no place; an option of another command, or a long name cut short; a value that is missing, or that the option's parser refuses
+  but for `-` alone, the text of `-m`, the long texts of `update` and `create`, and `--reason` and `--transition-comment`. A path isn't empty. Wrong
+  use, status 2, is each thing that clap refuses: a word that is no command and has no place; an option of another command, or a long name cut short; a value that is missing, or that the option's parser refuses
   (a number below 0 or above 2^64 - 1, a sort or a format outside its list, a priority above 255); an option twice in one place,
   but `-v` and the lists; `--json=…`; and options that exclude each other. `--help` decides where clap meets it first (DISC-023).
   `--no-auto-flush` and `--no-daemon` change nothing. DISC-015: `show` refuses `--no-db`.
-  Cases: cli_*, show_unknown, show_limit, show_status, show_no_flush, show_no_db, list_unknown, list_id, list_twice,
+  Cases: cli_*, dash_*, add_file_empty_name, add_file_empty_name_word, show_unknown, show_limit, show_status, show_no_flush, show_no_db, list_unknown, list_id, list_twice,
   list_limit_twice, comments_limit, comments_no_flush, comments_no_db, comments_no_db_first, cycles_no_db, cycles_twice,
   cycles_unknown, cycles_word, cycles_limit, cycles_no_word, search_no_db, search_no_flush, search_unknown, search_like_an_option
 - **S1.2** `--sort` is `hybrid`, which is the default, `priority` or `oldest`. Cases: cli_sort_bad, order_by_*
@@ -315,6 +317,14 @@ character, at least as often, and only spaces and tabs behind it. Cases: show_ch
 
 - **S7.1** Dates count in seconds, from 1 March of the year -400. With the years 0 to 9999 that is below 2^39. Cases: ready_defer,
   ready_defer_included
+- **S7.2** A write takes the clock with its nanoseconds: `updated_at`, `created_at`, `closed_at` and the names of S12.9 have them, printed
+  as S5.4 says. Cases: add_clock_*, update_clock_*, close_clock_*, create_clock_*, sync_flush_clock_*, sync_status_clock_*
+- **S7.3** `ready` takes a whole second (S4.3), and not always the one that has begun, since `br` asks its database for it, with
+  `datetime('now')`. That counts days from noon of 1 January 4713 BC in an `f64`, whose steps are 40 microseconds there, adds a half, and
+  rounds what is behind the point to milliseconds of a day. So about the last half millisecond of a second belongs to the next one,
+  between .99948 and .99952 as the float falls. At the end of a day it says 24:00:00 of that day, before which the next day's first second
+  hasn't come. The shell reckons that in whole numbers (`database_second` in shell/src/write.rt), which was compared with floats on
+  4,000,000 moments from 2014 to 2106. DISC-030 beyond those. Cases: ready_clock_*
 
 ## S8. Effects
 
@@ -362,8 +372,10 @@ read the file writes. The answer is standard output, the status, and the files a
 - **S12.4** The actor, in `last-touched`: `--actor`, `BD_ACTOR` or `actor` of `.beads/config.yaml`, then `USER`, then `unknown`.
   The first of the three that is there decides, also if it is blank, and is trimmed; in the file, YAML's quotes and a comment
   after ` #` are not part of it. Cases: add_env_*, add_actor, add_author_and_actor, add_config_actor
-- **S12.5** The comment's number is the greatest that S5.6 gives in the file, plus one, or 1. Its date is now. The issue's
-  `updated_at` becomes now, also when it was made later. Cases: add_first, add_next_number, add_on_one_with_comments,
+- **S12.5** The comment's number is the greatest that S5.6 gives in the file, plus one, or 1. Its date is the second that has
+  begun, without a fraction, since `br` has its database write it. The issue's `updated_at` becomes now, with its fraction (S7.2), also
+  when it was made later. That goes for `--transition-comment` (S14.10), too. Cases: add_clock_*, update_clock_*_comment*,
+  close_clock_*_comment, add_first, add_next_number, add_on_one_with_comments,
   add_comments_not_positive, add_comments_shared_number, add_created_later
 - **S12.6** The answer: with `--json` the comment as one object and a line feed, also with `-q`; without it `Comment added to ID`,
   and with `-q` nothing, which the shell decides. Cases: add_first, add_plain, add_quiet, add_quiet_plain
@@ -389,8 +401,11 @@ read the file writes. The answer is standard output, the status, and the files a
   mode of the umask. The locks `.write.lock`, `.br-db-write-H.lock` and `.br-jsonl-write-H.lock` stay, also after a refusal, where H
   begins a SHA-256 of the path. The last one, the file's, is taken only to write the file where a database is there that `br` can use:
   a refusal of the issue, the text or the author comes before it. With `--no-db` a write takes it at once, also where there is no
-  `issues.jsonl`, but not where a link or a folder stands there. Cases: all add_*, among them add_db_*_missing, add_db_*_blank,
-  add_db_*_no_file_no_db, add_db_*_no_file_missing_no_db, add_setup_file_folder_no_db
+  `issues.jsonl`, but not where a link or a folder stands there, nor where the question itself is wrong. That is: `update` or `close`
+  without an id that it can use (S14.1); an `update` to `closed` or `tombstone`, with `--if-unchanged` beside two ids, or with a
+  `--description-file` that can't be read; a `close` with `--suggest-next` beside two ids, or with one of `--bypass-policy` and
+  `--bypass-reason` alone. Cases: all add_*, among them add_db_*_missing, add_db_*_blank, add_db_*_no_file_no_db,
+  add_db_*_no_file_missing_no_db, add_setup_file_folder_no_db; update_wrong_*, close_wrong_*, close_db_lived_agreed_later_no_id
 - **S12.11** With `--no-db` each issue that isn't a wisp is written as its export line, in the order of the ids, as bytes. The others
   keep their `updated_at` (S2.6.4). Refused if the file has a wisp: `br` won't write a file that lost issues. What a database
   beside the file holds doesn't matter. Cases: add_no_db, add_deps_gone_no_db, add_deps_gone_tombstone, add_export_others_no_db,
@@ -417,8 +432,8 @@ spec in AnTT has none of them, and only the goldens test them.
   - **S13.1.2** A whole number from 2^64 to 2^128-1 in the YAML, in ten or after `0x`, `0o` or `0b`, as a value, an item or a key
     of any name, fails `br` while it loads the file. A longer one is a fraction, and one with a zero before it a text or a fraction.
     The port refuses each that has 19 signs or more. Cases: setup_list_number_*, add_setup_number_*
-- **S13.2** `comments add` without `--json` and `-q` prints as `BR_OUTPUT_FORMAT`, `TOON_DEFAULT_FORMAT` and a terminal say. The port
-  prints the plain text, and refuses where `br` prints otherwise (DISC-021). Cases: add_format_*, add_tty*
+- **S13.2** A write without `--json` and `-q` prints as `BR_OUTPUT_FORMAT` and `TOON_DEFAULT_FORMAT` say, and `comments add` also as
+  a terminal says. The port prints the plain text, and refuses where `br` prints otherwise (DISC-021). Cases: add_format_*, add_tty*
 - **S13.3** `br`'s database: `.beads/beads.db`, or the one `metadata.json` names, read with the committed frames of its WAL. Without
   `--no-db` it is what `br` answers from, after an import of the file if that has changed. The database holds the file if it has what
   an import into a new one would store (S13.3.1 to S13.3.8). There the port answers from the file, and writes only there. Else a read
@@ -446,7 +461,10 @@ spec in AnTT has none of them, and only the goldens test them.
     Cases: db_*_renumbered, db_*_reallocated*, db_*_said_*, db_*_imported*
   - **S13.3.5** For `ready` and `blocked`, which read who waits from `blocked_issues_cache`: its rows are the issues that S4 blocks, each
     with its reasons in the order of S4.2, unless `blocked_cache_state` is `stale`, and then `br` works them out anew. A row of an
-    issue that is done counts for nothing. Cases: db_ready_rich*, db_blocked_rich*
+    issue that is done counts for nothing. An `update` that starts an issue (S14.6) asks the same table for it, and there such a
+    row counts. So does a `close` for each of its ids, and with `--suggest-next` for every issue. DISC-022: the port refuses if the
+    table says something else of these issues than the file, unless `br` makes the table anew first, after an import or where it is
+    stale. Cases: db_ready_rich*, db_blocked_rich*, update_db_rich*, close_db_rich*
   - **S13.3.6** For a write: the rows of `close_metadata` with `bypassed_policy` have the reason and the gates of their lines (S12.8);
     the counter of `comments` in `sqlite_sequence` (AUTOINCREMENT), from which `br` takes the next number, isn't above the greatest
     number of the file; and `jsonl_row_hashes` is a map from each id to the SHA-256 of its line, without the white space around it,
@@ -458,11 +476,14 @@ spec in AnTT has none of them, and only the goldens test them.
     anew, or none. No read looks at `close_metadata`: beside a row there that isn't `br`'s a write is refused, and a read goes on.
     Cases: db_*_bypassed_odd, add_db_bypassed_odd_*, add_db_rich_policy*, add_db_rich_hashes*, add_db_sequence*, add_db_advanced*,
     add_db_rich_unsealed*, add_db_*_older*, add_db_loose*, add_db_older_*, db_*_nobody_*
-  - **S13.3.7** The table `config` has no prefix of new ids that `br` couldn't use (S13.1.1): `show` and `comments` fail with one.
-    Cases: db_*_rich_prefix, add_db_rich_prefix*
+  - **S13.3.7** The table `config` has each setting once. It has no unique key, and where one is there twice `br` makes a new database from
+    the file, whatever the command: DISC-022. If the row `issue_prefix` is empty or has nothing that `br` could use (S13.1.1), `show`,
+    `comments` and every write fail, with the locks of a write taken, while `list`, `ready`, `blocked` and the two modes of `sync` don't ask
+    for it. Only `create` uses it otherwise (S17.2).
+    Cases: db_*_rich_prefix, add_db_rich_prefix*, db_*_prefixed, db_*_prefixed_*, add_db_prefixed, add_db_prefixed_*
   - **S13.3.8** `--no-auto-import` and `--allow-stale` have `br` skip its import, and answer from the database as it is. Where that holds
     the file they change nothing, but for one thing: a write with one of them needs the right map of S13.3.6 also without the receipt,
-    since nothing stores it anew.
+    since nothing stores it anew. For `--no-auto-import` together with `--no-auto-flush` see S13.7.5.1.
     A read of `br` does the same without a flag where one of `-fsqlite-ns-gate` and `-fsqlite-ns-use` lets others do what the
     database itself doesn't: a class, the group or the others, has a right there that it doesn't have on `beads.db`, as with 644
     beside 600. If the group isn't the database's, the right has to be both of the database's group and of its others. `br` can't look
@@ -558,7 +579,10 @@ spec in AnTT has none of them, and only the goldens test them.
       labels, links, comments and rows of `close_metadata`;
     - each link in the file has its issue there: `br` drops one to nobody;
     - neither a comment of any row nor the counter of S13.3.6 has a greater number than the file's comments (S5.6);
-    - no row that the file lacks is a tombstone, since then `br` sorts the lines (S12.7), or has the id of the command.
+    - no row that the file lacks is a tombstone, since then `br` sorts the lines (S12.7), or has the id of the command;
+    - for a `close` without `--force`, no row that the file lacks has a link to one of its ids, or an id that is one of them, a dot and
+      more: it could be a child that holds the issue open (S16.3, S16.4). For `--suggest-next`, which names all that waited (S16.8), and
+      for a `create` (S17.4, S17.7) there is no such row at all.
 
     Everywhere else the port refuses (DISC-022). Where a row differs from its line `br` writes every line from its rows, or, if the file
     also lacks a row, none, with status 0. With a flag of S13.3.8 it imports nothing, and writes the line from its row: there only
@@ -566,13 +590,13 @@ spec in AnTT has none of them, and only the goldens test them.
     `br` imports as soon as it holds the folder's lock and the database's. What stops an import (S13.3.10.1) stops the write there,
     before the file's lock, status 7. Without an import the same faults are found under three.
     Cases: add_db_lived_agreed_*, add_db_clean_new_unsorted, add_db_bypassed_*_later, add_db_upper_new_to_*, add_db_unchecked_*,
-    add_db_*_later_write, add_db_*_as_is_no_import, add_db_paired_*
+    add_db_*_later_write, add_db_*_as_is_no_import, add_db_paired_*, close_db_lone_*, add_db_lone_*, update_db_lone_*
 - **S13.4** The folder is the next one from here upwards that has a folder `.beads`. A file of that name is none, and neither is a link
   that leads nowhere. DISC-020: `br` also takes a `_beads` there. If there is none, it is refused. The path of `-f` counts from where
   the program began. A tracker without `issues.jsonl` has no issues. A write there is refused, and leaves `.write.lock` and the lock
-  for the database.
+  for the database. With a folder or a named pipe in its place every command is refused, and a write leaves the same.
   Cases: setup_ready_below, setup_show_below, setup_list_below, setup_*_below_*, add_setup_below, add_setup_below_*,
-  setup_list_no_file, setup_ready_no_file, setup_show_no_file, add_setup_no_file
+  setup_list_no_file, setup_ready_no_file, setup_show_no_file, add_setup_no_file, setup_list_file_folder, setup_file_pipe_*
 - **S13.5** The rules of the project. `.beads/policy.yaml` is read by every command, and `.beads/routes.jsonl` by those that take an id,
   as are the routes of a town: a folder with `mayor/town.json`, this one or one above. Blank lines and comments are no rules, and
   a folder in the place of `routes.jsonl` or `town.json` isn't there. Anything else is refused, status 7 (DISC-025), after a write has
@@ -646,8 +670,27 @@ spec in AnTT has none of them, and only the goldens test them.
     in the database or at a reader; each frame up to the last has the salts and the running sum, and the last ends a commit. An index
     of zeros, or none, is fine only beside a WAL that has its header alone, and none is not with `--no-db`. The frames up to the index's
     last one are the ones that count. Without a WAL, a write also needs an index with no more frames in the database than it has.
+    The mark that says whether the index was made (byte 12) is 0 or 1.
     Cases: db_list_clean_index_*, add_db_clean_index_*, db_list_clean_wal_*, add_db_clean_wal_*, db_list_settled_index_*,
     add_db_settled_index_*, db_list_settled_wal_*, add_db_settled_wal_*
+    - **S13.7.5.1** `br` makes an index anew before it does anything else (`recover_wal_index_for_startup`), but for `sync --status`: where
+      there is none beside a WAL of at least 32 bytes, where its mark is 0, and where it is another WAL's by its size of a page, its order
+      of bytes or its salts. One that names no WAL, as SQLite makes it beside a WAL that has its header alone, stays. With
+      `--no-auto-import` and `--no-auto-flush` together a read of `br` opens the database to read alone, can't make one, and fails where
+      there is none. `--allow-stale` isn't `--no-auto-import` there. With `--no-db` nothing is made. Where the WAL has frames and the
+      index isn't its own, or was never made, the new one doesn't come about: `br` fails under two locks, also in `sync --flush-only`.
+      `sync --status` reads such a WAL without its index, and answers, where the port refuses (DISC-026).
+      Cases: db_list_fixed_*, db_list_no_import_*, db_list_no_flush_*, db_list_stale_*, db_*_fixed_unindexed, db_*_fixed_bare,
+      sync_*_db_clean_index_*, sync_*_db_settled_*
+    - **S13.7.5.2** For a new index `br` checks the whole database on a copy, all tables and indexes, and fails if one isn't as its engine
+      has it. The port checks what S13.7.4 says of a database of its own version. Beside an older one (S13.3.9) it knows neither the
+      tables nor the indexes, and refuses each command that reads the database. DISC-022: `br` answers if that one is whole. All 14 such
+      databases that were found in use were not: `br` 0.7.6 fails beside them, status 1 the first time and 6 from then on, until its
+      `doctor` has mended them. `sync --status` makes no index, and fails where one is needed (S15.9). An index beside a WAL of fewer than 32
+      bytes stays as it is, and so does one as SQLite makes it, which names no WAL.
+      Cases: db_*_aged_unindexed*, add_db_aged_unindexed*, db_*_aged_bare*, add_db_aged_bare*, sync_*_db_aged_*, update_db_aged_*,
+      close_db_aged_*, create_db_aged_*, db_list_aged_index_stock*, add_db_aged_index_stock*, db_list_aged_indexed_wal_*,
+      add_db_aged_indexed_wal_*
   - **S13.7.6** The certificate of the WAL, for a write without `--no-db`. `-wal-cert` is absent, empty, or ends with a whole record: `FSQLCERT`,
     version 4, its length, its CRC-32C and its length again. `-wal-cert-head` is absent or one such record. Where frames count, the
     certificate alone is read (two locks). Else the head has to be one that can be read (two locks), and what they hold comes later
@@ -666,3 +709,303 @@ spec in AnTT has none of them, and only the goldens test them.
     add_setup_journal_*, add_setup_shm_*, add_setup_wal_*, add_setup_fsqlite_*
   - **S13.7.8** With `FSQLITE_TRUSTED_UNIX_DATABASE` or `FSQLITE_TRUSTED_UNIX_GID` alone the engine opens nothing (two locks beside a database or with
     `--no-db`, else three). Cases: setup_*_shared_*, add_setup_shared_*, db_list_shared_*, add_db_shared_*
+
+## S14. `update`, the second command that writes
+
+As in S12, the answer is standard output, the status, and the files after the command. The definitions are in
+`beads_rattle/specs/Update.antt`. The last clause, and what the others say about `last-touched`, are the shell's.
+
+- **S14.1** The ids, each whole and in any case (S1.4), in the order of the answer. The file is read as in S12.1. Each issue is asked
+  before any is changed, and one refusal refuses all of them, with nothing written. Refused: an id that isn't in the file or is a
+  wisp's; a tombstone, if anything is asked; one id twice, unless nothing is asked but `--append-notes` of a text that is there.
+  DISC-012: `br` also takes a part of an id, and white space around it. Without an id, the issue is that of `last-touched`: its first
+  line, trimmed, if the file is UTF-8 of at most 4,096 bytes, and unless its second line, trimmed, names another than the actor of
+  S12.4. With `--json` that is refused.
+  Cases: update_two, update_two_*, update_twice, update_twice_*, update_missing, update_partial_id, update_upper_id, update_spaced_id,
+  update_empty_id, update_among_others, update_tombstone, update_tombstone_*, update_wisp, update_no_id_*, update_empty_file,
+  update_valid_*, update_priority_9_in_file, update_assignee_201_in_file
+- **S14.2** `--status` is taken in small letters, and `inprogress` is `in_progress`. `closed` and `tombstone` are refused, also beside
+  `--claim`. Each other text is a status, also an empty one and `done`, which S2.6 reads as `closed` in the file and which here isn't
+  closed. Refused: more than 50 characters. DISC-005: a space, a colon, a control character or a letter beyond ASCII, which `br` takes.
+  Cases: update_status, update_status_*, update_human_status_control, update_empty_status_human
+- **S14.3** `--priority`: without the white space at its ends, one `p` or `P`, then perhaps a `+`, then digits for 0 to 4. `-` may
+  stand before zeros only. The priority that the issue has isn't written, and changes nothing.
+  Cases: update_priority_*, update_nothing_same_priority, update_cli_priority_*
+- **S14.4** `--title`: not blank, and 500 characters at most. `--assignee` and `--owner`: 200 characters at most, and empty is none. No
+  text may hold a NUL. Cases: update_title, update_title_*, update_assignee, update_assignee_*, update_owner, update_owner_*,
+  update_empty_people, update_empty_people_*, update_description_file_nul, update_description_stdin_nul
+- **S14.5** `--claim` makes the status `in_progress` and the assignee the actor, whatever `--status` and `--assignee` say. The actor is
+  that of S12.4, whole also with a line break in it, and 200 characters at most. Refused for a closed issue, a deferred one, one whose
+  `defer_until` is after now, and one of another assignee: trimmed, and not blank, it isn't the actor's name. `--force` changes none of
+  that. The keys `claim-exclusive` and `claim.exclusive` of the configuration should refuse a second claim by the same actor. In `br`
+  0.7.6 they change nothing.
+  Cases: update_claim, update_claim_*, update_exclusive_*, update_done_claim_other_case, update_empty_assignee_claim
+- **S14.6** A start, which is `--claim`, or `--status` with `in_progress` in any case but not `inprogress`, is refused without `--force`
+  if the issue waits for another: a blocker of S4.1 that isn't there only for a parent or a child, whatever the status of the issue
+  itself. A blocker whose status is `child-open` or `parent-blocked` doesn't count: `br` takes those for its own words.
+  Cases: update_progress_blocked, update_progress_blocked_*, update_open_blocked, update_start_*, update_claim_blocked,
+  update_claim_blocked_*, update_claim_blocker_*, update_claim_link_*, update_claim_related, update_claim_epic_children,
+  update_claim_child_of_blocked, update_two_blocker_and_blocked
+- **S14.7** `--description` (also `--body`), `--design`, `--acceptance-criteria` (also `--acceptance`), `--prerequisites` and `--notes`:
+  refused without `--force` if the new text has fewer than half as many characters as the old one. `--description-file` is a file, from
+  where the program began, or `-` for standard input. Its text is taken as it is, with a byte order mark. Refused if it can't be read or
+  isn't UTF-8.
+  Cases: update_description, update_description_*, update_body, update_design_*, update_acceptance_*, update_prerequisites_*,
+  update_notes, update_notes_*, update_shrink_*, update_clear_empty
+- **S14.8** `--append-notes`, once or several times: the texts are one block, with a line feed between two. A blank one is refused. The
+  notes get the block on a line of its own, unless they end with it already and it begins a line there. Then nothing is written.
+  Cases: update_append, update_append_*, update_two_append_*
+- **S14.9** `--if-unchanged`, for one id: a date, trimmed, which has to be the same instant as `updated_at`, to the nanosecond.
+  Cases: update_if_unchanged, update_if_unchanged_*
+- **S14.10** `--transition-comment`: refused if the status of an issue doesn't change, if it is blank or holds a NUL, or if the actor
+  has more than 200 bytes. Each issue gets it as a comment by the actor, trimmed, with the numbers of S12.5 in the order of the ids.
+  Cases: update_transition_comment, update_transition_comment_*, update_claim_comment_actor_*, update_two_comments, update_with_comments
+- **S14.11** Each field that is named is written, also with its old value, but the priority. `updated_at` becomes now. Refused if
+  something is written and `created_at` is after now. A status that is named, or a claim, takes `closed_at`, `close_reason`
+  and `closed_by_session` away, with `deleted_at` also `deleted_by` and `delete_reason`, and what S12.8 says of a bypassed policy, if
+  the issue was closed. The line is that of S12.8, in the place of S12.7, or in a file as S12.11 has it. If nothing is written the file stays, byte
+  for byte, and there is no copy in the history. `last-touched` gets the last id also then (S12.10).
+  Cases: update_reopen, update_reopen_*, update_closed_*, update_open_*, update_bypassed_title, update_created_later,
+  update_created_later_nothing, update_no_db, update_no_db_*, update_nothing, update_nothing_*, update_all, update_random_*
+- **S14.12** The answer with `--json`, also with `-q`: a list with `id`, `title`, `status`, `priority`, `assignee`, `owner` and
+  `updated_at` of each issue. An empty assignee or owner is `null`. With `--append-notes` also `notes`: `appended`, the block; `applied`,
+  whether it was written; `chars_before` and `chars_after`; `text`. Cases: update_quiet_json, update_claim_all, update_env_json,
+  update_tty_json, and those above with `--json`
+- **S14.13** Without `--json`, for each issue `Updated ID: TITLE`, then a line `  NAME: OLD → NEW` for `status`, `priority` (`P2`),
+  `assignee` and `owner` if it changed, where `(none)` is for an empty name, and with `--append-notes` whether they were written, and how
+  many lines and characters the notes have. If nothing is asked it is `No updates specified for ID`, also with `--force`. In the title,
+  the assignee and the owner a control character is written as Rust's `escape_default` writes it. `-q` prints nothing. A terminal
+  changes nothing. DISC-021: other formats.
+  Cases: update_human, update_human_*, update_quiet, update_all_human, update_env_toon, update_tty, update_tty_plain
+- **S14.14** The options, the locks, the setup and the rules are as for `comments add` (S1.1, S12.10, S13). `--description` beside
+  `--description-file`, and `--notes` beside `--append-notes`, are wrong use. There is no `--robot` and no `--format`. `--agent-name`,
+  `--harness` and `--model`, and the variables for them, change neither the file nor the answer: `br` keeps them in its database.
+  `--session` is refused, as the only status that it goes with is `closed`. DISC-024 has the options that the port doesn't take yet.
+  Cases: update_cli_*, update_option_*, update_attribution, update_attribution_*, update_session_*, update_policy, update_policy_*,
+  update_inherited, update_no_auto_flush, update_lock_timeout, update_below, update_below_file, update_no_file, update_db_*
+
+## S15. `sync --flush-only` and `sync --status`
+
+Both read the database that `br` has beside the file, and neither imports a changed file into it. Without one `br` makes it from
+the file first, as for any command (S13.3.1), under the locks of a write.
+
+- **S15.1** Exactly one of the eight modes. The port answers two, and with `--flush-only` no `--force` (DISC-027). `br` fails on
+  two modes or none, on `--dry-run` or `--rebuild` with another mode than theirs, and on `--export-parallelism 0`, before it looks
+  for `.beads`. Wrong use, status 2, is what clap refuses, also an option without the one it needs: `--skip-invalid-records`
+  without `--import-only`, `--expect-plan-sha256` without `--apply`, `--resolve-source-id` without `--reconcile-additive`,
+  `--witness-chunk-lines` and `--witness-parallelism` without `--witness`, `--force-db` and `--force-jsonl` without `--merge`; and
+  `--dry-run` with `--apply`, and two of `--force`, `--force-db` and `--force-jsonl`. `--robot` is `--json`. With `-q` and no JSON
+  nothing is printed. With `--status` an `--error-policy` isn't looked at, and `--force` changes nothing. `--manifest`,
+  `--orphans`, `--rename-prefix`, `--allow-external-jsonl`, `--export-parallelism`, `--actor`, `--no-auto-import`, `--allow-stale`
+  and `--no-auto-flush` change nothing. DISC-021: other formats, and a terminal.
+  Cases: sync_flush_opt_*, sync_status_opt_*, sync_no_mode, sync_both_modes, sync_twice, sync_two_faults, sync_*_tty*,
+  sync_*_format_*
+- **S15.2** `--flush-only` has nothing to write if no issue is dirty, the last import kept nothing that the file lacks
+  (`needs_flush`), the file is the one of the last import or export by its hash, the database has each of the file's issues, and
+  the file each tombstone of the database that hasn't expired and none that has. Then it says so, in JSON with the name of the
+  error policy, and `beads.base.jsonl` becomes the file, byte for byte, with mode 600. One that is it already stays as it is. If
+  the name is a link's or a folder's, or the old one can't be read, `br` fails. Where one of these isn't so, `br` writes the file,
+  or fails: DISC-027. So it is without a database and with `--no-db` (S15.9) if the file has an issue that an import leaves out, a
+  wisp or an ephemeral one. The locks, and what fails between them: `.write.lock`; the database's; the file's if `br` reads the
+  file itself; then a policy, a prefix that can't be used if `br` reads the file itself, and the word of `--error-policy`; the
+  file's, if it isn't held yet, before it looks whether there is anything to write; and the one of `beads.base.jsonl`, if that is
+  written. `.sync.lock` doesn't count. A link at `issues.jsonl` stops it under the first two. `br` reads `metadata` first, and the
+  rows only once it holds the file's lock. So what is wrong with the WAL, with `metadata`, with the schema, with a database of two
+  formats (its bytes 18 and 19) or with a lock of the openers stops it under two locks, and what is wrong with a row, an index or
+  a tree under three. It writes nothing to the database: where no frame of the WAL counts, neither the certificate nor its head
+  matters, and where one does, the certificate is absent, empty, or ends with a whole record, also behind a link. `br` reads one
+  whose last record is cut off, too (DISC-027).
+  Cases: sync_flush_db_*, sync_flush_file_*, sync_flush_alone_*, sync_flush_no_db_*, sync_flush_base_*, sync_flush_lock_*,
+  sync_flush_without_*, sync_flush_beside_*, sync_flush_setup_*, sync_flush_faults_*
+- **S15.3** `--status` writes nothing. A line that begins with `<<<<<<<`, `=======`, `>>>>>>>` or `|||||||` is a mark of a merge
+  that somebody has to finish. A file with one is no file with issues, and isn't read.
+  Cases: sync_status_file_mark_*
+- **S15.4** The file is newer if its hash isn't the stored one, or if `metadata` says that some of its rows aren't imported. The
+  database is ahead if an issue is dirty, if `needs_flush` is set, or if there is no file and it has issues.
+  Cases: sync_status_db_*, sync_status_file_*
+- **S15.5** Nine things can be wrong, in this order: no database beside the file, or one that doesn't begin as SQLite's do
+  (`recoverable`); its index without a WAL (`degraded`); a WAL of 1 to 31 bytes (`recoverable`); a mark in the file (`unsafe`); a
+  journal of SQLite, a `.beads.lock` that is half an hour old, a newer file, and a database that is ahead (`degraded`). The health
+  is the worst of them, or `healthy`. The first three show only with `--no-db`: else `br` makes the database, or fails.
+  Cases: sync_status_beside_*, sync_status_orphan_*, sync_status_without_*, sync_status_no_db_*, sync_*_held_*
+- **S15.6** `coverage` counts the issues that an export would have, tombstones too, and the ids of the file. It isn't there if
+  there is no file, or a line of it is no object with an id, as a mark. They have drifted apart if the two numbers differ.
+  Cases: sync_status_alone_wisp*, sync_status_alone_ephemeral*
+- **S15.7** The JSON is indented by two spaces. `last_export_time`, `last_import_time` and `jsonl_content_hash` are there if the
+  database has them and they aren't empty, as an import leaves the first. `git_export` is always the same: `br` doesn't ask git.
+  Cases: those above with `--json`
+- **S15.8** In words: the number of dirty issues, the two times, whether there is a file, and a verdict. Of a newer file, a
+  database ahead and a drift it names the first.
+  Cases: those above without `--json`
+- **S15.9** With `--no-db`, and without a database, the answer is that of a database that `br` has just made of the file: nothing
+  dirty, the file's hash, and as `last_import_time` this moment; without a file neither. With `--no-db` the anomalies beside a
+  database count all the same, `--status` answers beside each one and takes no lock, and `--flush-only` takes the three locks of a
+  write at once, also without a file, and fails beside an older schema and a merge half done. Without a database both take the
+  locks of a write, and their files stay. Where `--status` can't open the database, or can't read its schema or `sqlite_sequence`,
+  `br` opens it once more to mend it, under `.write.lock` and the database's lock, and fails: those two files stay. So it is
+  beside a WAL of 32 bytes or more without an index, and beside an older schema also where the index is one that is made anew
+  (S13.7.5.1). It doesn't try again where only `metadata` or an older version stops it, nor
+  where the database's name is a link's, a folder's or a named pipe's. Beside guards that are open to others it mends their modes
+  under the same two locks, and then answers. Without a database a folder at `issues.jsonl` stops it before any lock, and a folder
+  `.beads` where it can make no file under those of a write. `br` answers the next call from the database that it made, with the
+  first moment, and the port, which makes none, with a new one (DISC-027).
+  Cases: sync_*_no_db*, sync_*_no_folder, sync_*_alone_*, sync_*_below*, sync_*_orphan_*, sync_*_state_*
+- **S15.10** Of what stands around the file, both read `metadata.json`, `config.yaml` and a policy (S13.4, S13.5), and fail on one that
+  can't be read. Neither reads the routes, nor asks whether a write would keep a history or flush. A prefix that can't be used stops
+  them only where `br` reads the file itself, so not beside a database. The days that a tombstone is kept count for `--flush-only`
+  alone: with fewer of them than its age, the export would leave it out (DISC-027). Beside a database `--status` answers whatever
+  stands at `.write.lock`, the database's lock or the file's. `.sync.lock` and the lock of a transition don't count for either, and
+  those of the openers stop both.
+  Cases: sync_*_setup_*, sync_status_lock_*
+
+## S16. `close`, the third command that writes
+
+As in S14, the answer is standard output, the status, and the files after the command. The definitions are in
+`beads_rattle/specs/Close.antt`. The last clause, and what the others say about `last-touched`, are the shell's.
+
+- **S16.1** The ids are those of S14.1, also without an id, and the file is read as in S12.1. DISC-012: a part of an id.
+  Cases: close_one, close_two, close_upper, close_unknown, close_empty_file, close_wisp, close_wisp_*, close_id_*, close_no_id_*
+- **S16.2** Each issue is asked before any is closed, and one refusal refuses all of them, with nothing written. Refused: an id that
+  isn't in the file or is a wisp's; one id twice, also with `--force`; an issue that is closed or a tombstone, or was made after now; and
+  without `--force` one that S16.3, S16.4 or S16.5 holds open. DISC-028: where only some are refused, `br` closes the others.
+  Beside a wisp with `--no-db` it has then copied the file into the history before it fails (S12.11), and so does the port, but not where
+  an id isn't there or comes twice.
+  Cases: close_twice, close_twice_*, close_unknown_beside, close_unknown_beside_force, close_closed_*_and_a_wisp_no_db,
+  close_status_*, close_created_*, close_template,
+  close_pinned, close_full, close_blocked_force, close_blocked_force_*
+- **S16.3** Held open by a child: an issue with a dependency `parent-child` on it that isn't closed, a tombstone or a template (S4.1).
+  Being closed along with its parent doesn't help. A blocker of S4 for epics (`child-open`) doesn't count here.
+  Cases: close_parent, close_parent_*, close_link_parent_child, close_link_parent_child_*
+- **S16.4** Held open by a dotted child: an issue that is `open` or `in_progress` and no template, whose id is the closed one's, a dot,
+  and more without another dot. One that is closed along doesn't count.
+  Cases: close_dotted, close_dotted_*
+- **S16.5** Held open by a blocker: a dependency of the kinds of S4.1, but not `parent-child`, on an issue there that isn't closed, a
+  tombstone or a template, and isn't closed along. A blocker with the status `parent-blocked` doesn't count: `br` takes that for its own
+  word. The parent's own blockers don't count.
+  Cases: close_link_blocks, close_link_blocks_*, close_link_conditional_blocks, close_link_conditional_blocks_*, close_link_waits_for,
+  close_link_waits_for_*, close_link_related, close_link_related_*, close_link_discovered_from, close_link_discovered_from_*,
+  close_link_duplicates, close_link_duplicates_*, close_link_odd, close_link_odd_*, close_blocker_*, close_blocked_human,
+  close_blocked_by_two, close_chain, close_chain_*, close_cycle, close_cycle_*, close_child_of_*
+- **S16.6** The status becomes `closed`, `closed_at` and `updated_at` now, and `close_reason` the text of `--reason`, or `done` without
+  one. An empty reason isn't written (S12.8). `closed_by_session` becomes the text of `--session`, and stays without it. `deleted_by`
+  and `delete_reason` go with `deleted_at` (S14.11). What a bypassed policy left stays. `--transition-comment` is that of S14.10. The
+  line is that of S12.8, in the place of S12.7, or in a file as S12.11 has it. `last-touched` gets the last id (S12.10).
+  Cases: close_reason_*, close_session_*, close_comment, close_comment_*, close_open_*, close_actor_long, close_one_no_db
+- **S16.7** The answer with `--json`, also with `-q`: a list with `id`, `title`, `status`, `closed_at` and `close_reason` of each issue in
+  the order of the ids. The date has the offset `+00:00` and no `Z`. An empty reason is there. Without `--json` it is
+  `✓ Closed ID: TITLE (REASON)` for each, where a control character is written as in S14.13. `-q` prints nothing.
+  Cases: close_one_*, close_two_human, close_title_control, and those above with `--json`
+- **S16.8** `--suggest-next`, for one id: what was blocked (S4.4) before the closing, isn't afterwards, and is `open` or `in_progress`, by
+  priority, the newest first, then by id. With `--json` an object with `closed`, the list of S16.7, and `unblocked`, each with `id`,
+  `title` and `priority`. Without it, after an empty line `Unblocked N issue(s):` and a line `  ID: TITLE` for each, or nothing if there
+  is none. Refused for two ids. Cases: close_next, close_next_*
+- **S16.9** The options, the locks, the setup and the rules are as for `update` (S14.14), and there is `--robot`. `--agent-name`,
+  `--harness` and `--model`, and the variables for them, change neither the file nor the answer. `--bypass-policy` needs a
+  `--bypass-reason` that isn't blank, and the other way round; without a policy (DISC-025) the two change nothing.
+  A terminal changes the plain answer: refused there, unless `NO_COLOR` or `TERM=dumb` says that it is to be plain (DISC-021).
+  What holds an issue open `br` reads from the database, which can say more than the file does (S13.3.5).
+  Cases: close_opt_*, close_attribution, close_attribution_*, close_bypass, close_bypass_*, close_env_*, close_tty, close_tty_*,
+  close_policy, close_policy_*, close_inherited, close_below, close_no_file, close_db_*
+
+## S17. `create`, the fourth command that writes
+
+As in S14, the answer is standard output, the status, and the files after the command. The definitions are in
+`beads_rattle/specs/Create.antt`. SHA-256, the settings, the locks and `last-touched` are the shell's.
+
+- **S17.1** One issue, with the title that is a word or `--title`. Both, or two words, are wrong use. Refused, with nothing written: no title,
+  or one that S2.8.1 refuses; a value that S2.8.2 to S2.8.4, S2.10 or S2.11 refuse of a line, the actor among them; a priority that S14.3
+  refuses. An estimate beyond an `i32` is wrong use. The title stays as it is, with its blanks and line breaks. Without its option the type is
+  `task`, the priority 2 and the status `open`. A type and a status are in small letters, and else as they are given: `done` stays `done`, and
+  a type may be empty. DISC-005: a status with a blank in it.
+  Cases: create_plain, create_plain_no_db, create_no_title, create_no_title_no_db, create_title_*, create_both_titles,
+  create_both_titles_no_db, create_two_words, create_two_words_no_db, create_two_faults, create_two_faults_no_db, create_description_*,
+  create_body, create_body_no_db, create_priority_p1, create_priority_p1_no_db, create_priority_small_p, create_priority_small_p_no_db,
+  create_priority_blank, create_priority_blank_no_db, create_priority_bad, create_priority_bad_no_db, create_priority_word,
+  create_priority_word_no_db, create_priority_empty, create_priority_empty_no_db, create_type_*, create_status_*, create_closed,
+  create_closed_no_db, create_estimate_*, create_assignee_*, create_owner_*, create_ref_200, create_ref_200_no_db, create_ref_201,
+  create_ref_201_no_db, create_labels_51, create_labels_51_no_db, create_label_*
+- **S17.2** The prefix of the id. `.beads/config.yaml` says it as `issue_prefix` or `issue-prefix`, or else the row `issue_prefix` of `br`'s
+  database, or else it is that of the first line of the file whose `status` isn't written `tombstone`, also if that is a wisp: its id up to
+  the last `-`. `br` makes it small, and leaves the letters, the digits and `_-.:#` of ASCII, 64 of them at most, without the signs at the
+  end. If nothing is left, it fails for one that is configured (S13.1), and takes `br` for one of the file. In the YAML a null or empty value
+  counts as none; an empty row in the database is one that `br` can't use, and it fails if the YAML has no prefix. DISC-020: a value that YAML takes for a number or a
+  truth, and the key `prefix`. DISC-022: a row `prefix` or `issue-prefix` beside the other in the database, since `br` takes one of them by
+  chance, another one from run to run, and two rows `issue_prefix`, for which it makes the database anew (S13.3.7).
+  Where `br` makes a new database, because the schema is older than 13 (S13.3.9), the row of the old one is gone, and the prefix is that of
+  the YAML or of the file. DISC-020: a value on the next line, one with a `\`, a quote or a tag in it, and a key that isn't at the left.
+  Cases: create_prefix_crlf, create_prefix_*_crlf, create_prefix_*_crlf_no_db, create_prefix_crlf_no_db, create_prefix_quoted_key, create_prefix_quoted_key_no_db, create_prefix_next_line,
+  create_prefix_next_line_no_db, create_prefix_escaped, create_prefix_escaped_no_db, create_prefix_quote_in, create_prefix_quote_in_no_db,
+  create_prefix_nested, create_prefix_nested_no_db, create_prefix_tagged, create_prefix_tagged_no_db, create_prefix_block,
+  create_prefix_block_no_db, create_prefix_other, create_prefix_other_no_db, create_prefix_dash, create_prefix_dash_no_db, create_prefix_quoted,
+  create_prefix_quoted_no_db, create_prefix_double, create_prefix_double_no_db, create_prefix_comment, create_prefix_comment_no_db,
+  create_prefix_commented, create_prefix_commented_no_db, create_prefix_null, create_prefix_null_no_db, create_prefix_nothing,
+  create_prefix_nothing_no_db, create_prefix_none, create_prefix_none_no_db, create_prefix_both_same, create_prefix_both_same_no_db,
+  create_prefix_capital_key, create_prefix_capital_key_no_db, create_prefix_long, create_prefix_long_no_db, create_prefix_long_64,
+  create_prefix_long_64_no_db, create_prefix_cut_at_sign, create_prefix_cut_at_sign_no_db, create_prefix_signs, create_prefix_signs_no_db,
+  create_prefix_unusable, create_prefix_unusable_no_db, create_prefix_wide, create_prefix_wide_no_db, create_prefix_file_*,
+  create_prefix_number, create_prefix_number_no_db, create_prefix_exponent, create_prefix_exponent_no_db, create_prefix_word,
+  create_prefix_word_no_db, create_prefix_short_key, create_prefix_short_key_*, create_db_prefixed, create_db_prefixed_*, create_db_rich,
+  create_db_rich_*, create_db_*_configured, create_db_*_unconfigured
+- **S17.3** What is hashed: the title, the description or nothing, the actor, the clock in nanoseconds since 1970, and a number from 0 to 9,
+  each behind its length in bytes and a colon. A clock whose nanoseconds are beyond an `i64`, in the year 2262, is 0 there. The actor is that of S12.4.
+  Cases: create_description_blank, create_description_wide, create_actor, create_actor_no_db, create_actor_empty, create_actor_empty_no_db,
+  create_actor_200, create_actor_200_no_db, create_actor_201, create_actor_201_no_db, create_env_user, create_env_actor, create_title_wide_500, create_clock_*
+- **S17.4** The id ends with the last digits in base 36, in small letters and with zeros before them, of the first 64 bits of that SHA-256.
+  They are 3, or as many up to 8 that two of N random ones are alike with a chance below 1 in 4, `1 - e^(-N² / (2 · 36^size))`. N is the
+  number of issues, with tombstones and without wisps: 4 begin at 164 issues, and 5 at 984.
+  Cases: create_count_163, create_count_163_*, create_count_164, create_count_164_*, create_count_983, create_count_983_no_db,
+  create_count_984, create_count_984_no_db, create_empty_file, create_empty_file_no_db
+- **S17.5** `--slug` stands between the prefix and the digits, with a dash behind each: its letters and digits of ASCII, made small, and one dash
+  for all that stands between two of them. It has 48 bytes at most, and with the prefix and a dash 64, and then no dash at its end. An empty
+  one is none, and a child has none.
+  Cases: create_slug, create_slug_no_db, create_slug_empty, create_slug_empty_no_db, create_slug_nothing, create_slug_nothing_no_db,
+  create_slug_long, create_slug_long_no_db, create_slug_49, create_slug_49_no_db, create_slug_cut_at_dash, create_slug_cut_at_dash_no_db,
+  create_slug_wide, create_slug_wide_no_db, create_slug_digits, create_slug_digits_no_db, create_slug_dashes, create_slug_dashes_no_db,
+  create_slug_with_parent, create_slug_with_parent_no_db, create_slug_wisps, create_slug_wisps_no_db, create_slug_prefix_*
+- **S17.6** The id is the first that no issue has, no tombstone either, of the ten numbers of S17.3 with that many digits, and then of the
+  ten with one digit more, up to 8. Behind those `br` goes on with 12 digits, and the port refuses.
+  Cases: create_taken, create_taken_no_db, create_taken_*
+- **S17.7** `--parent ID` makes a child, whose id is the parent's, a dot and a number: the greatest that a child has, and 1. Tombstones
+  count, and `007` is 7. If the parent has no child, the greatest number counts that begins what follows its dot in any other id: 4 in
+  `a-1.4.2` without `a-1.4`, and in `a-1.4.2-x`, whose prefix is longer. The parent is found in any case of letters and with blanks around
+  it. It has to be there, and may be closed, but no tombstone and no wisp. DISC-012: a part of an id. DISC-029: the number 4294967295.
+  `br` keeps the greatest number of each parent in a table of its database, too, and there a child that was taken out of the file still
+  counts until it imports a file (S13.3.10.1): where the table gives another number than the file, the port refuses (DISC-022).
+  Cases: create_parent, create_parent_*, create_child_*, create_prefix_of_a_child, create_db_numbered_*, create_db_*_child
+- **S17.8** `--deps` takes a list with commas, and may be there again. A part is `KIND:ID`, with a kind of S2.12 in any case of letters or
+  `blocked-by` for `blocks`, or an id alone, which blocks. Blanks around the two don't count. A word before the colon that is no such kind
+  belongs to the id. Refused: a part that is empty; an id that isn't there, is a wisp's or a tombstone's; and the parent of `--parent` once
+  more. The same kind and target twice are one. DISC-007: `external:…`.
+  Cases: create_deps, create_deps_no_db, create_deps_*, create_all, create_all_no_db
+- **S17.9** Refused: a ring. A parent waits for its children (S4.10.1), so the new issue may not wait, by a kind that holds an issue open, for
+  one that waits for its parent. A ring that was there before doesn't matter.
+  Cases: create_ring, create_ring_no_db, create_ring_*, create_deps_and_parent, create_deps_and_parent_no_db,
+  create_deps_parent_child_and_parent, create_deps_parent_child_and_parent_no_db
+- **S17.10** The new issue has `created_at` and `updated_at` now, the actor as `created_by`, `closed_at` now if it is `closed`, and as
+  `source_repo` the name of the folder that has `.beads`, after all links. An empty text is left out, and a blank one stays. Labels are trimmed,
+  and an empty one is dropped. A reference that another issue has, also a tombstone, is refused. DISC-029: an empty reference, and a new
+  tombstone.
+  Cases: create_acceptance, create_acceptance_no_db, create_acceptance_*, create_prerequisites_*, create_labels, create_labels_no_db,
+  create_labels_*, create_ref_blank, create_ref_blank_no_db, create_ref_taken, create_ref_taken_*, create_ref_empty, create_ref_empty_no_db,
+  create_tombstone, create_tombstone_no_db, create_attribution, create_attribution_*
+- **S17.11** The answer with `--json`, also with `-q`: the line of the file, with `source_repo_path`, the folder, behind `source_repo`. Without
+  it `✓ Created ID: TITLE`, where a control character is written as in S14.13, and nothing with `-q`. `--silent` prints the id alone, also
+  with `--json`, with `-q` and on a terminal.
+  Cases: create_human, create_human_no_db, create_human_child, create_human_escapes, create_quiet, create_quiet_json, create_quiet_silent,
+  create_silent, create_silent_no_db, create_silent_child, create_silent_json, create_tty_plain, create_tty_no_color, create_tty_silent, create_tty_json, create_env_toon
+- **S17.12** The file gets the line in its place by id (S12.7), and with `--no-db` every line is written anew (S12.11). `last-touched` gets the
+  id. No other issue changes, not even the parent's `updated_at`. Beside a wisp `--no-db` fails, and has copied the file into the history
+  before that, but not where something else is wrong. An id that is a wisp's (S2.14), by its prefix or its slug, `br` keeps out of the file,
+  and with `--no-db` that issue is nowhere: DISC-029.
+  Cases: create_wisp_beside, create_wisp_beside_*, create_slug_wisp, create_slug_wisp_*, create_prefix_wisp, create_prefix_wisp_*,
+  create_refused_file, create_refused_file_no_db, create_no_file, create_no_file_no_db
+- **S17.13** The options, the locks, the setup and the rules are as for `update` (S14.14). `--description-file` is that of S14.7.
+  `--agent-name`, `--harness` and `--model` change neither the file nor the answer. DISC-020: the settings `default_priority`,
+  `default_type`, `min_hash_length`, `max_hash_length` and `max_collision_prob` in any layer, and a prefix in another layer than the folder's
+  file. DISC-024: `--ephemeral`, `--due`, `--defer`, `--agent-context`, `--dry-run` and `--file`. They are refused under the locks, where `br`
+  finds what is wrong with one. DISC-021: a terminal, or a variable, that changes the plain answer.
+  Cases: create_text_*, create_opt_*, create_prefix_priority, create_prefix_priority_no_db, create_prefix_type, create_prefix_type_no_db,
+  create_prefix_hash, create_prefix_hash_*, create_prefix_chance, create_prefix_chance_no_db, create_prefix_env, create_prefix_env_no_db,
+  create_prefix_home, create_priority_env, create_priority_home, create_ephemeral, create_ephemeral_*, create_due, create_due_*,
+  create_defer, create_defer_*, create_context, create_context_*, create_dry, create_dry_*, create_human_dry, create_tty, create_env_json,
+  create_robot, create_policy, create_policy_*, create_inherited, create_below, create_db_*

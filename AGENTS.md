@@ -117,14 +117,15 @@ line into `docs/STATE.md`.
 ```bash
 python3 -I $SKILL/scripts/spec_cases.py docs/SPEC.md cases.tsv
 python3 -I vectors.py && bash $SKILL/scripts/check-spec.sh --types alone/types.antt beads_rattle
-bash $SKILL/scripts/plant-bugs.sh bugs.toml beads_rattle -- bash $SKILL/scripts/check-spec.sh --types TYPES .
+bash $SKILL/scripts/plant-bugs.sh bugs.toml beads_rattle -- bash $SKILL/scripts/check-spec.sh --types TYPES --only {expect} .
 bazel build //...
 bash $SKILL/scripts/plant-bugs.sh code-bugs.toml . -- bash $RATTLE_SKILL/scripts/rattle-check.sh --build //beads_rattle
-bash $SKILL/scripts/built-conform.sh //tool:beads --no-stderr --refuses differences.tsv --answers 5 --refusal 7 \
-  --state-after 1e cases.tsv goldens.json -- python3 -I legacy/oracle.py --port {}
-bash $SKILL/scripts/plant-bugs.sh --work PLACE shell-bugs.toml . -- bash $SKILL/scripts/built-conform.sh //tool:beads \
-  --no-stderr --refuses differences.tsv --answers 5 --refusal 7 --state-after 1e cases.tsv goldens.json \
+bash $SKILL/scripts/built-conform.sh //tool:beads --no-stderr --refuses differences.tsv --answers 5,3 --refusal 7 \
+  --state-after 1e --refusal-leaves '\.beads/\.[a-z<>-]*\.lock' cases.tsv goldens.json \
   -- python3 -I legacy/oracle.py --port {}
+bash $SKILL/scripts/plant-bugs.sh --work PLACE shell-bugs.toml . -- bash $SKILL/scripts/built-conform.sh //tool:beads \
+  --no-stderr --refuses differences.tsv --answers 5,3 --refusal 7 --state-after 1e \
+  --refusal-leaves '\.beads/\.[a-z<>-]*\.lock' cases.tsv goldens.json -- python3 -I legacy/oracle.py --port {}
 ```
 
 The reader of `br`'s database (`shell/src/store.rt`, DISC-022) has one more check, `store_check.py`, on copies of what `br`
@@ -138,7 +139,9 @@ What a read answers beside a changed file (`shell/src/store/merge.rt`, S13.3.10)
 database, the file changes at random, and both programs answer. Real trackers seldom show the import's odd ways, and a case shows
 only what somebody thought of. Run it with a new seed after a change of `merge.rt`:
 `python3 -I merge_check.py BR legacy/fixed_clock.so PORT WORK [COUNT [SEED]]`. `could_answer` has the pairs where the port refuses
-and nothing in the pair says why. It should be empty.
+and nothing in the pair says why. It should be empty. Its writes come from
+`random_cases.py`. `store_check.py` has a list of its own, where a new command has to be put in by hand. Both run under a clock
+(`NOW`) behind the dates of all real issues: before them `br` and the port refuse a write for that alone, and nothing is tested.
 
 The shell's YAML reader (`setup.rt`, `write.rt`) is checked against `br`'s own parser, `serde_norway` 0.9.42, in
 `legacy/yamldiff`: `assemble.sh` copies the reader's functions into a Rust program that runs both on random YAML and on the real

@@ -1319,6 +1319,10 @@ case("setup_show_no_db", configured("no-db: true\n"), ["@bundle", "show", "a-1",
 case("setup_list_no_db", configured("no-db: true\n"), ["@bundle", *LIST])
 case("setup_list_ignored", configured(IGNORED), ["@bundle", *LIST])
 case("setup_list_not_yaml", configured("a: b: c\n"), ["@bundle", *LIST])
+# A line with a tab alone: `br` finds no list behind it.
+case("setup_list_tab_line_and_list", configured("a:\n\t\n- x\n"), ["@bundle", *LIST])
+case("setup_list_tab_line", configured("a: x\n\t\nb: y\n"), ["@bundle", *LIST])
+case("setup_list_tab_line_no_db", configured("a:\n  \t\n  - x\n"), ["@bundle", *LIST, "--no-db"])
 # The prefix of new ids: br keeps the letters, digits and signs that it may have, 64 of them, takes the signs at its end off,
 # and fails for every command if nothing is left. Then what isn't such a key, and what says nothing.
 for name, text in (("empty", 'issue_prefix: ""\n'), ("blank", 'issue_prefix: "  "\n'), ("signs", "issue_prefix: '!!!'\n"), ("ends", "issue_prefix: '-_.'\n"),
@@ -1898,6 +1902,14 @@ for kind, data in SHUT[2:]:
 case("setup_list_file_folder", bundle(**{"issues.jsonl/": "mode:755"}), ["@bundle", *LIST])
 add("setup_file_folder", bundle(**{"issues.jsonl/": "mode:755"}), "a-1", "hi", "--json", before=["@bundle"])
 add("setup_file_folder_no_db", bundle(**{"issues.jsonl/": "mode:755"}), "a-1", "hi", "--json", "--no-db", before=["@bundle"])
+# A named pipe in its place, which br refuses: who reads it waits for somebody to write into it.
+for name, text in {"": bundle(**{"issues.jsonl": "fifo:"}), "_db": stored("clean", "fifo:")}.items():
+    for word, command in {"list": ["list"], "ready": ["ready"], "blocked": ["blocked"], "show": ["show", "a-1"], "comments": ["comments", "a-1"],
+                          "search": ["search", "x"], "cycles": ["dep", "cycles"], "add": ["comments", "add", "a-1", "hi"],
+                          "update": ["update", "a-1", "--status", "open"], "close": ["close", "a-1"]}.items():
+        case(f"setup_file_pipe_{word}{name}", text, ["@bundle", *command, "--json"])
+        if word != "show":  # br waits there with --no-db
+            case(f"setup_file_pipe_{word}{name}_no_db", text, ["@bundle", *command, "--json", "--no-db"])
 # A folder that can't be written: br can make neither its locks nor its database there.
 for name, text in (("", configured("", root={".beads/": "mode:555"})), ("_db", stored("clean", ONE, root={".beads/": "mode:555"})),
                    ("_locks", configured("", root={".beads/": "mode:555"}, **{path: "" for path in LOCKS.values()})),
@@ -2124,6 +2136,41 @@ for name, version in (("empty", 12), ("empty_0", 0), ("empty_19", 19)):  # one p
     page = b"\x0d\0\0\0\0\x10\0\0" + bytes(4096 - 108)
     thrice("db", f"aged_{name}", SETTLED | {MAIN: patched(main, (28, struct.pack(">3I", 1, 0, 0)), (52, bytes(4)),
                                                           (60, struct.pack(">I", version)), (100, page), (4096, b""))}, file=own)
+
+# Most old trackers have a WAL that is its header alone, and no index: `br` makes the index anew on a copy, and checks the whole
+# database there, before it looks at the version.
+BARE = {WAL: patched(SETTLED[WAL], (32, b"")), SHM: ...}
+UNINDEXED = {"unindexed": BARE, "unindexed_blank": BARE | {SHM: patched(SETTLED[SHM], (0, bytes(136)))},
+             "unindexed_salt": BARE | {SHM: index(SETTLED[SHM], 32, b"\1\2\3\4")}, "unindexed_unmade": BARE | {SHM: index(SETTLED[SHM], 12, b"\0")},
+             "unindexed_page_size": BARE | {SHM: index(SETTLED[SHM], 14, b"\0\2")}, "unindexed_big": BARE | {SHM: index(SETTLED[SHM], 13, b"\1")},
+             "unindexed_copies": BARE | {SHM: flipped(SETTLED[SHM], 9)}, "unindexed_sum": BARE | {SHM: flipped(SETTLED[SHM], 41, 89)},
+             "bare": {WAL: BARE[WAL]}, "bare_wal_short": BARE | {WAL: patched(SETTLED[WAL], (31, b""))}, "bare_wal_empty": BARE | {WAL: ""},
+             "bare_wal_right_size": {WAL: patched(log(SETTLED[WAL], 8, b"\0\0\x20\0"), (32, b""))}}
+for name, change in UNINDEXED.items():
+    thrice("db", f"aged_{name}", aged("settled", 12) | change, file=own)
+# With both flags `br` opens the database to read alone, and can't make an index. The mark of an index is 0 or 1.
+FIXED = {"fixed": ["--no-auto-import", "--no-auto-flush"], "no_import": ["--no-auto-import"], "no_flush": ["--no-auto-flush"],
+         "stale": ["--allow-stale", "--no-auto-flush"]}
+for name, change in ({"settled": {}} | UNINDEXED).items():
+    text = bundle(**{path: data for path, data in ({"issues.jsonl": own} | SETTLED | change).items() if data is not ...})
+    for word, flags in FIXED.items():
+        case(f"db_list_{word}_{name}", text, ["@bundle", *LIST, *flags])
+    if name in ("unindexed", "bare"):
+        for word, words in (("ready", ["--json", "ready"]), ("blocked", ["--json", "blocked"]), ("show", ["show", "a-1", "--json"]),
+                            ("search", ["search", "a", "--json"]), ("comments", ["comments", "a-1", "--json"]), ("cycles", ["dep", "cycles", "--json"])):
+            case(f"db_{word}_fixed_{name}", text, ["@bundle", *words, *FIXED["fixed"]])
+for kind in ("clean", "settled"):
+    shm, old = DATABASES[kind][SHM], BYTES[DATABASES[kind][SHM]]
+    for name, change in {"mark_2": index(shm, 12, b"\2"), "mark_2_none": index(shm, 12, b"\2" + old[13:16] + bytes(8)),
+                         "none_salt": index(shm, 16, bytes(8) + old[24:32] + b"\1\2\3\4"), "stock": index(shm, 12, b"\1" + bytes(27))}.items():
+        thrice("db", f"{kind}_index_{name}", {path: data for path, data in DATABASES[kind].items() if path != "issues.jsonl"} | {SHM: change},
+               file=DATABASES[kind].get("issues.jsonl", ONE))
+for version in (0, 7, 13, 18):
+    thrice("db", f"aged_unindexed_{version}", aged("settled", version) | BARE, file=own)
+for name, page in (("issues_status", 4), ("events_actor", 40)):  # which no answer needs, and the check finds
+    thrice("db", f"aged_unindexed_page_{name}", SETTLED | {MAIN: patched(aged("settled", 12)[MAIN], ((page - 1) * 4096, b"\xff"))} | BARE, file=own)
+for kind in ("row_twice", "name_twice", "extended", "version_0_viewed"):
+    thrice("db", f"aged_unindexed_{kind}", (aged(kind, 12) if kind[0] != "v" else DATABASES[kind]) | BARE, file=own)
 
 # Beside `lived`, a file that says more or less than the database: `br` imports it before a read, and answers from its rows. Each
 # name is for what the import does with one kind of line.
@@ -2405,16 +2452,20 @@ for kind in ("version_0", "version_12", "version_0_dirty"):
         case(f"db_list_{kind}_{name}", beside, ["@bundle", *LIST, "--all"])
         case(f"db_ready_{kind}_{name}", beside, ["@bundle", "--json", "ready"])
 # The two files that guard a database, open to more people than the database itself: then `br` can't look for a merge, and so it
-# imports nothing before a read. The numbers are the modes of the database, of the first and of the second.
+# imports nothing before a read. The numbers are the modes of the database, of the first and of the second, and `g` before one says
+# that this file is of another group.
 GUARDS = (MAIN, "beads.db-fsqlite-ns-gate", "beads.db-fsqlite-ns-use")
 
 
 def guarded(kind, modes):
-    return {path: f"mode:{mode}:" + DATABASES[kind][path] for path, mode in zip(GUARDS, modes.split("_"))}
+    return {path: ("group:mode:" + mode[1:] if mode[0] == "g" else "mode:" + mode) + ":" + DATABASES[kind][path]
+            for path, mode in zip(GUARDS, modes.split("_"))}
 
 
 for modes in ("600_600_600", "600_640_600", "600_604_600", "600_600_610", "600_600_601", "640_640_640", "640_644_600", "640_600_660", "604_640_600", "604_604_604",
-              "644_644_644", "644_664_600", "644_600_654", "664_664_664", "664_600_666", "666_666_666", "666_600_677"):
+              "644_644_644", "644_664_600", "644_600_654", "664_664_664", "664_600_666", "666_666_666", "666_600_677",
+              "600_g600_600", "640_g640_600", "640_600_g640", "640_g600_600", "664_g664_600", "604_g604_604", "644_g644_644", "666_g666_g666",
+              "g640_640_640", "g640_g640_g640"):
     case(f"db_list_lived_later_guards_{modes}", stored("lived", BESIDE["later"], **guarded("lived", modes)), ["@bundle", *LIST, "--all"])
 LOOSE = guarded("lived", "600_600_644")
 for name, words in (("show", ["show", *ROWS, "--json"]), ("ready", ["--json", "ready"]), ("blocked", ["--json", "blocked"]),
@@ -2460,6 +2511,572 @@ case("db_show_hashed_otherwise", stored("hashed_otherwise", jsonl(HASHED, {**HAS
 
 
 
+# ---- S14: update
+
+def update(name, text, *words, before=()):
+    case("update_" + name, text, [*before, "update", *words])
+
+
+LATER = "2026-12-31T00:00:00Z"  # after NOW
+PAIR = jsonl(issue("a-1"), issue("a-2"))
+NOTED = jsonl(issue("a-1", notes="first"))
+LONG = "word " * 40
+
+# The status: known names in any case, the alias, a custom one, the two that `update` leaves to `close` and `delete`
+update("status", ONE, "a-1", "--status", "in_progress", "--json")
+update("status_same", ONE, "a-1", "--status", "open", "--json")
+update("status_upper", ONE, "a-1", "--status", "IN_PROGRESS", "--json")
+update("status_alias", ONE, "a-1", "--status", "inprogress", "--json")
+update("status_each", jsonl(issue("a-1"), issue("a-2"), issue("a-3"), issue("a-4"), issue("a-5")), "a-1", "--status",
+       "blocked", "--json")
+for status in ("deferred", "draft", "pinned", "open"):
+    update("status_" + status + "_from_progress", jsonl(issue("a-1", status="in_progress")), "a-1", "--status", status,
+           "--json")
+update("status_custom", ONE, "a-1", "--status", "review", "--json")
+update("status_custom_upper", ONE, "a-1", "--status", "Review", "--json")
+update("status_custom_50", ONE, "a-1", "--status", "r" * 50, "--json")
+update("status_custom_51", ONE, "a-1", "--status", "r" * 51, "--json")
+update("status_empty", ONE, "a-1", "--status", "", "--json")
+update("status_spaced", ONE, "a-1", "--status", " open", "--json")
+update("status_colon", ONE, "a-1", "--status", "a:b", "--json")
+update("status_wide", ONE, "a-1", "--status", "\u00c9TAT", "--json")
+update("status_wide_51", ONE, "a-1", "--status", "\u00e9" * 26, "--json")
+update("status_tab", ONE, "a-1", "--status", "a\tb", "--json")
+for word in ("done", "Done", "complete", "resolved"):
+    update("status_" + word.lower() + ("_upper" if word[0].isupper() else ""), ONE, "a-1", "--status", word, "--json")
+update("status_done_in_file", jsonl(issue("a-1", status="done", closed_at=T)), "a-1", "--title", "t", "--json")
+update("status_done_reopen", jsonl(issue("a-1", status="done", closed_at=T)), "a-1", "--status", "open", "--json")
+update("status_closed", ONE, "a-1", "--status", "closed", "--json")
+update("status_closed_upper", ONE, "a-1", "--status", "Closed", "--json")
+update("status_tombstone", ONE, "a-1", "--status", "tombstone", "--json")
+update("status_closed_missing", ONE, "a-9", "--status", "closed", "--json")
+# Reopening: the close fields go, also the reason and the session
+CLOSED = jsonl(issue("a-1", status="closed", closed_at=T, close_reason="done", closed_by_session="s1"))
+update("reopen", CLOSED, "a-1", "--status", "open", "--json")
+update("reopen_progress", CLOSED, "a-1", "--status", "in_progress", "--json")
+update("closed_title", CLOSED, "a-1", "--title", "new", "--json")
+# A record that `br` reads but that its validator refuses after any change
+update("open_with_closed_at", jsonl(issue("a-1", closed_at=T)), "a-1", "--title", "new", "--json")
+update("open_with_closed_at_reopened", jsonl(issue("a-1", closed_at=T)), "a-1", "--status", "open", "--json")
+update("created_later", jsonl(issue("a-1", created_at=LATER, updated_at=LATER)), "a-1", "--title", "new", "--json")
+update("created_later_nothing", jsonl(issue("a-1", created_at=LATER, updated_at=LATER)), "a-1", "--json")
+update("priority_9_in_file", jsonl(issue("a-1", priority=9)), "a-1", "--title", "new", "--json")
+update("assignee_201_in_file", jsonl(issue("a-1", assignee="x" * 201)), "a-1", "--title", "new", "--json")
+# Each rule of the validator, on a record that the file brings
+for name, row in (("title_501", issue("a-1", title="t" * 501)), ("title_blank", issue("a-1", title=" ")),
+                  ("status_51", issue("a-1", status="s" * 51)), ("type_51", issue("a-1", issue_type="k" * 51)),
+                  ("estimate_minus", issue("a-1", estimated_minutes=-1)),
+                  ("estimate_525961", issue("a-1", estimated_minutes=525961)),
+                  ("estimate_525960", issue("a-1", estimated_minutes=525960)),
+                  ("nul_description", issue("a-1", description="a\u0000b")), ("nul_notes", issue("a-1", notes="\u0000")),
+                  ("owner_201", issue("a-1", owner="o" * 201)), ("created_by_201", issue("a-1", created_by="c" * 201)),
+                  ("source_system_201", issue("a-1", source_system="s" * 201)),
+                  ("external_ref_201", issue("a-1", external_ref="e" * 201)),
+                  ("external_ref_space", issue("a-1", external_ref="a b")),
+                  ("external_ref_wide_space", issue("a-1", external_ref="a\u00a0b")),
+                  ("labels_65", issue("a-1", labels=[f"l{n}" for n in range(65)])),
+                  ("labels_64", issue("a-1", labels=[f"l{n}" for n in range(64)])),
+                  ("label_spaced", issue("a-1", labels=["a b"])),
+                  ("closed_without_date", issue("a-1", status="closed")),
+                  ("closed_before_created", issue("a-1", status="closed", closed_at="2026-01-01T00:00:00Z")),
+                  ("id_upper", issue("A-1")), ("id_upper_hash", issue("a-B")), ("id_underscore", issue("a_b-1")),
+                  ("id_child", issue("a-1.2")), ("id_child_word", issue("a-1.x")), ("id_two_dashes", issue("a-1-2")),
+                  ("id_prefix_65", issue("p" * 65 + "-1")), ("id_prefix_64", issue("p" * 64 + "-1")),
+                  ("id_hash_41", issue("a-" + "h" * 41)), ("id_hash_40", issue("a-" + "h" * 40)),
+                  ("id_child_big", issue("a-1.4294967296")), ("id_long", issue("p" * 64 + "-" + "h" * 40 + ".1")),
+                  ("id_hash_mark", issue("a#b-1")), ("id_no_dash", issue("a1"))):
+    update("valid_" + name, jsonl(row), row["id"], "--title", "new", "--json")
+
+# The title
+update("title", ONE, "a-1", "--title", "new title", "--json")
+update("title_same", ONE, "a-1", "--title", "A-1", "--json")
+update("title_empty", ONE, "a-1", "--title", "", "--json")
+update("title_blank", ONE, "a-1", "--title", " \t", "--json")
+update("title_500", ONE, "a-1", "--title", "t" * 500, "--json")
+update("title_501", ONE, "a-1", "--title", "t" * 501, "--json")
+update("title_wide_500", ONE, "a-1", "--title", "\u00e9" * 500, "--json")
+update("title_wide_501", ONE, "a-1", "--title", "\u00e9" * 501, "--json")
+update("title_nul", ONE, "a-1", "--title", "a\u0001b", "--json")
+update("title_spaced", ONE, "a-1", "--title", "  pad  ", "--json")
+
+# The priority
+for name, value in (("0", "0"), ("4", "4"), ("p1", "p1"), ("p3_upper", "P3"), ("spaced", " 2 "), ("plus", "+2"),
+                    ("minus_zero", "-0"), ("zeros", "002"), ("5", "5"), ("minus", "-1"), ("word", "high"), ("empty", ""),
+                    ("pp", "PP1"), ("big", "99999999999")):
+    update("priority_" + name, ONE, "a-1", "--priority", value, "--json")
+update("priority_same", ONE, "a-1", "--priority", "2", "--json")
+update("priority_same_only", ONE, "a-1", "-p", "2", "--json")
+
+# The assignee and the owner
+update("assignee", ONE, "a-1", "--assignee", "bob", "--json")
+update("assignee_clear", jsonl(issue("a-1", assignee="bob")), "a-1", "--assignee", "", "--json")
+update("assignee_blank", ONE, "a-1", "--assignee", " ", "--json")
+update("assignee_200", ONE, "a-1", "--assignee", "x" * 200, "--json")
+update("assignee_201", ONE, "a-1", "--assignee", "x" * 201, "--json")
+update("owner", ONE, "a-1", "--owner", "ann", "--json")
+update("owner_clear", jsonl(issue("a-1", owner="ann")), "a-1", "--owner", "", "--json")
+
+# --claim: the actor, an issue of someone else, of the actor, closed, deferred, blocked, an epic held by its children
+update("claim", ONE, "a-1", "--claim", "--json")
+update("claim_actor", ONE, "a-1", "--claim", "--actor", "bob", "--json")
+update("claim_user", ONE, "a-1", "--claim", "--json", before=["@USER=u1"])
+update("claim_taken", jsonl(issue("a-1", assignee="ann")), "a-1", "--claim", "--actor", "bob", "--json")
+update("claim_own", jsonl(issue("a-1", assignee="bob")), "a-1", "--claim", "--actor", "bob", "--json")
+update("claim_own_spaced", jsonl(issue("a-1", assignee=" bob ")), "a-1", "--claim", "--actor", "bob", "--json")
+update("claim_blank_assignee", jsonl(issue("a-1", assignee=" ")), "a-1", "--claim", "--actor", "bob", "--json")
+update("claim_closed", CLOSED, "a-1", "--claim", "--json")
+update("claim_deferred", jsonl(issue("a-1", status="deferred")), "a-1", "--claim", "--json")
+update("claim_defer_later", jsonl(issue("a-1", defer_until=LATER)), "a-1", "--claim", "--json")
+update("claim_defer_past", jsonl(issue("a-1", defer_until=T)), "a-1", "--claim", "--json")
+update("claim_in_progress", jsonl(issue("a-1", status="in_progress")), "a-1", "--claim", "--json")
+BLOCKED_ONE = jsonl(issue("a-1", dependencies=[dep("a-1", "a-2")]), issue("a-2"))
+update("claim_blocked", BLOCKED_ONE, "a-1", "--claim", "--json")
+update("claim_blocked_force", BLOCKED_ONE, "a-1", "--claim", "--force", "--json")
+update("progress_blocked", BLOCKED_ONE, "a-1", "--status", "in_progress", "--json")
+update("progress_blocked_upper", BLOCKED_ONE, "a-1", "--status", "In_Progress", "--json")
+update("progress_blocked_alias", BLOCKED_ONE, "a-1", "--status", "inprogress", "--json")
+update("open_blocked", BLOCKED_ONE, "a-1", "--status", "open", "--json")
+update("claim_blocker_closed", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2")]),
+                                     issue("a-2", status="closed", closed_at=T)), "a-1", "--claim", "--json")
+update("claim_related", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", "related")]), issue("a-2")), "a-1", "--claim",
+       "--json")
+update("claim_epic_children", jsonl(issue("a-1", issue_type="epic"),
+                                    issue("a-2", dependencies=[dep("a-2", "a-1", "parent-child")])), "a-1", "--claim",
+       "--json")
+update("claim_child_of_blocked", jsonl(issue("a-1", issue_type="epic", dependencies=[dep("a-1", "a-3")]), issue("a-3"),
+                                       issue("a-2", dependencies=[dep("a-2", "a-1", "parent-child")])), "a-2", "--claim",
+       "--json")
+# Edges: a deferral that ends now, a blocker whose status ends like a mark that start leaves out, a template blocker, a
+# blocker with its own blocker, a pinned issue, a done one
+NOW_AT = "2026-09-21T14:13:20Z"
+update("claim_defer_now", jsonl(issue("a-1", defer_until=NOW_AT)), "a-1", "--claim", "--json")
+update("claim_defer_just_after", jsonl(issue("a-1", defer_until="2026-09-21T14:13:20.000000001Z")), "a-1", "--claim", "--json")
+for status in ("child-open", "parent-blocked", "x-child-open", "child-opened"):
+    update("claim_blocker_status_" + status.replace("-", "_"), jsonl(issue("a-1", dependencies=[dep("a-1", "a-2")]),
+                                                                     issue("a-2", status=status)), "a-1", "--claim", "--json")
+update("claim_blocker_template", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2")]), issue("a-2", is_template=True)),
+       "a-1", "--claim", "--json")
+update("claim_blocker_deferred", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2")]), issue("a-2", status="deferred")),
+       "a-1", "--claim", "--json")
+update("claim_blocker_missing", jsonl(issue("a-1", dependencies=[dep("a-1", "a-9")])), "a-1", "--claim", "--json")
+for kind in ("conditional-blocks", "waits-for", "parent-child", "discovered-from"):
+    update("claim_link_" + kind.replace("-", "_"), jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", kind)]), issue("a-2")),
+           "a-1", "--claim", "--json")
+update("claim_blocked_two", jsonl(issue("a-1", dependencies=[dep("a-1", "a-3"), dep("a-1", "a-2")]), issue("a-2"),
+                                  issue("a-3")), "a-1", "--claim")
+update("claim_pinned", jsonl(issue("a-1", status="pinned")), "a-1", "--claim", "--json")
+update("claim_done", jsonl(issue("a-1", status="done", closed_at=T)), "a-1", "--claim", "--json")
+update("claim_tombstone", jsonl(issue("a-1", status="tombstone", deleted_at=T)), "a-1", "--claim", "--json")
+update("claim_and_assignee", ONE, "a-1", "--claim", "--assignee", "ann", "--json")
+update("claim_and_status", ONE, "a-1", "--claim", "--status", "open", "--json")
+
+# Text fields and the guard against overwriting
+update("description", ONE, "a-1", "--description", "said", "--json")
+update("body", ONE, "a-1", "--body", "said", "--json")
+update("description_shrink", jsonl(issue("a-1", description=LONG)), "a-1", "--description", "short", "--json")
+update("description_shrink_force", jsonl(issue("a-1", description=LONG)), "a-1", "--description", "short", "--force",
+       "--json")
+update("description_clear", jsonl(issue("a-1", description="some")), "a-1", "--description", "", "--json")
+update("description_clear_force", jsonl(issue("a-1", description="some")), "a-1", "--description", "", "--force",
+       "--json")
+update("description_half", jsonl(issue("a-1", description="abcd")), "a-1", "--description", "xy", "--json")
+update("description_under_half", jsonl(issue("a-1", description="abcde")), "a-1", "--description", "xy", "--json")
+update("description_wide_half", jsonl(issue("a-1", description="abcd")), "a-1", "--description", "\u00e9\u00e9",
+       "--json")
+update("description_rewrite", jsonl(issue("a-1", description="one two three")), "a-1", "--description",
+       "four five six", "--json")
+update("description_same", jsonl(issue("a-1", description="some")), "a-1", "--description", "some", "--json")
+update("description_file", bundle(**{"issues.jsonl": ONE, "d.txt": "from a file\n"}), "a-1", "--description-file",
+       ".beads/d.txt", "--json", before=["@bundle"])
+update("description_stdin", ONE, "a-1", "--description-file", "-", "--json")
+update("description_both", ONE, "a-1", "--description", "x", "--description-file", "-", "--json")
+update("description_file_missing", ONE, "a-1", "--description-file", "nowhere.txt", "--json")
+update("notes", ONE, "a-1", "--notes", "noted", "--json")
+update("notes_shrink", jsonl(issue("a-1", notes=LONG)), "a-1", "--notes", "x", "--json")
+
+# --append-notes
+update("append", ONE, "a-1", "--append-notes", "more", "--json")
+update("append_to", NOTED, "a-1", "--append-notes", "more", "--json")
+update("append_after_newline", jsonl(issue("a-1", notes="first\n")), "a-1", "--append-notes", "more", "--json")
+update("append_again", jsonl(issue("a-1", notes="first\nmore")), "a-1", "--append-notes", "more", "--json")
+update("append_suffix_only", jsonl(issue("a-1", notes="firstmore")), "a-1", "--append-notes", "more", "--json")
+update("append_whole", jsonl(issue("a-1", notes="more")), "a-1", "--append-notes", "more", "--json")
+update("append_two", NOTED, "a-1", "--append-notes", "x", "--append-notes", "y", "--json")
+update("append_empty", NOTED, "a-1", "--append-notes", "", "--json")
+update("append_blank", NOTED, "a-1", "--append-notes", " ", "--json")
+update("append_wide", jsonl(issue("a-1", notes="\u00e9")), "a-1", "--append-notes", "\u00e9\u00e9", "--json")
+update("append_and_notes", NOTED, "a-1", "--notes", "new", "--append-notes", "more", "--json")
+update("append_again_and_title", jsonl(issue("a-1", notes="more")), "a-1", "--append-notes", "more", "--title", "t",
+       "--json")
+
+# --if-unchanged
+update("if_unchanged", ONE, "a-1", "--title", "t", "--if-unchanged", T, "--json")
+update("if_unchanged_other", ONE, "a-1", "--title", "t", "--if-unchanged", "2026-01-02T03:04:06Z", "--json")
+update("if_unchanged_offset", ONE, "a-1", "--title", "t", "--if-unchanged", "2026-01-02T04:04:05+01:00", "--json")
+update("if_unchanged_fraction", jsonl(issue("a-1", updated_at="2026-01-02T03:04:05.123456789Z")), "a-1", "--title", "t",
+       "--if-unchanged", "2026-01-02T03:04:05.123456789Z", "--json")
+update("if_unchanged_bad", ONE, "a-1", "--title", "t", "--if-unchanged", "yesterday", "--json")
+update("if_unchanged_empty", ONE, "a-1", "--title", "t", "--if-unchanged", " ", "--json")
+update("if_unchanged_two", PAIR, "a-1", "a-2", "--title", "t", "--if-unchanged", T, "--json")
+update("if_unchanged_nothing", ONE, "a-1", "--if-unchanged", "2026-01-02T03:04:06Z", "--json")
+
+# --transition-comment
+update("transition_comment", ONE, "a-1", "--status", "in_progress", "--transition-comment", "starting", "--json")
+update("transition_comment_same", ONE, "a-1", "--status", "open", "--transition-comment", "again", "--json")
+update("transition_comment_alone", ONE, "a-1", "--transition-comment", "why", "--json")
+update("transition_comment_blank", ONE, "a-1", "--status", "in_progress", "--transition-comment", " ", "--json")
+update("transition_comment_claim", ONE, "a-1", "--claim", "--transition-comment", "mine", "--json")
+
+# Ids: several, one missing, twice, none (the last touched), a tombstone, a wisp
+update("two", PAIR, "a-1", "a-2", "--status", "in_progress", "--json")
+update("two_reversed", PAIR, "a-2", "a-1", "--status", "in_progress", "--json")
+update("two_one_missing", PAIR, "a-1", "a-9", "--status", "in_progress", "--json")
+update("twice", PAIR, "a-1", "a-1", "--status", "in_progress", "--json")
+update("missing", ONE, "a-9", "--status", "in_progress", "--json")
+update("partial_id", jsonl(issue("a-1abc")), "1abc", "--status", "in_progress", "--json")
+update("no_id_touched", bundle(**{"issues.jsonl": PAIR, "last-touched": "a-2\nme\n"}), "--status", "in_progress", "--json", before=["@bundle"])
+update("no_id_touched_mine", bundle(**{"issues.jsonl": PAIR, "last-touched": "a-2\nunknown\n"}), "--status", "in_progress", "--json", before=["@bundle"])
+update("no_id_file_not_utf8_behind", bundle(**{"issues.jsonl": PAIR, "last-touched": "hex:" + b"a-2\nunknown\n\xff".hex()}), "-s", "blocked", before=["@bundle"])
+update("no_id_untouched", ONE, "--status", "in_progress", "--json")
+update("tombstone", jsonl(issue("a-1", status="tombstone", deleted_at=T)), "a-1", "--title", "t", "--json")
+update("tombstone_nothing", jsonl(issue("a-1", status="tombstone", deleted_at=T)), "a-1", "--json")
+update("wisp", jsonl(issue("a-1", ephemeral=True)), "a-1", "--title", "t", "--json")
+update("nothing", ONE, "a-1", "--json")
+
+# The answer without --json, and quiet
+update("human", ONE, "a-1", "--status", "in_progress", "--title", "t")
+update("human_nothing", ONE, "a-1")
+update("human_append", NOTED, "a-1", "--append-notes", "more")
+update("human_two", PAIR, "a-1", "a-2", "--priority", "1")
+update("human_controls", jsonl(issue("a-1", title="a\u001bb\tc\u0085d\u007fe")), "a-1", "--priority", "1")
+update("human_status_control", ONE, "a-1", "--status", "x\u0007y")
+update("human_assignee_control", ONE, "a-1", "--assignee", "b\u001bob", "--owner", "o\nwn")
+update("human_title_new", ONE, "a-1", "--title", "new\u001b")
+update("human_append_lines", jsonl(issue("a-1", notes="a\r\nb\n\nc")), "a-1", "--append-notes", "d\r")
+update("human_append_again", jsonl(issue("a-1", notes="x\nmore")), "a-1", "--append-notes", "more")
+update("human_append_one_line", ONE, "a-1", "--append-notes", "only")
+update("human_owner_cleared", jsonl(issue("a-1", owner="ann", assignee="bob")), "a-1", "--owner", "", "--assignee", "")
+update("human_same_status", ONE, "a-1", "--status", "open", "--priority", "2")
+update("quiet", ONE, "a-1", "--status", "in_progress", "-q")
+update("quiet_json", ONE, "a-1", "--status", "in_progress", "-q", "--json")
+
+# The line in its place, the others as they were, the history, last-touched
+update("among_others", jsonl(issue("a-1"), issue("a-2", description="kept"), issue("a-3")), "a-2", "--notes", "n",
+       "--json")
+update("with_comments", jsonl(issue("a-1", comments=[comment("a-1")])), "a-1", "--title", "t", "--json")
+update("no_db", ONE, "a-1", "--title", "t", "--json", "--no-db")
+update("no_db_others", jsonl(issue("a-3"), issue("a-1"), issue("a-2", status="Open", issue_type="Bug")), "a-1", "--title",
+       "t", "--json", "--no-db")
+update("no_db_wisp", jsonl(issue("a-1"), issue("a-2", ephemeral=True)), "a-1", "--title", "t", "--json", "--no-db")
+update("no_db_nothing", jsonl(issue("a-3"), issue("a-1")), "a-1", "--json", "--no-db")
+# Several ids, with what each gets of its own
+SAID = jsonl(issue("a-1", comments=[comment("a-1", id=4)]), issue("a-2"), issue("a-3", comments=[comment("a-3", id=7, text="last")]))
+update("two_comments", SAID, "a-2", "a-1", "--status", "in_progress", "--transition-comment", "both", "--json")
+update("two_append", jsonl(issue("a-1", notes="x"), issue("a-2", notes="y\nmore")), "a-1", "a-2", "--append-notes", "more", "--json")
+update("two_append_human", jsonl(issue("a-1", notes="x"), issue("a-2", notes="y\nmore")), "a-1", "a-2", "--append-notes", "more")
+update("two_append_again", jsonl(issue("a-1", notes="more"), issue("a-2", notes="more")), "a-1", "a-2", "--append-notes", "more", "--json")
+update("two_one_closed_claim", jsonl(issue("a-1"), issue("a-2", status="closed", closed_at=T)), "a-1", "a-2", "--claim", "--json")
+update("two_one_shrinks", jsonl(issue("a-1"), issue("a-2", notes=LONG)), "a-1", "a-2", "--notes", "x", "--json")
+update("two_blocker_and_blocked", BLOCKED_ONE, "a-2", "a-1", "--claim", "--json")
+update("two_nothing", PAIR, "a-2", "a-1", "--json")
+update("two_human_nothing", PAIR, "a-2", "a-1")
+update("two_transition_one_same", jsonl(issue("a-1"), issue("a-2", status="blocked")), "a-1", "a-2", "--status", "blocked",
+       "--transition-comment", "why", "--json")
+update("upper_id", ONE, "A-1", "--priority", "1", "--json")
+update("spaced_id", ONE, " a-1 ", "--priority", "1", "--json")
+update("empty_id", ONE, "", "--priority", "1", "--json")
+update("twice_nothing", PAIR, "a-1", "a-1", "--json")
+update("twice_upper", PAIR, "a-1", "A-1", "--priority", "1", "--json")
+update("tombstone_beside", jsonl(issue("a-1"), issue("a-2", status="tombstone", deleted_at=T)), "a-1", "--priority", "1", "--json")
+update("tombstone_and_nothing", jsonl(issue("a-1"), issue("a-2", status="tombstone", deleted_at=T)), "a-1", "a-2", "--json")
+# Comments that come with a change of status, beside others
+for name, words in (("spaced", "  padded \n"), ("nul", None), ("wide_blank", "\u00a0"), ("long", "w" * 3000), ("lines", "a\r\nb")):
+    if words is not None:
+        update("transition_comment_" + name, SAID, "a-1", "--status", "blocked", "--transition-comment", words, "--json")
+update("transition_comment_custom", ONE, "a-1", "--status", "review", "--transition-comment", "c", "--json", "--actor", "bob")
+update("transition_comment_actor_spaced", ONE, "a-1", "--status", "review", "--transition-comment", "c", "--json", "--actor", " bob ")
+update("transition_comment_empty", ONE, "a-1", "--status", "review", "--transition-comment", "", "--json")
+update("transition_comment_claimed", jsonl(issue("a-1", status="in_progress")), "a-1", "--claim", "--transition-comment", "c", "--json")
+update("transition_comment_human", ONE, "a-1", "--status", "review", "--transition-comment", "c")
+update("transition_comment_tie", jsonl(issue("a-1", comments=[comment("a-1", created_at=NOW_AT, author="zed", text="z")])), "a-1",
+       "--status", "blocked", "--transition-comment", "a", "--json", "--actor", "amy")
+# Reopening what was closed past a policy: the database keeps that apart, and drops it
+PASSED = jsonl(issue("a-1", status="closed", closed_at=T, close_reason="r", bypassed_policy=True, bypass_reason="b", policy_gates_fired=["g"]))
+update("reopen_bypassed", PASSED, "a-1", "--status", "open", "--json")
+update("bypassed_title", PASSED, "a-1", "--title", "t", "--json")
+OPEN_PASSED = jsonl(issue("a-1", bypassed_policy=True, bypass_reason="b", policy_gates_fired=["g"], close_reason="r", closed_by_session="s"))
+update("open_bypassed_status", OPEN_PASSED, "a-1", "--status", "blocked", "--json")
+update("open_bypassed_title", OPEN_PASSED, "a-1", "--title", "t", "--json")
+update("open_bypassed_same", OPEN_PASSED, "a-1", "--status", "open", "--json")
+update("done_claim_other_case", jsonl(issue("a-1", status="In_Progress", assignee="Bob")), "a-1", "--claim", "--actor", "bob", "--json")
+# Everything at once
+update("all", SAID, "a-1", "--title", "t", "--description", "d", "--notes", "n", "--priority", "0", "--assignee", "x", "--owner", "y",
+       "--status", "blocked", "--transition-comment", "c", "--if-unchanged", T, "--force", "--json")
+update("all_human", SAID, "a-1", "--title", "t", "--description", "d", "--append-notes", "n", "--priority", "0", "--assignee", "x",
+       "--owner", "y", "--status", "blocked", "--transition-comment", "c")
+update("claim_all", SAID, "a-1", "--claim", "--append-notes", "n", "--priority", "1", "--transition-comment", "c")
+update("nothing_force", ONE, "a-1", "--force", "--json")
+update("nothing_same_priority", ONE, "a-1", "--priority", "2", "--transition-comment", "c", "--json")
+update("owner_blank", ONE, "a-1", "--owner", " ", "--json")
+update("owner_200", ONE, "a-1", "--owner", "\u00e9" * 200, "--json")
+update("owner_201", ONE, "a-1", "--owner", "\u00e9" * 201, "--json")
+update("description_newlines", ONE, "a-1", "--description", "a\nb\r\n", "--json")
+update("notes_clear", NOTED, "a-1", "--notes", "", "--json")
+update("notes_clear_force", NOTED, "a-1", "--notes", "", "--force", "--json")
+update("shrink_human", jsonl(issue("a-1", description=LONG)), "a-1", "--description", "short")
+update("if_unchanged_spaced", ONE, "a-1", "--title", "t", "--if-unchanged", f" {T} ", "--json")
+update("if_unchanged_small", ONE, "a-1", "--title", "t", "--if-unchanged", "2026-01-02t03:04:05z", "--json")
+update("if_unchanged_space_inside", ONE, "a-1", "--title", "t", "--if-unchanged", "2026-01-02 03:04:05Z", "--json")
+update("if_unchanged_digits", ONE, "a-1", "--title", "t", "--if-unchanged", "2026-01-02T03:04:05.0000000001Z", "--json")
+update("if_unchanged_leap", ONE, "a-1", "--title", "t", "--if-unchanged", "2016-12-31T23:59:60Z", "--json")
+update("if_unchanged_claim", ONE, "a-1", "--claim", "--if-unchanged", T, "--json")
+update("if_unchanged_before_created", jsonl(issue("a-1", updated_at="2026-01-01T00:00:00Z")), "a-1", "--title", "t", "--if-unchanged",
+       "2026-01-01T00:00:00Z", "--json")
+update("if_unchanged_created", jsonl(issue("a-1", updated_at="2026-01-01T00:00:00Z")), "a-1", "--title", "t", "--if-unchanged", T, "--json")
+update("if_unchanged_twice_one", ONE, "a-1", "a-1", "--title", "t", "--if-unchanged", T, "--json")
+
+# The command line: S1.12 to S1.18 on update's options
+for name, words in (("status_attached", ["--status=blocked"]), ("status_short", ["-s", "blocked"]), ("status_short_attached", ["-sblocked"]),
+                    ("priority_short_attached", ["-p1"]), ("priority_minus", ["--priority", "-1"]), ("priority_minus_attached", ["--priority=-1"]),
+                    ("description_short", ["-d", "- item"]), ("description_dashes", ["--description", "--title"]), ("body_attached", ["--body=x"]),
+                    ("notes_dash", ["--notes", "-x"]), ("append_dash", ["--append-notes", "- one", "--append-notes=- two"]),
+                    ("title_dash", ["--title", "-x"]), ("title_dash_attached", ["--title=-x"]), ("title_twice", ["--title", "a", "--title", "b"]),
+                    ("status_twice", ["-s", "open", "--status", "blocked"]), ("claim_value", ["--claim=true"]), ("claim_twice", ["--claim", "--claim"]),
+                    ("status_no_value", ["--status"]), ("status_empty_attached", ["--status="]), ("unknown", ["--statuz", "open"]),
+                    ("prefix", ["--stat", "open"]), ("description_and_body", ["--description", "a", "--body", "b"]),
+                    ("file_and_description", ["--description-file", "-", "-d", "a"]), ("force_alone", ["--force"]), ("acceptance_and_add",
+                    ["--acceptance-criteria", "a", "--add-acceptance", "b"]), ("transition_dash", ["-s", "blocked", "--transition-comment", "-c"]),
+                    ("assignee_dash", ["--assignee", "-x"]), ("bundle_short", ["-qs", "blocked"])):
+    update("cli_" + name, ONE, "a-1", *words, "--json")
+update("cli_first", ONE, "--status", "blocked", "a-1", "--json")
+update("cli_between", PAIR, "a-1", "--status", "blocked", "a-2", "--json")
+update("cli_dashes", ONE, "--status", "blocked", "--json", "--", "a-1")
+update("cli_json_first", ONE, "a-1", "-s", "blocked", before=["--json"])
+case("update_cli_global_first", ONE, ["--json", "--actor", "bob", "update", "a-1", "--claim"])
+update("cli_robot", ONE, "a-1", "-s", "blocked", "--robot")
+update("cli_format_json", ONE, "a-1", "-s", "blocked", "--format", "json")
+update("cli_no_color", ONE, "a-1", "-s", "blocked", "--no-color", "-v")
+update("cli_help", ONE, "--help")
+update("cli_nothing", ONE)
+# The options that the port doesn't take yet, each on an issue where br does something
+for name, value in (("design", "d"), ("acceptance-criteria", "- [ ] a"), ("acceptance", "- [ ] a"), ("prerequisites", "p"),
+                    ("check-acceptance", "1"), ("uncheck-acceptance", "1"), ("add-acceptance", "new"), ("type", "bug"), ("due", "2027-01-01"),
+                    ("defer", "2027-01-01"), ("estimate", "30"), ("add-label", "l"), ("remove-label", "l"), ("set-labels", "l,m"), ("labels", "l"),
+                    ("parent", "a-2"), ("external-ref", "x-1"), ("source-repo", "r"), ("source-repo-path", "p"), ("agent-context", "{}"),
+                    ("session", "s")):
+    update("option_" + name.replace("-", "_"), jsonl(issue("a-1", acceptance_criteria="- [ ] one\n- [x] two", labels=["l"]), issue("a-2")),
+           "a-1", "--" + name, value, "--json")
+update("option_t", ONE, "a-1", "-t", "bug", "--json")
+# Who does it: these reach the database's events alone
+update("attribution", ONE, "a-1", "-s", "blocked", "--agent-name", "n", "--harness", "h", "--model", "m", "--json")
+update("attribution_env", ONE, "a-1", "-s", "blocked", "--json", before=["@BR_AGENT_NAME=n", "@BR_HARNESS=h", "@BR_MODEL=m"])
+update("attribution_empty", ONE, "a-1", "-s", "blocked", "--agent-name", "", "--json")
+# How it is shown
+update("env_json", ONE, "a-1", "-s", "blocked", before=["@BR_OUTPUT_FORMAT=json"])
+update("env_toon", ONE, "a-1", "-s", "blocked", before=["@BR_OUTPUT_FORMAT=toon"])
+update("tty", ONE, "a-1", "-s", "blocked", before=["@tty"])
+update("tty_plain", ONE, "a-1", "-s", "blocked", before=["@tty", "@TERM=dumb"])
+update("tty_json", ONE, "a-1", "-s", "blocked", "--json", before=["@tty"])
+# The actor of --claim and of a comment, and claims that not even the same one may repeat
+update("claim_config", configured("actor: zed\n"), "a-1", "--claim", "--json", before=["@bundle"])
+update("claim_bd_actor", ONE, "a-1", "--claim", "--json", before=["@BD_ACTOR=ann", "@USER=u1"])
+update("claim_actor_spaced", ONE, "a-1", "--claim", "--actor", " bob ", "--json")
+update("claim_actor_empty", ONE, "a-1", "--claim", "--actor", "", "--json")
+update("claim_actor_200", ONE, "a-1", "--claim", "--actor", "x" * 200, "--json")
+update("claim_actor_201", ONE, "a-1", "--claim", "--actor", "x" * 201, "--json")
+update("claim_actor_wide", ONE, "a-1", "--claim", "--actor", "\u00e9" * 150, "--json")
+MINE = jsonl(issue("a-1", assignee="bob"))
+for name, config in (("dash", "claim-exclusive: true\n"), ("dot", "claim.exclusive: true\n"), ("nested", "claim:\n  exclusive: true\n"),
+                     ("off", "claim-exclusive: false\n"), ("one", "claim-exclusive: 1\n"), ("under", "claim_exclusive: true\n"),
+                     ("text", "claim-exclusive: \"yes\"\n")):
+    update("exclusive_" + name, configured(config, **{"issues.jsonl": MINE}), "a-1", "--claim", "--actor", "bob", "--json", before=["@bundle"])
+update("exclusive_free", configured("claim-exclusive: true\n"), "a-1", "--claim", "--json", before=["@bundle"])
+update("exclusive_no_claim", configured("claim-exclusive: true\n"), "a-1", "-s", "blocked", "--json", before=["@bundle"])
+update("exclusive_env", MINE, "a-1", "--claim", "--actor", "bob", "--json", before=["@BD_CLAIM_EXCLUSIVE=true"])
+# The folder: what stands beside the file, as for a comment
+update("policy", configured("", **{"policy.yaml": "workflow:\n  statuses: [open, in_progress]\n"}), "a-1", "-s", "in_progress", "--json", before=["@bundle"])
+update("policy_strict", configured("", **{"policy.yaml": "workflow:\n  statuses: [open]\n  strict: true\n"}), "a-1", "-s", "review", "--json", before=["@bundle"])
+update("policy_broken", configured("", **{"policy.yaml": "a: b: c\n"}), "a-1", "-s", "review", "--json", before=["@bundle"])
+update("inherited", configured("inherited_context:\n  - x\n"), "a-1", "-s", "in_progress", "--json", before=["@bundle"])
+update("no_auto_flush", ONE, "a-1", "-s", "blocked", "--json", "--no-auto-flush")
+update("lock_timeout", ONE, "a-1", "-s", "blocked", "--json", "--lock-timeout", "5")
+update("below", configured(""), "a-1", "-s", "blocked", "--json", before=["@bundle", "@in=sub"])
+update("below_file", configured("", root={"sub/d.txt": "from below\n"}), "a-1", "--description-file", "d.txt", "--json", before=["@bundle", "@in=sub"])
+update("no_file", bundle(), "a-1", "-s", "blocked", "--json", before=["@bundle"])
+update("empty_file", "", "a-1", "-s", "blocked", "--json")
+for kind, text in (("clean", ONE), ("dirty", ONE), ("newer", FILE), ("kept", FILE)):
+    update("db_" + kind, stored(kind, text), "a-1", "-s", "blocked", "--json", before=["@bundle"])
+update("db_other_file", stored("clean", OTHER), "a-1", "-s", "blocked", "--json", before=["@bundle"])
+for word in ("no_auto_import", "allow_stale"):
+    update("db_clean_" + word, stored("clean", ONE), "a-1", "-s", "blocked", "--json", "--" + word.replace("_", "-"), before=["@bundle"])
+# Beside a file that the database hasn't seen, where each of the ids counts, and the text of a comment is none (S13.3.11)
+for name, text in CHANGED.items():
+    update("db_lived_agreed_" + name, stored("lived_agreed", text), "a-1", "-s", "blocked", "--json", before=["@bundle"])
+for name, ids in (("later", ("a-1", "a-2")), ("less", ("a-1", "a-5")), ("less", ("a-5", "a-1")), ("new", ("a-9", "a-1")), ("less_tomb", ("a-4",))):
+    update("_".join(("db_lived_agreed", name, *map(as_name, ids))), stored("lived_agreed", CHANGED[name]), *ids, "-s", "blocked", "--json", before=["@bundle"])
+# Whether an issue may start br reads from its table of who waits, and it believes that one (S13.3.5)
+for kind in (kind for kind in DATABASES if kind == "rich" or kind.startswith("rich_waits")):
+    for id_ in ("a-2", "a-3", "a-4", "a-5"):
+        update(f"db_{kind}_{as_name(id_)}", stored(kind, None), id_, "-s", "in_progress", "--json", before=["@bundle"])
+        update(f"db_{kind}_{as_name(id_)}_force", stored(kind, None), id_, "-s", "in_progress", "--force", "--json", before=["@bundle"])
+    update(f"db_{kind}_claim", stored(kind, None), "a-5", "a-3", "--claim", "--json", before=["@bundle"])
+    update(f"db_{kind}_title", stored(kind, None), "a-5", "--title", "other", "--json", before=["@bundle"])
+    lines = BYTES[DATABASES[kind]["issues.jsonl"]].decode().splitlines()
+    update(f"db_{kind}_moved", stored(kind, jsonl(*reversed(lines))), "a-5", "-s", "in_progress", "--json", before=["@bundle"])
+    update(f"db_{kind}_moved_no_import", stored(kind, jsonl(*reversed(lines))), "a-5", "-s", "in_progress", "--json", "--no-auto-import", before=["@bundle"])
+UPPER = jsonl(issue("a-1"), issue("a-9", title="NEW"))
+update("db_upper_new", stored("upper", UPPER), "a-1", "-s", "blocked", "--json", before=["@bundle"])
+update("db_upper_new_pair", stored("upper", UPPER), "a-1", "a-9", "-s", "blocked", "--json", before=["@bundle"])
+add("db_upper_new_words", stored("upper", UPPER), "a-1", "a-9", "--json", before=["@bundle"])
+# The description from a file or from standard input
+for name, text in (("text", "from stdin\n\n"), ("empty", ""), ("blank", " \n"), ("nul", "hex:610062"), ("not_utf8", "hex:61ff"), ("bom", "\ufeffx")):
+    update("description_stdin_" + name, ONE, "a-1", "--description-file", "-", "--json", before=["@stdin=" + text])
+    update("description_file_" + name, configured("", root={"d.txt": text}), "a-1", "--description-file", "d.txt", "--json", before=["@bundle"])
+update("description_file_empty_over", configured("", root={"d.txt": ""}, **{"issues.jsonl": jsonl(issue("a-1", description="some"))}), "a-1",
+       "--description-file", "d.txt", "--json", before=["@bundle"])
+update("description_file_folder", configured("", root={"d/x": ""}), "a-1", "--description-file", "d", "--json", before=["@bundle"])
+update("description_file_spaced", configured("", root={"d.txt": "x"}), "a-1", "--description-file", " d.txt", "--json", before=["@bundle"])
+update("description_file_none", ONE, "a-1", "--description-file", "", "--json")
+update("description_stdin_missing_id", ONE, "a-9", "--description-file", "-", "--json", before=["@stdin=x"])
+# Without an id: the last one touched, by the same actor
+for name, touched in (("mine", "a-2\nunknown\n"), ("no_actor", "a-2\n"), ("other", "a-2\nann\n"), ("gone", "a-9\nunknown\n"), ("empty", "")):
+    update("no_id_human_" + name, bundle(**{"issues.jsonl": PAIR, "last-touched": touched}), "-s", "blocked", before=["@bundle"])
+# A path may not be empty
+case("cli_ready_db_empty", ONE, ["ready", "--json", "--db="])
+case("cli_list_db_empty_word", ONE, ["list", "--db", "", "--json"])
+add("file_empty_name", ONE, "a-1", "--file=", "--json")
+add("file_empty_name_word", ONE, "a-1", "hi", "-f", "", "--json")
+update("session_and_status", ONE, "a-1", "-s", "done", "--session", "s", "--json")
+update("session_claim", ONE, "a-1", "--claim", "--session", "", "--json")
+# How that file is read: its first line trimmed, then the actor's, up to 4,096 bytes
+for name, touched in (("crlf", "a-2\r\nunknown\r\n"), ("spaced", " a-2 \n unknown \n"), ("blank_actor", "a-2\n \n"), ("upper", "A-2\n"),
+                      ("third_line", "a-2\n\nann\n"), ("second_line", "\na-2\n"), ("no_end", "a-2"), ("not_utf8", "hex:612d320aff"),
+                      ("long", "a-2\n" + "\n" * 4092), ("too_long", "a-2\n" + "\n" * 4093), ("wide_blank", "\u00a0a-2\u00a0\nunknown\n")):
+    update("no_id_file_" + name, bundle(**{"issues.jsonl": PAIR, "last-touched": touched}), "-s", "blocked", before=["@bundle"])
+update("no_id_user", bundle(**{"issues.jsonl": PAIR, "last-touched": "a-2\nu1\n"}), "-s", "blocked", before=["@bundle", "@USER= u1 "])
+update("no_id_actor", bundle(**{"issues.jsonl": PAIR, "last-touched": "a-2\nu1\n"}), "-s", "blocked", "--actor", "ann", before=["@bundle", "@USER=u1"])
+update("no_id_quiet", bundle(**{"issues.jsonl": PAIR, "last-touched": "a-2\n"}), "-s", "blocked", "-q", before=["@bundle"])
+update("no_id_nothing", bundle(**{"issues.jsonl": PAIR, "last-touched": "a-2\n"}), before=["@bundle"])
+update("no_id_unchanged", bundle(**{"issues.jsonl": PAIR, "last-touched": "a-2\n"}), "--if-unchanged", T, before=["@bundle"])
+# The actor of an update is the configuration's, then USER, trimmed. `comments add` looks at four more variables.
+update("claim_user_spaced", ONE, "a-1", "--claim", "--json", before=["@USER= u1 "])
+update("claim_user_blank", ONE, "a-1", "--claim", "--json", before=["@USER= ", "@LOGNAME=u2"])
+for variable in ("LOGNAME", "USERNAME", "BEADS_ACTOR"):
+    update("claim_env_" + variable.lower(), ONE, "a-1", "--claim", "--json", before=[f"@{variable}=u3"])
+update("claim_bd_actor_blank", ONE, "a-1", "--claim", "--json", before=["@BD_ACTOR= ", "@USER=u1"])
+update("claim_actor_lines", ONE, "a-1", "--claim", "--actor", "a\nb", "--json")
+update("transition_comment_env", ONE, "a-1", "-s", "blocked", "--transition-comment", "c", "--json", before=["@BEADS_ACTOR=u0", "@USER= u1 "])
+# Which blocked issues a start is stopped for, whatever their own status
+for status, more in (("closed", {"closed_at": T}), ("deferred", {}), ("pinned", {}), ("review", {}), ("in_progress", {})):
+    waits = jsonl(issue("a-1", status=status, dependencies=[dep("a-1", "a-2")], **more), issue("a-2"))
+    update("start_blocked_" + status, waits, "a-1", "--status", "in_progress", "--json")
+update("start_blocked_template", jsonl(issue("a-1", is_template=True, dependencies=[dep("a-1", "a-2")]), issue("a-2")), "a-1", "--claim", "--json")
+update("start_blocker_wisp", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2")]), issue("a-2", ephemeral=True)), "a-1", "--claim", "--json")
+update("start_kind_upper", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2", "WAITS_FOR")]), issue("a-2")), "a-1", "--claim", "--json")
+update("claim_wide_space", jsonl(issue("a-1", assignee="\u00a0")), "a-1", "--claim", "--actor", "bob", "--json")
+update("claim_wide_space_around", jsonl(issue("a-1", assignee="\u00a0bob\u2003")), "a-1", "--claim", "--actor", "bob", "--json")
+update("claim_custom", jsonl(issue("a-1", status="review")), "a-1", "--claim", "--json")
+# Fields of a deleted issue on an open one: the new status clears them
+GONE = jsonl(issue("a-1", deleted_at=T, deleted_by="d", delete_reason="r", original_type="bug"))
+update("open_deleted_status", GONE, "a-1", "--status", "blocked", "--json")
+update("open_deleted_same", GONE, "a-1", "--status", "open", "--json")
+update("open_deleted_title", GONE, "a-1", "--title", "t", "--json")
+# Without the time of a deletion they stay
+update("open_deleted_by_status", jsonl(issue("a-1", deleted_by="d", delete_reason="r")), "a-1", "--status", "blocked", "--json")
+update("open_deleted_by_claim", jsonl(issue("a-1", deleted_by="d", delete_reason="r")), "a-1", "--claim", "--json")
+update("closed_deleted_reopen", jsonl(issue("a-1", status="closed", closed_at=T, deleted_at=T, deleted_by="d", delete_reason="r")), "a-1", "--status", "open", "--json")
+update("priority_minus_zero_attached", ONE, "a-1", "--priority=-0", "--json")
+update("priority_p_plus", ONE, "a-1", "--priority", "P+1", "--json")
+update("priority_p_minus_zero", ONE, "a-1", "--priority", "P-0", "--json")
+update("priority_p_spaced", ONE, "a-1", "--priority", "p 1", "--json")
+update("priority_wide_spaced", ONE, "a-1", "--priority", "\u00a01\u2003", "--json")
+update("priority_plus_alone", ONE, "a-1", "--priority", "+", "--json")
+update("priority_wide_digit", ONE, "a-1", "--priority", "\uff11", "--json")
+update("priority_same_human", ONE, "a-1", "--priority", "2")
+# Empty people in the file, which br reads as none
+EMPTY = jsonl(issue("a-1", assignee="", owner=""))
+update("empty_people", EMPTY, "a-1", "--json")
+update("empty_people_clear", EMPTY, "a-1", "--assignee", "", "--owner", "")
+update("empty_people_named", EMPTY, "a-1", "--assignee", "bob", "--owner", "ann")
+update("empty_status_human", ONE, "a-1", "--status", "")
+update("empty_assignee_claim", EMPTY, "a-1", "--claim", "--actor", "bob")
+# The author of a comment has 200 bytes at most, and the actor of a claim 200 characters
+for name, actor in (("200", "\u00e9" * 100), ("202", "\u00e9" * 101)):
+    update("transition_comment_actor_wide_" + name, ONE, "a-1", "-s", "blocked", "--transition-comment", "c", "--actor", actor, "--json")
+    update("claim_comment_actor_wide_" + name, ONE, "a-1", "--claim", "--transition-comment", "c", "--actor", actor, "--json")
+# One id twice, with notes that are there already, or aren't
+AGAIN = jsonl(issue("a-1", notes="more"), issue("a-2", notes="x"))
+update("twice_append_there", AGAIN, "a-1", "a-1", "--append-notes", "more", "--json")
+update("twice_append_there_human", AGAIN, "a-1", "a-1", "--append-notes", "more")
+update("twice_append_new", AGAIN, "a-2", "a-2", "--append-notes", "more", "--json")
+update("twice_append_beside", AGAIN, "a-1", "a-2", "a-1", "--append-notes", "more", "--json")
+update("twice_append_other_twice", AGAIN, "a-1", "a-2", "a-2", "--append-notes", "more", "--json")
+update("twice_append_there_and_level", AGAIN, "a-1", "a-1", "--append-notes", "more", "--priority", "2", "--json")
+update("twice_same_level", PAIR, "a-1", "a-1", "--priority", "2", "--json")
+update("twice_force", PAIR, "a-1", "a-1", "--force", "--json")
+# The guard on the other three texts, and on two at once
+for name, key in (("design", "design"), ("acceptance", "acceptance_criteria"), ("prerequisites", "prerequisites")):
+    option, long = "--" + key.replace("_", "-"), jsonl(issue("a-1", **{key: "abcde"}))
+    update(name + "_new", ONE, "a-1", option, "- [ ] x", "--json")
+    update(name + "_shrink", long, "a-1", option, "xy", "--json")
+    update(name + "_shrink_force", long, "a-1", option, "xy", "--force", "--json")
+    update(name + "_half", long, "a-1", option, "xyz", "--json")
+    update(name + "_clear", long, "a-1", option, "", "--json")
+    update(name + "_clear_force", long, "a-1", option, "", "--force", "--json")
+update("shrink_second", jsonl(issue("a-1", description="abcde", design="abcde")), "a-1", "--description", "abcde", "--design", "x", "--json")
+update("clear_empty", ONE, "a-1", "--description", "", "--design", "", "--notes", "", "--json")
+# --append-notes: one of two is blank
+update("append_blank_second", NOTED, "a-1", "--append-notes", "a", "--append-notes", " ", "--json")
+update("append_wide_blank", NOTED, "a-1", "--append-notes", "\u00a0", "--json")
+update("append_spaced", NOTED, "a-1", "--append-notes", " a ", "--append-notes", "b\n", "--json")
+update("append_inside", jsonl(issue("a-1", notes="more\nlast")), "a-1", "--append-notes", "more", "--json")
+update("append_longer", jsonl(issue("a-1", notes="ore")), "a-1", "--append-notes", "more", "--json")
+update("append_lines_there", jsonl(issue("a-1", notes="x\na\nb")), "a-1", "--append-notes", "a", "--append-notes", "b", "--json")
+# --force waives the guard and the blockers of a start, and nothing else of a claim
+update("claim_closed_force", CLOSED, "a-1", "--claim", "--force", "--json")
+update("claim_deferred_force", jsonl(issue("a-1", status="deferred")), "a-1", "--claim", "--force", "--json")
+update("claim_defer_later_force", jsonl(issue("a-1", defer_until=LATER)), "a-1", "--claim", "--force", "--json")
+update("claim_taken_force", jsonl(issue("a-1", assignee="ann")), "a-1", "--claim", "--actor", "bob", "--force", "--json")
+update("progress_blocked_force", BLOCKED_ONE, "a-1", "--status", "in_progress", "--force", "--json")
+update("transition_comment_same_force", ONE, "a-1", "--status", "open", "--transition-comment", "again", "--force", "--json")
+update("if_unchanged_other_force", ONE, "a-1", "--title", "t", "--if-unchanged", "2026-01-02T03:04:06Z", "--force", "--json")
+update("status_closed_force", ONE, "a-1", "--status", "closed", "--force", "--json")
+# A claim beside a status that alone would be refused
+for name, status in (("spaced", " open"), ("51", "s" * 51), ("closed", "Closed"), ("tombstone", "tombstone"), ("done", "done")):
+    update("claim_and_status_" + name, ONE, "a-1", "--claim", "--status", status, "--json")
+update("claim_and_assignee_201", ONE, "a-1", "--claim", "--assignee", "x" * 201, "--json")
+update("claim_and_assignee_empty", jsonl(issue("a-1", assignee="bob")), "a-1", "--claim", "--assignee", "", "--actor", "bob", "--json")
+# --if-unchanged where nothing else is written
+update("if_unchanged_same", ONE, "a-1", "--if-unchanged", T, "--json")
+update("if_unchanged_human", ONE, "a-1", "--if-unchanged", T)
+update("if_unchanged_append_there", AGAIN, "a-1", "--append-notes", "more", "--if-unchanged", T, "--json")
+update("if_unchanged_append_there_other", AGAIN, "a-1", "--append-notes", "more", "--if-unchanged", LATER, "--json")
+update("if_unchanged_missing", ONE, "a-9", "--if-unchanged", T, "--json")
+update("no_db_wisp_nothing", jsonl(issue("a-1"), issue("a-2", ephemeral=True)), "a-1", "--json", "--no-db")
+update("no_db_two", jsonl(issue("a-3"), issue("a-1"), issue("a-2")), "a-3", "a-2", "-s", "blocked", "--transition-comment", "c", "--no-db")
+update("no_db_tombstone", jsonl(issue("a-3"), issue("a-2", status="tombstone", deleted_at=T), issue("a-1")), "a-1", "--title", "t", "--json",
+       "--no-db")
+update("tombstone_order", jsonl(issue("a-3"), issue("a-2", status="tombstone", deleted_at=T), issue("a-1")), "a-3", "a-1", "--title", "t", "--json")
+# What no other case decides (PLANTED: a minus before more than zeros, the second text, nanoseconds, bytes for characters, the
+# second blocker)
+update("priority_p_minus_one", ONE, "a-1", "--priority", "P-1", "--json")
+update("title_blank_second", ONE, "a-1", "--description", "d", "--title", "", "--json")
+update("if_unchanged_other_fraction", jsonl(issue("a-1", updated_at="2026-01-02T03:04:05.123456789Z")), "a-1", "--title", "t",
+       "--if-unchanged", "2026-01-02T03:04:05.123456788Z", "--json")
+update("description_wide_old", jsonl(issue("a-1", description="\u00e9" * 4)), "a-1", "--description", "abc", "--json")
+update("claim_blocked_second", jsonl(issue("a-1", dependencies=[dep("a-1", "a-2"), dep("a-1", "a-3")]),
+                                     issue("a-2", status="closed", closed_at=T), issue("a-3")), "a-1", "--claim", "--json")
+# Every control character, and what looks like the end of one
+update("human_controls_each", jsonl(issue("a-1", title="\u0001\u0008\u000b\u000c\u000f\u0010\u001f \u007f\u0080\u0099\u009f\u00a0\u00c0\u0100\u4e2d")),
+       "a-1", "--priority", "1")
+update("human_force", ONE, "a-1", "--force")
+update("human_notes", NOTED, "a-1", "--notes", "other")
+update("human_append_empty_lines", jsonl(issue("a-1", notes="\n\n")), "a-1", "--append-notes", "x")
+update("human_append_ends_line", jsonl(issue("a-1", notes="a")), "a-1", "--append-notes", "b\n")
+update("human_two_append_nothing", AGAIN, "a-1", "a-2", "--append-notes", "x")
+
+
+
 def random_files():
     """Good files of random_cases.py, with fixed seeds: the export line on many shapes of issues (S12.8)."""
     import importlib.util
@@ -2476,9 +3093,793 @@ def random_files():
         text = jsonl(*rows)
         target = rng.choice([row["id"] for row in rows if row.get("status", "open").lower() != "tombstone"] or names)
         add(f"random_{seed}", text, target, "hi", "--json", *(["--no-db"] * (seed % 2)))
+    for seed in range(80):
+        rng = random.Random(2000 + seed)
+        names = ["a-%d" % i for i in range(1, rng.randint(2, 9))]
+        rows = [module.issue(rng, False, name, names) for name in names]
+        rng.shuffle(rows)
+        update(f"random_{seed}", jsonl(*rows), *module.change(rng, rows))
 
 
 random_files()
+
+# A draft for cases.py, behind the databases: it uses `case`, `bundle`, `stored`, `issue`, `jsonl`, `DATABASES`, `LOCKS`, `ONE`, `TWO`, `T`.
+# The oracle has to print the files after a `sync` (WRITES in legacy/oracle.py): `("sync",)`. Then a `--status` shows that it writes nothing.
+# ---- S15: sync --flush-only and sync --status
+
+FLUSH, STATUS = ["sync", "--flush-only"], ["sync", "--status"]
+
+
+def sync(name, text, *more, before=("@bundle",)):
+    """Both commands, `--status` in words and in JSON."""
+    case(f"sync_flush_{name}", text, [*before, *FLUSH, *more])
+    case(f"sync_status_{name}", text, [*before, *STATUS, *more])
+    if "--json" not in more:
+        case(f"sync_status_{name}_json", text, [*before, *STATUS, *more, "--json"])
+
+
+# The command line: which options change nothing, and in which order br finds two faults.
+for name, more in {
+    "json": ["--json"], "robot": ["--robot"], "quiet": ["-q"], "json_quiet": ["-q", "--json"], "no_db": ["--no-db"], "no_import": ["--no-auto-import"],
+    "no_flush": ["--no-auto-flush"], "allow_stale": ["--allow-stale"], "no_daemon": ["--no-daemon"], "actor": ["--actor", "x"], "color": ["--no-color"],
+    "timeout": ["--lock-timeout", "0"], "manifest": ["--manifest"], "orphans": ["--orphans", "strict"], "orphans_bad": ["--orphans", "x"],
+    "rename": ["--rename-prefix"], "external": ["--allow-external-jsonl"], "workers": ["--export-parallelism", "2"], "workers_none": ["--export-parallelism", "0"],
+    "workers_text": ["--export-parallelism", "x"], "policy": ["--error-policy", "best-effort"], "policy_core": ["--error-policy", "CORE", "--json"], "policy_short": ["--error-policy", "best", "--json"], "policy_under": ["--error-policy", "best_effort", "--json"], "policy_partial": ["--error-policy", "partial", "--json"], "policy_empty": ["--error-policy", ""], "policy_bad": ["--error-policy", "x"], "force": ["--force"],
+    "force_db": ["--force-db"], "dry_run": ["--dry-run"], "rebuild": ["--rebuild"], "merge": ["--merge"], "import": ["--import-only"],
+    "reconcile": ["--reconcile"], "witness": ["--witness"], "word": ["a-1"], "unknown": ["--nothing"], "format": ["--format", "json"], "skip": ["--skip-invalid-records"],
+    "apply": ["--apply"], "chunk": ["--witness-chunk-lines", "3"], "resolve": ["--resolve-source-id", "a-1"], "help": ["--help"],
+    "force_short": ["-f"], "expect": ["--expect-plan-sha256", "x"], "witness_workers": ["--witness-parallelism", "2"], "force_file": ["--force-jsonl"],
+    "dry_run_apply": ["--dry-run", "--apply"], "force_both": ["--merge", "--force-db", "--force-jsonl"], "force_and_db": ["--merge", "--force", "--force-db"],
+    "force_and_file": ["--merge", "--force", "--force-jsonl"], "witness_chunk": ["--witness", "--witness-chunk-lines", "3"],
+}.items():
+    sync("opt_" + name, stored("clean", ONE), *more)
+case("sync_no_mode", stored("clean", ONE), ["@bundle", "sync"])
+case("sync_both_modes", stored("clean", ONE), ["@bundle", *FLUSH, "--status"])
+case("sync_twice", stored("clean", ONE), ["@bundle", *FLUSH, "--flush-only"])
+case("sync_two_faults", stored("clean", ONE), ["@bundle", *FLUSH, "--status", "--dry-run"])
+case("sync_status_tty", stored("clean", ONE), ["@bundle", "@tty", *STATUS])
+case("sync_status_tty_json", stored("clean", ONE), ["@bundle", "@tty", *STATUS, "--json"])
+case("sync_flush_tty", stored("clean", ONE), ["@bundle", "@tty", *FLUSH])
+for name, value in (("BR_OUTPUT_FORMAT", "json"), ("BR_OUTPUT_FORMAT", "toon"), ("TOON_DEFAULT_FORMAT", "toon")):
+    case(f"sync_status_{name.lower()}_{value}", stored("clean", ONE), ["@bundle", f"@{name}={value}", *STATUS])
+    case(f"sync_flush_{name.lower()}_{value}", stored("clean", ONE), ["@bundle", f"@{name}={value}", *FLUSH])
+
+# Each database with the file that br left with it, and beside a changed one.
+for kind in DATABASES:
+    sync("db_" + kind, stored(kind, None))
+    case(f"sync_flush_db_{kind}_no_db", stored(kind, None), ["@bundle", *FLUSH, "--no-db"])
+    case(f"sync_status_db_{kind}_no_db_json", stored(kind, None), ["@bundle", *STATUS, "--no-db", "--json"])
+
+# The file beside a clean database.
+MARKS = {"start": "<<<<<<< HEAD\n", "middle": "=======\n", "end": ">>>>>>> b\n", "base": "|||||||\n", "six": "<<<<<<\n", "space": " =======\n", "eight": "========\n"}
+CHANGED_FILE = {
+    "gone": None, "empty": "", "blank_line": ONE + "\n", "no_newline": ONE[:-1], "crlf": ONE.replace("\n", "\r\n"), "spaces": ONE[:-1] + "  \n",
+    "added": ONE + jsonl(issue("b-9")), "later": jsonl(issue("a-1", title="Later", updated_at="2026-02-02T00:00:00Z")), "other": jsonl(issue("b-9")),
+    "twice": ONE + ONE, "not_json": ONE + "{\n", "number": ONE + "7\n", "no_id": ONE + "{}\n", "id_number": ONE + '{"id":7}\n', "bom": "\ufeff" + ONE,
+    "bytes": "hex:" + (ONE.encode() + b"\xff\n").hex(), "tomb": ONE + jsonl(issue("b-9", status="tombstone")), "wisp": ONE + jsonl(issue("a-wisp-3")),
+    "ephemeral": ONE + jsonl(issue("b-9", ephemeral=True)), **{"mark_" + name: ONE + mark for name, mark in MARKS.items()},
+    "mark_first": MARKS["middle"] + ONE, "mark_no_newline": ONE + "=======",
+}
+for name, text in CHANGED_FILE.items():
+    files = {"issues.jsonl": text} if text is not None else {}
+    held = bundle(**({path: data for path, data in DATABASES["clean"].items() if path != "issues.jsonl"} | files))
+    sync("file_" + name, held)
+    sync("alone_" + name, bundle(**files))  # with no database
+    sync("no_db_" + name, held, "--no-db")
+    sync("no_db_alone_" + name, bundle(**files), "--no-db")
+
+# What lies beside: the base file, which a flush keeps equal to the file, and what `--status` counts as an anomaly.
+for name, data in {"same": ONE, "other": "x\n", "empty": "", "longer": ONE + "\n", "link": "link:other", "dead": "link:none", "read": "mode:444:x\n", "none": "mode:0:x\n",
+                   "same_read": "mode:444:" + ONE, "same_open": "mode:666:" + ONE}.items():
+    case(f"sync_flush_base_{name}", stored("clean", ONE, **{"other": "x\n", "beads.base.jsonl": data}), ["@bundle", *FLUSH])
+case("sync_flush_base_folder", stored("clean", ONE, **{"beads.base.jsonl/x": "x\n"}), ["@bundle", *FLUSH])
+for name, files in {"wal_short": {"beads.db-wal": "x" * 9}, "wal_31": {"beads.db-wal": "x" * 31}, "wal_empty": {"beads.db-wal": ""}, "journal": {"beads.db-journal": "x"},
+                    "journal_empty": {"beads.db-journal": ""}, "lock": {".beads.lock": ""}, "shm_alone": {"beads.db-shm": "x"}}.items():
+    sync("beside_" + name, stored("settled", None, **files))
+    sync("without_" + name, stored("settled", None, **files), "--no-db", "--json")
+for name, files in {"wal_short": {"beads.db-wal": "x" * 9}, "journal": {"beads.db-journal": "x"}, "journal_empty": {"beads.db-journal": ""}, "shm": {"beads.db-shm": "x"}}.items():
+    sync("orphan_" + name, bundle(**{"issues.jsonl": ONE}, **files), "--json")
+    sync("orphan_no_db_" + name, bundle(**{"issues.jsonl": ONE}, **files), "--json", "--no-db")
+# With --no-db the anomalies are counted all the same: here all that go together.
+sync("no_db_foreign", bundle(**{"issues.jsonl": ONE, "beads.db": "x" * 40, "beads.db-shm": "", "beads.db-journal": ""}), "--no-db")
+sync("no_db_foreign_short", bundle(**{"issues.jsonl": ONE, "beads.db": "SQLite format 3"}), "--no-db")
+sync("no_db_foreign_empty", bundle(**{"issues.jsonl": ONE, "beads.db": ""}), "--no-db")
+sync("no_db_folder", bundle(**{"issues.jsonl": ONE, "beads.db/x": ""}), "--no-db")
+sync("no_db_nothing", bundle(**{}), "--no-db")
+sync("no_db_lone", bundle(**{"issues.jsonl": ONE, "beads.db": DATABASES["clean"]["beads.db"], "beads.db-shm": "x"}), "--no-db")
+sync("held_old", stored("clean", ONE, **{".beads.lock": "old:"}))  # beside_lock is a new one
+sync("held_old_no_db", bundle(**{"issues.jsonl": ONE, ".beads.lock": "old:"}), "--no-db")
+sync("held_old_alone", bundle(**{"issues.jsonl": ONE, ".beads.lock": "old:"}))
+sync("held_old_folder", stored("clean", ONE, **{".beads.lock/x": ""}))
+sync("no_db_nothing_more", bundle(**{"beads.db-wal": "x" * 9}), "--no-db")
+sync("beside_wal_short_marked", stored("settled", ONE + "=======\n", **{"beads.db-wal": "x" * 9, "beads.db-journal": ""}))
+sync("beside_all_dirty", stored("dirty", ONE + "=======\n", **{"beads.db-journal": ""}))
+for lock, path in LOCKS.items():
+    for kind, data in (("link", "link:other"), ("read", "mode:444:"), ("folder", "mode:755")):
+        files = {"other": "", path + ("/" if kind == "folder" else ""): data}
+        sync(f"lock_{lock}_{kind}", stored("clean", ONE, **files))
+        sync(f"without_lock_{lock}_{kind}", stored("clean", ONE, **files), "--no-db", "--json")
+        sync(f"alone_lock_{lock}_{kind}", bundle(**{"issues.jsonl": ONE}, **files), "--json")
+
+# How the folder is set up
+for name, files in {
+    "retention": {"metadata.json": '{"deletions_retention_days":30}'}, "retention_none": {"metadata.json": '{"deletions_retention_days":0}'},
+    "file_named": {"metadata.json": '{"jsonl_export":"other.jsonl"}', "other.jsonl": ONE}, "policy": {"policy.yaml": "close_policy: {}\n"}, "routes": {"routes.jsonl": ""},
+    "config_no_db": {"config.yaml": "no-db: true\n"}, "config_flush": {"config.yaml": "issue_prefix: a\nauto_flush: false\n"},
+    "config_history": {"config.yaml": "issue_prefix: a\nhistory_enabled: false\n"}, "config_bad": {"config.yaml": "a: [\n"},
+}.items():
+    sync("setup_" + name, stored("clean", ONE, **files))
+sync("setup_retention_tomb", stored("tomb", None, **{"metadata.json": '{"deletions_retention_days":30}'}))
+sync("db_tomb_kept", stored("tomb", None, **{"metadata.json": "{}\n"}))  # its last flush dropped a tombstone that had expired, and now none does
+for days in ("30", "0", "null", "9999"):  # rich has one, of the day before
+    files = {"metadata.json": '{"deletions_retention_days":%s}' % days}
+    name = {"30": "", "0": "_none", "null": "_null", "9999": "_long"}[days]
+    sync(f"setup_retention{name}_rich", stored("rich", None, **files))
+    case(f"sync_flush_setup_retention{name}_rich_no_db", stored("rich", None, **files), ["@bundle", *FLUSH, "--no-db"])
+    case(f"sync_flush_setup_retention{name}_long_ago", bundle(**{"issues.jsonl": ONE + jsonl(issue("b-9", status="tombstone", deleted_at=T))}, **files), ["@bundle", *FLUSH])
+case("sync_flush_no_folder", json.dumps({"x": ""}), ["@bundle", *FLUSH])
+case("sync_status_no_folder", json.dumps({"x": ""}), ["@bundle", *STATUS])
+sync("below", bundle(root={"sub/x": ""}, **{"issues.jsonl": ONE}), before=("@bundle", "@in=sub"))
+sync("env_no_db", stored("clean", ONE), before=("@bundle", "@BEADS_NO_DB=1"))
+# What br reads before and after the locks, and what stays behind when it fails there.
+for name, files in {"policy_bad": {"policy.yaml": "a: [\n"}, "policy_unknown": {"policy.yaml": "nothing: 1\n"}, "routes_bad": {"routes.jsonl": "{\n"},
+                    "routes_some": {"routes.jsonl": '{"prefix":"q-","path":"../q"}\n'}, "prefix_empty": {"config.yaml": 'issue_prefix: ""\n'},
+                    "metadata_bad": {"metadata.json": "{\n"}, "metadata_days": {"metadata.json": '{"deletions_retention_days":"x"}'}}.items():
+    sync("setup_" + name, stored("clean", ONE, **files))
+    sync("setup_no_db_" + name, stored("clean", ONE, **files), "--no-db", "--json")
+    sync("setup_alone_" + name, bundle(**({"issues.jsonl": ONE} | files)), "--json")
+for name, text in {"clean": stored("clean", ONE), "dirty": stored("dirty", None), "changed": stored("clean", ONE + jsonl(issue("b-9"))), "alone": bundle(**{"issues.jsonl": ONE}),
+                   "marked": stored("clean", ONE + "=======\n"), "base_link": stored("clean", ONE, **{"other": "", "beads.base.jsonl": "link:other"}),
+                   "nothing": bundle(), "gone": bundle(**{path: data for path, data in DATABASES["clean"].items() if path != "issues.jsonl"})}.items():
+    case(f"sync_flush_faults_{name}", text, ["@bundle", *FLUSH, "--error-policy", "x"])
+    case(f"sync_flush_faults_{name}_no_db", text, ["@bundle", *FLUSH, "--error-policy", "x", "--no-db"])
+
+# What stands beside the file, as a `list` met it: which locks each of the two leaves, and whether it answers at all.
+MET = {name: text for name, _, text in CASES}
+# Both programs fail a flush beside these, and leave other lock files (DISC-027).
+OTHER_LOCKS = ("head_free_both", "freed_many", "freed_leaf_table", "freed_leaf_index", "empty", "extended_later", "nothing_wal_gone")
+for state in ("clean_cert_x wal_cert_dead wal_cert_moved wal_cert_broken wal_cert_folder clean_cert_torn clean_cert_flipped clean_wal_header_cert_x "
+              "clean_wal_empty_index_done settled_wal_gone_index_done settled_wal_right_size page_issues page_issues_index page_comments_issue "
+              "page_comments_issue_later journal_read head_write_version_1 head_read_version_1 head_write_version_3 head_versions_0 head_page_size_1 "
+              "head_schema_18 page_metadata page_metadata_cell page_sequence head_free_both freed_many freed_leaf_table freed_leaf_index empty extended extended_later nothing_wal_gone not_sqlite main_alone "
+              "main_broken main_empty main_moved main_dead main_folder link link_wal wal_gone wal_empty shm_broken openers_folder lock_openers_link_later "
+              "clean_loose clean_loose_later settled_loose settled_index_gone settled_wal_header_index_gone clean_wal_short_index_gone").split():
+    for word, command in (("flush", FLUSH), ("status", STATUS)):
+        if word == "status" or state not in OTHER_LOCKS:
+            case(f"sync_{word}_state_{state}", MET["db_list_" + state], ["@bundle", *command, "--json"])
+sync("setup_file_pipe", bundle(**{"issues.jsonl": "fifo:"}), "--json")
+sync("setup_file_pipe_db", stored("clean", "fifo:"), "--json")
+sync("setup_file_pipe_db_no_db", stored("clean", "fifo:"), "--json", "--no-db")
+for state in ("mode_folder_read_locks", "file_folder", "link_file", "link_file_dead"):
+    for word, command in (("flush", FLUSH), ("status", STATUS)):
+        case(f"sync_{word}_state_{state}", MET["setup_list_" + state], ["@bundle", *command, "--json"])
+# A row that can't be read beside a lock of the openers that can't be opened, and what a crash leaves of a certificate.
+for name, files in {"rows_and_openers": {LOCKS["openers"]: "mode:444:"}, "rows_and_transition": {LOCKS["transition"]: "mode:444:"}}.items():
+    sync(f"state_{name}", json.dumps(json.loads(MET["db_list_page_issues"]) | {".beads/" + path: data for path, data in files.items()}), "--json")
+# The file's name is a link's, to a file that the database knows.
+sync("db_behind_a_link", stored("clean", "link:data.jsonl", **{"data.jsonl": ONE}))
+sync("db_behind_a_link_no_db", stored("clean", "link:data.jsonl", **{"data.jsonl": ONE}), "--no-db", "--json")
+
+
+# ---- `close`, which is a status, a time and a reason, if nothing holds the issue open
+def close(name, text, *words, before=()):
+    case("close_" + name, text, [*before, "close", *words])
+
+
+def held(id_, by, type_="blocks", **more):
+    """An issue with a link of this type to another."""
+    return issue(id_, dependencies=[dep(id_, by, type_)], **more)
+
+
+close("one", ONE, "a-1", "--json")
+close("one_human", ONE, "a-1")
+close("one_robot", ONE, "a-1", "--robot")
+close("one_quiet", ONE, "a-1", "-q")
+close("one_json_quiet", ONE, "a-1", "--json", "-q")
+close("one_no_db", ONE, "a-1", "--json", "--no-db")
+close("two", PAIR, "a-2", "a-1", "--json")
+close("two_human", PAIR, "a-2", "a-1")
+close("upper", ONE, "A-1", "--json")
+close("twice", PAIR, "a-1", "a-1", "--json")
+close("twice_upper", PAIR, "a-1", "A-1", "--json")
+close("unknown", ONE, "a-9", "--json")
+close("unknown_beside", PAIR, "a-1", "a-9", "--json")
+close("unknown_beside_force", PAIR, "a-1", "a-9", "--force", "--json")
+close("empty_file", "", "a-1", "--json")
+# The reason: `done` if none is given
+for name, reason in {"text": "Fixed in 1.2", "empty": "", "blank": "  ", "spaces": " x ", "dash": "-x", "lines": "a\nb\n", "tab": "a\tb", "control": "a\1b\x7f",
+                     "wide": "\u00e9\u2028\U0001f600", "quote": 'a "b" \\ c', "long": "r" * 60000, "too_long": "r" * 70000}.items():
+    close("reason_" + name, ONE, "a-1", "--reason", reason, "--json")
+    if "long" not in name:
+        close(f"reason_{name}_human", ONE, "a-1", "-r", reason)
+close("reason_is", ONE, "a-1", "--reason=x", "--json")
+close("reason_short_joined", ONE, "a-1", "-rx", "--json")
+close("reason_twice", ONE, "a-1", "--reason", "x", "--reason", "y", "--json")
+close("reason_none", ONE, "a-1", "--reason")
+close("reason_there", jsonl(issue("a-1", close_reason="old", closed_by_session="s")), "a-1", "--json")
+close("reason_two", PAIR, "a-1", "a-2", "--reason", "both", "--json")
+close("reason_first", ONE, "--reason", "x", "a-1", "--json")
+close("title_control", jsonl(issue("a-1", title="a\1b\x1b[1m")), "a-1")
+# What isn't open: `br` skips it, and ends with 3
+for status, more in {"closed": {"closed_at": T}, "tombstone": {"deleted_at": T}, "in_progress": {}, "blocked": {}, "deferred": {}, "pinned": {}, "hooked": {}, "draft": {},
+                     "waiting": {}}.items():
+    close("status_" + status, jsonl(issue("a-1", status=status, **more)), "a-1", "--json")
+    close(f"status_{status}_force", jsonl(issue("a-1", status=status, **more)), "a-1", "--force", "--json")
+close("status_closed_human", jsonl(issue("a-1", status="closed", closed_at=T)), "a-1")
+close("status_closed_beside", jsonl(issue("a-1", status="closed", closed_at=T), issue("a-2")), "a-1", "a-2", "--json")
+close("status_closed_beside_no_db", jsonl(issue("a-1", status="closed", closed_at=T), issue("a-2")), "a-1", "a-2", "--json", "--no-db")
+close("status_open_closed_at", jsonl(issue("a-1", closed_at=T)), "a-1", "--json")
+close("wisp", jsonl(issue("a-1", ephemeral=True)), "a-1", "--json")
+close("wisp_no_db", jsonl(issue("a-1", ephemeral=True)), "a-1", "--json", "--no-db")
+close("template", jsonl(issue("a-1", is_template=True)), "a-1", "--json")
+close("pinned", jsonl(issue("a-1", pinned=True)), "a-1", "--json")
+close("full", jsonl(issue("a-1", description="d", notes="n", design="e", acceptance_criteria="c", assignee="x", owner="o", labels=["k"], due_at=LATER, defer_until=LATER,
+                          priority=0, issue_type="bug", estimated_minutes=5, external_ref="E-1", comments=[comment("a-1")])), "a-1", "--json")
+# Blockers: each type of link, each status of the blocker, and those that are closed along with it
+for type_ in ("blocks", "conditional-blocks", "waits-for", "related", "parent-child", "discovered-from", "duplicates", "odd"):
+    close(f"link_{type_.replace('-', '_')}", jsonl(issue("a-1"), held("a-2", "a-1", type_)), "a-2", "--json")
+    close(f"link_{type_.replace('-', '_')}_other_end", jsonl(issue("a-1"), held("a-2", "a-1", type_)), "a-1", "--json")
+    close(f"link_{type_.replace('-', '_')}_both", jsonl(issue("a-1"), held("a-2", "a-1", type_)), "a-1", "a-2", "--json")
+for status, more in {"closed": {"closed_at": T}, "tombstone": {"deleted_at": T}, "in_progress": {}, "deferred": {}, "pinned": {}}.items():
+    close("blocker_" + status, jsonl(issue("a-1", status=status, **more), held("a-2", "a-1")), "a-2", "--json")
+close("blocker_template", jsonl(issue("a-1", is_template=True), held("a-2", "a-1")), "a-2", "--json")
+close("blocker_wisp", jsonl(issue("a-1", ephemeral=True), held("a-2", "a-1")), "a-2", "--json")
+close("blocker_nobody", jsonl(held("a-2", "a-404")), "a-2", "--json")
+close("blocker_external", jsonl(held("a-2", "external:p:c")), "a-2", "--json")
+close("blocked_force", jsonl(issue("a-1"), held("a-2", "a-1")), "a-2", "--force", "--json")
+close("blocked_force_human", jsonl(issue("a-1"), held("a-2", "a-1")), "a-2", "-f")
+close("blocked_human", jsonl(issue("a-1"), held("a-2", "a-1")), "a-2")
+CHAIN = jsonl(issue("a-1"), held("a-2", "a-1"), held("a-3", "a-2"))
+close("chain", CHAIN, "a-3", "a-2", "a-1", "--json")
+close("chain_without_the_first", CHAIN, "a-3", "a-2", "--json")
+close("chain_without_the_middle", CHAIN, "a-3", "a-1", "--json")
+close("cycle", jsonl(held("a-1", "a-2"), held("a-2", "a-1")), "a-1", "a-2", "--json")
+close("cycle_one", jsonl(held("a-1", "a-2"), held("a-2", "a-1")), "a-1", "--json")
+# Children: by a link, also of an issue that is closed along, and by a dot in the id
+CHILD = jsonl(issue("a-1"), held("a-2", "a-1", "parent-child"))
+close("parent", CHILD, "a-1", "--json")
+close("parent_force", CHILD, "a-1", "--force", "--json")
+close("parent_with_its_child", CHILD, "a-2", "a-1", "--json")
+close("parent_epic", jsonl(issue("a-1", issue_type="epic"), held("a-2", "a-1", "parent-child")), "a-1", "--json")
+for status, more in {"closed": {"closed_at": T}, "tombstone": {"deleted_at": T}, "deferred": {}, "blocked": {}, "in_progress": {}}.items():
+    close("parent_of_" + status, jsonl(issue("a-1"), held("a-2", "a-1", "parent-child", status=status, **more)), "a-1", "--json")
+    close("dotted_" + status, jsonl(issue("a-1"), issue("a-1.1", status=status, **more)), "a-1", "--json")
+close("parent_of_template", jsonl(issue("a-1"), held("a-2", "a-1", "parent-child", is_template=True)), "a-1", "--json")
+close("parent_of_wisp", jsonl(issue("a-1"), held("a-2", "a-1", "parent-child", ephemeral=True)), "a-1", "--json")
+close("child_of_blocked", jsonl(issue("a-0"), held("a-1", "a-0"), held("a-2", "a-1", "parent-child")), "a-2", "--json")
+close("child_of_blocked_and_blocked", jsonl(issue("a-0"), held("a-1", "a-0"), issue("a-2", dependencies=[dep("a-2", "a-1", "parent-child"), dep("a-2", "a-0", "blocks")])),
+      "a-2", "--json")
+close("child_of_deferred", jsonl(issue("a-1", status="deferred"), held("a-2", "a-1", "parent-child")), "a-2", "--json")
+DOTTED = jsonl(issue("a-1"), issue("a-1.1"))
+close("dotted", DOTTED, "a-1", "--json")
+close("dotted_force", DOTTED, "a-1", "--force", "--json")
+close("dotted_both", DOTTED, "a-1", "a-1.1", "--json")
+close("dotted_child", DOTTED, "a-1.1", "--json")
+close("dotted_template", jsonl(issue("a-1"), issue("a-1.1", is_template=True)), "a-1", "--json")
+close("dotted_grandchild", jsonl(issue("a-1"), issue("a-1.1.1")), "a-1", "--json")
+close("dotted_upper", jsonl(issue("a-1"), issue("A-1.1")), "a-1", "--json")
+close("dotted_nothing_behind", jsonl(issue("a-1"), issue("a-1.")), "a-1", "--json")
+close("dotted_two_dots", jsonl(issue("a-1"), issue("a-1..1")), "a-1", "--json")
+close("dotted_longer", jsonl(issue("a-1"), issue("a-11.1")), "a-1", "--json")
+close("dotted_without_dot", jsonl(issue("a-1"), issue("a-12")), "a-1", "--json")
+close("dotted_wildcard", jsonl(issue("a_1"), issue("ab1.1")), "a_1", "--json")
+close("dotted_percent", jsonl(issue("a%1"), issue("abc1.1")), "a%1", "--json")
+close("dotted_both_held", jsonl(issue("a-1"), held("a-1.1", "a-2"), issue("a-2")), "a-1", "a-1.1", "--json")
+# The other options
+close("comment", ONE, "a-1", "--transition-comment", "why", "--json")
+close("comment_human", ONE, "a-1", "--transition-comment", "why", "--reason", "x")
+close("comment_two", PAIR, "a-1", "a-2", "--transition-comment", "why", "--json")
+close("comment_blank", ONE, "a-1", "--transition-comment", " ", "--json")
+close("comment_spaces", ONE, "a-1", "--transition-comment", " why \n", "--json")
+close("comment_beside", TALKED, "a-2", "--transition-comment", "why", "--json")
+close("comment_skipped", jsonl(issue("a-1", status="closed", closed_at=T)), "a-1", "--transition-comment", "why", "--json")
+close("comment_actor", ONE, "a-1", "--transition-comment", "why", "--actor", "ann", "--json")
+for name, text in {"text": "s1", "empty": "", "blank": " "}.items():
+    close("session_" + name, ONE, "a-1", "--session", text, "--json")
+close("attribution", ONE, "a-1", "--agent-name", "n", "--harness", "h", "--model", "m", "--json")
+close("attribution_blank", ONE, "a-1", "--agent-name", " ", "--json")
+close("attribution_env", ONE, "a-1", "--json", before=["@BR_AGENT_NAME=n", "@BR_HARNESS=h", "@BR_MODEL=m"])
+close("bypass", ONE, "a-1", "--bypass-policy", "--json")
+close("bypass_reason", ONE, "a-1", "--bypass-policy", "--bypass-reason", "x", "--json")
+close("bypass_reason_alone", ONE, "a-1", "--bypass-reason", "x", "--json")
+close("next", CHAIN, "a-1", "--suggest-next", "--json")
+close("next_human", CHAIN, "a-1", "--suggest-next")
+close("next_two", PAIR, "a-1", "a-2", "--suggest-next", "--json")
+for name, words in {"lock_timeout": ["--lock-timeout", "0"], "no_import": ["--no-auto-import"], "no_flush": ["--no-auto-flush"], "allow_stale": ["--allow-stale"],
+                    "no_daemon": ["--no-daemon"], "no_color": ["--no-color"], "unknown": ["--status", "closed"], "help": ["--help"]}.items():
+    close("opt_" + name, ONE, "a-1", *words, "--json")
+# Without an id it is the issue that the same actor touched last, and only in words
+for name, touched in {"mine": "a-2\nunknown\n", "other": "a-2\nme\n", "gone": "a-9\nunknown\n"}.items():
+    close("no_id_" + name, bundle(**{"issues.jsonl": PAIR, "last-touched": touched}), before=["@bundle"])
+    close(f"no_id_{name}_json", bundle(**{"issues.jsonl": PAIR, "last-touched": touched}), "--json", before=["@bundle"])
+close("no_id_untouched", PAIR)
+# What `br` finds wrong with a question before it opens anything: then it doesn't take the file's lock, also with `--no-db`
+for name, words in {"next_two": ["a-1", "a-2", "--suggest-next"], "next_twice": ["a-1", "a-1", "--suggest-next"], "bypass": ["a-1", "--bypass-policy"],
+                    "bypass_blank": ["a-1", "--bypass-policy", "--bypass-reason", " "], "bypass_reason": ["a-1", "--bypass-reason", "x"], "no_id": [],
+                    "no_id_json": ["--json"]}.items():
+    close("wrong_" + name, PAIR, *words)
+    close(f"wrong_{name}_no_db", PAIR, *words, "--no-db")
+for name, words in {"closed": ["a-1", "-s", "Closed"], "tombstone": ["a-1", "-s", "tombstone"], "closed_claim": ["a-1", "-s", "closed", "--claim"],
+                    "unchanged_two": ["a-1", "a-2", "--title", "x", "--if-unchanged", T], "file": ["a-1", "--description-file", "none"],
+                    "no_id": ["--title", "x"], "no_id_json": ["--title", "x", "--json"], "session": ["a-1", "--title", "x", "--session", "s"],
+                    "level": ["a-1", "-p", "9"], "title": ["a-1", "--title", ""]}.items():
+    update("wrong_" + name, PAIR, *words)
+    update(f"wrong_{name}_no_db", PAIR, *words, "--no-db")
+# `br` closes one of the two (DISC-028), copies the file into the history, and then finds that it would lose a wisp. If it can close none, there is
+# no copy, and none if one of the ids isn't there or comes twice, which it finds first.
+for name, words in {"beside": ["a-1", "a-2"], "beside_first": ["a-2", "a-1"], "alone": ["a-2"], "twice": ["a-1", "a-1"], "beside_nobody": ["a-9", "a-1"],
+                    "beside_gone": ["a-6", "a-1"], "beside_capital": ["A-1", "a-2"],
+                    "beside_the_wisp": ["a-wisp-3", "a-1"], "the_wisp": ["a-wisp-3"], "held": ["a-4", "a-2"], "held_and_free": ["a-4", "a-1", "a-2"]}.items():
+    close(f"closed_{name}_and_a_wisp_no_db", jsonl(issue("a-1"), issue("a-2", status="closed", closed_at=T), issue("a-wisp-3"), held("a-4", "a-5"), issue("a-5"),
+                                                     issue("a-6", status="tombstone", deleted_at=T)), *words, "--no-db")
+close("twice_force", PAIR, "a-1", "a-1", "--force", "--json")
+close("id_part", ONE, "1", "--json")
+close("id_prefix", ONE, "a", "--json")
+close("actor_long", ONE, "a-1", "--actor", "x" * 300, "--json")
+close("comment_actor_long", ONE, "a-1", "--transition-comment", "why", "--actor", "x" * 201, "--json")
+close("comment_actor_200", ONE, "a-1", "--transition-comment", "why", "--actor", "x" * 200, "--json")
+close("created_later", jsonl(issue("a-1", created_at="2027-01-01T00:00:00Z", updated_at="2027-01-01T00:00:00Z")), "a-1", "--json")
+close("created_now", jsonl(issue("a-1", created_at="2026-09-21T14:13:20Z", updated_at="2026-09-21T14:13:20Z")), "a-1", "--json")
+# What an open issue says of an end that it didn't have, or no longer has
+close("open_deleted_by", jsonl(issue("a-1", deleted_by="d", delete_reason="r")), "a-1", "--json")
+close("open_deleted_at", GONE, "a-1", "--json")
+close("open_bypassed", OPEN_PASSED, "a-1", "--json")
+close("session_empty_there", jsonl(issue("a-1", closed_by_session="s")), "a-1", "--session", "", "--json")
+# A status that reads as one of `br`'s own words
+close("blocker_status_child_open", jsonl(issue("a-1", status="child-open"), held("a-2", "a-1")), "a-2", "--json")
+close("blocker_status_parent_blocked", jsonl(issue("a-1", status="parent-blocked"), held("a-2", "a-1")), "a-2", "--json")
+close("parent_epic_of_template", jsonl(issue("a-1", issue_type="epic"), held("a-2", "a-1", "parent-child", is_template=True)), "a-1", "--json")
+close("parent_epic_of_closed", jsonl(issue("a-1", issue_type="epic"), held("a-2", "a-1", "parent-child", status="closed", closed_at=T)), "a-1", "--json")
+close("parent_of_two", jsonl(issue("a-1"), held("a-2", "a-1", "parent-child", status="closed", closed_at=T), held("a-3", "a-1", "parent-child")), "a-1", "--json")
+close("blocked_by_two", jsonl(issue("a-1", status="closed", closed_at=T), issue("a-2"), issue("a-3", dependencies=[dep("a-3", "a-1"), dep("a-3", "a-2")])), "a-3", "--json")
+close("dotted_other_status", jsonl(issue("a-1"), issue("a-1.1", status="review")), "a-1", "--json")
+close("dotted_two", jsonl(issue("a-1"), issue("a-1.1"), issue("a-1.2")), "a-1", "a-1.1", "--json")
+close("dotted_shorter", jsonl(issue("a-1"), issue("a-1.1")), "a-1.1", "--json")
+close("dotted_grandchild_of_two", jsonl(issue("a-1.1"), issue("a-1.1.2")), "a-1.1", "--json")
+close("bypass_reason_blank", ONE, "a-1", "--bypass-policy", "--bypass-reason", " ", "--json")
+close("bypass_reason_blank_alone", ONE, "a-1", "--bypass-reason", " ", "--json")
+# What is free after it: open or in progress, by priority and then the newest
+FREES = jsonl(issue("a-1"), held("a-2", "a-1"), held("a-3", "a-1", priority=1), held("a-4", "a-1", created_at="2026-01-03T00:00:00Z", updated_at="2026-01-03T00:00:00Z"),
+              held("a-5", "a-1", status="in_progress", title="b\1 \"q\""), held("a-6", "a-1", status="deferred"), held("a-7", "a-1", status="blocked"), held("a-8", "a-1", is_template=True),
+              issue("a-9", dependencies=[dep("a-9", "a-1"), dep("a-9", "a-2")]), held("a-10", "a-9", "parent-child"), held("a-11", "a-2", "parent-child"), issue("a-12"), held("a-13", "a-12"))
+for name, words in {"json": ["--json"], "robot": ["--robot"], "human": [], "quiet": ["-q"], "quiet_json": ["-q", "--json"], "no_db": ["--json", "--no-db"],
+                    "reason": ["--json", "--reason", "x"]}.items():
+    close("next_many_" + name, FREES, "a-1", "--suggest-next", *words)
+close("next_nothing", PAIR, "a-1", "--suggest-next", "--json")
+close("next_nothing_human", PAIR, "a-1", "--suggest-next")
+close("next_forced", CHAIN, "a-2", "--suggest-next", "--force", "--json")
+close("next_epic", jsonl(issue("a-1", issue_type="epic"), held("a-2", "a-1", "parent-child")), "a-2", "--suggest-next", "--json")
+close("next_epic_still", jsonl(issue("a-1", issue_type="epic"), held("a-2", "a-1", "parent-child"), held("a-3", "a-1", "parent-child")), "a-2", "--suggest-next", "--json")
+close("next_skipped", CHAIN, "a-2", "--suggest-next", "--json")
+close("next_no_id", bundle(**{"issues.jsonl": PAIR, "last-touched": "a-2\nunknown\n"}), "--suggest-next", before=["@bundle"])
+close("next_comment", CHAIN, "a-1", "--suggest-next", "--transition-comment", "why", "--json")
+# How it is shown
+close("env_json", ONE, "a-1", before=["@BR_OUTPUT_FORMAT=json"])
+close("env_toon", ONE, "a-1", before=["@BR_OUTPUT_FORMAT=toon"])
+close("tty", ONE, "a-1", before=["@tty"])
+close("tty_plain", ONE, "a-1", before=["@tty", "@TERM=dumb"])
+close("tty_no_color", ONE, "a-1", before=["@tty", "@NO_COLOR=1"])
+close("tty_json", ONE, "a-1", "--json", before=["@tty"])
+close("tty_quiet", ONE, "a-1", "-q", before=["@tty"])
+close("tty_next", CHAIN, "a-1", "--suggest-next", before=["@tty"])
+# The folder: what stands beside the file, as for `update`
+close("policy", configured("", **{"policy.yaml": "workflow:\n  statuses: [open, in_progress]\n"}), "a-1", "--json", before=["@bundle"])
+close("policy_broken", configured("", **{"policy.yaml": "a: b: c\n"}), "a-1", "--json", before=["@bundle"])
+close("policy_bypass", configured("", **{"policy.yaml": "workflow:\n  statuses: [open, in_progress]\n"}), "a-1", "--bypass-policy",
+      "--bypass-reason", "x", "--json", before=["@bundle"])
+close("inherited", configured("inherited_context:\n  - x\n"), "a-1", "--json", before=["@bundle"])
+close("below", configured(""), "a-1", "--json", before=["@bundle", "@in=sub"])
+close("no_file", bundle(), "a-1", "--json", before=["@bundle"])
+for kind, text in (("clean", ONE), ("dirty", ONE), ("newer", FILE), ("kept", FILE)):
+    close("db_" + kind, stored(kind, text), "a-1", "--json", before=["@bundle"])
+close("db_other_file", stored("clean", OTHER), "a-1", "--json", before=["@bundle"])
+for word in ("no_auto_import", "allow_stale"):
+    close("db_clean_" + word, stored("clean", ONE), "a-1", "--json", "--" + word.replace("_", "-"), before=["@bundle"])
+for name, text in CHANGED.items():
+    close("db_lived_agreed_" + name, stored("lived_agreed", text), "a-1", "--force", "--json", before=["@bundle"])
+# An issue that only the database has can be a child of the closed one, or wait for it, and `br` knows both from its database. Each case
+# takes the line of one issue out of the file. A trial asked 990 such questions: 33 issues
+# that the file lacks, three files, ten commands.
+LONE = {row["id"]: row for row in map(json.loads, BYTES[DATABASES["lone"]["issues.jsonl"]].decode().splitlines())}
+for gone, asked in (("a-1.1", ("a-1", "A-1", "a-4")), ("a-3", ("a-2", "A-2", "a-6")), ("a-5", ("a-4", "a-6")), ("a-6", ("a-1", "a-2", "a-3", "a-4")), ("", ("a-1", "a-2", "a-4"))):
+    text = jsonl(*(row for id_, row in LONE.items() if id_ != gone))
+    name = f"db_lone_{as_name(gone).replace('.', '_') or 'none'}"
+    for id_ in asked:
+        for word, flags in (("", ()), ("_next", ("--suggest-next",)), ("_force", ("--force",)), ("_force_next", ("--force", "--suggest-next")),
+                            ("_no_db", ("--no-db",)), ("_no_import", ("--no-auto-import",))):
+            close(f"{name}_{as_name(id_)}{word}", stored("lone", text), id_, "--json", *flags, before=["@bundle"])
+    add(f"{name}_{as_name(asked[0])}", stored("lone", text), asked[0], "hi", "--json", before=["@bundle"])
+    update(f"{name}_{as_name(asked[0])}", stored("lone", text), asked[0], "-s", "in_progress", "--json", before=["@bundle"])
+    update(f"{name}_{as_name(asked[0])}_claim", stored("lone", text), asked[0], "--claim", "--json", before=["@bundle"])
+# An id that only begins as the closed one does is no child's.
+close("db_wide_less", stored("wide", jsonl(*(line for line in BYTES[DATABASES["wide"]["issues.jsonl"]].decode().splitlines() if '"a-10"' not in line))),
+      "a-1", "--json", before=["@bundle"])
+for id_ in ("a-1", "a-4"):
+    close(f"db_lone_upper_{as_name(id_)}", stored("lone_upper", jsonl(*(row for one, row in LONE.items() if one != "a-1.1"))), id_, "--json", before=["@bundle"])
+close("db_lone_two", stored("lone", jsonl(*(row for id_, row in LONE.items() if id_ != "a-3"))), "a-1.1", "a-2", "--json", before=["@bundle"])
+close("db_lived_agreed_later_no_id", stored("lived_agreed", CHANGED["later"], **{"last-touched": "a-1\nunknown\n"}), "--force", before=["@bundle"])
+for name, ids in (("later", ("a-1", "a-2")), ("new", ("a-9", "a-1")), ("less_tomb", ("a-4",))):
+    close("_".join(("db_lived_agreed", name, *map(as_name, ids))), stored("lived_agreed", CHANGED[name]), *ids, "--json", before=["@bundle"])
+# What holds an issue open br reads from its table of who waits, and it believes that one, as `update` does (S13.3.5)
+for kind in (kind for kind in DATABASES if kind == "rich" or kind.startswith("rich_waits")):
+    for id_ in ("a-1", "a-2", "a-3", "a-4"):
+        close(f"db_{kind}_{as_name(id_)}", stored(kind, None), id_, "--json", before=["@bundle"])
+        close(f"db_{kind}_{as_name(id_)}_force", stored(kind, None), id_, "--force", "--json", before=["@bundle"])
+        close(f"db_{kind}_{as_name(id_)}_next", stored(kind, None), id_, "--force", "--suggest-next", "--json", before=["@bundle"])
+    close(f"db_{kind}_all", stored(kind, None), "a-4", "a-3", "a-2", "a-1", "--json", before=["@bundle"])
+    lines = BYTES[DATABASES[kind]["issues.jsonl"]].decode().splitlines()
+    for id_ in ("a-2", "a-4"):
+        close(f"db_{kind}_moved_{as_name(id_)}", stored(kind, jsonl(*reversed(lines))), id_, "--json", before=["@bundle"])
+        close(f"db_{kind}_moved_{as_name(id_)}_no_import", stored(kind, jsonl(*reversed(lines))), id_, "--json", "--no-auto-import", before=["@bundle"])
+    close(f"db_{kind}_moved_next", stored(kind, jsonl(*reversed(lines))), "a-1", "--force", "--suggest-next", "--json", before=["@bundle"])
+
+
+# ---- S17: `create`, whose id is made of its text and of the clock
+def create(name, text, *words, before=()):
+    case("create_" + name, text, [*before, "create", *words])
+
+
+def id_of(title, nonce=0, size=3, slug="", description="", creator="unknown"):
+    """The id that `br` gives an issue at the oracle's time (S17.3, S17.4)."""
+    fields = (title, description, creator, str(1790000000 * 10**9), str(nonce))
+    number, text = int.from_bytes(hashlib.sha256("".join(f"{len(one.encode())}:{one}" for one in fields).encode()).digest()[:8], "big"), ""
+    for _ in range(size):
+        number, digit = divmod(number, 36)
+        text = "0123456789abcdefghijklmnopqrstuvwxyz"[digit] + text
+    return f"zz-{slug}{'-' * bool(slug)}{text}"
+
+
+def crowd(count, *more, **fields):
+    return jsonl(*(issue(f"a-{n}", **fields) for n in range(1, count + 1)), *more)
+
+
+BURIED = {"status": "tombstone", "deleted_at": "2026-01-03T03:04:05Z"}
+SHUT_ONE = {"status": "closed", "closed_at": "2026-01-03T03:04:05Z"}
+TEN = [issue(id_of("New", nonce)) for nonce in range(10)]
+for name, text, words in (
+        # What is said, and where the title stands
+        ("plain", ONE, ["New one"]), ("empty_file", "", ["New"]), ("title_option", ONE, ["--title", "New one"]), ("both_titles", ONE, ["One", "--title", "Two"]),
+        ("no_title", ONE, []), ("title_empty", ONE, [""]), ("title_option_empty", ONE, ["--title", ""]), ("title_blank", ONE, ["  "]), ("title_padded", ONE, [" New "]),
+        ("title_500", ONE, ["n" * 500]), ("title_501", ONE, ["n" * 501]), ("title_wide_500", ONE, ["\u00e9" * 500]), ("title_lines", ONE, ["New\nline"]),
+        ("title_escapes", ONE, ['q"b\\s/ \t\x01\x7f \u00e9 \U0001f600 \u2028 </script>']), ("two_words", ONE, ["New", "one"]),
+        # Every field
+        ("all", PAIR, ["New", "-t", "bug", "-p", "1", "-d", "text", "-a", "ann", "--owner", "bob", "-l", "x,y", "--parent", "a-1", "--deps", "a-2", "-e", "30",
+                       "--external-ref", "gh-1", "-s", "in_progress", "--acceptance-criteria", "ac", "--prerequisites", "pre"]),
+        ("description_empty", ONE, ["New", "-d", ""]), ("description_blank", ONE, ["New", "-d", "  "]), ("description_lines", ONE, ["New", "-d", "- a\n- b\r\n"]),
+        ("description_wide", ONE, ["New", "-d", "Gr\u00f6\u00dfe"]), ("body", ONE, ["New", "--body", "text"]), ("acceptance", ONE, ["New", "--acceptance", "- [ ] x"]),
+        ("description_dash", ONE, ["New", "--description", "-x"]), ("description_long", ONE, ["New", "-d", "x" * 102400]), ("description_too_long", ONE, ["New", "-d", "x" * 102401]),
+        ("acceptance_empty", ONE, ["New", "--acceptance-criteria", ""]), ("prerequisites_empty", ONE, ["New", "--prerequisites", ""]),
+        ("prerequisites_dash", ONE, ["New", "--prerequisites", "- x"]),
+        ("priority_p1", ONE, ["New", "-p", "P1"]), ("priority_small_p", ONE, ["New", "-p", "p0"]), ("priority_blank", ONE, ["New", "-p", " 1"]), ("priority_bad", ONE, ["New", "-p", "7"]),
+        ("priority_word", ONE, ["New", "-p", "high"]), ("priority_empty", ONE, ["New", "-p", ""]),
+        ("type_capital", ONE, ["New", "-t", "BUG"]), ("type_blank", ONE, ["New", "-t", "bug "]), ("type_empty", ONE, ["New", "-t", ""]), ("type_custom", ONE, ["New", "-t", "Spike"]),
+        ("type_50", ONE, ["New", "-t", "t" * 50]), ("type_51", ONE, ["New", "-t", "t" * 51]),
+        ("closed", ONE, ["New", "-s", "closed"]), ("status_capital", ONE, ["New", "-s", "Closed"]), ("status_dash", ONE, ["New", "-s", "in-progress"]), ("status_done", ONE, ["New", "-s", "done"]),
+        ("status_other", ONE, ["New", "-s", "bogus"]), ("status_empty", ONE, ["New", "-s", ""]), ("status_blank_in", ONE, ["New", "-s", "a b"]), ("status_deferred", ONE, ["New", "-s", "deferred"]),
+        ("tombstone", ONE, ["New", "-s", "tombstone"]), ("estimate_0", ONE, ["New", "-e", "0"]), ("estimate_minus", ONE, ["New", "--estimate=-5"]),
+        ("estimate_most", ONE, ["New", "-e", "2147483647"]), ("estimate_too_large", ONE, ["New", "-e", "2147483648"]), ("estimate_plus", ONE, ["New", "-e", "+5"]),
+        ("estimate_word", ONE, ["New", "-e", "x"]), ("assignee_empty", ONE, ["New", "-a", ""]), ("assignee_200", ONE, ["New", "-a", "a" * 200]), ("assignee_201", ONE, ["New", "-a", "a" * 201]),
+        ("owner_empty", ONE, ["New", "--owner", ""]), ("owner_201", ONE, ["New", "--owner", "a" * 201]),
+        ("ref_empty", ONE, ["New", "--external-ref", ""]), ("ref_blank", ONE, ["New", "--external-ref", " x "]), ("ref_200", ONE, ["New", "--external-ref", "r" * 200]),
+        ("ref_201", ONE, ["New", "--external-ref", "r" * 201]), ("ref_taken", jsonl(issue("a-1", external_ref="gh-1")), ["New", "--external-ref", "gh-1"]),
+        ("ref_taken_by_gone", jsonl(issue("a-1", external_ref="gh-1", **BURIED)), ["New", "--external-ref", "gh-1"]),
+        ("actor", ONE, ["New", "--actor", "zoe"]), ("actor_empty", ONE, ["New", "--actor", ""]), ("actor_200", ONE, ["New", "--actor", "z" * 200]), ("actor_201", ONE, ["New", "--actor", "z" * 201]),
+        ("attribution", ONE, ["New", "--agent-name", "n", "--harness", "h", "--model", "m"]), ("two_faults", ONE, ["", "-p", "9", "-t", ""]),
+        # Labels
+        ("labels", ONE, ["New", "--labels", "b,a"]), ("labels_two", ONE, ["New", "-l", "b", "-l", "a,b"]), ("labels_blanks", ONE, ["New", "-l", " a , b "]), ("labels_empty", ONE, ["New", "-l", ""]),
+        ("labels_empty_part", ONE, ["New", "-l", "a,,b"]), ("labels_colon", ONE, ["New", "-l", "a:b,provides:x"]), ("labels_capital", ONE, ["New", "-l", "B,a,A"]),
+        ("labels_50", ONE, ["New", "-l", "a" * 50]), ("labels_51", ONE, ["New", "-l", "a" * 51]), ("label_bad", ONE, ["New", "-l", "a b"]), ("label_wide", ONE, ["New", "-l", "\u00e9"]),
+        # How long the hash is, and ids that are taken
+        ("count_163", crowd(163), ["New"]), ("count_164", crowd(164), ["New"]), ("count_983", crowd(983), ["New"]), ("count_984", crowd(984), ["New"]),
+        ("count_164_gone", crowd(164, **BURIED), ["New"]), ("count_163_and_wisp", crowd(163, issue("a-wisp-1")), ["New"]),
+        ("taken", jsonl(issue("a-1"), TEN[0]), ["New"]), ("taken_twice", jsonl(issue("a-1"), *TEN[:2]), ["New"]), ("taken_by_gone", jsonl(issue("a-1"), TEN[0] | BURIED), ["New"]),
+        ("taken_nine", jsonl(*TEN[:9]), ["New"]), ("taken_ten", jsonl(*TEN), ["New"]), ("taken_ten_and_longer", jsonl(*TEN, issue(id_of("New", 0, 4))), ["New"]),
+        ("taken_slug", jsonl(issue("a-1"), issue(id_of("New", slug="thing"))), ["New", "--slug", "thing"]), ("taken_without_slug", jsonl(TEN[0]), ["New", "--slug", "thing"]),
+        # Slugs
+        ("slug", ONE, ["New", "--slug", "My Thing!"]), ("slug_empty", ONE, ["New", "--slug", "!!"]), ("slug_nothing", ONE, ["New", "--slug", ""]), ("slug_long", ONE, ["New", "--slug", "abcdefghi-" * 6]),
+        ("slug_49", ONE, ["New", "--slug", "a" * 49]), ("slug_cut_at_dash", ONE, ["New", "--slug", "a" * 47 + "-b"]), ("slug_wide", ONE, ["New", "--slug", "\u00dcber Gr\u00f6\u00dfe"]),
+        ("slug_digits", ONE, ["New", "--slug", "42"]), ("slug_dashes", ONE, ["New", "--slug=--a__b--"]), ("slug_with_parent", ONE, ["New", "--slug", "thing", "--parent", "a-1"]),
+        # One that makes a wisp's id
+        ("slug_wisp", ONE, ["New", "--slug", "wisp"]), ("slug_wisp_in", ONE, ["New", "--slug", "A wisp b"]), ("slug_wisps", ONE, ["New", "--slug", "wisps"]),
+        ("slug_wisp_deps_missing", ONE, ["New", "--slug", "wisp", "--deps", "a-9"]), ("slug_wisp_beside", jsonl(issue("a-1"), issue("a-wisp-2")), ["New", "--slug", "wisp"]),
+        ("wisp_beside_deps_missing", jsonl(issue("a-1"), issue("a-wisp-2")), ["New", "--deps", "a-9"]),
+        # Children
+        ("parent", ONE, ["Child", "--parent", "a-1"]), ("parent_capital", ONE, ["Child", "--parent", "A-1"]), ("parent_missing", ONE, ["Child", "--parent", "a-9"]),
+        ("parent_empty", ONE, ["Child", "--parent", ""]), ("parent_part_of_id", jsonl(issue("a-xyz"), issue("a-2")), ["Child", "--parent", "xyz"]),
+        ("parent_padded", ONE, ["Child", "--parent", " a-1 "]), ("parent_wisp", jsonl(issue("a-1"), issue("a-wisp-2")), ["Child", "--parent", "a-wisp-2"]),
+        ("parent_closed", jsonl(issue("a-1", **SHUT_ONE)), ["Child", "--parent", "a-1"]), ("parent_gone", jsonl(issue("a-1", **BURIED)), ["Child", "--parent", "a-1"]),
+        ("parent_missing_two_faults", ONE, ["Child", "--parent", "a-9", "-s", "bogus"]), ("parent_and_closed", ONE, ["Child", "-s", "closed", "--parent", "a-1"]),
+        ("child_third", jsonl(issue("a-1"), issue("a-1.1"), issue("a-1.4.2")), ["Child", "--parent", "a-1"]), ("child_of_child", jsonl(issue("a-1"), issue("a-1.1")), ["Child", "--parent", "a-1.1"]),
+        ("child_deep", jsonl(*(issue("a-1" + ".1" * n) for n in range(4))), ["Child", "--parent", "a-1.1.1.1"]), ("child_zeros", jsonl(issue("a-1"), issue("a-1.007")), ["Child", "--parent", "a-1"]),
+        ("child_gap", jsonl(issue("a-1"), issue("a-1.1"), issue("a-1.9")), ["Child", "--parent", "a-1"]), ("child_gone_counts", jsonl(issue("a-1"), issue("a-1.4", **BURIED)), ["Child", "--parent", "a-1"]),
+        ("child_greatest", jsonl(issue("a-1"), issue("a-1.4294967295")), ["Child", "--parent", "a-1"]), ("child_last", jsonl(issue("a-1"), issue("a-1.4294967294")), ["Child", "--parent", "a-1"]),
+        ("child_grandchild_alone", jsonl(issue("a-1"), issue("a-1.4.2")), ["Child", "--parent", "a-1"]), ("child_other_parent", jsonl(issue("a-1"), issue("a-11.5")), ["Child", "--parent", "a-1"]),
+        ("child_wisp_counts_not", jsonl(issue("a-1"), issue("a-1.7", ephemeral=True)), ["Child", "--parent", "a-1"]),
+        # Dependencies
+        ("deps", PAIR, ["New", "--deps", "a-2,a-1"]), ("deps_types", PAIR, ["New", "--deps", "discovered-from:a-1,blocks:a-2"]), ("deps_blocked_by", PAIR, ["New", "--deps", "blocked-by:a-1"]),
+        ("deps_missing", PAIR, ["New", "--deps", "a-7"]), ("deps_external", PAIR, ["New", "--deps", "external:x:y"]), ("deps_external_typed", PAIR, ["New", "--deps", "blocks:external:x:y"]),
+        ("deps_twice", PAIR, ["New", "--deps", "a-1,a-1"]), ("deps_two_types", PAIR, ["New", "--deps", "blocks:a-1,related:a-1"]), ("deps_and_parent", PAIR, ["New", "--parent", "a-1", "--deps", "a-1"]),
+        ("deps_parent_child", PAIR, ["New", "--deps", "parent-child:a-1"]), ("deps_parent_child_and_parent", PAIR, ["New", "--parent", "a-1", "--deps", "parent-child:a-2"]),
+        ("deps_no_type", PAIR, ["New", "--deps", ":a-1"]), ("deps_no_id", PAIR, ["New", "--deps", "blocks:"]), ("deps_blanks", PAIR, ["New", "--deps", " a-1 , blocks : a-2 "]),
+        ("deps_unknown_type", PAIR, ["New", "--deps", "bogus:a-1"]), ("deps_empty", PAIR, ["New", "--deps", ""]), ("deps_empty_part", PAIR, ["New", "--deps", "a-1,,a-2"]),
+        ("deps_gone", jsonl(issue("a-1", **BURIED)), ["New", "--deps", "a-1"]), ("deps_closed", jsonl(issue("a-1", **SHUT_ONE)), ["New", "--deps", "a-1"]),
+        ("deps_wisp", jsonl(issue("a-1"), issue("a-wisp-2")), ["New", "--deps", "a-wisp-2"]), ("deps_part_of_id", jsonl(issue("a-xyz")), ["New", "--deps", "xyz"]),
+        ("deps_title", PAIR, ["New", "--deps", "A-2"]), ("deps_parent_and_two", jsonl(issue("a-1"), issue("a-2"), issue("a-3")), ["New", "--deps", "a-3,related:a-2", "--parent", "a-1"]),
+        ("deps_capital_type", PAIR, ["New", "--deps", "Blocks:a-1,WAITS_FOR:a-2"]), ("deps_two_options", PAIR, ["New", "--deps", "a-1", "--deps", "related:a-2"]),
+        # A ring: what the new issue waits for waits for its parent
+        ("ring", jsonl(issue("a-1"), held("a-2", "a-1")), ["New", "--parent", "a-1", "--deps", "a-2"]), ("ring_long", jsonl(issue("a-1"), held("a-2", "a-3"), held("a-3", "a-1")), ["New", "--parent", "a-1", "--deps", "a-2"]),
+        ("ring_none", jsonl(held("a-1", "a-2"), issue("a-2")), ["New", "--parent", "a-1", "--deps", "a-2"]),
+        ("ring_related", jsonl(issue("a-1"), held("a-2", "a-1", "related")), ["New", "--parent", "a-1", "--deps", "a-2"]), ("ring_elsewhere", jsonl(held("a-1", "a-2"), held("a-2", "a-1")), ["New", "--deps", "a-1"]),
+        ("ring_of_parents", jsonl(issue("a-1"), held("a-2", "a-1", "parent-child")), ["New", "--parent", "a-2", "--deps", "a-1"]),
+        ("ring_by_type", jsonl(issue("a-1"), held("a-2", "a-1")), ["New", "--deps", "parent-child:a-1,a-2"]),
+        # What the first version refuses
+        ("ephemeral", ONE, ["New", "--ephemeral"]), ("due", ONE, ["New", "--due", "2027-01-01"]), ("defer", ONE, ["New", "--defer", "2027-01-01"]), ("dry", ONE, ["New", "--dry-run"]),
+        ("due_bad", ONE, ["New", "--due", "bogus"]), ("defer_bad", ONE, ["New", "--defer", "bogus"]), ("context_bad", ONE, ["New", "--agent-context", "{"]),
+        ("ephemeral_deps_missing", ONE, ["New", "--ephemeral", "--deps", "a-9"]), ("dry_deps_missing", ONE, ["New", "--dry-run", "--deps", "a-9"]), ("dry_no_title", ONE, ["--dry-run"]),
+        ("context", ONE, ["New", "--agent-context", "{}"]), ("wisp_beside", jsonl(issue("a-1"), issue("a-wisp-1")), ["New"]), ("refused_file", ONE + "{\n", ["New"])):
+    create(name, text, *words, "--json")
+    create(name + "_no_db", text, *words, "--json", "--no-db")
+# In words, and quietly
+for name, words in {"human": [], "silent": ["--silent"], "silent_json": ["--silent", "--json"], "quiet": ["-q"], "quiet_json": ["-q", "--json"], "quiet_silent": ["-q", "--silent"],
+                    "robot": ["--robot"], "human_no_db": ["--no-db"], "silent_no_db": ["--silent", "--no-db"], "human_dry": ["--dry-run", "-l", "x", "--parent", "a-1", "--deps", "a-1"]}.items():
+    create(name, ONE, "New one", *words)
+create("human_escapes", ONE, "a\tb\nc\x1b[1m\x7f\u00e9\u202e")
+create("human_child", ONE, "Child", "--parent", "a-1")
+create("silent_child", ONE, "Child", "--parent", "a-1", "--silent")
+for name, words in {"tty": [], "tty_plain": ["@TERM=dumb"], "tty_no_color": ["@NO_COLOR=1"]}.items():
+    create(name, ONE, "New one", before=["@tty", *words])
+create("tty_json", ONE, "New one", "--json", before=["@tty"])
+create("tty_silent", ONE, "New one", "--silent", before=["@tty"])
+create("env_json", ONE, "New one", before=["@BR_OUTPUT_FORMAT=json"])
+create("env_toon", ONE, "New one", "--silent", before=["@BR_OUTPUT_FORMAT=toon"])
+create("env_user", ONE, "New one", "--json", before=["@USER=u1"])
+create("env_actor", ONE, "New one", "--json", before=["@BD_ACTOR=u0", "@USER=u1"])
+create("attribution_env", ONE, "New one", "--json", before=["@BR_AGENT_NAME=n", "@BR_HARNESS=h", "@BR_MODEL=m"])
+# The options as clap reads them
+for name, words in {"glued": ["New", "-tbug", "-p1", "-dtext", "-aann", "-lx", "-e5", "-sopen"], "equals": ["New", "--type=bug", "--priority=1", "--description=text", "--labels=x", "--deps=a-1", "--slug=s"],
+                    "title_equals": ["--title=New"], "dashes": ["--", "-New"], "twice": ["New", "-p", "1", "-p", "2"], "unknown": ["New", "--sender", "x"], "help": ["--help"], "lock_timeout": ["New", "--lock-timeout", "0"],
+                    "no_import": ["New", "--no-auto-import"], "no_flush": ["New", "--no-auto-flush"], "allow_stale": ["New", "--allow-stale"], "no_daemon": ["New", "--no-daemon"], "no_color": ["New", "--no-color"],
+                    "assignee_dash": ["New", "-a", "-x"], "session": ["New", "--session", "s"], "design": ["New", "--design", "x"], "notes": ["New", "--notes", "x"], "file_and_title": ["New", "-f", "none.md"],
+                    "file": ["-f", "none.md"], "label": ["New", "--label", "x"], "issue_type": ["New", "--issue-type", "bug"]}.items():
+    create("opt_" + name, ONE, *words, "--json")
+create("opt_file_there", configured("", **{"new.md": "## One\n\n### Description\ntext\n"}), "-f", ".beads/new.md", "--json", before=["@bundle"])
+# The text of a file
+for name, words, more in (("file", ["--description-file", ".beads/note.txt"], {"note.txt": "from a file\n"}), ("file_missing", ["--description-file", "none"], {}),
+                          ("file_not_utf8", ["--description-file", ".beads/note.txt"], {"note.txt": "hex:61ff"}), ("file_empty", ["--description-file", ".beads/note.txt"], {"note.txt": ""}),
+                          ("file_and_text", ["--description-file", ".beads/note.txt", "-d", "x"], {"note.txt": "f"}), ("file_nul", ["--description-file", ".beads/note.txt"], {"note.txt": "hex:610062"}),
+                          ("file_long", ["--description-file", ".beads/note.txt"], {"note.txt": "x" * 102400}), ("file_too_long", ["--description-file", ".beads/note.txt"], {"note.txt": "x" * 102401})):
+    create("text_" + name, configured("", **more), "New", *words, "--json", before=["@bundle"])
+    create(f"text_{name}_no_db", configured("", **more), "New", *words, "--json", "--no-db", before=["@bundle"])
+create("text_stdin", ONE, "New", "--description-file", "-", "--json", before=["@stdin=- from stdin\n"])
+create("text_stdin_not_utf8", ONE, "New", "--description-file", "-", "--json", before=["@stdin=hex:ff"])
+# The prefix (S17.2): the configured one, or that of the first issue whose status isn't `tombstone`
+for name, config in {"other": "issue_prefix: Proj\n", "dash": "issue-prefix: p-q\n", "quoted": "issue_prefix: 'p q!'\n", "double": 'issue_prefix: "p.q-"\n', "comment": "issue_prefix: pq # old\n",
+                     "number": "issue_prefix: 007\n", "exponent": "issue_prefix: 1e3\n", "word": "issue_prefix: true\n", "null": "issue_prefix: null\n", "nothing": "issue_prefix:\n", "none": "", "commented": "# issue_prefix: pq\n",
+                     "both_same": "issue_prefix: pq\nissue-prefix: pq\n", "short_key": "prefix: pq\n", "short_key_same": "issue_prefix: pq\nprefix: pq\n", "capital_key": "Issue_Prefix: pq\n", "long": "issue_prefix: " + "p" * 70 + "\n",
+                     "long_64": "issue_prefix: " + "p" * 64 + "\n", "cut_at_sign": "issue_prefix: " + "p" * 63 + "-q\n", "signs": "issue_prefix: a_b.c:d#e\n", "unusable": "issue_prefix: '!!'\n", "wide": "issue_prefix: \u00fcber\n",
+                     "priority": "issue_prefix: zz\ndefault_priority: 1\n", "type": "issue_prefix: zz\ndefault_type: bug\n", "hash": "issue_prefix: zz\nmin_hash_length: 5\n", "hash_most": "issue_prefix: zz\nmax_hash_length: 4\n",
+                     "chance": "issue_prefix: zz\nmax_collision_prob: 0.01\n", "wisp": "issue_prefix: b-wisp\n", "wisp_alone": "issue_prefix: wisp\n",
+                     "crlf": "issue_prefix: pq\r\n", "quoted_key": '"issue_prefix": pq\n', "next_line": "issue_prefix:\n  pq\n", "escaped": 'issue_prefix: "p\\x71"\n', "quote_in": "issue_prefix: 'p''q'\n",
+                     "nested": "x:\n  issue_prefix: pq\n", "tagged": "issue_prefix: !!str pq\n", "block": "issue_prefix: |\n  pq\n"}.items():
+    create("prefix_" + name, bundle(**{"issues.jsonl": ONE, "config.yaml": config}), "New", "--json", before=["@bundle"])
+    create(f"prefix_{name}_no_db", bundle(**{"issues.jsonl": ONE, "config.yaml": config}), "New", "--json", "--no-db", before=["@bundle"])
+for name, text in {"first": jsonl(issue("b-2"), issue("a-1")), "two_dashes": jsonl(issue("my-proj-1")), "sign_at_end": jsonl(issue("p_-1")), "sign_alone": jsonl(issue("_-1")), "gone_first": jsonl(issue("b-2", **BURIED), issue("a-1")),
+                   "gone_capital": jsonl(issue("b-2", **(BURIED | {"status": "Tombstone"})), issue("a-1")), "gone_all": jsonl(issue("b-2", **BURIED)), "wisp_first": jsonl(issue("b-wisp-2"), issue("a-1")),
+                   "wisp_field_first": jsonl(issue("b-2", ephemeral=True), issue("a-1")), "no_status": jsonl({"id": "b-2", "title": "B", "created_at": T, "updated_at": T}), "blank_line_first": "\n" + jsonl(issue("b-2"), issue("a-1")),
+                   "slugged": jsonl(issue("b-thing-x1y"))}.items():
+    for config in ("", "issue_prefix: zz\n")[name == "gone_all":]:  # else the folder's name makes one, and that is another one in each run
+        create(f"prefix_file_{name}{'_configured' * bool(config)}", bundle(**{"issues.jsonl": text, "config.yaml": config}), "New", "--json", before=["@bundle"])
+        create(f"prefix_file_{name}{'_configured' * bool(config)}_no_db", bundle(**{"issues.jsonl": text, "config.yaml": config}), "New", "--json", "--no-db", before=["@bundle"])
+create("prefix_env", ONE, "New", "--json", before=["@BD_ISSUE_PREFIX=pq"])
+create("prefix_env_no_db", ONE, "New", "--json", "--no-db", before=["@BD_ISSUE_PREFIX=pq"])
+create("prefix_home", configured("", home={".config/beads/config.yaml": "issue_prefix: pq\n"}), "New", "--json", before=["@bundle"])
+create("priority_env", ONE, "New", "--json", before=["@BD_DEFAULT_PRIORITY=0"])
+create("priority_home", configured("", home={".config/beads/config.yaml": "default_priority: 0\n"}), "New", "--json", before=["@bundle"])
+# Ids that begin as a child's does, and have a longer prefix
+for name, others in (("other_prefix", ("a-1.2-x",)), ("other_prefix_beside", ("a-1.1", "a-1.4.2-x")), ("other_prefix_child", ("a-1.4.2-x",)),
+                     ("other_prefix_dash", ("a-1.-3",)), ("other_prefix_large", ("a-1.4294967296.2-x",)), ("other_prefix_sign", ("a-1.2:5-x", "a-1.007#1.a-x")),
+                     ("other_prefix_greatest", ("a-1.4294967295.2-x",)), ("other_prefix_almost", ("a-1.4294967294.2-x",))):
+    create(f"child_{name}", ONE + jsonl(*map(issue, others)), "Child", "--parent", "a-1", "--json")
+    create(f"child_{name}_no_db", ONE + jsonl(*map(issue, others)), "Child", "--parent", "a-1", "--json", "--no-db")
+create("prefix_of_a_child", bundle(**{"issues.jsonl": ONE, "config.yaml": "issue_prefix: pq\n"}), "New", "--parent", "a-1", "--json", before=["@bundle"])
+# The folder
+create("policy", configured("", **{"policy.yaml": "workflow:\n  statuses: [open, in_progress]\n"}), "New", "--json", before=["@bundle"])
+create("policy_broken", configured("", **{"policy.yaml": "a: b: c\n"}), "New", "--json", before=["@bundle"])
+create("policy_empty", configured("", **{"policy.yaml": "# nothing\n"}), "New", "--json", before=["@bundle"])
+create("inherited", configured("inherited_context:\n  - x\n"), "New", "--json", before=["@bundle"])
+create("below", configured(""), "New", "--json", before=["@bundle", "@in=sub"])
+create("no_file", bundle(), "New", "--json", before=["@bundle"])
+create("no_file_no_db", bundle(), "New", "--json", "--no-db", before=["@bundle"])
+# The database: `br` asks it for the prefix, if the file's configuration has none, and for the number of a child. Of an older
+# schema it makes a new one from the file, and asks that.
+NONE = {"config.yaml": ""}
+for kind in ("prefixed", "prefixed_empty", "prefixed_unusable", "prefixed_again"):
+    text = stored(kind, None, **NONE)
+    case(f"db_list_{kind}", text, ["@bundle", *LIST, "--all"])
+    case(f"db_show_{kind}", text, ["@bundle", "show", "a-2", "--json"])
+    case(f"db_ready_{kind}", text, ["@bundle", "--json", "ready"])
+    case(f"db_comments_{kind}", text, ["@bundle", "comments", "a-3", "--json"])
+    add(f"db_{kind}", text, "a-2", "hi", "--json", before=["@bundle"])
+for kind in ("rich", "rich_prefix", "prefixed", "prefixed_none", "prefixed_empty", "prefixed_unusable", "prefixed_again", "prefixed_twice",
+             "prefixed_short", "defaulted"):
+    # With two keys that name a prefix, chance picks one in each run of `br`: no golden can hold that. (Three equal runs came out once
+    # in four times. Twelve showed it.)
+    if kind not in ("prefixed_twice", "prefixed_short"):
+        create(f"db_{kind}", stored(kind, None, **NONE), "New", "--json", before=["@bundle"])
+    if kind != "prefixed_short":
+        create(f"db_{kind}_configured", stored(kind, None), "New", "--json", before=["@bundle"])
+    create(f"db_{kind}_no_db", stored(kind, None, **NONE), "New", "--json", "--no-db", before=["@bundle"])
+    create(f"db_{kind}_aged_12", stored(kind, None, **NONE | aged(kind, 12)), "New", "--json", before=["@bundle"])
+turned = jsonl(*reversed(BYTES[DATABASES["numbered"]["issues.jsonl"]].decode().splitlines()))
+for id_ in ("a-3", "a-4", "a-5"):
+    create(f"db_numbered_{as_name(id_)}", stored("numbered", None), "Child", "--parent", id_, "--json", before=["@bundle"])
+    create(f"db_numbered_moved_{as_name(id_)}", stored("numbered", turned), "Child", "--parent", id_, "--json", before=["@bundle"])
+# The id of an issue without a parent may also begin as a child's of a-3 does.
+create("db_numbered_prefix_with_dot", stored("numbered", None, **{"config.yaml": "issue_prefix: a-3.b\n"}), "New", "--json", before=["@bundle"])
+create("db_numbered_moved_no_import", stored("numbered", turned), "Child", "--parent", "a-3", "--json", "--no-auto-import", before=["@bundle"])
+create("db_numbered_no_db", stored("numbered", None), "Child", "--parent", "a-3", "--json", "--no-db", before=["@bundle"])
+create("db_numbered_aged_12", stored("numbered", None, **aged("numbered", 12)), "Child", "--parent", "a-3", "--json", before=["@bundle"])
+for kind in ("clean", "settled", "newer", "kept", "dirty", "wide", "loose", "older_plain", "version_0", "version_12", "version_18", "version_20"):
+    text = None if "issues.jsonl" in DATABASES[kind] else ONE
+    create(f"db_{kind}", stored(kind, text), "New", "--json", before=["@bundle"])
+    create(f"db_{kind}_child", stored(kind, text), "Child", "--parent", "a-1", "--json", before=["@bundle"])
+    create(f"db_{kind}_unconfigured", stored(kind, text, **NONE), "New", "--json", before=["@bundle"])
+for word in ("no_auto_import", "allow_stale", "no_auto_flush"):
+    create("db_clean_" + word, stored("clean", ONE), "New", "--json", "--" + word.replace("_", "-"), before=["@bundle"])
+create("db_other_file", stored("clean", OTHER), "New", "--json", before=["@bundle"])
+create("db_other_file_unconfigured", stored("clean", OTHER, **NONE), "New", "--json", before=["@bundle"])
+for name, text in CHANGED.items():
+    create("db_lived_agreed_" + name, stored("lived_agreed", text), "New", "--json", before=["@bundle"])
+    create("db_lived_agreed_" + name + "_child", stored("lived_agreed", text), "Child", "--parent", "a-1", "--json", before=["@bundle"])
+
+# The clock of all cases above stands at a whole second. A real one doesn't: what a write makes of a fraction, with three, six and
+# nine digits, in the file, the answer, an id and the history's names
+for name, fraction in (("half", "5"), ("micro", "000001"), ("five_digits", "12345"), ("nano", "000000001"), ("nines", "999999999")):
+    at = "@clock=1790000000." + fraction
+    for more in ((), ("--no-db",)):
+        tail = "_no_db" * bool(more)
+        add(f"clock_{name}{tail}", ONE, "a-1", "hi", "--json", *more, before=[at])
+        update(f"clock_{name}{tail}", ONE, "a-1", "--title", "New", "--json", *more, before=[at])
+        update(f"clock_{name}_claim{tail}", ONE, "a-1", "--claim", "--json", *more, before=[at])
+        close(f"clock_{name}{tail}", ONE, "a-1", "--json", *more, before=[at])
+        create(f"clock_{name}{tail}", ONE, "New", "--json", *more, before=[at])
+        create(f"clock_{name}_closed{tail}", ONE, "New", "-s", "closed", "--deps", "a-1", "--json", *more, before=[at])
+    update(f"clock_{name}_and_closed", ONE, "a-1", "-s", "closed", "--json", before=[at])
+    sync(f"clock_{name}", bundle(**{"issues.jsonl": ONE}), before=("@bundle", at))
+    sync(f"clock_{name}_db_clean", stored("clean", ONE), before=("@bundle", at))
+    update(f"clock_{name}_comment", ONE, "a-1", "-s", "in_progress", "--transition-comment", "hi", "--json", before=[at])
+    update(f"clock_{name}_comment_no_db", ONE, "a-1", "-s", "in_progress", "--transition-comment", "hi", "--json", "--no-db", before=[at])
+    close(f"clock_{name}_comment", ONE, "a-1", "--transition-comment", "hi", "--json", before=[at])
+    update(f"clock_{name}_db_clean", stored("clean", ONE), "a-1", "--title", "New", "--json", before=["@bundle", at])
+    add(f"clock_{name}_human", ONE, "a-1", "hi", before=[at])
+    add(f"clock_{name}_db_clean", stored("clean", ONE), "a-1", "hi", "--json", before=["@bundle", at])
+    # The comments of one second stand in the order of their dates: the new one has the whole second
+    add(f"clock_{name}_among", jsonl(issue("a-1", comments=[comment("a-1", id=1, created_at="2026-09-21T14:13:20.1Z"),
+                                                            comment("a-1", id=2, created_at="2026-09-21T14:13:20Z")])), "a-1", "hi", "--json", before=[at])
+# A deferral that ends in the same second
+for name, until in (("before", "499999999"), ("then", "5"), ("after", "500000001")):
+    text = jsonl(issue("a-1", defer_until=f"2026-09-21T14:13:20.{until}Z"))
+    update(f"claim_defer_clock_{name}", text, "a-1", "--claim", "--json", before=["@clock=1790000000.5"])
+    case(f"ready_clock_defer_{name}", text, ["@clock=1790000000.5", *READY])
+# `br` asks its database for the second, and that rounds by a day as an f64: found by halving, for these seconds
+for second, until, first in ((1790000000, "2026-09-21T14:13:21Z", 999510885), (1789999999, "2026-09-21T14:13:20Z", 999516607), (1790000003, "2026-09-21T14:13:24Z", 999494911),
+                             (2000000001, "2033-05-18T03:33:22Z", 999500871)):
+    for name, nanos in (("before", first - 1), ("from", first), ("last", 999999999)):
+        case(f"ready_clock_rounds_{second % 10000}_{name}", jsonl(issue("a-1", defer_until=until)), [f"@clock={second}.{nanos:09}", *READY])
+# No second belongs to the next day, unless the day itself is rounded
+for name, nanos in (("half", 500000000), ("late", 999600000), ("later", 999970000), ("last", 999999999)):
+    for day, until in (("same", "2026-09-21T23:59:59Z"), ("next", "2026-09-22T00:00:00Z")):
+        case(f"ready_clock_midnight_{name}_{day}", jsonl(issue("a-1", defer_until=until)), [f"@clock=1790035199.{nanos:09}", *READY])
+for name, second in (("2013", 1380000000), ("2039", 2180000000), ("2060", 2850000000), ("2107", 4330000000)):
+    case(f"ready_clock_in_{name}", ONE, [f"@clock={second}.9995", *READY])
+    case(f"ready_clock_in_{name}_begun", ONE, [f"@clock={second}.998999999", *READY])
+# The history by age, to the nanosecond: a copy made 5 seconds ago keeps `br` from another one, and one of 30 days goes
+for name, stamp in (("least_under", "20260921_141315_500000001"), ("least", "20260921_141315_500000000"), ("least_over", "20260921_141315_499999999"),
+                    ("most_under", "20260822_141320_500000001"), ("most", "20260822_141320_500000000"), ("most_over", "20260822_141320_499999999"),
+                    ("later", "20260921_141320_500000001"), ("same", "20260921_141320_500000000")):
+    add("history_clock_" + name, bundle(**{"issues.jsonl": ONE, **copies(stamp)}), "a-1", "hi", "--json", before=["@bundle", "@clock=1790000000.5"])
+# The last moment whose nanoseconds fit an `i64`, and what an id is made of behind it. Then the first seconds of 1970
+for name, at in (("last", "9223372036.854775807"), ("behind", "9223372036.854775808"), ("second_behind", "9223372037"), ("far", "9223372038.5"),
+                 ("second", "1"), ("zero", "0")):
+    for command, words in ((create, ("New",)), (add, ("a-1", "hi")), (close, ("a-1",))):
+        command(f"clock_{name}", ONE, *words, "--json", before=["@clock=" + at])
+        command(f"clock_{name}_no_db", ONE, *words, "--json", "--no-db", before=["@clock=" + at])
+
+# What the planted bugs of S17 asked for
+for name, text, words in (
+        ("slug_prefix_long", bundle(**{"issues.jsonl": ONE, "config.yaml": "issue_prefix: " + "p" * 60 + "\n"}), ["New", "--slug", "thing"]),
+        ("slug_prefix_longest", bundle(**{"issues.jsonl": ONE, "config.yaml": "issue_prefix: " + "p" * 64 + "\n"}), ["New", "--slug", "thing"]),
+        ("slug_prefix_and_dash", bundle(**{"issues.jsonl": ONE, "config.yaml": "issue_prefix: " + "p" * 60 + "\n"}), ["New", "--slug", "ab cd"]),
+        ("child_order", ONE + jsonl(issue("a-1.9"), issue("a-1.1")), ["Child", "--parent", "a-1"]),
+        ("child_other_prefix_beside_dash", ONE + jsonl(issue("a-1.1"), issue("a-1.9-x")), ["Child", "--parent", "a-1"]),
+        ("child_dash_beside_grandchild", ONE + jsonl(issue("a-1.4.2"), issue("a-1.9-x")), ["Child", "--parent", "a-1"]),
+        ("status_alias", ONE, ["New", "-s", "InProgress"]), ("estimate_minus_zero", ONE, ["New", "--estimate=-0"]), ("acceptance_dash", ONE, ["New", "--acceptance-criteria", "-x"]),
+        ("deps_second_missing", PAIR, ["New", "--deps", "a-1,a-7"]), ("deps_capital_kind", PAIR, ["New", "--deps", "Blocks:a-1,WAITS-FOR:a-2"]),
+        ("ring_long_turned", jsonl(issue("a-1"), held("a-2", "a-1"), held("a-3", "a-2")), ["New", "--parent", "a-1", "--deps", "a-3"])):
+    for more in ((), ("--no-db",)):
+        create(name + "_no_db" * bool(more), text, *words, "--json", *more, before=["@bundle"] * text.startswith("{\".beads"))
+
+
+# ---- An old database whose WAL has no index, for the other commands
+for kind, files in (("unindexed", aged("settled", 12) | BARE), ("unindexed_row_twice", aged("row_twice", 12) | BARE), ("bare", aged("settled", 12) | {WAL: BARE[WAL]})):
+    text = bundle(**{path: data for path, data in ({"issues.jsonl": own} | files).items() if data is not ...})
+    for name, words in (("ready", ["--no-color", "ready"]), ("blocked", ["--no-color", "blocked"]), ("show", ["show", "a-1"]), ("search", ["search", "a"]), ("comments", ["comments", "a-1"]),
+                        ("cycles", ["dep", "cycles"]), ("no_import", [*LIST[:1], "--no-auto-import"]),
+                        ("fixed", [*LIST[:1], "--no-auto-import", "--no-auto-flush"]), ("no_db", [*LIST[:1], "--no-db"])):
+        case(f"db_{name}_aged_{kind}", text, ["@bundle", *words, "--json"])
+    sync(f"db_aged_{kind}", text, "--json")
+    for word, flags in (("", []), ("_no_db", ["--no-db"])):
+        update(f"db_aged_{kind}{word}", text, "a-1", "--status", "in_progress", "--json", *flags, before=["@bundle"])
+        close(f"db_aged_{kind}{word}", text, "a-1", "--json", *flags, before=["@bundle"])
+        create(f"db_aged_{kind}{word}", text, "New", "--json", *flags, before=["@bundle"])
+
+
+# ---- What four planted bugs of the index of the WAL asked for
+# `sync` beside an old database whose index is there, and `br` makes it anew
+for name in ("unindexed_blank", "unindexed_salt", "unindexed_unmade", "unindexed_page_size", "unindexed_big", "unindexed_copies", "unindexed_sum", "bare_wal_right_size"):
+    files = {path: data for path, data in ({"issues.jsonl": own} | aged("settled", 12) | UNINDEXED[name]).items() if data is not ...}
+    sync(f"db_aged_{name}", bundle(**files), "--json")
+# An index beside a WAL that is empty, shorter than its header, or gone
+for name, wal in (("empty", ""), ("short", patched(SETTLED[WAL], (31, b""))), ("gone", ...)):
+    thrice("db", f"aged_indexed_wal_{name}", aged("settled", 12) | {WAL: wal}, file=own)
+    files = {path: data for path, data in ({"issues.jsonl": own} | aged("settled", 12) | {WAL: wal}).items() if data is not ...}
+    sync(f"db_aged_indexed_wal_{name}", bundle(**files), "--json")
+# The same beside a database of today's schema, and what the index's header may say
+for name, change in UNINDEXED.items():
+    sync(f"db_settled_{name}", bundle(**{path: data for path, data in ({"issues.jsonl": own} | SETTLED | change).items() if data is not ...}), "--json")
+for kind in ("clean", "settled"):
+    shm, old = DATABASES[kind][SHM], BYTES[DATABASES[kind][SHM]]
+    for name, change in {"mark_2": index(shm, 12, b"\2"), "mark_2_none": index(shm, 12, b"\2" + old[13:16] + bytes(8)), "mark_0": index(shm, 12, b"\0"), "mark_0_none": index(shm, 12, b"\0" + old[13:16] + bytes(8)), "none": index(shm, 16, bytes(8)), "salt": index(shm, 32, b"\1\2\3\4"),
+                         "none_salt": index(shm, 16, bytes(8) + old[24:32] + b"\1\2\3\4"), "stock": index(shm, 12, b"\1" + bytes(27))}.items():
+        sync(f"db_{kind}_index_{name}", bundle(**{"issues.jsonl": ONE} | DATABASES[kind] | {SHM: change}), "--json")
+# An index as SQLite makes it, which names no WAL, beside an old database and a WAL that has its header alone
+STOCK = {WAL: BARE[WAL], SHM: index(SETTLED[SHM], 12, b"\1" + bytes(27))}
+thrice("db", "aged_index_stock", aged("settled", 12) | STOCK, file=own)
+sync("db_aged_index_stock", bundle(**{"issues.jsonl": own} | aged("settled", 12) | STOCK), "--json")
+
+
+# ---- What three planted bugs of the last run asked for
+# Moments where the steps of a float before 2059 and those after it round apart
+for second, until, first in ((2495196430, "2049-01-25T14:07:11Z", 999506236), (2722882570, "2056-04-13T20:16:11Z", 999514342), (3015725485, "2065-07-25T05:31:26Z", 999500514)):
+    for name, nanos in (("before", first - 1), ("from", first)):
+        case(f"ready_clock_rounds_{second % 10000}_{name}", jsonl(issue("a-1", defer_until=until)), [f"@clock={second}.{nanos:09}", *READY])
+# A value that begins with a dash: only an option for a longer text takes one. And a number below 0
+FILTERS = ("status", "type", "assignee", "id", "label", "label-any", "exclude-label", "priority", "priority-min", "priority-max", "title-contains",
+           "desc-contains", "notes-contains", "limit", "offset", "sort", "format", "fields")
+WHO = ("agent-name", "harness", "model", "session", "actor", "lock-timeout", "db")
+TEXTS = ("description", "body", "description-file", "acceptance-criteria", "acceptance", "prerequisites", "title", "type", "status", "priority", "assignee",
+         "owner", "due", "defer", "estimate", "parent", "external-ref", "agent-context")
+VALUED = {
+    ("ready",): ("limit", "assignee", "label", "label-any", "exclude-label", "type", "priority", "sort", "parent", "epic", "format"),
+    ("blocked",): ("limit", "type", "priority", "label", "format"), ("list",): FILTERS, ("search", "a"): FILTERS, ("show", "a-1"): ("format",),
+    ("sync", "--flush-only"): ("error-policy", "export-parallelism", "orphans", "expect-plan-sha256", "resolve-source-id", "witness-chunk-lines",
+                               "witness-parallelism"),
+    ("update", "a-1"): (*TEXTS, *WHO, "design", "check-acceptance", "uncheck-acceptance", "add-acceptance", "notes", "append-notes",
+                        "transition-comment", "if-unchanged", "add-label", "remove-label", "set-labels", "labels", "source-repo", "source-repo-path"),
+    ("close", "a-1"): (*WHO, "reason", "transition-comment", "bypass-reason"), ("create", "New"): (*TEXTS, *WHO, "slug", "labels", "deps", "file"),
+    ("comments", "add", "a-1", "hi"): ("file", "author", "message", "content", "actor", "lock-timeout", "db"),
+}
+COUNTS = ("limit", "offset", "priority", "priority-min", "priority-max", "estimate", "export-parallelism", "witness-chunk-lines", "witness-parallelism",
+          "lock-timeout")
+for words, options in VALUED.items():
+    for option in options:
+        words = ("create",) if words[0] == "create" and option == "title" else ("create", "New") if words[0] == "create" else words
+        name = f"dash_{words[0]}_{option.replace('-', '_')}"
+        # With a task of that name, else `br` has nothing to check or to open again
+        task = {"check-acceptance": "- [ ] -x", "uncheck-acceptance": "- [x] -x"}.get(option)
+        case(name, jsonl(issue("a-1", acceptance_criteria=task)) if task else ONE, [*words, "--" + option, "-x", "--json"])
+        if option in COUNTS:
+            case(name + "_below", ONE, [*words, "--" + option, "-1", "--json"])
+
+# A prefix before the end of a line as Windows writes it: in quotes, null, none, and beside a comment
+for name, config in {"quoted_crlf": "issue_prefix: 'pq'\r\n", "null_crlf": "issue_prefix: null\r\n", "nothing_crlf": "issue_prefix:\r\n", "comment_crlf": "issue_prefix: pq # old\r\n", "next_line_crlf": "issue_prefix:\r\n  pq\r\n"}.items():
+    create("prefix_" + name, bundle(**{"issues.jsonl": ONE, "config.yaml": config}), "New", "--json", before=["@bundle"])
+    create(f"prefix_{name}_no_db", bundle(**{"issues.jsonl": ONE, "config.yaml": config}), "New", "--json", "--no-db", before=["@bundle"])
+# The database has the key `prefix` alone: `br` chooses between it and its own `issue_prefix` by chance, and here both say the same
+MARKS = BYTES[DATABASES["prefixed_short"][MAIN]]
+ALONE = {MAIN: patched(DATABASES["prefixed_short"][MAIN], *((at, b"issue_prefiy") for at in range(len(MARKS)) if MARKS.startswith(b"issue_prefix", at)))}
+create("db_prefixed_short_alone_same", stored("prefixed_short", None, **ALONE | {"config.yaml": "issue_prefix: row\n"}), "New", "--json", before=["@bundle"])
+
 
 print("# name\targuments\tstandard input. Written by cases.py. Don't edit this file, edit that one.")
 for name, args, text in CASES:

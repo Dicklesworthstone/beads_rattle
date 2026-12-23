@@ -7,36 +7,43 @@ command line, open in the last report, is read as `br` reads it now (`docs/PARIT
 
 ```
 Port of:    br 0.7.6, SHA-256 73cbef7f…4b9
-Scope:      9 of br's 101 commands and 60 of its 521 options (12 in part), which answered 63.5% of 510,875 calls by agents
-            in 30 days (docs/SURFACE.tsv): ready, blocked, show, list, comments, comments list, dep cycles and search with
-            --json, and comments add, the first that writes, on br's command line as clap reads it. In a folder whose
-            .beads holds issues.jsonl, or on a file that --jsonl names. Not ported: the other commands and options, every
-            format but JSON (with -q, text and CSV print nothing, as in br), and writing br's database. The port reads it: a
-            read answers from its rows, with a changed file's lines merged in, and a write asks whether it holds the file then
-Proved:     for each of the nine, the core function that the program calls ≡ its definition in beads_rattle/specs, for
+Scope:      13 of br's 101 commands and 123 of its 521 options (20 in part). Those commands are 91.1% of 510,875 calls by
+            agents in 30 days (docs/SURFACE.tsv), which counts every call of them, also one that the port refuses. 80,080 of
+            the calls, 15.7% of all, ask a read for text, and are refused. The commands: ready,
+            blocked, show, list, comments, comments list, dep cycles and search with --json; comments add, create, update
+            and close, which write; and of sync --status, and --flush-only where nothing is to be written. On br's command line as clap
+            reads it, in a folder whose .beads holds issues.jsonl, or for a read on a file that --jsonl names. Not ported:
+            the other commands and options, every format of a read but JSON (with -q, text and CSV print nothing, as in br),
+            and writing br's database. The port reads it: a read answers from its rows, with a changed file's lines merged
+            in, and a write asks whether it holds the file then
+Proved:     for each of the thirteen, the core function that the program calls ≡ its definition in beads_rattle/specs, for
             all inputs. Each ends without a panic if the caller's lock limit is above 34, as a program's main has it.
-            bazel build //... exit 0, Rattle 3237c149, axioms: none
-Tested:     spec == original: 1,125 goldens as equations, checked by antt; the other 5,342 are about the shell
-            program == original: conform PASS on both builds, 5,675 equal and 792 refused as agreed, of 6,467 cases.
-            6,000 random files and 6,000 random writes, and 20,664 reads and 13,776 writes of each field with each kind of
-            value: no different answer. An earlier 6,000 writes had one that both refuse, where br leaves a copy in its
-            history. On 246 real trackers, 11,233 questions: no different answer, but for 62 searches where br loses issues
-            (DISC-017)
-            the shell's reader of br's database, on copies of 147 real ones, 134 past the setup: where the port answers (118
-            for list, 101 for show, 85 for comments add, 87 for that with --no-db), br with its database answers the same and
-            leaves the same files. Its merge of a changed file, on 5,000 random pairs of a database and a file: no different
-            answer. Its YAML reader, against br's library on 6 million made-up files and actors and 230 real ones: no key
-            taken that br doesn't give
-Planted:    221 wrong specs, 101 wrong programs and 701 wrong shells, all caught
+            bazel build //... exit 0, Rattle 3237c149, axioms: none. For create the ten hashes that
+            it takes the id from are given to that function: SHA-256 is the shell's, and only tested
+Tested:     spec == original: 2,821 goldens as equations, checked by antt; the other 8,521 are about the shell
+            program == original: conform PASS on both builds, 9,889 equal and 1,453 refused as agreed, of 11,342 cases.
+            Random questions: 2,500 reads and 2,500 writes, 0 differ. The program before had 4,000 of each, and 1 write
+            differed, where both refuse and br has copied the file into its history first (DISC-009). Each field with
+            each kind of value: 21,000 reads and 21,000 writes, 0 differ. 462 real trackers, 20,952 questions: no wrong answer, and no refusal without a number
+            the shell's reader of br's database, on copies of 151 real ones: no wrong answer. Its merge of a changed file, on
+            500 random pairs of a database and a file, and 1,500 before: no answer differs. Its YAML reader, against br's library on 8 million
+            made-up files, actors and prefixes, and on 443 real files: nothing taken that br doesn't give
+Planted:    487 wrong specs, 255 wrong programs and 920 wrong shells, all caught, 12 of the shells only after new cases
 Different:  DISC-001: errors have other text, and the port ends with 7 for each error and each refusal. DISC-002 to
             DISC-016: forms of files and arguments that br reads and the port refuses. DISC-017: br search loses issues on
-            large trackers, and the port doesn't. DISC-018: comments add doesn't write br's database. DISC-019 to DISC-022:
+            large trackers, and the port doesn't. DISC-018: a write doesn't write br's database. DISC-019 to DISC-022:
             options, setups and databases where br would answer otherwise than from the file, and the port refuses.
             DISC-023, DISC-024: br's help and version, and its commands, options and formats that aren't ported.
             DISC-025: a policy, routes and a town, which the port refuses. DISC-026: a damaged database, or one with somebody
-            else's index, where br goes on and the port refuses
-Not shown:  that the shell's reader of br's database decides right on databases unlike the 147 real ones and the 179 made
-            for the cases. That br follows the spec on files that nobody ran. The shell: 6,573 lines whose safety
+            else's index, where br goes on and the port refuses. DISC-027: the other modes of sync. DISC-028: a close where
+            only some of the issues can be closed, which br does in part and the port refuses. DISC-029: a new tombstone, an empty
+            reference, and an id that br would keep out of the file. DISC-030: ready in the last thousandth of a second, by a
+            clock before 2014 or after 2106
+Known:      an argument that isn't UTF-8 ends the port with a signal (status 132) before it does anything. br ends with 2, or
+            takes it, if it is a path. "comments A list B" is wrong use for the port, and br answers for B. So is
+            "sync --expect-plan-sha256 X --dry-run", where br fails with 4. Found after these gates; mended in the next slice
+Not shown:  that the shell's reader of br's database decides right on databases unlike the real ones above and those made
+            for the cases. That br follows the spec on files that nobody ran. The shell: 8,199 lines whose safety
             alone is proved, tested by the goldens and the planted bugs. Anything about time and memory but the commands
             below. That the number in "line N is refused" is the line that br means. That a refusal isn't an error: both
             end with 7, and only their text tells them apart
@@ -69,7 +76,10 @@ database that holds the file, `list` and `ready` take 0.67 to 0.72 s, of which 0
 and a database of 152 to 175 MB, `list` and `ready` take the port 4.5 to 7.6 s, since it reads every table and prints every row to
 compare it. On two of them, where `br` has imported the file, it takes 0.5 to 4.8 s, and 0.3 to 0.6 s when the machine is less
 busy. On the third the import was still to be made, and `br` hadn't answered `list` after 40 s, when it was stopped (2026-12-22,
-three runs of each, one under load 85 and two at 95 to 115). `comments add` takes 2.5 s with the database, as `br` does (2.2 to
+three runs of each, one under load 85 and two at 95 to 115). On a copy with 13,544 issues, 48 MB and a database of 74 MB, which `br`
+had imported by then, the port takes 1.44 to 1.52 s for `list`, `ready` and `show`, and `br` 0.17, 0.26 and 0.09 s: **8, 6 and 16 times
+as long**. The first command of `br` there took more than 90 s, for its import. The program of this commit, three runs of each in turn
+under load 30, with equal output: 0.97 to 1.01 s, against 0.12 to 0.16, 0.17 and 0.06 s. `comments add` takes 2.5 s with the database, as `br` does (2.2 to
 2.65 s). With `--no-db`, on 7,900 issues and 83 MB, the port takes 2.4 to 2.8 s (`beads` 3.1 to 3.6 s) and `br` 24.5 to 24.9 s: two
 runs of each, one after the other, under load 60 to 75, with the same answer and the same files.
 
@@ -80,9 +90,9 @@ Peak memory for `ready` on the three: the port 122, 162 and 31 MiB, `br` with it
 
 | | |
 |---|---|
-| Lines | Original: 291,704 of Rust in 130 files at the tag, most of it about other things. Port: 6,263 of core in 20 files, 6,573 of shell in 7, 18 of program. Spec 3,028, proofs 4,707 without the 3,396 of generated equations |
-| Functions, and goals by hand | 453 functions in the core. 110 answers by hand, 102 of them the names that `beads_rattle/proofs/Lib.antt` exports |
-| Time of a gate | The spec with all equations 7.5 s. A build with its proofs and a conform of all 1499 cases 84 to 104 s, three at a time on the build host |
+| Lines | Original: 291,704 of Rust in 130 files at the tag, most of it about other things. Port: 8,986 of core in 24 files, 8,199 of shell in 8, 24 of program. Spec 4,297, proofs 5,869 without the 8,933 of generated equations |
+| Functions, and goals by hand | 661 functions in the core. `beads_rattle/proofs/Lib.antt` exports 121 answers by hand |
+| Time of a gate | On a build host in use by others: the spec with all equations 69 s, a build with its proofs 80 s, a conform of all 11,342 cases 119 s with two of them at once |
 | Days | Four, 2026-12-19 to 2026-12-22, by an agent |
 
 ## Evidence

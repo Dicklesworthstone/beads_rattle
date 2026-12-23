@@ -80,7 +80,76 @@ def issue(rng, odd, name, names):
         for key, values in (("bypass_reason", [None, *texts]), ("policy_gates_fired", [None, [], [""], ["g"], ["z", "a", "z"]])):
             if rng.random() < 0.6:
                 it[key] = rng.choice(values)
+    if os.environ.get("WRITES"):  # each of them alone, too: `br` drops the other two only beside the first
+        for key, value in (("deleted_at", date(rng, False)), ("deleted_by", "d"), ("delete_reason", "r"), ("close_reason", "c"), ("closed_by_session", "s")):
+            if rng.random() < 0.05:
+                it[key] = value
     return it
+
+
+def some_of(rng, rows, left_out):
+    """The ids of one of these issues, or of a few, mostly of those that aren't in one of these states."""
+    living = [row["id"] for row in rows if row.get("status", "").lower() not in left_out and not row.get("ephemeral")]
+    return rng.sample(living or [row["id"] for row in rows], min(len(living) or 1, rng.choice([1, 1, 1, 2, 3])))
+
+
+def change(rng, rows):
+    """The words of an `update` of one of these issues, or of a few, that `br` mostly takes."""
+    ids = some_of(rng, rows, ("tombstone",))
+    people, words = ["", "bob", "ann", " bob", "\u00e9"], []
+    for option, values, chance in (("--title", ["new", "two words", "\u00e9", "x" * 201, "\x01\x7f"], 0.2), ("--description", TEXTS[:9], 0.2),
+                                   ("--design", TEXTS[:9], 0.1), ("--acceptance-criteria", TASKS, 0.1), ("--prerequisites", TEXTS[:9], 0.1),
+                                   ("--assignee", people, 0.25), ("--owner", people, 0.15), ("--priority", ["0", "1", "P2", "+3", "4"], 0.3)):
+        if rng.random() < chance:
+            words += [option, rng.choice(values)]
+    kind = rng.random()
+    if kind < 0.5:
+        words += ["--status", rng.choice(["open", "in_progress", "In_Progress", "inprogress", "blocked", "deferred", "review", "Done"])]
+    elif kind < 0.7:
+        words += ["--claim", "--actor", rng.choice(["bob", "ann", " \u00e9"])]
+    if kind < 0.7 and rng.random() < 0.3:
+        words += ["--transition-comment", rng.choice(["why", " two\nlines ", "\u00e9"])]
+    if rng.random() < 0.4:
+        words += [word for _ in range(rng.choice([1, 1, 2])) for word in ("--append-notes", rng.choice(["a", "two words", "- x\n", "\u00e9"]))]
+    elif rng.random() < 0.2:
+        words += ["--notes", rng.choice(TEXTS[:9])]
+    if len(ids) == 1 and rng.random() < 0.15:
+        words += ["--if-unchanged", next(row["updated_at"] for row in rows if row["id"] == ids[0])]
+    flags = ["--force"] * (rng.random() < 0.6) + ["--json"] * (rng.random() < 0.7) + ["--no-db"] * (rng.random() < 0.25)
+    return [*ids, *words, *flags]
+
+
+def closing(rng, rows):
+    """The words of a `close` of one of these issues, or of a few."""
+    ids = some_of(rng, rows, ("tombstone", "closed", "done") if rng.random() < 0.95 else ())
+    words = [word for option, values, chance in (("--reason", ["why", *TEXTS[:9]], 0.5), ("--session", ["s", "", "\u00e9"], 0.15),
+                                                 ("--transition-comment", ["why", " two\nlines ", "\u00e9"], 0.2))
+             if rng.random() < chance for word in (option, rng.choice(values))]
+    flags = ["--force"] * (rng.random() < 0.5) + ["--suggest-next"] * (rng.random() < (0.4 if len(ids) == 1 else 0.03))
+    flags += ["--json"] * (rng.random() < 0.7) + ["--no-db"] * (rng.random() < 0.25)
+    return [*ids, *words, *flags]
+
+
+def creation(rng, rows):
+    """The words of a `create` beside these issues, that `br` mostly takes."""
+    names = some_of(rng, rows, ("tombstone",) if rng.random() < 0.95 else ())
+    title, words = rng.choice(["New", "two words", "\u00e9", "x" * 200, "\x01\x7f", " a", *["  ", "x" * 501] * (rng.random() < 0.05)]), []
+    for option, values, chance in (
+            ("--type", ["bug", "feature", "Epic", "docs", "own", ""], 0.4), ("--status", ["open", "in_progress", "Closed", "done", "deferred", "review"], 0.3),
+            ("--priority", ["0", "1", "P2", "+3", "4"], 0.4), ("--description", TEXTS[:12], 0.3), ("--acceptance-criteria", TASKS, 0.15),
+            ("--prerequisites", TEXTS[:9], 0.1), ("--assignee", ["", "bob", " bob", "\u00e9"], 0.2), ("--owner", ["", "bob", " bob", "\u00e9"], 0.1),
+            ("--labels", ["a", "b,a", "B,b,B", "a, b", "a:b", "z_9,", "", "a b"], 0.3), ("--slug", ["thing", "My Thing!", "a--b", "", "\u00e9t\u00e9", "w" * 60, "7"], 0.2),
+            ("--external-ref", ["gh-1", " x ", "\u00e9", rows[0]["id"] + "-x"], 0.1), ("--estimate", ["0", "5", "525960"], 0.1),
+            ("--actor", ["bob", " \u00e9", ""], 0.1)):
+        if rng.random() < chance:
+            words += [option, rng.choice(values)]
+    if rng.random() < 0.35:
+        words += ["--parent", names[0].upper() if rng.random() < 0.1 else names[0]]
+    for name in (names[1:] if "--parent" in words and rng.random() < 0.9 else names) if rng.random() < 0.7 else []:
+        words += ["--deps", rng.choice(["", "", "", "blocks:", "Blocks:", "blocked-by:", "related:", "parent-child:", "discovered-from:", "waits-for:", "own:"]) + name]
+    words += ["--deps", "a-999"] * (rng.random() < 0.03)
+    flags = ["--silent"] * (rng.random() < 0.15) + ["--json"] * (rng.random() < 0.7) + ["--no-db"] * (rng.random() < 0.35)
+    return [*rng.choice([[title], [title], ["--title", title]]), *words, *flags]
 
 
 def spoil(rng, data):
@@ -91,6 +160,14 @@ def spoil(rng, data):
 
 
 def case(rng, _folder):
+    """What compare_random.py asks. Half of the time the clock has a fraction, as a real one always has."""
+    words, data = question(rng)
+    if rng.random() < 0.5:
+        words = ["@clock=1790000000." + rng.choice(["5", "000001", "123456789", "9994", "9996", f"{rng.randrange(10**9):09}"]), *words]
+    return words, data
+
+
+def question(rng):
     count = min(int(rng.expovariate(0.12)) + 1, 40)
     odd = rng.random() < (0.1 if os.environ.get("WRITES") else 0.3)
     forms = ["a-%d", "a-%d", "b-c-%d", "a-%d.1", "a-wisp-%d"] if rng.random() < 0.1 else ["a-%d"]
@@ -104,6 +181,11 @@ def case(rng, _folder):
     if odd and rng.random() < 0.4:
         data = spoil(rng, data)
     if os.environ.get("WRITES"):
+        kind = rng.random()
+        if kind < 0.8:
+            words = (["update", *change(rng, rows)] if kind < 0.25 else ["close", *closing(rng, rows)] if kind < 0.45
+                     else ["create", *creation(rng, rows)])
+            return words, data
         said = rng.choice(["hi", " two\nlines ", "\u00e9 \u2003", "\x01\x7f"])
         asked = rng.choice(names + ["c-1"] * (rng.random() < 0.1))
         flags = ["--json"] * (rng.random() < 0.7) + ["--no-db"] * (rng.random() < 0.4)

@@ -3,15 +3,17 @@
 //! decides only where they go, and the goldens test it. It follows `br` 0.7.6: src/sync/history.rs, src/sync/mod.rs,
 //! src/util/mod.rs and src/cli/commands/comments.rs.
 
+use crate::setup::prefix_in;
+use crate::store;
 use crate::store::merge::is_importing;
-use crate::store::{compare, facts, is_database, is_folder_shut, is_hidden, is_loose, is_no_file, is_open, is_orphaned, is_shared,
-                   is_shut, is_there, is_uncertified, is_unmakeable, opened, Opened, State, Use};
+use crate::store::{compare, facts, is_database, is_folder_shut, is_hidden, is_loose, is_no_file, is_of_one_format, is_open, is_orphaned,
+                   is_shared, is_shut, is_there, is_uncertified, is_unmakeable, opened, Opened, State, Use};
 use beads_rattle::dates::date;
 use beads_rattle::fields::{find, flag_in, text_in};
 use beads_rattle::json::parts_of;
 use beads_rattle::record::parts_of_line;
 use beads_rattle::text::{is_blank, is_same, natural, white_at};
-use beads_rattle::Date;
+use beads_rattle::{Date, Standing};
 use std::env;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
@@ -25,12 +27,18 @@ const HISTORY: &str = ".beads/.br_history";
 const FILE: &str = ".beads/issues.jsonl";
 /// Where the new file is written before it takes the old one's place.
 const NEW_FILE: &str = ".beads/.issues.jsonl.beads_rattle";
+
+/// What `br` merges against: the file as the last flush left it.
+const BASE: &str = ".beads/beads.base.jsonl";
+const NEW_BASE: &str = ".beads/.beads.base.jsonl.beads_rattle";
 /// `Date.at` counts seconds from 1 March of the year -400. 1970 begins this many seconds later.
 const TO_1970: u64 = 865565 * 86400;
 const DAY: u64 = 86400;
 const NANOS: i128 = 1000000000;
 /// The most bytes that the text of a comment may have, from a file or standard input.
-const MOST_TEXT: usize = 10485760;
+pub const MOST_TEXT: usize = 10485760;
+/// The most bytes of `last-touched`. `br` takes a longer one for empty.
+const MOST_TOUCHED: usize = 4096;
 /// The history keeps the newest 100 copies of a file, none older than 30 days. A copy is made only if the latest is 5
 /// seconds old or more. All copies with a sidecar together have a budget of bytes, which `BR_HISTORY_MAX_BYTES` changes.
 const MOST_COPIES: usize = 100;
@@ -48,14 +56,52 @@ pub struct Moment {
 /// `--now`, or the clock.
 #[unconfined]
 #[partial]
-pub fn now(asked: Option<u64>) -> Moment {
-    if let Some(seconds) = asked {
-        return Moment { seconds, nanos: 0 };
+pub fn now(asked: Option<Moment>) -> Moment {
+    if let Some(at) = asked {
+        return at;
     }
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(since) => Moment { seconds: since.as_secs(), nanos: since.subsec_nanos() },
         Err(_) => Moment { seconds: 0, nanos: 0 },
     }
+}
+
+/// `top` by `bottom` to the nearest whole number, and halfway between two to the even one, as floats round.
+fn nearest(top: u64, bottom: u64) -> u64 {
+    if bottom == 0 {
+        return 0;
+    }
+    let (low, twice) = (top / bottom, (top % bottom).saturating_mul(2));
+    if bottom < twice || (twice == bottom && low % 2 == 1) { low.saturating_add(1) } else { low }
+}
+
+/// The second that `datetime('now')` gives in `br`'s database, for which `ready` asks it. That counts days since noon of 1 January
+/// 4713 BC in an `f64`, whose steps are 40 microseconds, and rounds what it is of a day to the millisecond. So the last half
+/// millisecond of a second, more or less one step, belongs to the next one, but for the last second of a day: there it says
+/// 24:00:00 of the same day. This does the same in whole numbers. A float has 53 bits: seconds have steps of 2^-22 until 2038, the
+/// days since 1970 2^-38 from 2014 to 2059, and those since 4713 BC 2^-31. Outside of 2014 to 2106 there is no answer.
+pub fn database_second(at: Moment) -> Option<u64> {
+    if at.nanos < 999000000 {
+        return Some(at.seconds);
+    }
+    if at.seconds < 1415577600 || 4294967296 <= at.seconds {
+        return None;
+    }
+    let (steps, by, left) = if at.seconds < 2147483648 {
+        (4194304u64, 512u64, 128u64)
+    } else if at.seconds < 2831155200 {
+        (2097152, 1024, 128)
+    } else {
+        (2097152, 512, 64)
+    };
+    let parts = at.seconds.saturating_mul(steps).saturating_add(nearest(u64::from(at.nanos).saturating_mul(steps), 1000000000));
+    let days = nearest(nearest(parts.saturating_mul(by), 675), left);
+    // From midnight, and not from noon
+    let since = days.saturating_add(4881176 * 1073741824);
+    let thousandths = (since % 2147483648).saturating_mul(86400000).saturating_add(1073741824) / 2147483648;
+    let day = (since / 2147483648).saturating_sub(2440588);
+    let second = thousandths / 1000;
+    Some(day.saturating_mul(86400).saturating_add(if second < 86400 { second } else { 86399 }))
 }
 
 // ---- Bytes
@@ -345,6 +391,14 @@ pub fn clock_of(at: Moment) -> Option<Date> {
         return None;
     }
     Some(when)
+}
+
+/// The moment as `br` keeps one in its database (`to_rfc3339`): as it prints it, with `+00:00` in place of the `Z`.
+pub fn stamp_of(at: Moment) -> Option<Vec<u8>> {
+    let shown = clock_of(at)?.shown;
+    let mut text = shown.strip_suffix(b"Z")?.to_vec();
+    text.extend_from_slice(b"+00:00");
+    Some(text)
 }
 
 /// In nanoseconds since 1 March of the year -400.
@@ -689,6 +743,12 @@ fn file_lock() -> Option<String> {
     authority(b"beads-rust-jsonl-write-authority-v1\0", "issues.jsonl", ".br-jsonl-write-")
 }
 
+#[unconfined]
+#[partial]
+fn base_lock() -> Option<String> {
+    authority(b"beads-rust-jsonl-write-authority-v1\0", "beads.base.jsonl", ".br-jsonl-write-")
+}
+
 /// Whether `br` can't take the lock that says that a process has the database `name` open: each command takes it that opens
 /// one, and where it makes the database, which it does only from a file, a second one while it does.
 #[unconfined]
@@ -733,6 +793,19 @@ pub fn workspace_locked(wait: u64) -> Option<File> {
     lock(".beads/.write.lock", wait)
 }
 
+/// Where `br` can't read its database for `sync --status` it opens it once more, to write, and fails then. The port has nothing
+/// to mend, and takes the two locks of that as `br` does: their files stay.
+#[unconfined]
+#[partial]
+pub fn try_to_mend(name: &str, wait: u64) {
+    let workspace = workspace_locked(wait);
+    if workspace.is_some() {
+        if let Some(path) = database_lock(name) {
+            let _ = lock(&path, wait);
+        }
+    }
+}
+
 /// Whether `br` could take the two locks with which it writes to its database `name`: the folder's and the database's. It
 /// waits for one that is held, and the port, which writes nothing then, doesn't.
 #[unconfined]
@@ -774,7 +847,7 @@ pub fn is_shut_to_an_import(name: &str) -> bool {
     if is_fixed(name) || !is_open(".beads/.sync.lock") {
         return true;
     }
-    let wal = opened(name, false);
+    let wal = opened(name, false, false);
     wal == Opened::Shut || (wal == Opened::Settled && is_uncertified(name)) || facts(name, Use::Write).is_none()
 }
 
@@ -808,10 +881,10 @@ pub fn is_unrenewable(name: &str) -> bool {
 /// files stay, also after a refusal. Between the two `br` opens its database, and makes it after them if there is none
 /// (S13.7). Beside one that it can use, it takes the file's only to write the file (`file_locked`), and beside one that is
 /// damaged to mend that. With `--no-db` it only looks into the one that is there, for a merge that is half done, and not
-/// even that if the file is no database.
+/// even that if the file is no database. A question that is wrong (`is_wrong`) stops it before that, without the file's lock.
 #[unconfined]
 #[partial]
-pub fn locked(workspace: File, wait: u64, no_db: bool, no_import: bool) -> Option<Locks> {
+pub fn locked(workspace: File, wait: u64, no_db: bool, no_import: bool, is_flush: bool, is_wrong: bool) -> Option<Locks> {
     let name = "beads.db";
     let database = lock(&database_lock(name)?, wait)?;
     let is_old = is_there(name);
@@ -828,11 +901,16 @@ pub fn locked(workspace: File, wait: u64, no_db: bool, no_import: bool) -> Optio
             if is_shut(name) {
                 return None;
             }
-            wal = opened(name, no_db);
-            if wal == Opened::Shut {
+            wal = opened(name, no_db, is_flush);
+            let found = if wal == Opened::Shut { None } else { facts(name, if no_db { Use::Without } else { Use::Write }) };
+            let Some(found) = found else {
+                // `sync --flush-only` at first reads `metadata` alone, and takes the file's lock before it looks into the rows.
+                let is_opened = wal != Opened::Shut && is_of_one_format(name) && !is_opener_shut(name, false);
+                if is_flush && is_opened && facts(name, Use::Without).is_some() {
+                    lock(&file_lock()?, wait)?;
+                }
                 return None;
-            }
-            let found = facts(name, if no_db { Use::Without } else { Use::Write })?;
+            };
             // Beside an older schema it opens the database again to make a new one, and finds a shut opener under all locks.
             if found.merging || (!found.is_aged && is_opener_shut(name, false)) || (found.is_aged && is_loose(name)) {
                 return None;
@@ -869,7 +947,7 @@ pub fn locked(workspace: File, wait: u64, no_db: bool, no_import: bool) -> Optio
     };
     let has_file = fs::metadata(FILE).is_ok() && !is_no_file(FILE);
     // With `--no-db` it takes the file's lock at once, also where there is no file.
-    let takes = if no_db { !is_no_file(FILE) } else { has_file && (!is_old || is_late || is_renewed) };
+    let takes = if no_db { !is_wrong && !is_no_file(FILE) } else { has_file && (!is_old || is_late || is_renewed) };
     let file = if takes { Some(lock(&file_lock()?, wait)?) } else { None };
     if is_late {
         return None;
@@ -883,19 +961,27 @@ pub fn locked(workspace: File, wait: u64, no_db: bool, no_import: bool) -> Optio
     Some(Locks { workspace, database, file, state })
 }
 
-/// Whether the file's lock is held, which this takes if `locked` left it, and the file still holds `text`, which was read
-/// before that.
+/// Whether the file's lock is held, which this takes if `locked` left it.
+#[unconfined]
+#[partial]
+pub fn takes_file(locks: &mut Locks, wait: u64) -> bool {
+    if locks.file.is_none() {
+        let Some(path) = file_lock() else {
+            return false;
+        };
+        locks.file = lock(&path, wait);
+    }
+    locks.file.is_some()
+}
+
+/// Whether the file's lock is held, and if this took it, the file still holds `text`, which was read before that.
 #[unconfined]
 #[partial]
 pub fn file_locked(locks: &mut Locks, wait: u64, text: &[u8]) -> bool {
     if locks.file.is_some() {
         return true;
     }
-    let Some(path) = file_lock() else {
-        return false;
-    };
-    locks.file = lock(&path, wait);
-    if locks.file.is_none() {
+    if !takes_file(locks, wait) {
         return false;
     }
     match fs::read(FILE) {
@@ -906,11 +992,11 @@ pub fn file_locked(locks: &mut Locks, wait: u64, text: &[u8]) -> bool {
 
 // ---- The text, the author and the actor (S12.2 to S12.4)
 
-/// What `-f` names: a file, from the folder where the program began, or standard input for `-`. `None` if it can't be read,
-/// has more than 10 MiB, or isn't UTF-8.
+/// What an option names: a file, from the folder where the program began, or standard input for `-`. `None` if it can't be
+/// read, has more than `most` bytes, or isn't UTF-8.
 #[unconfined]
 #[partial]
-pub fn text_from(start: &Path, path: &str) -> Option<Vec<u8>> {
+pub fn text_from(start: &Path, path: &str, most: usize) -> Option<Vec<u8>> {
     let bytes = if path == "-" {
         let mut bytes = Vec::new();
         io::stdin().read_to_end(&mut bytes).ok()?;
@@ -918,7 +1004,7 @@ pub fn text_from(start: &Path, path: &str) -> Option<Vec<u8>> {
     } else {
         fs::read(start.join(path)).ok()?
     };
-    if MOST_TEXT < bytes.len() || std::str::from_utf8(&bytes).is_err() {
+    if most < bytes.len() || std::str::from_utf8(&bytes).is_err() {
         return None;
     }
     Some(bytes)
@@ -937,7 +1023,7 @@ fn configured_actor() -> Result<Option<Vec<u8>>, ()> {
 
 /// Whether a plain value would be something else than a text for YAML: null, `true`, `false` or a number. `br` writes
 /// those otherwise (`0x10` as `16`), or not at all. A text that begins as a number would be one too: also refused.
-fn is_typed(value: &[u8]) -> bool {
+pub fn is_typed(value: &[u8]) -> bool {
     let first = byte(value, 0);
     let mut lower = Vec::new();
     for &one in value {
@@ -993,6 +1079,35 @@ fn actor_in(text: &[u8]) -> Result<Option<Vec<u8>>, ()> {
     Ok(found)
 }
 
+/// The prefix of new ids (S17.2): that of the folder's `config.yaml`, then that of `br`'s database, which was read for a write. `None` if
+/// neither has one: then it is that of the first issue. `Err` if the port can't tell.
+#[unconfined]
+#[partial]
+pub fn prefix(state: Option<&State>) -> Result<Option<Vec<u8>>, ()> {
+    let stored = match state {
+        Some(state) => store::prefix(state)?,
+        None => None,
+    };
+    let own = match fs::read(".beads/config.yaml") {
+        Ok(text) => prefix_in(&text)?,
+        Err(_) => None,
+    };
+    Ok(if own.is_some() { own } else { stored })
+}
+
+/// The first eight bytes of a hash, which `sha256` gives as small hex digits, as a number.
+pub fn first_eight(hash: &[u8]) -> u64 {
+    let mut number = 0u64;
+    let mut at = 0usize;
+    while at < 16 {
+        let one = byte(hash, at);
+        let digit = if one < 97 { one.wrapping_sub(48) } else { one.wrapping_sub(87) };
+        number = number.wrapping_mul(16).wrapping_add(u64::from(digit));
+        at += 1;
+    }
+    number
+}
+
 /// The actor of the configuration: `--actor`, then `BD_ACTOR`, then `actor` of `config.yaml`, trimmed. The first that is
 /// there decides, also if it is blank. `Err` as for `configured_actor`.
 #[unconfined]
@@ -1040,12 +1155,11 @@ pub fn author_of(asked: Option<&[u8]>, actor: Option<&[u8]>) -> Vec<u8> {
     b"unknown".to_vec()
 }
 
-/// The actor of the process, for `last-touched` (S12.4): that of the configuration, then `USER` trimmed, then `unknown`.
-/// None if it holds a line break.
+/// The actor of an `update`, and of the process: that of the configuration, then `USER` trimmed, then `unknown`.
 #[unconfined]
 #[partial]
-pub fn process_actor(actor: Option<&[u8]>) -> Option<Vec<u8>> {
-    let chosen = match actor {
+pub fn actor_of(actor: Option<&[u8]>) -> Vec<u8> {
+    match actor {
         Some(actor) => actor.to_vec(),
         None => match env::var("USER") {
             Ok(user) => {
@@ -1057,25 +1171,153 @@ pub fn process_actor(actor: Option<&[u8]>) -> Option<Vec<u8>> {
             }
             Err(_) => b"unknown".to_vec(),
         },
-    };
+    }
+}
+
+/// That actor for `last-touched` (S12.4). None if it holds a line break.
+#[unconfined]
+#[partial]
+pub fn process_actor(actor: Option<&[u8]>) -> Option<Vec<u8>> {
+    let chosen = actor_of(actor);
     if holds(&chosen, 10) || holds(&chosen, 13) {
         return None;
     }
     Some(chosen)
 }
 
-// ---- The files
+/// A text's first line, and what follows its line feed.
+fn cut(text: &[u8]) -> (&[u8], &[u8]) {
+    let mut end = 0usize;
+    while end < text.len() && byte(text, end) != 10 {
+        end += 1;
+    }
+    (text.get(..end).unwrap_or(b""), text.get(end.saturating_add(1)..).unwrap_or(b""))
+}
 
-/// The new file takes the old one's place at once, with mode 600.
+/// The issue that an `update` without an id means (S14.1): the id of `last-touched`, unless its second line names another
+/// actor.
 #[unconfined]
 #[partial]
-pub fn replace(text: &[u8]) -> bool {
-    let Ok(mut file) = OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(NEW_FILE) else {
+pub fn last_id(actor: Option<&[u8]>) -> Option<Vec<u8>> {
+    let text = fs::read(".beads/last-touched").ok()?;
+    if MOST_TOUCHED < text.len() || std::str::from_utf8(&text).is_err() {
+        return None;
+    }
+    let (first, rest) = cut(&text);
+    let (second, _) = cut(rest);
+    let (id, by) = (trimmed(first), trimmed(second));
+    let is_mine = match actor {
+        Some(actor) => by.len() == 0 || is_same(by, actor),
+        None => true,
+    };
+    if id.len() != 0 && is_mine { Some(id.to_vec()) } else { None }
+}
+
+// ---- The files
+
+/// A new file takes the old one's place at once, with mode 600.
+#[unconfined]
+#[partial]
+fn put_in_place(text: &[u8], new: &str, old: &str) -> bool {
+    let Ok(mut file) = OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(new) else {
         return false;
     };
     let written = file.set_permissions(Permissions::from_mode(0o600)).is_ok() && file.write_all(text).is_ok() && file.sync_all().is_ok();
     drop(file);
-    written && fs::rename(NEW_FILE, FILE).is_ok()
+    written && fs::rename(new, old).is_ok()
+}
+
+#[unconfined]
+#[partial]
+pub fn replace(text: &[u8]) -> bool {
+    put_in_place(text, NEW_FILE, FILE)
+}
+
+/// `beads.base.jsonl` becomes the file, byte for byte (S15.2). One that is it already stays, with its mode. `br` takes a lock of
+/// its own for it, and fails where a link or a folder has its name.
+#[unconfined]
+#[partial]
+pub fn keep_base(text: &[u8], wait: u64) -> bool {
+    if is_no_file(BASE) {
+        return false;
+    }
+    // One that can't be read stops `br` once it has the lock.
+    let is_readable = match fs::read(BASE) {
+        Ok(old) => {
+            if is_same(&old, text) {
+                return true;
+            }
+            true
+        }
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    };
+    let Some(path) = base_lock() else {
+        return false;
+    };
+    let Some(held) = lock(&path, wait) else {
+        return false;
+    };
+    let is_kept = is_readable && put_in_place(text, NEW_BASE, BASE);
+    drop(held);
+    is_kept
+}
+
+/// Whether something is a file, also at the end of a link, as `Path::is_file`.
+#[unconfined]
+#[partial]
+fn is_file(path: &str) -> bool {
+    match fs::metadata(path) {
+        Ok(info) => info.is_file(),
+        Err(_) => false,
+    }
+}
+
+/// Whether a file that can be read doesn't begin as a database of SQLite does.
+#[unconfined]
+#[partial]
+fn is_foreign(path: &str) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 16];
+    file.read_exact(&mut head).is_err() || !is_same(&head, b"SQLite format 3\0")
+}
+
+/// What `--status` finds beside the file (`classify_file_state`, src/health.rs). The database `name` isn't there, or doesn't
+/// begin as SQLite's do. Its index is there, and no WAL. The WAL has 1 to 31 bytes. There is a journal.
+#[unconfined]
+#[partial]
+pub fn beside(name: &str, has_file: bool, it: &mut Standing) {
+    let main = format!(".beads/{name}");
+    it.missing = !is_file(main.as_str()) && has_file;
+    it.foreign = is_file(main.as_str()) && is_foreign(main.as_str());
+    let wal = format!("{main}-wal");
+    it.lone = is_file(format!("{main}-shm").as_str()) && !is_file(wal.as_str());
+    it.torn = match fs::metadata(wal.as_str()) {
+        Ok(info) => info.is_file() && 0 < info.len() && info.len() < 32,
+        Err(_) => false,
+    };
+    it.journal = is_file(format!("{main}-journal").as_str());
+}
+
+/// Whether a `.beads.lock` of an earlier `br` lies beside the database `name` that is half an hour old.
+#[unconfined]
+#[partial]
+pub fn is_held(name: &str) -> bool {
+    let main = format!(".beads/{name}");
+    let Some(folder) = Path::new(main.as_str()).parent() else {
+        return false;
+    };
+    let Ok(info) = fs::metadata(folder.join(".beads.lock")) else {
+        return false;
+    };
+    let Ok(changed) = info.modified() else {
+        return false;
+    };
+    match SystemTime::now().duration_since(changed) {
+        Ok(age) => info.is_file() && 1800 <= age.as_secs(),
+        Err(_) => false,
+    }
 }
 
 /// `last-touched`: the id, and the actor if there is one, each with a line feed. Mode 600 if it is new. Errors don't count.

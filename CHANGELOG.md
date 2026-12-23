@@ -5,6 +5,54 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### `create`, `update`, `close`, and `sync` where nothing is to be written (2026-12-22)
+
+Three answers of the port as it was published before were wrong, and are mended:
+
+- **`comments add` wrote the fraction of the second into the date of the new comment, where `br` writes the whole second.** Every real
+  call did. No golden showed it, since the oracle's clock always stood at a whole second. It takes a fraction now (`@clock=`), and so
+  do the generators. By the same fault `ready` took the wrong second in the last half thousandth of one
+- **Beside a database of an old schema whose WAL is only its header, and without the index of a WAL, the port answered where `br` fails**
+  in every command. 14 of 151 real databases are so. `store_check.py` found them; none of the made databases was
+- A line of `config.yaml` with a tab alone, between a key and its list, was read otherwise than `br` reads it. None of 443 real files
+  has one
+
+Three faults were found after the gates of this slice, and are still there. They are mended in the next one:
+
+- **An argument that isn't UTF-8 ends every command with a signal (status 132)**, before it does anything. `br` ends with 2, or takes it, if
+  it is a path
+- `comments A list B` ends with 2, where `br` answers for B
+- `sync --expect-plan-sha256 X --dry-run` ends with 2, where `br` fails with 4
+
+And the slice:
+
+- `create`, with 21 of its 27 options (S17). The id is `br`'s: the first digits of a SHA-256 of title, description, creator and time, as
+  many as the number of issues asks for. Refused are `--dry-run`, `--ephemeral`, `--due`, `--defer`, `--agent-context` and `--file`
+  (DISC-024), and what `br` would write in a form that it can't read again, or never write to the file (DISC-029)
+- A `close` or a `create` beside an issue that only `br`'s database has is refused where that issue could count (S13.3.11)
+- Clause S13.3.7 was wrong: a setting that is there twice isn't one that can't be used
+
+- `update` with every option that agents use often but those for labels and acceptance criteria one by one: status, priority, title,
+  assignee, owner, the long texts, `--append-notes`, `--claim`, `--transition-comment`, `--if-unchanged` and `--force` (S14)
+- `close`, with `--reason`, `--force`, `--session`, `--transition-comment` and `--suggest-next` (S16). It closes all the issues that it is
+  asked for, or none: **where `br` can close only some, its change stays in its database alone**, and `issues.jsonl` says `open` until
+  another command writes it (DISC-028). A commit of the file right after loses the close
+- `sync --status`, and `sync --flush-only` where nothing is to be written (S15). An export of what only the database has is refused
+  (DISC-027)
+- **Where `issues.jsonl` is a named pipe every command of the port had waited without end**, a write with its locks held. `br` refuses at
+  once, and so does the port now
+- An `update` that starts an issue, and a `close`, ask `br`'s table of who waits, which can be out of date. The port refuses where the
+  table says something else than the file (S13.3.5). A read had asked only for issues that aren't done, and `br` believes such a
+  row of a closed issue too
+- `deleted_by` and `delete_reason` go away with a new status only beside a `deleted_at`. The draft had dropped them always. Three
+  thousand random writes hadn't noticed, since the generator set the three together. It makes each alone now
+- `random_cases.py` makes `close` commands too, half as many as `update`. The table of the surface has the three commands
+- The oracle can give a file an old date (`old:`) or another group (`group:`), names the lock of `beads.base.jsonl`, and passes on what a
+  `close` printed that closed only some. All goldens were captured again, and the 6,467 earlier ones stayed equal
+- What the port leaves behind where it refuses was compared by nothing: a refusal that is agreed counted as one, whatever it had written.
+  Measured on all of them it was nothing but lock files, and `conform.sh` asks for that now (`--refusal-leaves`)
+- 11,342 cases in all, 4,875 of them new; 487 planted bugs in the spec, 255 in the core and 920 in the shell
+
 ### What stands beside the file (2026-12-20)
 
 - A trace of every file that `br` opens, command by command, showed four that the port had never read: `.beads/policy.yaml`,

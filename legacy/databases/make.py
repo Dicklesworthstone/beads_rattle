@@ -82,13 +82,23 @@ after `ready`, which fills its table of who waits:
     rich_policy   another reason in the row of `close_metadata`, which `br` writes to the file and prints nowhere
     rich_waits    another reason in the table of who waits, `blocked_issues_cache`, which `ready` and `blocked` read
     rich_waits_more   a row more in it, for an issue that waits for nothing
-    rich_waits_done   the same for a closed issue, which `br` looks at for none
+    rich_waits_first, rich_waits_less  the same for one that nothing else holds open, and no row for one that waits
+    rich_waits_done   rich_waits_more for a closed issue, which `br` looks at for none but an `update` that starts it
+    rich_waits_done_stale   that one with the table marked as stale
     rich_waits_stale  rich_waits, and the row of `metadata` by which `br` knows that the table is out of date
     rich_hashes   another hash of the line of a-2 in `jsonl_row_hashes`: `br` doesn't export a line that it takes for changed
     rich_hashes_gone  no such row
     rich_unsealed  rich_hashes without `jsonl_row_receipt_version`: `br` imports the file again, and writes both anew
     rich_older    neither of these two rows nor `jsonl_unimported_source`, as a `br` before them leaves a database
     rich_prefix   a prefix of new ids in `config` that `br` can't use
+                  beside the one that it has: `br` makes a new database from the file where a setting is there twice
+    prefixed      one that it makes usable first, `row`
+    prefixed_none, prefixed_empty, prefixed_unusable   none, an empty one, and one that it can't use, all alone
+    prefixed_again   two that it can use
+    prefixed_twice   another one by the other name of the setting
+    prefixed_short   another one by the name `prefix`
+    defaulted     the priority of new issues
+    numbered      the numbers of children that the file doesn't have: a second of a-3, and none yet of a-4
 And one large enough that its tables and some of its indexes have pages above their leaves, and a value goes on in other pages:
     wide          `br list` on 130 issues
     wide_older    the same without the three rows that rich_older lacks
@@ -106,6 +116,8 @@ And one that has imported issues of every kind and got comments of its own, besi
     lived_passing  lived, with an ephemeral a-6 as SQLite leaves it
     lived_sequence_low  lived, with a counter of comments at 1
     lived_agreed_high, lived_agreed_low  lived_agreed, with that counter: 50, or 1
+    lone          `br list` on a child by its dot, one by a link, one that waits, and one without any. The cases take a line out of the file
+    lone_upper    lone, but the child by its dot has the id A-1.1, which `br` imports from no file
     upper         `br list` on two issues, the second of which then has the id A-9
     passing       `br list` on two issues, the second of which is then ephemeral, and nothing else says a word of it
     passing_by_id  the same, but the second one gets the id of a wisp
@@ -221,14 +233,27 @@ CHANGES_OF_RICH = {
     "rich_policy": ("update close_metadata set bypass_reason = 'DB'",),
     "rich_waits": (WAITS,),
     "rich_waits_more": ("insert into blocked_issues_cache select 'a-4', blocked_by, blocked_at from blocked_issues_cache where issue_id = 'a-2'",),
+    "rich_waits_first": ("""insert into blocked_issues_cache select 'a-1', '["a-4:open"]', blocked_at from blocked_issues_cache where issue_id = 'a-2'""",),
+    "rich_waits_less": ("delete from blocked_issues_cache where issue_id = 'a-2'",),
     "rich_waits_done": ("insert into blocked_issues_cache select 'a-5', blocked_by, blocked_at from blocked_issues_cache where issue_id = 'a-2'",),
     "rich_waits_stale": (WAITS, "update metadata set value = 'stale' where key = 'blocked_cache_state'"),
+    "rich_waits_done_stale": ("insert into blocked_issues_cache select 'a-5', blocked_by, blocked_at from blocked_issues_cache where issue_id = 'a-2'",
+                              "update metadata set value = 'stale' where key = 'blocked_cache_state'"),
     "rich_hashes": ("update metadata set value = json_set(value, '$.\"a-2\"', 'x') where key = 'jsonl_row_hashes'",),
     "rich_hashes_gone": ("delete from metadata where key = 'jsonl_row_hashes'",),
     "rich_unsealed": ("update metadata set value = json_set(value, '$.\"a-2\"', 'x') where key = 'jsonl_row_hashes'",
                       "delete from metadata where key = 'jsonl_row_receipt_version'"),
     "rich_older": (OLDER,),
     "rich_prefix": ("insert or replace into config values ('issue_prefix', '--')",),
+    "prefixed": ("update config set value = ' Ro w_' where key = 'issue_prefix'",),
+    "prefixed_none": ("delete from config where key = 'issue_prefix'",),
+    "prefixed_empty": ("update config set value = '' where key = 'issue_prefix'",),
+    "prefixed_unusable": ("update config set value = '--' where key = 'issue_prefix'",),
+    "prefixed_again": ("insert into config values ('issue_prefix', 'row')",),
+    "prefixed_twice": ("insert into config values ('issue-prefix', 'row')",),
+    "prefixed_short": ("insert into config values ('prefix', 'row')",),
+    "defaulted": ("insert into config values ('default_priority', '0')",),
+    "numbered": ("insert or replace into child_counters values ('a-3', 2), ('a-4', 0)",),
 }
 VIEW = """CREATE VIEW blocked_issues AS
 \t\tSELECT
@@ -358,6 +383,10 @@ LIVED = "".join((
     line("A-6", LATER, id="a-6", assignee="z", priority=1)))
 LIVED_WHOLE = LIVED.replace("a-404", "a-3")
 LIVED_AGREED = LIVED_WHOLE.replace('"source_repo_path":"/w",', "")
+LONE = "".join((
+    line("One", T), line("Dotted", T, id="a-1.1"), line("Epic", T, id="a-2", issue_type="epic"),
+    line("Child", T, id="a-3", dependencies=[link("a-3", "a-2", "parent-child")]), line("Blocker", T, id="a-4"),
+    line("Waits", T, id="a-5", dependencies=[link("a-5", "a-4", "blocks")]), line("Free", T, id="a-6")))
 # What `br` looks at in a database below version 13 before it makes a new one from the file (S13.3.9): `old_X` is OLD with such a change.
 OLD = (line("A-1", T, labels=["k"], dependencies=[link("a-1", "a-2", "blocks")], comments=[said(1)])
        + line("A-2", LATER, id="a-2", status="closed", closed_at=LATER))
@@ -585,6 +614,8 @@ def main():
              "rich": (RICH, rich, ""),
              **{kind: (RICH, changed(rich, orders), "") for kind, orders in CHANGES_OF_RICH.items()},
              "wide": (WIDE, clean, ""), "loose": (LOOSE, clean, ""), "lived": (LIVED, lived, ""), "lived_dirty": (LIVED, lived_dirty, ""),
+             "lone": (LONE, clean, ""),
+             "lone_upper": (LONE, changed(clean, ("pragma foreign_keys = off", "update issues set id = 'A-1.1' where id = 'a-1.1'")), ""),
              "lived_whole": (LIVED_WHOLE, lived, ""), "lived_agreed": (LIVED_AGREED, lived, ""),
              "lived_passing": (LIVED, changed(lived, ("update issues set ephemeral = 1 where id = 'a-6'",)), ""),
              "lived_sequence_low": (LIVED, changed(lived, ("update sqlite_sequence set seq = 1 where name = 'comments'",)), ""),

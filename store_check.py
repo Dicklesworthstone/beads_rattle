@@ -19,11 +19,13 @@ whose files changed while they were copied is counted apart. Then, on the copies
   copy of the same bytes. A `search` counts as DISC-017 if br's own query, run by real SQLite, gives the port's answer;
 - where the port refuses `list`, `br` with its database against `br --no-db`: what the safe default costs;
 - `comments add` to the first issue of the file, with the database and with `--no-db`, by each on a copy of its own: where the
-  port answers, it has to say what `br` says and to leave the same issues.jsonl; and where both refuse, the same locks.
+  port answers, it has to say what `br` says and to leave the same issues.jsonl; and where both refuse, the same locks;
+- in the same way an `update` that starts the first open issue of the file, a `close` of the first and of the last one, and
+  `sync --status` and `sync --flush-only`, which have to leave the same beads.base.jsonl.
 
 JOBS trackers at a time (4), each with up to six processes. A program that runs longer than LIMIT seconds (1800) is stopped. Of
 `br` that says nothing about the port, and its copy may hold half an import then, so that question and the later ones on the
-copy are UNCLEAR. It prints counts only, since the trackers are private. Exit status 1 if the reader or the rule is wrong
+copy are UNCLEAR. So is one for which the port was stopped. It prints counts only, since the trackers are private. Exit status 1 if the reader or the rule is wrong
 anywhere, or if something stayed unclear.
 """
 import collections
@@ -44,7 +46,9 @@ import tempfile
 AHEAD = b"database here may hold"  # the port's refusal of DISC-022
 SETUP = b"would read something here that the port doesn't"  # of DISC-020
 SHUT = b"br can't open or make its database here"  # S13.7
-NOW = "1790000000"  # as in legacy/oracle.py
+# With a fraction, as a real clock has one (most of legacy/oracle.py's cases have none), and after every date of a real tracker, since
+# nothing can change before it was made: with an earlier clock both refused two of three questions that write.
+NOW = "1800000000.123456789"
 SCHEMA, WITNESS = 19, "schema-19.contract-v19-typed-dependencies-exact-ddl-version-domain-cookie-fenced.cookie-"  # store.rt
 MIGRATED = 13  # below this `br` makes a new database from the file, or reads the file (S13.3.9)
 LIMIT = int(os.environ.get("LIMIT", "1800"))
@@ -70,7 +74,8 @@ def names(folder):
     db = database(folder)
     engine = ["-wal", "-shm", "-wal-cert", "-wal-cert-head", "-fsqlite-ns-gate", "-fsqlite-ns-use",
               ".fsqlite-migration-state"]
-    return [db, *(db + end for end in engine), "issues.jsonl", "config.yaml", "metadata.json"]
+    return [db, *(db + end for end in engine), "issues.jsonl", "beads.base.jsonl", "config.yaml",
+            "metadata.json"]
 
 
 def guards(folder):
@@ -84,6 +89,26 @@ def is_loose(folder):
     copy all have one group."""
     main = os.path.join(folder, database(folder))
     return any(mode & 0o77 & ~os.stat(main).st_mode for mode in guards(folder).values())
+
+
+def is_index_remade(folder):
+    """Whether br makes the index of the WAL anew before anything else (S13.7.5.1): there is none, it was never made, or it is another
+    WAL's. One that names no WAL stays."""
+    def read(end, count):
+        path = os.path.join(folder, database(folder) + end)
+        if not os.path.isfile(path):
+            return b""
+        with open(path, "rb") as f:
+            return f.read(count)
+
+    log, index = read("-wal", 32), read("-shm", 48)
+    if len(log) < 32:
+        return False
+    if len(index) < 48 or index[12] != 1:
+        return True
+    size = int.from_bytes(index[14:16], sys.byteorder)
+    is_its = (int.from_bytes(log[8:12], "big") == (65536 if size == 1 else size) and index[13] == log[3] & 1 and index[32:40] == log[16:24])
+    return any(index[14:24] + index[32:40]) and not is_its
 
 
 def digest(folder):
@@ -305,6 +330,7 @@ def expected(folder, own, imported, merged):
             text = f.read()
     except OSError:
         text = None
+    is_remade = is_index_remade(folder)  # before SQLite makes one
     try:
         db = sqlite3.connect(path, timeout=5)
         try:
@@ -314,6 +340,8 @@ def expected(folder, own, imported, merged):
                     return all_of("refuse_other_schema")
                 if db.execute("pragma integrity_check(1)").fetchall() != [("ok",)]:
                     return all_of("refuse_damaged")
+            if version != SCHEMA and is_remade:  # br checks the whole old database then, whose indexes the port doesn't know
+                return all_of("refuse_index")
             if version < MIGRATED:
                 read = "refuse_loose" if is_loose(folder) else "answer"  # br can't make the new database there
                 return all_of("refuse_loose" if is_loose(folder) else renewed(db, text)) | {"read": read, "waits": read}
@@ -407,47 +435,71 @@ def run(command, place, env):
     return done.returncode, done.stdout, done.stderr
 
 
-def first_id(jsonl):
+def some_ids(jsonl):
+    """The first issue of the file, and the first and the last that is open."""
+    first, living = None, []
     with open(jsonl, "rb") as f:
         for line in f:
             try:
-                return json.loads(line)["id"]
-            except (ValueError, KeyError, TypeError):
+                row = json.loads(line)
+                first = first or row["id"]
+                living += [row["id"]] * (row.get("status") == "open")
+            except (ValueError, KeyError, TypeError, AttributeError):
                 pass
-    return "none"
+    first = first or "none"
+    return first, *([living[0], living[-1]] if living else [first, first])
+
+
+def anywhere(place, text):
+    """This text as it would be in any other folder: `create` writes the folder's name and its path."""
+    return text.replace(b'"source_repo":' + json.dumps(os.path.basename(place)).encode(), b'"source_repo":"<name>"').replace(
+        place.encode(), b"<folder>")
 
 
 def left(place):
-    """issues.jsonl after a write, and which locks are there: the database's and the file's by the folder's path."""
-    with open(os.path.join(place, ".beads", "issues.jsonl"), "rb") as f:
-        text = f.read()
-    return text, sorted(name.rpartition("-")[0] or name for name in os.listdir(os.path.join(place, ".beads"))
-                        if name == ".write.lock" or name.startswith((".br-db-write-", ".br-jsonl-write-")))
+    """issues.jsonl and beads.base.jsonl after a command, and which locks are there: the database's and the file's by the folder's path."""
+    texts = []
+    for name in ("issues.jsonl", "beads.base.jsonl"):
+        path = os.path.join(place, ".beads", name)
+        texts.append(anywhere(place, pathlib.Path(path).read_bytes()) if os.path.isfile(path) else None)
+    return texts, sorted(name.rpartition("-")[0] or name for name in os.listdir(os.path.join(place, ".beads"))
+                         if name == ".write.lock" or name.startswith((".br-db-write-", ".br-jsonl-write-")))
 
 
 def written(folder, place, br, port, env, clock):
-    """`comments add` by both, each on a copy of its own: what to count, and whether the port is wrong."""
-    def add(task):
-        option, who, command = task
-        copy = copied(folder, os.path.join(place, who + "".join(option)))
-        more = {"LD_PRELOAD": clock, "FIXED_CLOCK": NOW} if who == "br" else {}
-        done = run([*command, "comments", "add", first_id(os.path.join(copy, ".beads", "issues.jsonl")), "one more", "--json", *option],
-                   copy, env | more)
-        return done, left(copy)
+    """Commands that write a file or a lock, by both, each on a copy of its own: what to count, and whether the port is wrong."""
+    first, living, last = some_ids(os.path.join(folder, "issues.jsonl"))
+    add = ["comments", "add", first, "one more"]
+    ask = {"a write": add, "a write with --no-db": [*add, "--no-db"], "sync --status": ["sync", "--status"],
+           "sync --flush-only": ["sync", "--flush-only"], "update": ["update", living, "--status", "in_progress", "--append-notes", "one more"],
+           "close": ["close", living, "--reason", "one more"], "close --suggest-next": ["close", last, "--suggest-next"],
+           "close with --no-db": ["close", last, "--no-db"],
+           "create": ["create", "One more", "--type", "bug", "--labels", "b,a", "--description", "text"],
+           "create --parent": ["create", "One more", "--parent", living, "--deps", f"related:{last}"] if living != last else ["create", "One more"],
+           "create with --no-db": ["create", "One more", "--slug", "one more", "--no-db"]}
+
+    def one(task):
+        what, who = task
+        copy = copied(folder, os.path.join(place, f"{who}-{what.replace(' ', '-')}"))
+        command, more = ([br], {"LD_PRELOAD": clock, "FIXED_CLOCK": NOW}) if who == "br" else ([port, "--now", NOW], {})
+        status, out, errors = run([*command, *ask[what], "--json"], copy, env | more)
+        return (status, anywhere(copy, out), errors), left(copy)
 
     # Side by side, since `br` takes minutes for each on the largest trackers.
-    tasks = [(option, *who) for option in ([], ["--no-db"]) for who in (("br", [br]), ("port", [port, "--now", NOW]))]
+    tasks = [(what, who) for what in ask for who in ("br", "port")]
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        ends = list(pool.map(add, tasks))
+        ends = dict(zip(tasks, pool.map(one, tasks)))
     found = []
-    for option, ((theirs, their_files), (mine, my_files)) in zip(([], ["--no-db"]), (ends[:2], ends[2:])):
-        what = "a write" + " with --no-db" * bool(option)
+    for what in ask:
+        (theirs, their_files), (mine, my_files) = ends[what, "br"], ends[what, "port"]
         if theirs[0] is None:
             found.append((f"{what}: UNCLEAR: br was stopped", True))
-        elif mine[0] == 0:
-            wrong = theirs[0] != 0 or mine[1] != theirs[1] or my_files[0] != their_files[0]
-            found.append((f"{what}: port answers, " + (f"WRONG: br ends with {theirs[0]}" if theirs[0] else "WRONG: br differs" if wrong else "as br does"),
-                          wrong))
+        elif mine[0] is None:
+            found.append((f"{what}: UNCLEAR: the port was stopped", True))
+        elif mine[0] != 7:
+            wrong = theirs[0] != mine[0] or mine[1] != theirs[1] or my_files[0] != their_files[0]
+            found.append((f"{what}: port answers, " + (f"WRONG: br ends with {theirs[0]}" if theirs[0] != mine[0]
+                          else "WRONG: br differs" if wrong else "as br does"), wrong))
         elif theirs[0] == 0:
             found.append((f"{what}: port refuses, br answers", False))
         else:
@@ -496,6 +548,9 @@ def main():
     def compared(place, words, mine, before, folder):
         """What `br` says of the port's answer to one question, and whether the port is wrong."""
         name = " ".join(word for word in words if word in ("dep", "cycles", "search", "show", "comments", "list", "ready", "blocked"))
+        if mine[0] is None:
+            return f"{name}: UNCLEAR: the port was stopped", True
+
         def reopened():
             """Each command has `br` close guards that were open to others, and the next one import. The port's copy has them as they were."""
             for path, mode in guards(os.path.join(os.path.dirname(place), "ours", ".beads")).items():
@@ -588,14 +643,14 @@ def main():
                     out.append((f"{words[0]}: UNCLEAR: br was stopped on this copy before", True))
                 else:
                     out.append(compared(places[how], words, one, before, folder))
-                    is_stopped = "UNCLEAR" in out[-1][0]
+                    is_stopped = "UNCLEAR: br" in out[-1][0]
             return out
 
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
             ruled = pool.submit(expected, os.path.join(places["ours"], ".beads"), own,
                                 lambda: imported(places["ours"], os.path.join(at, "imported")),
                                 lambda: merged(places["ours"], os.path.join(at, "merged")))
-            writes = pool.submit(written, folder, at, br, port, env, clock)
+            writes = pool.submit(written, os.path.join(places["cost"], ".beads"), at, br, port, env, clock)
             theirs = {how: pool.submit(asked, how) for how in ask}
             writes, theirs = writes.result(), {how: one.result() for how, one in theirs.items()}
             try:
