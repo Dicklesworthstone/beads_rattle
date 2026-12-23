@@ -59,7 +59,8 @@ with any status but 0, passes the main gate whatever its error says and whatever
 the errors gate's: `legacy/errors_gate.py` compares status, standard output and standard error of each case that ends in an error of
 `br`'s (6,100 cases, `br`'s answers captured three times each in `errors-goldens.json`), with the tokens of a run masked (a hash of
 the run's folder, a process or thread id, a temporary name). A case listed in a slice's `errors.txt` has to be the same, or the gate
-fails. So a wrong error passes the main gate, and the errors gate catches it only where a slice has answered it.
+fails. So a wrong error passes the main gate, and the errors gate catches it only where a slice has answered it. Since join-25, slices 43,
+45 and 46 have answered 2,086, and the port prints 2,381 of the 6,236 the same.
 
 The real trackers are private, and are read where they are. Only counts are recorded. Each was compared in a new folder with
 `br` and a database that has just read the file, which the port then checks as it does in place. In place `br` answers from

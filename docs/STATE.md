@@ -11,24 +11,26 @@ refused, by number: 18 (TOON for the other reads), 19 (the format variables), 20
 all its options), 34 (the rare options of `doctor`, `status` and `scheduler`), 22 (a folder's setup: `inherited_context`, most of
 `metadata.json`, `redirect` and the worktrees of DISC-020, the rules of `policy.yaml`), 35 (the rare writes of `audit` and
 `capacity`), 38 (`doctor`'s writes: `--repair`, `undo`, `migrate-schema apply|recover|heal|undo`) and 39 (the rest of `sync`:
-`--skip-invalid-records`, `--reconcile-additive`, `--manifest`, `--witness`, `--migrate-source-repo-path`, three-way `--merge`) and 42
-(environment variables and keys of `config.yaml` that no case had named) are in. Since this join an error is compared twice: as a refusal by the main gate, now on both sides, and for what it says
+`--skip-invalid-records`, `--reconcile-additive`, `--manifest`, `--witness`, `--migrate-source-repo-path`, three-way `--merge`), 42
+(environment variables and keys of `config.yaml` that no case had named), 46 (`br`'s errors of writes), 45 (its errors of
+`issues.jsonl`) and 43 (wrong use, as clap prints it) are in. Since this join an error is compared twice: as a refusal by the main gate, now on both sides, and for what it says
 by the errors gate (`legacy/errors_gate.py`, docs/PARITY.md). Slices 43 to 49 make the port's errors `br`'s.
 
 Gates of the join, on the build host, on the code of the commit that wrote these lines:
 
 ```
-cases:               20547, of which the slices' new ones captured again in the joined tree, each 3 times with equal results
+cases:               20566, of which the slices' new ones captured again in the joined tree, each 3 times with equal results
 check-spec:          ADMITTED, 124 modules, 14532 declarations, 0 refused; 9084 equations from goldens, and 52 facts: 15 about
                      DISC-068, 9 about spec functions, 28 about the seeds and sizes of create's ids (a5a13d1 said 8795 and 24:
                      it was 8767 and 52)
-build:               bazel build //...  exit 0 (1138 s)
-conform (beads):     {"verdict": "PASS", "passed": 20399, "refused_as_agreed": 148, "failed": 0, "unclear": 0, "pending": 0, "cases": 20547}
+build:               bazel build //...  exit 0 (1255 s)
+conform (beads):     {"verdict": "PASS", "passed": 20418, "refused_as_agreed": 148, "failed": 0, "unclear": 0, "pending": 0, "cases": 20566}
 conform (beads.o3):  the same
 agreed refusals:     148, of which the joined program answers 0
-errors:              legacy/errors_gate.py check: {"verdict": "PASS", "cases": 6217, "same": 0, "differ": 6217, "answered": 0,
-                     "answered_differ": 0, "answered_not_captured": 0, "not_captured": 55}: br's errors of 6,272 cases captured
-                     3 times each, 55 of them not the same twice (DISC-300); no slice joined so far has answered one
+errors:              legacy/errors_gate.py check: {"verdict": "PASS", "cases": 6236, "same": 2381, "differ": 3855, "answered": 2086,
+                     "answered_differ": 0, "answered_not_captured": 0, "not_captured": 55}: br's errors of 6,291 cases captured
+                     3 times each, 55 of them not the same twice (DISC-300); the 2,086 that slices 43, 45 and 46 answered are
+                     the same, and 295 more
 state after writes:  legacy/db_after_check.py against br: on d7725b9's program, 11764 writes that pass every case, 10491 read the
                      same after, 1273 don't (the cases leave br's database out of the state after a write, DISC-018). On this
                      one, the 106 writes of saved queries (qtext_, told_q, dbwrite_q): 106 the same. On join-20's, the 229 writes of

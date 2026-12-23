@@ -8,7 +8,7 @@ says how many of them the port refuses for their setup.
 
 | Number | Input | Original | Port | Why | Agreed by |
 |---|---|---|---|---|---|
-| DISC-001 | Any input that is refused, and wrong use | An error as JSON on standard output, with status 4, 5, 7 or 8 | One line on standard error, and status 7. For wrong use 2 | `br`'s texts come from its libraries | open; since join-21 the errors gate compares them (`legacy/errors_gate.py`): of 6,051 of `br`'s errors, the port prints none the same yet, and slices 43 to 49 work on them |
+| DISC-001 | Any input that is refused, and wrong use | An error as JSON on standard output, with status 4, 5, 7 or 8 | One line on standard error, and status 7. For wrong use 2 | `br`'s texts come from its libraries | open; since join-21 the errors gate compares them (`legacy/errors_gate.py`): of 6,051 of `br`'s errors, the port prints none the same yet, and slices 43 to 49 work on them; since join-25, of 6,236 it prints 2,381 the same: wrong use (slice 43), the errors of writes (46) and those of issues.jsonl (45) |
 | DISC-002 | An ignored field with arrays or objects nested deeper than 126 | Ignores it | Refuses | The place in the grammar is one `u128` | open |
 | DISC-003 | `\u0000`, or half a surrogate pair, in a field that `br` ignores or doesn't check | Ignores it | Refuses | One rule for all text | open; answered by slice 26: no case is refused |
 | DISC-004 | A date with second 60, a year of fewer than four digits or with a plus sign, one digit for a month, a day, an hour, a minute or a second, spaces around its parts, an offset without a colon, `UTC`, or U+2212 as its sign | Takes it | Refuses | They aren't RFC 3339, but for second 60 | open |

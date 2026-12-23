@@ -4,8 +4,8 @@
 use crate::line::{Key, Line};
 use crate::sqlwrite::{self, Database};
 use crate::{
-    amount, asked, bytes_of, dbpath, fail, file_there, setup, store, write, Asked, LOCKED, ODD_ACTOR, RULED,
-    SET_UP_OTHERWISE, SHUT, UNSURE, USAGE,
+    amount, asked, brerror, bytes_of, dbpath, fail, file_there, jsonlerr, setup, store, write, Asked, LOCKED, ODD_ACTOR,
+    RULED, SET_UP_OTHERWISE, SHUT, UNSURE, USAGE,
 };
 use beads_rattle::asking::SavedFilters;
 use beads_rattle::auditing::Exemption;
@@ -638,6 +638,7 @@ pub fn run_flush_only_ex(
     derived_db: bool,
     jpath: &str,
 ) -> u8 {
+    let torn_wal = jsonlerr::detect_torn_wal(no_db);
     let Some(workspace) = write::workspace_locked(wait) else {
         return fail(LOCKED, 7);
     };
@@ -669,8 +670,10 @@ pub fn run_flush_only_ex(
         Ok(p) => p,
         Err(()) => None,
     };
-    let Ok(file_opt) = crate::file_there_at(jpath) else {
-        return fail(&format!("error: cannot read {jpath}\n"), 7);
+    let file_opt = match crate::file_there_at_io(jpath) {
+        Ok(f) => f,
+        Err(Some(io_err)) => return brerror::report(&jsonlerr::pinned_jsonl_open_err(jpath, &io_err), json, false),
+        Err(None) => return fail(&format!("error: cannot read {jpath}\n"), 7),
     };
 
     // Acquire JSONL file lock (whether file exists or not).
@@ -694,18 +697,17 @@ pub fn run_flush_only_ex(
                 }
             }
             if !force {
-                if has_mark(text) {
-                    return fail("error: .beads/issues.jsonl contains conflict markers\n", 7);
+                if let Some(err) = jsonlerr::diagnose_jsonl(text, jpath, false) {
+                    if let Some((wl, has_shm)) = torn_wal {
+                        jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                    }
+                    return brerror::report(&err, json, false);
                 }
-                let has_wisp = match beads_rattle::fast::read(text) {
-                    Ok(all) => all.iter().any(|one| one.wisp),
-                    Err(_) => match beads_rattle::setup_more::sync_external_info(text) {
-                        Some(info) => !info.is_whole,
-                        None => return fail("error: cannot parse .beads/issues.jsonl\n", 7),
-                    },
-                };
-                if has_wisp {
-                    return fail("error: .beads/issues.jsonl contains ephemeral/wisp issues\n", 7);
+                if let Some(err) = jsonlerr::ephemeral_stale_err(text) {
+                    if let Some((wl, has_shm)) = torn_wal {
+                        jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                    }
+                    return brerror::report(&err, json, false);
                 }
                 if has_expired_tombstone_in_jsonl(text, at.seconds, retention) {
                     return fail("error: cannot apply tombstone retention during a clean flush when JSONL differs from canonical DB\n", 7);
@@ -773,7 +775,9 @@ pub fn run_flush_only_ex(
         if force {
             let exported = match beads_rattle::importing::export_file(text) {
                 Ok(e) => e,
-                Err(line) => return fail(&format!("error: line {line} of {jpath} is refused\n"), 7),
+                Err(line_no) => {
+                    return jsonlerr::report_jsonl_err_mode(json, jpath, text, !no_db && locks.state.is_none(), line_no);
+                }
             };
             if !write::back_up_at(at, text, jpath) || !write::replace_at(&exported.file, jpath) || !write::write_base(&exported.file, wait) {
                 return fail("error: could not write exported files\n", 7);
@@ -796,18 +800,11 @@ pub fn run_flush_only_ex(
             return write_out(&out);
         }
         // Non-force with existing issues.jsonl and no DB (or --no-db):
-        if has_mark(text) {
-            return fail("error: .beads/issues.jsonl contains conflict markers\n", 7);
+        if let Some(err) = jsonlerr::diagnose_jsonl(text, jpath, !no_db) {
+            return brerror::report(&err, json, false);
         }
-        let has_wisp = match beads_rattle::fast::read(text) {
-            Ok(all) => all.iter().any(|one| one.wisp),
-            Err(_) => match beads_rattle::setup_more::sync_external_info(text) {
-                Some(info) => !info.is_whole,
-                None => return fail("error: cannot parse .beads/issues.jsonl\n", 7),
-            },
-        };
-        if has_wisp {
-            return fail("error: .beads/issues.jsonl contains ephemeral/wisp issues\n", 7);
+        if let Some(err) = jsonlerr::ephemeral_stale_err(text) {
+            return brerror::report(&err, json, false);
         }
         if has_expired_tombstone_in_jsonl(text, at.seconds, retention) {
             return fail("error: cannot apply tombstone retention during a clean flush when JSONL differs from canonical DB\n", 7);
@@ -833,8 +830,20 @@ pub fn run_flush_only_ex(
     }
     if !force {
         if let Some(text) = &file_opt {
-            if has_mark(text) {
-                return fail("error: .beads/issues.jsonl contains conflict markers\n", 7);
+            match jsonlerr::scan_conflict_markers(text) {
+                Ok(markers) if !markers.is_empty() => {
+                    if let Some((wl, has_shm)) = torn_wal {
+                        jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                    }
+                    return brerror::report(&jsonlerr::conflict_markers_err(jpath, &markers), json, false);
+                }
+                Ok(_) => {}
+                Err(io_err) => {
+                    if let Some((wl, has_shm)) = torn_wal {
+                        jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                    }
+                    return brerror::report(&io_err, json, false);
+                }
             }
         }
     }
@@ -855,12 +864,25 @@ pub fn run_flush_only_ex(
         let Some(text) = &file_opt else {
             return fail(UNSURE, 7);
         };
-        let Some((existing_count, jsonl_ids)) = analyze_jsonl_ids(text) else {
-            return fail("error: cannot parse .beads/issues.jsonl\n", 7);
+        let (existing_count, jsonl_ids_vec) = match jsonlerr::analyze_partial_ids(text, jpath) {
+            Ok(found) => found,
+            Err(err) => {
+                if let Some((wl, has_shm)) = torn_wal {
+                    jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                }
+                return brerror::report(&err, json, false);
+            }
         };
+        let mut jsonl_ids: HashSet<Vec<u8>> = HashSet::new();
+        for jid in jsonl_ids_vec.iter() {
+            jsonl_ids.insert(jid.as_bytes().to_vec());
+        }
         let db_issue_rows = sqlwrite::db_rows(&db, "issues");
         if existing_count > 0 && db_issue_rows.is_empty() {
-            return fail("error: refusing to export empty database over non-empty .beads/issues.jsonl\n", 7);
+            if let Some((wl, has_shm)) = torn_wal {
+                jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+            }
+            return brerror::report(&jsonlerr::empty_db_export_err(existing_count), json, false);
         }
         if !jsonl_ids.is_empty() {
             let mut db_all_ids: HashSet<Vec<u8>> = HashSet::new();
@@ -869,22 +891,42 @@ pub fn run_flush_only_ex(
                     db_all_ids.insert(id.to_vec());
                 }
             }
-            for jid in jsonl_ids.iter() {
-                if !db_all_ids.contains(jid) {
-                    return fail("error: refusing to export stale database that would lose issues\n", 7);
+            let mut missing_list: Vec<String> = Vec::new();
+            for jid in jsonl_ids_vec.iter() {
+                if !db_all_ids.contains(&jid.as_bytes().to_vec()) {
+                    missing_list.push(jid.clone());
                 }
+            }
+            if !missing_list.is_empty() {
+                missing_list.sort();
+                if let Some((wl, has_shm)) = torn_wal {
+                    jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                }
+                return brerror::report(
+                    &jsonlerr::stale_export_err(db_issue_rows.len() as u64, jsonl_ids_vec.len() as u64, &missing_list),
+                    json,
+                    false,
+                );
             }
         }
         let fhash = store::file_hash(text);
         match stored_h {
             Some(sh) => {
                 if sh != fhash.as_slice() {
-                    return fail("error: refusing a no-op flush because .beads/issues.jsonl changed since last certified sync\n", 7);
+                    if let Some((wl, has_shm)) = torn_wal {
+                        jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                    }
+                    let sh_s = String::from_utf8_lossy(sh);
+                    let fh_s = String::from_utf8_lossy(&fhash);
+                    return brerror::report(&jsonlerr::noop_hash_mismatch_err(&sh_s, &fh_s), json, false);
                 }
             }
             None if existing_count == 0 && db_issue_rows.is_empty() => {}
             None => {
-                return fail("error: cannot certify a no-op flush without stored JSONL content hash\n", 7);
+                if let Some((wl, has_shm)) = torn_wal {
+                    jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                }
+                return brerror::report(&jsonlerr::noop_hash_missing_err(), json, false);
             }
         }
         let mut retention_needed = false;
@@ -915,7 +957,10 @@ pub fn run_flush_only_ex(
                 || store::is_stale(state)
                 || (!fresh_empty && !store::is_receipted(state));
             if unverified && exp_hash != fhash {
-                return fail("error: JSONL contains changes that have not been imported; refusing flush\n", 7);
+                if let Some((wl, has_shm)) = torn_wal {
+                    jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                }
+                return brerror::report(&jsonlerr::unimported_jsonl_err(), json, false);
             }
         }
     }
@@ -933,11 +978,55 @@ pub fn run_flush_only_ex(
         if let Some(text) = &file_opt {
             let fhash = store::file_hash(text);
             let fresh_empty = stored_h.is_none() && fhash == empty_sha;
+            if stored_h != Some(fhash.as_slice()) && exp_hash != fhash {
+                let (_, source_ids) = match jsonlerr::analyze_partial_ids(text, jpath) {
+                    Ok(found) => found,
+                    Err(err) => {
+                        if let Some((wl, has_shm)) = torn_wal {
+                            jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                        }
+                        return brerror::report(&err, json, false);
+                    }
+                };
+                let db_issue_rows = sqlwrite::db_rows(&db, "issues");
+                let mut db_ids: HashSet<Vec<u8>> = HashSet::new();
+                for r in db_issue_rows.iter() {
+                    if matches!(r.values.get(store::ISSUE_EPHEMERAL), Some(store::Value::Number(1))) {
+                        continue;
+                    }
+                    if let Some(id) = store::text_of(&r.values, store::ISSUE_ID) {
+                        if !beads_rattle::text::contains(b"-wisp-", &lowered(id)) {
+                            db_ids.insert(id.to_vec());
+                        }
+                    }
+                }
+                let mut unknown_ids: Vec<String> = Vec::new();
+                for sid in source_ids.iter() {
+                    if !db_ids.contains(&sid.as_bytes().to_vec()) {
+                        unknown_ids.push(sid.clone());
+                    }
+                }
+                if !unknown_ids.is_empty() {
+                    if let Some((wl, has_shm)) = torn_wal {
+                        jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                    }
+                    return brerror::report(&jsonlerr::collided_export_err(&unknown_ids), json, false);
+                }
+                if !fresh_empty {
+                    if let Some((wl, has_shm)) = torn_wal {
+                        jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                    }
+                    return brerror::report(&jsonlerr::changed_jsonl_export_err(), json, false);
+                }
+            }
             let unverified = (stored_h != Some(fhash.as_slice()) && !fresh_empty)
                 || store::is_stale(state)
                 || (!fresh_empty && !store::is_receipted(state));
             if unverified && exp_hash != fhash {
-                return fail("error: JSONL contains changes that have not been imported; refusing full export\n", 7);
+                if let Some((wl, has_shm)) = torn_wal {
+                    jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                }
+                return brerror::report(&jsonlerr::unimported_jsonl_err(), json, false);
             }
         }
     }
@@ -1204,7 +1293,7 @@ pub(crate) fn run_query_mutate(
                         None => return fail("error: cannot auto-import .beads/issues.jsonl\n", 7),
                     };
                     if !sqlwrite::populate_from_jsonl(&mut db, &merged, &now_db, cfg_prefix.as_deref(), false) {
-                        return fail("error: cannot parse .beads/issues.jsonl\n", 7);
+                        return jsonlerr::report_jsonl_err(line, ".beads/issues.jsonl", src, false, 1);
                     }
                     sqlwrite::db_set_metadata(&mut db, b"jsonl_content_hash", &store::file_hash(src));
                 }
@@ -1215,7 +1304,7 @@ pub(crate) fn run_query_mutate(
             let mut fresh = sqlwrite::db_empty();
             if let Some(src) = file_opt.as_deref() {
                 if !sqlwrite::populate_from_jsonl(&mut fresh, src, &now_db, cfg_prefix.as_deref(), false) {
-                    return fail("error: cannot parse .beads/issues.jsonl\n", 7);
+                    return jsonlerr::report_jsonl_err(line, ".beads/issues.jsonl", src, true, 1);
                 }
             } else if let Some(p) = cfg_prefix.as_deref() {
                 sqlwrite::db_set_config(&mut fresh, b"issue_prefix", p);

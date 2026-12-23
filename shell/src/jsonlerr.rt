@@ -1,0 +1,3988 @@
+//! S66: br's JSONL parse, validation, preflight, sync-mode, and missing-issue errors (`DISC-001`).
+//!
+//! Pure shell-side error diagnostics (`#[unconfined] #[partial]`) that mirror `br-src/src/sync/mod.rs`,
+//! `br-src/src/validation/mod.rs`, `br-src/src/cli/commands/sync.rs`, and `serde_json` / `chrono` error wording,
+//! emitting every error through `crate::brerror::report`.
+
+use crate::brerror::{self, BrError};
+use crate::line::{Key, Level, Line};
+use crate::{dbpath, setup, store, toon, write};
+use beads_rattle::edge_misc;
+use beads_rattle::edge_num::{canon_number, is_f64_finite};
+use beads_rattle::edgetext::{trimmed_edge, uni_lower};
+use beads_rattle::text::{is_same, lowered};
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+#[unconfined]
+#[partial]
+fn byte_at(s: &[u8], i: usize) -> u8 {
+    match s.get(i) {
+        Some(&b) => b,
+        None => 0,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn slice_str<'a>(s: &'a str, start: usize, end: usize) -> &'a str {
+    match s.as_bytes().get(start..end) {
+        Some(sub) => match std::str::from_utf8(sub) {
+            Ok(v) => v,
+            Err(_) => "",
+        },
+        None => "",
+    }
+}
+
+// ============================================================================
+// 1. JSON Error Mode Detection (`br-src/src/main.rs: should_render_errors_as_json`)
+// ============================================================================
+
+/// Whether `br` renders errors as structured JSON on stdout (`should_render_errors_as_json`).
+#[unconfined]
+#[partial]
+pub fn is_json_error_mode(line: &Line) -> bool {
+    let mut explicit_fmt: Option<bool> = None;
+    for one in line.given.iter() {
+        if one.opt.key == Key::Json || one.opt.key == Key::Robot {
+            return true;
+        }
+        if one.opt.key == Key::Own && one.opt.name == "--robot-triage" {
+            return true;
+        }
+        if one.opt.key == Key::Format {
+            let word = lowered(write::trimmed(one.value.as_bytes()));
+            if is_same(&word, b"json") || is_same(&word, b"toon") {
+                explicit_fmt = Some(true);
+            } else if is_same(&word, b"text") || is_same(&word, b"plain") || is_same(&word, b"csv") {
+                explicit_fmt = Some(false);
+            }
+        }
+    }
+    if let Some(flag) = explicit_fmt {
+        return flag;
+    }
+    matches!(toon::env_format(), Some(toon::Format::Json | toon::Format::Toon))
+}
+
+/// Whether `ready` or `blocked` runs under direct import (no preflight) in the oracle (`WITHOUT_DATABASE`).
+#[unconfined]
+#[partial]
+pub fn is_plain_read_level(level: Level) -> bool {
+    level == Level::Ready || level == Level::Blocked
+}
+
+// ============================================================================
+// 2. Sync Mode Argument Validation (`br-src/src/cli/commands/sync.rs: validate_sync_mode_args`)
+// ============================================================================
+
+#[unconfined]
+#[partial]
+fn is_lower_sha256(text: &[u8]) -> bool {
+    if text.len() != 64 {
+        return false;
+    }
+    for &b in text {
+        if !((b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f')) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Exact `validate_sync_mode_args` returning `Some(BrError)` on failure.
+#[unconfined]
+#[partial]
+pub fn validate_sync_mode_args_err(
+    flush_only: bool,
+    import_only: bool,
+    merge: bool,
+    reconcile: bool,
+    reconcile_additive: bool,
+    migrate_source_repo_path: bool,
+    status: bool,
+    witness: bool,
+    skip_invalid_records: bool,
+    dry_run: bool,
+    apply: bool,
+    expect_plan_sha256: &Option<String>,
+    resolve_source_ids: &[String],
+    witness_chunk_lines: Option<u64>,
+    witness_parallelism: Option<u64>,
+    export_parallelism: Option<u64>,
+    force: bool,
+    force_db: bool,
+    force_jsonl: bool,
+    manifest: bool,
+    error_policy: &Option<String>,
+    orphans: &Option<String>,
+    rename_prefix: bool,
+    rebuild: bool,
+) -> Option<BrError> {
+    if skip_invalid_records && !import_only {
+        return Some(brerror::validation(
+            b"skip_invalid_records",
+            b"--skip-invalid-records can only be used with --import-only",
+        ));
+    }
+    if skip_invalid_records && (force || rebuild || rename_prefix) {
+        return Some(brerror::validation(
+            b"skip_invalid_records",
+            b"--skip-invalid-records is an additive recovery mode and cannot be combined with --force, --rebuild, or --rename-prefix",
+        ));
+    }
+    if dry_run && !(reconcile || reconcile_additive || migrate_source_repo_path) {
+        return Some(brerror::validation(
+            b"dry_run",
+            b"--dry-run can only be used with --reconcile, --reconcile-additive, or --migrate-source-repo-path",
+        ));
+    }
+    if apply && !(reconcile_additive || migrate_source_repo_path) {
+        return Some(brerror::validation(
+            b"apply",
+            b"--apply can only be used with --reconcile-additive or --migrate-source-repo-path",
+        ));
+    }
+    if apply && expect_plan_sha256.is_none() {
+        return Some(brerror::validation(
+            b"expect_plan_sha256",
+            b"--apply requires --expect-plan-sha256 from the reviewed dry-run receipt",
+        ));
+    }
+    if let Some(sha) = expect_plan_sha256 {
+        if !is_lower_sha256(sha.as_bytes()) {
+            return Some(brerror::validation(
+                b"expect_plan_sha256",
+                b"--expect-plan-sha256 must be exactly 64 lowercase hexadecimal characters",
+            ));
+        }
+    }
+    if reconcile_additive {
+        let irrelevant: [(bool, &str); 10] = [
+            (export_parallelism.is_some(), "--export-parallelism"),
+            (force, "--force"),
+            (force_db, "--force-db"),
+            (force_jsonl, "--force-jsonl"),
+            (manifest, "--manifest"),
+            (error_policy.is_some(), "--error-policy"),
+            (orphans.is_some(), "--orphans"),
+            (rename_prefix, "--rename-prefix"),
+            (rebuild, "--rebuild"),
+            (witness_parallelism.is_some(), "--witness-parallelism"),
+        ];
+        for &(present, flag) in irrelevant.iter() {
+            if present {
+                let reason = format!("{flag} is not used by --reconcile-additive");
+                return Some(brerror::validation(b"reconcile_additive", reason.as_bytes()));
+            }
+        }
+        let mut seen: HashSet<Vec<u8>> = HashSet::new();
+        for id in resolve_source_ids.iter() {
+            let raw = id.as_bytes();
+            let clean = trimmed_edge(raw);
+            if clean.is_empty() || clean.len() != raw.len() || !seen.insert(raw.to_vec()) {
+                return Some(brerror::validation(
+                    b"resolve_source_ids",
+                    b"--resolve-source-id values must be unique, nonblank, and trimmed",
+                ));
+            }
+        }
+    }
+    if migrate_source_repo_path {
+        let irrelevant: [(bool, &str); 10] = [
+            (force, "--force"),
+            (force_db, "--force-db"),
+            (force_jsonl, "--force-jsonl"),
+            (manifest, "--manifest"),
+            (error_policy.is_some(), "--error-policy"),
+            (orphans.is_some(), "--orphans"),
+            (rename_prefix, "--rename-prefix"),
+            (rebuild, "--rebuild"),
+            (skip_invalid_records, "--skip-invalid-records"),
+            (!resolve_source_ids.is_empty(), "--resolve-source-id"),
+        ];
+        for &(present, flag) in irrelevant.iter() {
+            if present {
+                let reason = format!("{flag} is not used by --migrate-source-repo-path");
+                return Some(brerror::validation(b"migrate_source_repo_path", reason.as_bytes()));
+            }
+        }
+    }
+    let mode_count = u8::from(status)
+        .wrapping_add(u8::from(flush_only))
+        .wrapping_add(u8::from(import_only))
+        .wrapping_add(u8::from(merge))
+        .wrapping_add(u8::from(reconcile))
+        .wrapping_add(u8::from(witness))
+        .wrapping_add(u8::from(reconcile_additive))
+        .wrapping_add(u8::from(migrate_source_repo_path));
+    if mode_count > 1 {
+        return Some(brerror::validation(
+            b"mode",
+            b"Must specify exactly one of --flush-only, --import-only, --merge, --reconcile, --reconcile-additive, --migrate-source-repo-path, --status, or --witness",
+        ));
+    }
+    if mode_count == 0 {
+        return Some(brerror::validation(
+            b"mode",
+            b"Must specify one of --flush-only, --import-only, --merge, --reconcile, --reconcile-additive, --migrate-source-repo-path, --status, or --witness",
+        ));
+    }
+    if reconcile {
+        if force {
+            return Some(brerror::validation(
+                b"force",
+                b"--force cannot be used with --reconcile; reconcile is always additive and guarded (use --import-only --force for a destructive import)",
+            ));
+        }
+        if rename_prefix {
+            return Some(brerror::validation(
+                b"rename_prefix",
+                b"--rename-prefix cannot be used with --reconcile; reconcile never rewrites issue ids",
+            ));
+        }
+        if orphans.is_some() {
+            return Some(brerror::validation(
+                b"orphans",
+                b"--orphans cannot be used with --reconcile; reconcile only removes dangling dependency references from rows it just wrote",
+            ));
+        }
+    }
+    if witness && witness_chunk_lines == Some(0) {
+        return Some(brerror::validation(
+            b"witness_chunk_lines",
+            b"--witness-chunk-lines must be greater than zero",
+        ));
+    }
+    if witness_parallelism == Some(0) {
+        return Some(brerror::validation(
+            b"witness_parallelism",
+            b"--witness-parallelism must be greater than zero",
+        ));
+    }
+    if export_parallelism == Some(0) {
+        return Some(brerror::validation(
+            b"export_parallelism",
+            b"--export-parallelism must be greater than zero",
+        ));
+    }
+    if rebuild && !import_only {
+        return Some(brerror::validation(
+            b"rebuild",
+            b"--rebuild can only be used with --import-only",
+        ));
+    }
+    if (force_db || force_jsonl) && !merge {
+        return Some(brerror::validation(
+            b"merge-resolution",
+            b"--force-db and --force-jsonl can only be used with --merge",
+        ));
+    }
+    if force_db && force_jsonl {
+        return Some(brerror::validation(
+            b"merge-resolution",
+            b"--force-db conflicts with --force-jsonl; choose one merge winner",
+        ));
+    }
+    if force && (force_db || force_jsonl) {
+        return Some(brerror::validation(
+            b"force",
+            b"--force conflicts with --force-db and --force-jsonl for --merge; choose one conflict resolution policy",
+        ));
+    }
+    None
+}
+
+// ============================================================================
+// 3. Path Display, Pinned JSONL Leaf Error & Flush Export Errors
+// ============================================================================
+
+/// Canonical absolute path for `jpath` so `br`'s display path matches `<folder>beads/issues.jsonl` under the oracle.
+#[unconfined]
+#[partial]
+pub fn abs_jsonl_path(jpath: &str) -> String {
+    let p = Path::new(jpath);
+    if p.is_absolute() {
+        return jpath.to_string();
+    }
+    if let Some(parent) = p.parent() {
+        if let Some(file) = p.file_name() {
+            if let Ok(canon_dir) = fs::canonicalize(parent) {
+                return canon_dir.join(file).to_string_lossy().into_owned();
+            }
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        return cwd.join(p).to_string_lossy().into_owned();
+    }
+    jpath.to_string()
+}
+
+/// Pinned JSONL leaf open error (`br-src/src/sync/path.rs:1705`).
+#[unconfined]
+#[partial]
+pub fn pinned_jsonl_open_err(jpath: &str, err: &io::Error) -> BrError {
+    let display = abs_jsonl_path(jpath);
+    let digest = write::sha256(display.as_bytes());
+    let hex = String::from_utf8_lossy(&digest);
+    let msg = format!("Could not open pinned JSONL leaf <external-path sha256={hex}>: {err}");
+    brerror::config(msg.as_bytes())
+}
+
+/// `Refusing to export empty database over non-empty JSONL file...`
+#[unconfined]
+#[partial]
+pub fn empty_db_export_err(existing_count: u64) -> BrError {
+    let msg = format!(
+        "Refusing to export empty database over non-empty JSONL file.\n\
+         Database has 0 issues, JSONL has {existing_count} issues.\n\
+         This would result in data loss!\n\
+         Hint: Use --force to override this safety check."
+    );
+    brerror::config(msg.as_bytes())
+}
+
+/// `Refusing to export stale database that would lose issues...`
+#[unconfined]
+#[partial]
+pub fn stale_export_err(db_count: u64, jsonl_unique: u64, missing_sorted: &[String]) -> BrError {
+    let display_count = if missing_sorted.len() < 10 { missing_sorted.len() } else { 10 };
+    let mut preview = String::new();
+    let mut i = 0usize;
+    while i < display_count {
+        if let Some(item) = missing_sorted.get(i) {
+            if i > 0 {
+                preview.push_str(", ");
+            }
+            preview.push_str(item);
+        }
+        i = i.wrapping_add(1);
+    }
+    let more = if missing_sorted.len() > 10 {
+        format!(" ... and {} more", missing_sorted.len().saturating_sub(10))
+    } else {
+        String::new()
+    };
+    let msg = format!(
+        "Refusing to export stale database that would lose issues.\n\
+         Database has {db_count} issues, JSONL has {jsonl_unique} unique issues.\n\
+         Export would lose {} issue(s): {preview}{more}\n\
+         Hint: Run import first, or use --force to override.",
+        missing_sorted.len()
+    );
+    brerror::config(msg.as_bytes())
+}
+
+/// `Refusing to export stale database: JSONL contains issues absent from the database: ...`
+#[unconfined]
+#[partial]
+pub fn collided_export_err(missing: &[String]) -> BrError {
+    let mut joined = String::new();
+    let mut first = true;
+    for item in missing.iter() {
+        if !first {
+            joined.push_str(", ");
+        }
+        joined.push_str(item);
+        first = false;
+    }
+    let msg = format!(
+        "Refusing to export stale database: JSONL contains issues absent from the database: {joined}. Run `br sync --merge` first"
+    );
+    brerror::sync_conflict(msg.as_bytes())
+}
+
+/// `JSONL contains changes that have not been imported; refusing full export...`
+#[unconfined]
+#[partial]
+pub fn unimported_jsonl_err() -> BrError {
+    brerror::sync_conflict(
+        b"JSONL contains changes that have not been imported; refusing full export. Run `br sync --merge` to preserve local and peer changes",
+    )
+}
+
+/// `Refusing to export stale database: JSONL changed since the last import/export...`
+#[unconfined]
+#[partial]
+pub fn changed_jsonl_export_err() -> BrError {
+    brerror::sync_conflict(
+        b"Refusing to export stale database: JSONL changed since the last import/export. Run `br sync --merge` to reconcile local and peer changes, or use `--force` to intentionally replace JSONL",
+    )
+}
+
+/// `Refusing a no-op flush because the JSONL changed since its last certified sync...`
+#[unconfined]
+#[partial]
+pub fn noop_hash_mismatch_err(stored: &str, observed: &str) -> BrError {
+    let msg = format!(
+        "Refusing a no-op flush because the JSONL changed since its last certified sync (stored hash {stored}, observed hash {observed}). The merge anchor was not changed.\n\
+         Inspect/reconcile with `br sync --merge`, accept the JSONL intentionally with `br sync --import-only --force`, or replace it from the database with `br sync --flush-only --force`."
+    );
+    brerror::config(msg.as_bytes())
+}
+
+/// `Cannot certify a no-op flush because the stored JSONL content hash is missing...`
+#[unconfined]
+#[partial]
+pub fn noop_hash_missing_err() -> BrError {
+    brerror::config(
+        b"Cannot certify a no-op flush because the stored JSONL content hash is missing. The merge anchor was not changed.\n\
+          Inspect/reconcile with `br sync --merge`, accept the JSONL intentionally with `br sync --import-only --force`, or replace it from the database with `br sync --flush-only --force`.",
+    )
+}
+
+// ============================================================================
+// 4. Conflict Marker Scanner (`br-src/src/sync/mod.rs:10660-10740`)
+// ============================================================================
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum MarkerKind {
+    Start,
+    Separator,
+    End,
+}
+
+#[derive(Clone, Drop)]
+pub struct ConflictMarker {
+    pub line: usize,
+    pub kind: MarkerKind,
+    pub branch: Option<String>,
+}
+
+#[unconfined]
+#[partial]
+fn marker_kind_str(kind: MarkerKind) -> &'static str {
+    match kind {
+        MarkerKind::Start => "Start",
+        MarkerKind::Separator => "Separator",
+        MarkerKind::End => "End",
+    }
+}
+
+#[unconfined]
+#[partial]
+fn split_lines_lossless(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if byte_at(bytes, i) == b'\n' {
+            let mut end = i;
+            if end > start && byte_at(bytes, end.saturating_sub(1)) == b'\r' {
+                end = end.saturating_sub(1);
+            }
+            if let Some(sub) = bytes.get(start..end) {
+                if let Ok(s) = std::str::from_utf8(sub) {
+                    out.push(s);
+                }
+            }
+            start = i.wrapping_add(1);
+        }
+        i = i.wrapping_add(1);
+    }
+    if start < bytes.len() {
+        let mut end = bytes.len();
+        if end > start && byte_at(bytes, end.saturating_sub(1)) == b'\r' {
+            end = end.saturating_sub(1);
+        }
+        if let Some(sub) = bytes.get(start..end) {
+            if let Ok(s) = std::str::from_utf8(sub) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+/// Scans `bytes` for git merge conflict markers, returning `IO_ERROR` if invalid UTF-8.
+#[unconfined]
+#[partial]
+pub fn scan_conflict_markers(bytes: &[u8]) -> Result<Vec<ConflictMarker>, BrError> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Err(brerror::io_error(b"stream did not contain valid UTF-8"));
+    };
+    let mut markers = Vec::new();
+    let lines = split_lines_lossless(text);
+    let mut idx = 0usize;
+    for line in lines.iter() {
+        idx = idx.wrapping_add(1);
+        if let Some(rest) = line.strip_prefix("<<<<<<<") {
+            let trimmed = String::from_utf8_lossy(trimmed_edge(rest.as_bytes())).into_owned();
+            markers.push(ConflictMarker {
+                line: idx,
+                kind: MarkerKind::Start,
+                branch: Some(trimmed),
+            });
+        } else if line.starts_with("=======") {
+            markers.push(ConflictMarker {
+                line: idx,
+                kind: MarkerKind::Separator,
+                branch: None,
+            });
+        } else if let Some(rest) = line.strip_prefix(">>>>>>>") {
+            let trimmed = String::from_utf8_lossy(trimmed_edge(rest.as_bytes())).into_owned();
+            markers.push(ConflictMarker {
+                line: idx,
+                kind: MarkerKind::End,
+                branch: Some(trimmed),
+            });
+        }
+    }
+    Ok(markers)
+}
+
+#[unconfined]
+#[partial]
+pub fn conflict_markers_err(jpath: &str, markers: &[ConflictMarker]) -> BrError {
+    let display = abs_jsonl_path(jpath);
+    let mut preview = String::new();
+    let mut count = 0usize;
+    for m in markers.iter() {
+        if count >= 5 {
+            break;
+        }
+        let kind = marker_kind_str(m.kind);
+        match &m.branch {
+            Some(b) => preview.push_str(&format!("{display}:{} {kind} ({b})\n", m.line)),
+            None => preview.push_str(&format!("{display}:{} {kind}\n", m.line)),
+        }
+        count = count.wrapping_add(1);
+    }
+    let msg = format!(
+        "Merge conflict markers detected in {display}.\n{preview}Resolve conflicts before importing."
+    );
+    brerror::config(msg.as_bytes())
+}
+
+// ============================================================================
+// 5. Exact `chrono` RFC 3339 / ISO 8601 DateTime Parser (100% overflow-free)
+// ============================================================================
+
+#[derive(Clone, Copy)]
+struct ParsedDate {
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    /// Includes leap-second offset (+1_000_000_000 when second == 60, matching chrono NaiveTime).
+    nano: u32,
+}
+
+const YEAR_BIAS: i64 = 400_000; // Multiple of 400; shifts [-262144..=262143] into [137856..=662143] > 0!
+
+#[unconfined]
+#[partial]
+fn is_leap_year_i32(y: i32) -> bool {
+    let yu = u64::try_from((y as i64).wrapping_add(YEAR_BIAS)).unwrap_or(0);
+    (yu % 4 == 0) && (yu % 100 != 0 || yu % 400 == 0)
+}
+
+#[unconfined]
+#[partial]
+fn days_in_month_i32(y: i32, m: u32) -> u32 {
+    if m == 2 {
+        if is_leap_year_i32(y) { 29 } else { 28 }
+    } else if m == 4 || m == 6 || m == 9 || m == 11 {
+        30
+    } else if m >= 1 && m <= 12 {
+        31
+    } else {
+        0
+    }
+}
+
+/// Converts `(year, month, day)` with `year in [-262144..=262143]` to biased unsigned days (`>= 0`).
+#[unconfined]
+#[partial]
+fn civil_to_biased_days(y: i32, m: u32, d: u32) -> u64 {
+    let mut y_u = u64::try_from((y as i64).wrapping_add(YEAR_BIAS)).unwrap_or(0);
+    if m <= 2 {
+        y_u = y_u.saturating_sub(1);
+    }
+    let era = y_u / 400;
+    let yoe = y_u % 400;
+    let m64 = m as u64;
+    let mp = if m64 > 2 { m64.saturating_sub(3) } else { m64.wrapping_add(9) };
+    let doy = mp.wrapping_mul(153).wrapping_add(2) / 5;
+    let doy = doy.wrapping_add((d as u64).saturating_sub(1));
+    let doe = yoe
+        .wrapping_mul(365)
+        .wrapping_add(yoe / 4)
+        .saturating_sub(yoe / 100)
+        .wrapping_add(doy);
+    era.wrapping_mul(146097).wrapping_add(doe)
+}
+
+/// Inverse of `civil_to_biased_days`.
+#[unconfined]
+#[partial]
+fn biased_days_to_civil(z: u64) -> (i32, u32, u32) {
+    let era = z / 146097;
+    let doe = z % 146097;
+    let yoe = doe
+        .saturating_sub(doe / 1460)
+        .wrapping_add(doe / 36524)
+        .saturating_sub(doe / 146096)
+        / 365;
+    let y_u = era.wrapping_mul(400).wrapping_add(yoe);
+    let year_days = yoe
+        .wrapping_mul(365)
+        .wrapping_add(yoe / 4)
+        .saturating_sub(yoe / 100);
+    let doy = doe.saturating_sub(year_days);
+    let mp = doy.wrapping_mul(5).wrapping_add(2) / 153;
+    let d_u = doy.saturating_sub(mp.wrapping_mul(153).wrapping_add(2) / 5).wrapping_add(1);
+    let m_u = if mp < 10 { mp.wrapping_add(3) } else { mp.saturating_sub(9) };
+    let y_final = if m_u <= 2 { y_u.wrapping_add(1) } else { y_u };
+    let y_signed = i64::try_from(y_final).unwrap_or(0).wrapping_sub(YEAR_BIAS);
+    (
+        i32::try_from(y_signed).unwrap_or(0),
+        u32::try_from(m_u).unwrap_or(1),
+        u32::try_from(d_u).unwrap_or(1),
+    )
+}
+
+#[unconfined]
+#[partial]
+fn date_cmp(a: ParsedDate, b: ParsedDate) -> i32 {
+    if a.year != b.year {
+        return if a.year < b.year { -1 } else { 1 };
+    }
+    if a.month != b.month {
+        return if a.month < b.month { -1 } else { 1 };
+    }
+    if a.day != b.day {
+        return if a.day < b.day { -1 } else { 1 };
+    }
+    if a.hour != b.hour {
+        return if a.hour < b.hour { -1 } else { 1 };
+    }
+    if a.minute != b.minute {
+        return if a.minute < b.minute { -1 } else { 1 };
+    }
+    if a.second != b.second {
+        return if a.second < b.second { -1 } else { 1 };
+    }
+    if a.nano != b.nano {
+        return if a.nano < b.nano { -1 } else { 1 };
+    }
+    0
+}
+
+#[unconfined]
+#[partial]
+fn pad_zero_u64(n: u64, width: usize) -> String {
+    let s = format!("{n}");
+    if s.len() >= width {
+        return s;
+    }
+    let mut out = String::new();
+    let mut pad = width.saturating_sub(s.len());
+    while pad > 0 {
+        out.push('0');
+        pad = pad.saturating_sub(1);
+    }
+    out.push_str(&s);
+    out
+}
+
+#[unconfined]
+#[partial]
+fn hex_u32_lower(n: u32) -> String {
+    if n == 0 {
+        return "0".to_string();
+    }
+    let digits = b"0123456789abcdef";
+    let mut rev: Vec<u8> = Vec::new();
+    let mut v = n;
+    while v > 0 {
+        rev.push(byte_at(digits, (v & 0xF) as usize));
+        v >>= 4;
+    }
+    rev.reverse();
+    String::from_utf8(rev).unwrap_or_default()
+}
+
+#[unconfined]
+#[partial]
+fn format_rfc3339_utc(d: ParsedDate) -> String {
+    let year_s = if d.year < 0 {
+        let abs_y = u64::try_from(0i64.wrapping_sub(d.year as i64)).unwrap_or(0);
+        format!("-{}", pad_zero_u64(abs_y, 4))
+    } else if d.year > 9999 {
+        format!("+{}", pad_zero_u64(u64::try_from(d.year).unwrap_or(0), 4))
+    } else {
+        pad_zero_u64(u64::try_from(d.year).unwrap_or(0), 4)
+    };
+    let (sec, frac_nano) = if d.nano >= 1_000_000_000 {
+        (60u32, d.nano.saturating_sub(1_000_000_000))
+    } else {
+        (d.second, d.nano)
+    };
+    let mut out = format!(
+        "{year_s}-{}-{}T{}:{}:{}",
+        pad_zero_u64(d.month as u64, 2),
+        pad_zero_u64(d.day as u64, 2),
+        pad_zero_u64(d.hour as u64, 2),
+        pad_zero_u64(d.minute as u64, 2),
+        pad_zero_u64(sec as u64, 2)
+    );
+    if frac_nano > 0 {
+        let mut frac = pad_zero_u64(frac_nano as u64, 9);
+        while frac.ends_with('0') {
+            frac.pop();
+        }
+        out.push('.');
+        out.push_str(&frac);
+    }
+    out.push_str("+00:00");
+    out
+}
+
+#[unconfined]
+#[partial]
+fn parse_2_digits(b: &[u8], i: usize) -> Result<u32, &'static str> {
+    if i.saturating_add(2) > b.len() {
+        return Err("premature end of input");
+    }
+    let c0 = byte_at(b, i);
+    let c1 = byte_at(b, i.wrapping_add(1));
+    if !(c0 >= b'0' && c0 <= b'9' && c1 >= b'0' && c1 <= b'9') {
+        return Err("input contains invalid characters");
+    }
+    let d0 = u32::from(c0.wrapping_sub(b'0'));
+    let d1 = u32::from(c1.wrapping_sub(b'0'));
+    Ok(d0.wrapping_mul(10).wrapping_add(d1))
+}
+
+/// Parses an RFC 3339 / chrono `DateTime<Utc>` string, returning exact `chrono` error messages on failure.
+#[unconfined]
+#[partial]
+fn parse_chrono_datetime(raw: &str) -> Result<ParsedDate, &'static str> {
+    let b = raw.as_bytes();
+    if b.is_empty() {
+        return Err("premature end of input");
+    }
+    let mut pos = 0usize;
+    let mut year_signed = false;
+    let mut year_neg = false;
+    let b0 = byte_at(b, 0);
+    if b0 == b'+' || b0 == b'-' {
+        year_signed = true;
+        year_neg = b0 == b'-';
+        pos = 1;
+    }
+    let y_start = pos;
+    let mut y_val: u64 = 0;
+    while pos < b.len() {
+        let ch = byte_at(b, pos);
+        if ch < b'0' || ch > b'9' {
+            break;
+        }
+        if pos.saturating_sub(y_start) < 9 {
+            y_val = y_val.wrapping_mul(10).wrapping_add(u64::from(ch.wrapping_sub(b'0')));
+        }
+        pos = pos.wrapping_add(1);
+    }
+    let y_digits = pos.saturating_sub(y_start);
+    if y_digits == 0 {
+        return Err("input contains invalid characters");
+    }
+    if !year_signed {
+        if y_digits < 4 {
+            if pos == b.len() {
+                return Err("premature end of input");
+            }
+            return Err("input contains invalid characters");
+        }
+        if y_digits > 4 {
+            return Err("input contains invalid characters");
+        }
+    } else if y_digits < 4 || y_digits > 6 {
+        if pos == b.len() {
+            return Err("premature end of input");
+        }
+        return Err("input contains invalid characters");
+    }
+    if y_val > 262144 {
+        return Err("input is out of range");
+    }
+    let year: i32 = if year_neg {
+        0i32.wrapping_sub(y_val as i32)
+    } else {
+        y_val as i32
+    };
+    if year < -262144 || year > 262143 {
+        return Err("input is out of range");
+    }
+    if pos >= b.len() {
+        return Err("premature end of input");
+    }
+    if byte_at(b, pos) != b'-' {
+        return Err("input contains invalid characters");
+    }
+    pos = pos.wrapping_add(1);
+    let month = parse_2_digits(b, pos)?;
+    pos = pos.wrapping_add(2);
+    if pos >= b.len() {
+        return Err("premature end of input");
+    }
+    if byte_at(b, pos) != b'-' {
+        return Err("input contains invalid characters");
+    }
+    pos = pos.wrapping_add(1);
+    let day = parse_2_digits(b, pos)?;
+    pos = pos.wrapping_add(2);
+    if pos >= b.len() {
+        return Err("premature end of input");
+    }
+    let sep = byte_at(b, pos);
+    if sep != b'T' && sep != b't' && sep != b' ' {
+        return Err("input contains invalid characters");
+    }
+    pos = pos.wrapping_add(1);
+    let hour = parse_2_digits(b, pos)?;
+    pos = pos.wrapping_add(2);
+    if pos >= b.len() {
+        return Err("premature end of input");
+    }
+    if byte_at(b, pos) != b':' {
+        return Err("input contains invalid characters");
+    }
+    pos = pos.wrapping_add(1);
+    let minute = parse_2_digits(b, pos)?;
+    pos = pos.wrapping_add(2);
+    if pos >= b.len() {
+        return Err("premature end of input");
+    }
+    if byte_at(b, pos) != b':' {
+        return Err("input contains invalid characters");
+    }
+    pos = pos.wrapping_add(1);
+    let second = parse_2_digits(b, pos)?;
+    pos = pos.wrapping_add(2);
+
+    let mut nano: u32 = 0;
+    if pos < b.len() && byte_at(b, pos) == b'.' {
+        pos = pos.wrapping_add(1);
+        let f_start = pos;
+        let mut mul: u32 = 100_000_000;
+        while pos < b.len() {
+            let ch = byte_at(b, pos);
+            if ch < b'0' || ch > b'9' {
+                break;
+            }
+            if mul > 0 {
+                nano = nano.wrapping_add(u32::from(ch.wrapping_sub(b'0')).wrapping_mul(mul));
+                mul = mul / 10;
+            }
+            pos = pos.wrapping_add(1);
+        }
+        if pos == f_start {
+            return Err("input contains invalid characters");
+        }
+    }
+
+    if pos >= b.len() {
+        return Err("premature end of input");
+    }
+    let tz_ch = byte_at(b, pos);
+    let offset_secs: i64 = if tz_ch == b'Z' || tz_ch == b'z' {
+        pos = pos.wrapping_add(1);
+        0
+    } else if tz_ch == b'+' || tz_ch == b'-' {
+        let neg = tz_ch == b'-';
+        pos = pos.wrapping_add(1);
+        let off_h = parse_2_digits(b, pos)?;
+        pos = pos.wrapping_add(2);
+        if pos >= b.len() {
+            return Err("premature end of input");
+        }
+        if byte_at(b, pos) == b':' {
+            pos = pos.wrapping_add(1);
+        }
+        let off_m = parse_2_digits(b, pos)?;
+        pos = pos.wrapping_add(2);
+        if off_h > 23 || off_m > 59 {
+            return Err("input is out of range");
+        }
+        let mag = (off_h as i64).wrapping_mul(3600).wrapping_add((off_m as i64).wrapping_mul(60));
+        if neg { 0i64.wrapping_sub(mag) } else { mag }
+    } else {
+        return Err("input contains invalid characters");
+    };
+
+    if pos < b.len() {
+        return Err("trailing input");
+    }
+
+    if month < 1 || month > 12 {
+        return Err("input is out of range");
+    }
+    let max_day = days_in_month_i32(year, month);
+    if day < 1 || day > max_day {
+        return Err("input is out of range");
+    }
+    if hour > 23 || minute > 59 || second > 60 {
+        return Err("input is out of range");
+    }
+
+    let (adj_sec, adj_nano) = if second == 60 {
+        (59u32, nano.wrapping_add(1_000_000_000))
+    } else {
+        (second, nano)
+    };
+
+    let base_secs = (hour as i64)
+        .wrapping_mul(3600)
+        .wrapping_add((minute as i64).wrapping_mul(60))
+        .wrapping_add(adj_sec as i64);
+    let mut total_secs = base_secs.wrapping_sub(offset_secs);
+    let mut days = civil_to_biased_days(year, month, day);
+    while total_secs < 0 {
+        total_secs = total_secs.wrapping_add(86400);
+        days = days.saturating_sub(1);
+    }
+    while total_secs >= 86400 {
+        total_secs = total_secs.wrapping_sub(86400);
+        days = days.wrapping_add(1);
+    }
+    let (uy, um, ud) = biased_days_to_civil(days);
+    let ts_u = u64::try_from(total_secs).unwrap_or(0);
+    let uh = u32::try_from(ts_u / 3600).unwrap_or(0);
+    let umin = u32::try_from((ts_u % 3600) / 60).unwrap_or(0);
+    let usec = u32::try_from(ts_u % 60).unwrap_or(0);
+    Ok(ParsedDate {
+        year: uy,
+        month: um,
+        day: ud,
+        hour: uh,
+        minute: umin,
+        second: usec,
+        nano: adj_nano,
+    })
+}
+
+// ============================================================================
+// 6. Exact `serde_json` Parser + `Issue` / `Dependency` / `Comment` / `PartialId`
+// ============================================================================
+
+#[derive(Clone, Drop)]
+struct SerdeErr {
+    msg: String,
+    line: usize,
+    col: usize,
+}
+
+#[unconfined]
+#[partial]
+fn format_serde_err(e: &SerdeErr) -> String {
+    format!("{} at line {} column {}", e.msg, e.line, e.col)
+}
+
+#[derive(Clone, Drop)]
+enum ParsedNum {
+    U64(u64),
+    I64(i64),
+    Float(String),
+}
+
+#[derive(Clone, Drop)]
+struct JsonReader<'a> {
+    input: &'a [u8],
+    pos: usize,
+}
+
+#[unconfined]
+#[partial]
+fn pos_line_col(input: &[u8], idx: usize) -> (usize, usize) {
+    let end = if idx <= input.len() { idx } else { input.len() };
+    let mut line = 1usize;
+    let mut col = 0usize;
+    let mut i = 0usize;
+    while i < end {
+        if byte_at(input, i) == b'\n' {
+            line = line.wrapping_add(1);
+            col = 0;
+        } else {
+            col = col.wrapping_add(1);
+        }
+        i = i.wrapping_add(1);
+    }
+    (line, col)
+}
+
+#[unconfined]
+#[partial]
+fn hex_nibble(b: u8) -> Option<u32> {
+    if b >= b'0' && b <= b'9' {
+        Some(u32::from(b.wrapping_sub(b'0')))
+    } else if b >= b'a' && b <= b'f' {
+        Some(u32::from(b.wrapping_sub(b'a')).wrapping_add(10))
+    } else if b >= b'A' && b <= b'F' {
+        Some(u32::from(b.wrapping_sub(b'A')).wrapping_add(10))
+    } else {
+        None
+    }
+}
+
+#[unconfined]
+#[partial]
+fn push_utf8_cp(out: &mut Vec<u8>, cp: u32) {
+    if cp < 0x80 {
+        out.push((cp & 0x7F) as u8);
+    } else if cp < 0x800 {
+        out.push((((cp >> 6) & 0x1F) as u8) | 0xC0);
+        out.push(((cp & 0x3F) as u8) | 0x80);
+    } else if cp < 0x10000 {
+        out.push((((cp >> 12) & 0x0F) as u8) | 0xE0);
+        out.push((((cp >> 6) & 0x3F) as u8) | 0x80);
+        out.push(((cp & 0x3F) as u8) | 0x80);
+    } else {
+        out.push((((cp >> 18) & 0x07) as u8) | 0xF0);
+        out.push((((cp >> 12) & 0x3F) as u8) | 0x80);
+        out.push((((cp >> 6) & 0x3F) as u8) | 0x80);
+        out.push(((cp & 0x3F) as u8) | 0x80);
+    }
+}
+
+#[unconfined]
+#[partial]
+fn debug_quote_str(s: &str) -> String {
+    let mut out = String::new();
+    out.push('"');
+    for ch in s.chars() {
+        let cp = ch as u32;
+        if ch == '"' {
+            out.push_str("\\\"");
+        } else if ch == '\\' {
+            out.push_str("\\\\");
+        } else if ch == '\t' {
+            out.push_str("\\t");
+        } else if ch == '\n' {
+            out.push_str("\\n");
+        } else if ch == '\r' {
+            out.push_str("\\r");
+        } else if ch == '\0' {
+            out.push_str("\\0");
+        } else if cp < 0x20 || cp == 0x7F || (cp >= 0x80 && cp <= 0x9F) || cp == 0xFEFF {
+            out.push_str("\\u{");
+            out.push_str(&hex_u32_lower(cp));
+            out.push('}');
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Formats a canonical float text for serde's `Unexpected::Float(v)` (`WithDecimalPoint`).
+#[unconfined]
+#[partial]
+fn format_serde_float(raw: &[u8]) -> String {
+    let neg = raw.first() == Some(&b'-');
+    if let Some(canon) = canon_number(raw) {
+        let s = String::from_utf8_lossy(&canon).into_owned();
+        if s == "0" {
+            return if neg { "-0.0".to_string() } else { "0.0".to_string() };
+        }
+        if s == "-0" {
+            return "-0.0".to_string();
+        }
+        if let Some(e_pos) = s.find('e') {
+            let head = slice_str(&s, 0, e_pos);
+            let tail = slice_str(&s, e_pos.wrapping_add(1), s.len());
+            if !tail.starts_with('-') && !tail.starts_with('+') {
+                return format!("{head}e+{tail}");
+            }
+            return s;
+        }
+        if !s.contains('.') {
+            return format!("{s}.0");
+        }
+        return s;
+    }
+    String::from_utf8_lossy(raw).into_owned()
+}
+
+impl<'a> JsonReader<'a> {
+    #[unconfined]
+    #[partial]
+    fn new(input: &'a [u8]) -> Self {
+        JsonReader { input, pos: 0 }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn peek(&self) -> Option<u8> {
+        self.input.get(self.pos).copied()
+    }
+
+    #[unconfined]
+    #[partial]
+    fn peek_or_null(&self) -> u8 {
+        match self.input.get(self.pos) {
+            Some(&b) => b,
+            None => 0,
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn next_char(&mut self) -> Option<u8> {
+        let b = self.input.get(self.pos).copied()?;
+        self.pos = self.pos.wrapping_add(1);
+        Some(b)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn eat_char(&mut self) {
+        if self.pos < self.input.len() {
+            self.pos = self.pos.wrapping_add(1);
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn err(&self, msg: &str) -> SerdeErr {
+        let (line, col) = pos_line_col(self.input, self.pos);
+        SerdeErr { msg: msg.to_string(), line, col }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn err_at(&self, pos: usize, msg: &str) -> SerdeErr {
+        let (line, col) = pos_line_col(self.input, pos);
+        SerdeErr { msg: msg.to_string(), line, col }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn err_string(&self, msg: String) -> SerdeErr {
+        let (line, col) = pos_line_col(self.input, self.pos);
+        SerdeErr { msg, line, col }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn peek_err(&self, msg: &str) -> SerdeErr {
+        let idx = if self.pos < self.input.len() { self.pos.wrapping_add(1) } else { self.input.len() };
+        let (line, col) = pos_line_col(self.input, idx);
+        SerdeErr { msg: msg.to_string(), line, col }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn parse_whitespace(&mut self) -> Option<u8> {
+        while let Some(b) = self.peek() {
+            if b == b' ' || b == b'\n' || b == b'\t' || b == b'\r' {
+                self.pos = self.pos.wrapping_add(1);
+            } else {
+                return Some(b);
+            }
+        }
+        None
+    }
+
+    #[unconfined]
+    #[partial]
+    fn parse_ident(&mut self, expected: &[u8]) -> Result<(), SerdeErr> {
+        for &want in expected.iter() {
+            match self.next_char() {
+                Some(got) if got == want => {}
+                Some(_) => return Err(self.err("expected ident")),
+                None => return Err(self.err("EOF while parsing a value")),
+            }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    #[partial]
+    fn decode_hex_escape(&mut self) -> Result<u16, SerdeErr> {
+        let mut n: u32 = 0;
+        let mut i = 0usize;
+        while i < 4 {
+            let Some(b) = self.next_char() else {
+                return Err(self.err("EOF while parsing a string"));
+            };
+            if let Some(d) = hex_nibble(b) {
+                n = ((n & 0x0FFF) << 4) | (d & 0xF);
+            } else {
+                let mut rem = i.wrapping_add(1);
+                while rem < 4 {
+                    if self.next_char().is_none() {
+                        return Err(self.err("EOF while parsing a string"));
+                    }
+                    rem = rem.wrapping_add(1);
+                }
+                return Err(self.err("invalid escape"));
+            }
+            i = i.wrapping_add(1);
+        }
+        Ok((n & 0xFFFF) as u16)
+    }
+
+    /// Parses a JSON string assuming opening `"` was already consumed (`validate = true` rejects lone surrogates).
+    #[unconfined]
+    #[partial]
+    fn parse_str_body(&mut self, validate: bool) -> Result<String, SerdeErr> {
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let Some(b) = self.next_char() else {
+                return Err(self.err("EOF while parsing a string"));
+            };
+            if b == b'"' {
+                return Ok(String::from_utf8(out).unwrap_or_default());
+            }
+            if b == b'\\' {
+                let Some(esc) = self.next_char() else {
+                    return Err(self.err("EOF while parsing a string"));
+                };
+                match esc {
+                    b'"' => out.push(b'"'),
+                    b'\\' => out.push(b'\\'),
+                    b'/' => out.push(b'/'),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0C),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'u' => {
+                        let n = self.decode_hex_escape()?;
+                        if validate && n >= 0xDC00 && n <= 0xDFFF {
+                            return Err(self.err("lone leading surrogate in hex escape"));
+                        }
+                        if !validate {
+                            continue;
+                        }
+                        if n < 0xD800 || n > 0xDBFF {
+                            push_utf8_cp(&mut out, u32::from(n));
+                        } else {
+                            let n1 = u32::from(n);
+                            match self.peek() {
+                                Some(b'\\') => self.eat_char(),
+                                Some(_) => {
+                                    self.eat_char();
+                                    return Err(self.err("unexpected end of hex escape"));
+                                }
+                                None => return Err(self.err("EOF while parsing a string")),
+                            }
+                            match self.peek() {
+                                Some(b'u') => self.eat_char(),
+                                Some(_) => {
+                                    self.eat_char();
+                                    return Err(self.err("unexpected end of hex escape"));
+                                }
+                                None => return Err(self.err("EOF while parsing a string")),
+                            }
+                            let n2 = self.decode_hex_escape()?;
+                            if n2 < 0xDC00 || n2 > 0xDFFF {
+                                return Err(self.err("lone leading surrogate in hex escape"));
+                            }
+                            let hi = n1.saturating_sub(0xD800) & 0x3FF;
+                            let lo = u32::from(n2).saturating_sub(0xDC00) & 0x3FF;
+                            let cp = ((hi << 10) | lo).wrapping_add(0x10000);
+                            push_utf8_cp(&mut out, cp);
+                        }
+                    }
+                    _ => return Err(self.err("invalid escape")),
+                }
+            } else if b < 0x20 {
+                return Err(self.err("control character (\\u0000-\\u001F) found while parsing a string"));
+            } else {
+                out.push(b);
+            }
+        }
+    }
+
+    /// `serde_json`'s `ignore_integer` (no float overflow check, used by `ignore_value`).
+    #[unconfined]
+    #[partial]
+    fn ignore_number(&mut self) -> Result<(), SerdeErr> {
+        let Some(first) = self.next_char() else {
+            return Err(self.err("EOF while parsing a value"));
+        };
+        match first {
+            b'0' => {
+                let p = self.peek_or_null();
+                if p >= b'0' && p <= b'9' {
+                    return Err(self.peek_err("invalid number"));
+                }
+            }
+            b'1'..=b'9' => {
+                while self.peek_or_null() >= b'0' && self.peek_or_null() <= b'9' {
+                    self.eat_char();
+                }
+            }
+            _ => return Err(self.err("invalid number")),
+        }
+        if self.peek_or_null() == b'.' {
+            self.eat_char();
+            let mut any = false;
+            while self.peek_or_null() >= b'0' && self.peek_or_null() <= b'9' {
+                self.eat_char();
+                any = true;
+            }
+            if !any {
+                return Err(self.peek_err("invalid number"));
+            }
+        }
+        let p = self.peek_or_null();
+        if p == b'e' || p == b'E' {
+            self.eat_char();
+            let s = self.peek_or_null();
+            if s == b'+' || s == b'-' {
+                self.eat_char();
+            }
+            let mut any = false;
+            while self.peek_or_null() >= b'0' && self.peek_or_null() <= b'9' {
+                self.eat_char();
+                any = true;
+            }
+            if !any {
+                return Err(self.peek_err("invalid number"));
+            }
+        }
+        Ok(())
+    }
+
+    /// `serde_json`'s strict `parse_integer` + `parse_decimal` + `parse_exponent` (with `i32` exp overflow & `f64` range check).
+    #[unconfined]
+    #[partial]
+    fn parse_number_strict(&mut self, positive: bool) -> Result<ParsedNum, SerdeErr> {
+        let num_start = if positive { self.pos } else { self.pos.saturating_sub(1) };
+        let Some(first) = self.next_char() else {
+            return Err(self.err("EOF while parsing a value"));
+        };
+        let mut significand: u64 = 0;
+        let mut is_float = false;
+        let mut nonzero_sig = false;
+        match first {
+            b'0' => {
+                let p = self.peek_or_null();
+                if p >= b'0' && p <= b'9' {
+                    return Err(self.peek_err("invalid number"));
+                }
+            }
+            b'1'..=b'9' => {
+                significand = u64::from(first.wrapping_sub(b'0'));
+                nonzero_sig = true;
+                while self.peek_or_null() >= b'0' && self.peek_or_null() <= b'9' {
+                    let d = u64::from(self.peek_or_null().wrapping_sub(b'0'));
+                    if !is_float {
+                        match significand.checked_mul(10) {
+                            Some(m) => match m.checked_add(d) {
+                                Some(v) => significand = v,
+                                None => is_float = true,
+                            },
+                            None => is_float = true,
+                        }
+                    }
+                    self.eat_char();
+                }
+            }
+            _ => return Err(self.err("invalid number")),
+        }
+
+        if self.peek_or_null() == b'.' {
+            is_float = true;
+            self.eat_char();
+            let mut any = false;
+            while self.peek_or_null() >= b'0' && self.peek_or_null() <= b'9' {
+                if self.peek_or_null() != b'0' {
+                    nonzero_sig = true;
+                }
+                self.eat_char();
+                any = true;
+            }
+            if !any {
+                return Err(self.peek_err("invalid number"));
+            }
+        }
+
+        let p = self.peek_or_null();
+        if p == b'e' || p == b'E' {
+            is_float = true;
+            self.eat_char();
+            let mut pos_exp = true;
+            let s = self.peek_or_null();
+            if s == b'+' {
+                self.eat_char();
+            } else if s == b'-' {
+                pos_exp = false;
+                self.eat_char();
+            }
+            let mut exp: i32 = 0;
+            let mut any = false;
+            while self.peek_or_null() >= b'0' && self.peek_or_null() <= b'9' {
+                let d = i32::from(self.peek_or_null().wrapping_sub(b'0'));
+                any = true;
+                let next_exp = match exp.checked_mul(10) {
+                    Some(m) => m.checked_add(d),
+                    None => None,
+                };
+                match next_exp {
+                    Some(v) => {
+                        exp = v;
+                        self.eat_char();
+                    }
+                    None => {
+                        if nonzero_sig && pos_exp {
+                            return Err(self.peek_err("number out of range"));
+                        }
+                        while self.peek_or_null() >= b'0' && self.peek_or_null() <= b'9' {
+                            self.eat_char();
+                        }
+                        break;
+                    }
+                }
+            }
+            if !any {
+                return Err(self.peek_err("invalid number"));
+            }
+        }
+
+        let raw: &[u8] = match self.input.get(num_start..self.pos) {
+            Some(s) => s,
+            None => b"",
+        };
+        if !is_float {
+            if positive {
+                return Ok(ParsedNum::U64(significand));
+            }
+            if significand == 0 {
+                return Ok(ParsedNum::Float("-0.0".to_string()));
+            }
+            if significand <= 9223372036854775808u64 {
+                let val = if significand == 9223372036854775808u64 {
+                    i64::MIN
+                } else {
+                    0i64.wrapping_sub(significand as i64)
+                };
+                return Ok(ParsedNum::I64(val));
+            }
+        }
+
+        if !is_f64_finite(raw) {
+            return Err(self.err("number out of range"));
+        }
+        Ok(ParsedNum::Float(format_serde_float(raw)))
+    }
+
+    /// `serde_json`'s iterative `ignore_value` (NO recursion limit; `{"a":1,}` gives `key must be a string`; `[1,]` gives `expected value`).
+    #[unconfined]
+    #[partial]
+    fn ignore_value(&mut self) -> Result<(), SerdeErr> {
+        let mut stack: Vec<u8> = Vec::new();
+        let mut enclosing: Option<u8> = None;
+        loop {
+            let Some(peek) = self.parse_whitespace() else {
+                return Err(self.peek_err("EOF while parsing a value"));
+            };
+            let frame: Option<u8> = match peek {
+                b'n' => {
+                    self.eat_char();
+                    self.parse_ident(b"ull")?;
+                    None
+                }
+                b't' => {
+                    self.eat_char();
+                    self.parse_ident(b"rue")?;
+                    None
+                }
+                b'f' => {
+                    self.eat_char();
+                    self.parse_ident(b"alse")?;
+                    None
+                }
+                b'-' => {
+                    self.eat_char();
+                    self.ignore_number()?;
+                    None
+                }
+                b'0'..=b'9' => {
+                    self.ignore_number()?;
+                    None
+                }
+                b'"' => {
+                    self.eat_char();
+                    let _ = self.parse_str_body(false)?;
+                    None
+                }
+                b'[' | b'{' => {
+                    if let Some(enc) = enclosing.take() {
+                        stack.push(enc);
+                    }
+                    self.eat_char();
+                    Some(peek)
+                }
+                _ => return Err(self.peek_err("expected value")),
+            };
+
+            let (mut accept_comma, mut cur_frame) = match frame {
+                Some(f) => (false, f),
+                None => match enclosing.take() {
+                    Some(f) => (true, f),
+                    None => match stack.pop() {
+                        Some(f) => (true, f),
+                        None => return Ok(()),
+                    },
+                },
+            };
+
+            loop {
+                match self.parse_whitespace() {
+                    Some(b',') if accept_comma => {
+                        self.eat_char();
+                        break;
+                    }
+                    Some(b']') if cur_frame == b'[' => {}
+                    Some(b'}') if cur_frame == b'{' => {}
+                    Some(_) => {
+                        if accept_comma {
+                            let msg = if cur_frame == b'[' {
+                                "expected `,` or `]`"
+                            } else {
+                                "expected `,` or `}`"
+                            };
+                            return Err(self.peek_err(msg));
+                        }
+                        break;
+                    }
+                    None => {
+                        let msg = if cur_frame == b'[' {
+                            "EOF while parsing a list"
+                        } else {
+                            "EOF while parsing an object"
+                        };
+                        return Err(self.peek_err(msg));
+                    }
+                }
+                self.eat_char();
+                match stack.pop() {
+                    Some(f) => cur_frame = f,
+                    None => return Ok(()),
+                }
+                accept_comma = true;
+            }
+
+            if cur_frame == b'{' {
+                match self.parse_whitespace() {
+                    Some(b'"') => {
+                        self.eat_char();
+                        let _ = self.parse_str_body(false)?;
+                    }
+                    Some(_) => return Err(self.peek_err("key must be a string")),
+                    None => return Err(self.peek_err("EOF while parsing an object")),
+                }
+                match self.parse_whitespace() {
+                    Some(b':') => self.eat_char(),
+                    Some(_) => return Err(self.peek_err("expected `:`")),
+                    None => return Err(self.peek_err("EOF while parsing an object")),
+                }
+            }
+            enclosing = Some(cur_frame);
+        }
+    }
+
+    /// Strict `serde_json::Value` parser with recursion limit 128 (`dep.metadata`).
+    #[unconfined]
+    #[partial]
+    fn parse_strict_value(&mut self, remaining_depth: u32) -> Result<(), SerdeErr> {
+        let Some(peek) = self.parse_whitespace() else {
+            return Err(self.peek_err("EOF while parsing a value"));
+        };
+        match peek {
+            b'n' => {
+                self.eat_char();
+                self.parse_ident(b"ull")
+            }
+            b't' => {
+                self.eat_char();
+                self.parse_ident(b"rue")
+            }
+            b'f' => {
+                self.eat_char();
+                self.parse_ident(b"alse")
+            }
+            b'-' => {
+                self.eat_char();
+                let _ = self.parse_number_strict(false)?;
+                Ok(())
+            }
+            b'0'..=b'9' => {
+                let _ = self.parse_number_strict(true)?;
+                Ok(())
+            }
+            b'"' => {
+                self.eat_char();
+                let _ = self.parse_str_body(true)?;
+                Ok(())
+            }
+            b'[' => {
+                self.eat_char();
+                if remaining_depth == 0 {
+                    return Err(self.err("recursion limit exceeded"));
+                }
+                let next_depth = remaining_depth.saturating_sub(1);
+                if self.parse_whitespace() == Some(b']') {
+                    self.eat_char();
+                    return Ok(());
+                }
+                loop {
+                    self.parse_strict_value(next_depth)?;
+                    match self.parse_whitespace() {
+                        Some(b',') => {
+                            self.eat_char();
+                            if self.parse_whitespace() == Some(b']') {
+                                return Err(self.peek_err("trailing comma"));
+                            }
+                        }
+                        Some(b']') => {
+                            self.eat_char();
+                            return Ok(());
+                        }
+                        Some(_) => return Err(self.peek_err("expected `,` or `]`")),
+                        None => return Err(self.peek_err("EOF while parsing a list")),
+                    }
+                }
+            }
+            b'{' => {
+                self.eat_char();
+                if remaining_depth == 0 {
+                    return Err(self.err("recursion limit exceeded"));
+                }
+                let next_depth = remaining_depth.saturating_sub(1);
+                if self.parse_whitespace() == Some(b'}') {
+                    self.eat_char();
+                    return Ok(());
+                }
+                loop {
+                    match self.parse_whitespace() {
+                        Some(b'"') => {
+                            self.eat_char();
+                            let _ = self.parse_str_body(true)?;
+                        }
+                        Some(_) => return Err(self.peek_err("key must be a string")),
+                        None => return Err(self.peek_err("EOF while parsing an object")),
+                    }
+                    match self.parse_whitespace() {
+                        Some(b':') => self.eat_char(),
+                        Some(_) => return Err(self.peek_err("expected `:`")),
+                        None => return Err(self.peek_err("EOF while parsing an object")),
+                    }
+                    self.parse_strict_value(next_depth)?;
+                    match self.parse_whitespace() {
+                        Some(b',') => {
+                            self.eat_char();
+                            if self.parse_whitespace() == Some(b'}') {
+                                return Err(self.peek_err("trailing comma"));
+                            }
+                        }
+                        Some(b'}') => {
+                            self.eat_char();
+                            return Ok(());
+                        }
+                        Some(_) => return Err(self.peek_err("expected `,` or `}`")),
+                        None => return Err(self.peek_err("EOF while parsing an object")),
+                    }
+                }
+            }
+            _ => Err(self.peek_err("expected value")),
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn expect_eof(&mut self) -> Result<(), SerdeErr> {
+        match self.parse_whitespace() {
+            Some(_) => Err(self.peek_err("trailing characters")),
+            None => Ok(()),
+        }
+    }
+
+    /// Consumes the next JSON value and produces a `serde::de::Error::invalid_type(..., expected)` error!
+    #[unconfined]
+    #[partial]
+    fn unexpected_type(&mut self, expected: &str) -> SerdeErr {
+        let Some(peek) = self.parse_whitespace() else {
+            return self.peek_err("EOF while parsing a value");
+        };
+        let found = match peek {
+            b'n' => {
+                self.eat_char();
+                if let Err(e) = self.parse_ident(b"ull") {
+                    return e;
+                }
+                "null".to_string()
+            }
+            b't' => {
+                self.eat_char();
+                if let Err(e) = self.parse_ident(b"rue") {
+                    return e;
+                }
+                "boolean `true`".to_string()
+            }
+            b'f' => {
+                self.eat_char();
+                if let Err(e) = self.parse_ident(b"alse") {
+                    return e;
+                }
+                "boolean `false`".to_string()
+            }
+            b'-' => {
+                self.eat_char();
+                match self.parse_number_strict(false) {
+                    Ok(ParsedNum::U64(n)) => format!("integer `{n}`"),
+                    Ok(ParsedNum::I64(n)) => format!("integer `{n}`"),
+                    Ok(ParsedNum::Float(s)) => format!("floating point `{s}`"),
+                    Err(e) => return e,
+                }
+            }
+            b'0'..=b'9' => match self.parse_number_strict(true) {
+                Ok(ParsedNum::U64(n)) => format!("integer `{n}`"),
+                Ok(ParsedNum::I64(n)) => format!("integer `{n}`"),
+                Ok(ParsedNum::Float(s)) => format!("floating point `{s}`"),
+                Err(e) => return e,
+            },
+            b'"' => {
+                self.eat_char();
+                match self.parse_str_body(true) {
+                    Ok(s) => format!("string {}", debug_quote_str(&s)),
+                    Err(e) => return e,
+                }
+            }
+            b'[' => "sequence".to_string(),
+            b'{' => "map".to_string(),
+            _ => return self.peek_err("expected value"),
+        };
+        self.err_string(format!("invalid type: {found}, expected {expected}"))
+    }
+
+    #[unconfined]
+    #[partial]
+    fn parse_string(&mut self) -> Result<String, SerdeErr> {
+        let Some(peek) = self.parse_whitespace() else {
+            return Err(self.peek_err("EOF while parsing a value"));
+        };
+        if peek == b'"' {
+            self.eat_char();
+            self.parse_str_body(true)
+        } else {
+            Err(self.unexpected_type("a string"))
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn parse_opt_string(&mut self) -> Result<Option<String>, SerdeErr> {
+        let Some(peek) = self.parse_whitespace() else {
+            return Err(self.peek_err("EOF while parsing a value"));
+        };
+        if peek == b'n' {
+            self.eat_char();
+            self.parse_ident(b"ull")?;
+            return Ok(None);
+        }
+        Ok(Some(self.parse_string()?))
+    }
+
+    #[unconfined]
+    #[partial]
+    fn parse_bool(&mut self) -> Result<bool, SerdeErr> {
+        let Some(peek) = self.parse_whitespace() else {
+            return Err(self.peek_err("EOF while parsing a value"));
+        };
+        if peek == b't' {
+            self.eat_char();
+            self.parse_ident(b"rue")?;
+            Ok(true)
+        } else if peek == b'f' {
+            self.eat_char();
+            self.parse_ident(b"alse")?;
+            Ok(false)
+        } else {
+            Err(self.unexpected_type("a boolean"))
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn parse_opt_bool(&mut self) -> Result<Option<bool>, SerdeErr> {
+        let Some(peek) = self.parse_whitespace() else {
+            return Err(self.peek_err("EOF while parsing a value"));
+        };
+        if peek == b'n' {
+            self.eat_char();
+            self.parse_ident(b"ull")?;
+            return Ok(None);
+        }
+        Ok(Some(self.parse_bool()?))
+    }
+
+    #[unconfined]
+    #[partial]
+    fn parse_i32(&mut self) -> Result<i32, SerdeErr> {
+        let Some(peek) = self.parse_whitespace() else {
+            return Err(self.peek_err("EOF while parsing a value"));
+        };
+        let num = match peek {
+            b'-' => {
+                self.eat_char();
+                self.parse_number_strict(false)?
+            }
+            b'0'..=b'9' => self.parse_number_strict(true)?,
+            _ => return Err(self.unexpected_type("i32")),
+        };
+        match num {
+            ParsedNum::U64(n) => {
+                if n <= (i32::MAX as u64) {
+                    Ok(n as i32)
+                } else {
+                    Err(self.err_string(format!("invalid value: integer `{n}`, expected i32")))
+                }
+            }
+            ParsedNum::I64(n) => {
+                if n >= (i32::MIN as i64) && n <= (i32::MAX as i64) {
+                    Ok(n as i32)
+                } else {
+                    Err(self.err_string(format!("invalid value: integer `{n}`, expected i32")))
+                }
+            }
+            ParsedNum::Float(s) => {
+                Err(self.err_string(format!("invalid type: floating point `{s}`, expected i32")))
+            }
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn parse_opt_i32(&mut self) -> Result<Option<i32>, SerdeErr> {
+        let Some(peek) = self.parse_whitespace() else {
+            return Err(self.peek_err("EOF while parsing a value"));
+        };
+        if peek == b'n' {
+            self.eat_char();
+            self.parse_ident(b"ull")?;
+            return Ok(None);
+        }
+        Ok(Some(self.parse_i32()?))
+    }
+
+    #[unconfined]
+    #[partial]
+    fn parse_i64(&mut self) -> Result<i64, SerdeErr> {
+        let Some(peek) = self.parse_whitespace() else {
+            return Err(self.peek_err("EOF while parsing a value"));
+        };
+        let num = match peek {
+            b'-' => {
+                self.eat_char();
+                self.parse_number_strict(false)?
+            }
+            b'0'..=b'9' => self.parse_number_strict(true)?,
+            _ => return Err(self.unexpected_type("i64")),
+        };
+        match num {
+            ParsedNum::U64(n) => {
+                if n <= (i64::MAX as u64) {
+                    Ok(n as i64)
+                } else {
+                    Err(self.err_string(format!("invalid value: integer `{n}`, expected i64")))
+                }
+            }
+            ParsedNum::I64(n) => Ok(n),
+            ParsedNum::Float(s) => {
+                Err(self.err_string(format!("invalid type: floating point `{s}`, expected i64")))
+            }
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn parse_datetime(&mut self) -> Result<ParsedDate, SerdeErr> {
+        let Some(peek) = self.parse_whitespace() else {
+            return Err(self.peek_err("EOF while parsing a value"));
+        };
+        if peek != b'"' {
+            return Err(self.unexpected_type("an RFC 3339 formatted date and time string"));
+        }
+        self.eat_char();
+        let s = self.parse_str_body(true)?;
+        match parse_chrono_datetime(&s) {
+            Ok(dt) => Ok(dt),
+            Err(msg) => Err(self.err(msg)),
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn parse_opt_datetime(&mut self) -> Result<Option<ParsedDate>, SerdeErr> {
+        let Some(peek) = self.parse_whitespace() else {
+            return Err(self.peek_err("EOF while parsing a value"));
+        };
+        if peek == b'n' {
+            self.eat_char();
+            self.parse_ident(b"ull")?;
+            return Ok(None);
+        }
+        Ok(Some(self.parse_datetime()?))
+    }
+
+    #[unconfined]
+    #[partial]
+    fn parse_vec_string(&mut self) -> Result<Vec<String>, SerdeErr> {
+        let Some(peek) = self.parse_whitespace() else {
+            return Err(self.peek_err("EOF while parsing a value"));
+        };
+        if peek != b'[' {
+            return Err(self.unexpected_type("a sequence"));
+        }
+        self.eat_char();
+        let mut out = Vec::new();
+        if self.parse_whitespace() == Some(b']') {
+            self.eat_char();
+            return Ok(out);
+        }
+        loop {
+            out.push(self.parse_string()?);
+            match self.parse_whitespace() {
+                Some(b',') => {
+                    self.eat_char();
+                    if self.parse_whitespace() == Some(b']') {
+                        return Err(self.peek_err("trailing comma"));
+                    }
+                }
+                Some(b']') => {
+                    self.eat_char();
+                    return Ok(out);
+                }
+                Some(_) => return Err(self.peek_err("expected `,` or `]`")),
+                None => return Err(self.peek_err("EOF while parsing a list")),
+            }
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn parse_opt_vec_string(&mut self) -> Result<Option<Vec<String>>, SerdeErr> {
+        let Some(peek) = self.parse_whitespace() else {
+            return Err(self.peek_err("EOF while parsing a value"));
+        };
+        if peek == b'n' {
+            self.eat_char();
+            self.parse_ident(b"ull")?;
+            return Ok(None);
+        }
+        Ok(Some(self.parse_vec_string()?))
+    }
+}
+
+// ---- Deserialized Issue / Dependency / Comment models (exact br-src/src/model/mod.rs)
+
+#[derive(Clone, Drop)]
+struct ParsedDep {
+    issue_id: String,
+    depends_on_id: String,
+    dep_type: String,
+    dep_type_custom: bool,
+    created_at: ParsedDate,
+    created_by: Option<String>,
+    metadata: Option<String>,
+    thread_id: Option<String>,
+}
+
+#[derive(Clone, Drop)]
+struct ParsedComment {
+    id: i64,
+    issue_id: String,
+    author: String,
+    body: String,
+    created_at: ParsedDate,
+}
+
+#[unconfined]
+#[partial]
+fn comment_eq(a: &ParsedComment, b: &ParsedComment) -> bool {
+    a.id == b.id
+        && a.issue_id == b.issue_id
+        && a.author == b.author
+        && a.body == b.body
+        && date_cmp(a.created_at, b.created_at) == 0
+}
+
+#[derive(Clone, Drop)]
+struct ParsedIssue {
+    id: String,
+    title: String,
+    description: Option<String>,
+    design: Option<String>,
+    acceptance_criteria: Option<String>,
+    prerequisites: Option<String>,
+    notes: Option<String>,
+    status: String,
+    status_custom: bool,
+    priority: i32,
+    issue_type: String,
+    issue_type_custom: bool,
+    assignee: Option<String>,
+    owner: Option<String>,
+    estimated_minutes: Option<i32>,
+    created_at: ParsedDate,
+    created_by: Option<String>,
+    updated_at: ParsedDate,
+    closed_at: Option<ParsedDate>,
+    due_at: Option<ParsedDate>,
+    defer_until: Option<ParsedDate>,
+    external_ref: Option<String>,
+    source_system: Option<String>,
+    source_repo: Option<String>,
+    agent_context: Option<String>,
+    deleted_at: Option<ParsedDate>,
+    compacted_at: Option<ParsedDate>,
+    ephemeral: bool,
+    labels: Vec<String>,
+    dependencies: Vec<ParsedDep>,
+    comments: Vec<ParsedComment>,
+}
+
+#[unconfined]
+#[partial]
+fn parse_status_value(raw: &str) -> (String, bool) {
+    let low = String::from_utf8_lossy(&uni_lower(raw.as_bytes())).into_owned();
+    match low.as_str() {
+        "open" => ("open".to_string(), false),
+        "in_progress" | "inprogress" => ("in_progress".to_string(), false),
+        "blocked" => ("blocked".to_string(), false),
+        "deferred" => ("deferred".to_string(), false),
+        "draft" => ("draft".to_string(), false),
+        "closed" => ("closed".to_string(), false),
+        "tombstone" => ("tombstone".to_string(), false),
+        "pinned" => ("pinned".to_string(), false),
+        _ => (low, true),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn parse_issue_type_value(raw: &str) -> (String, bool) {
+    let low = String::from_utf8_lossy(&uni_lower(raw.as_bytes())).into_owned();
+    match low.as_str() {
+        "task" | "bug" | "feature" | "epic" | "chore" | "docs" | "question" => (low, false),
+        _ => (low, true),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn parse_dep_type_value(raw: &str) -> (String, bool) {
+    let low = String::from_utf8_lossy(&uni_lower(raw.as_bytes())).into_owned();
+    match low.as_str() {
+        "blocks" | "parent-child" | "conditional-blocks" | "waits-for" | "related" | "discovered-from"
+        | "replies-to" | "relates-to" | "duplicates" | "supersedes" | "caused-by" => (low, false),
+        _ => (low, true),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn seq_next_elem(r: &mut JsonReader<'_>) -> Result<bool, SerdeErr> {
+    match r.parse_whitespace() {
+        Some(b',') => {
+            r.eat_char();
+            if r.parse_whitespace() == Some(b']') {
+                return Err(r.peek_err("trailing comma"));
+            }
+            Ok(true)
+        }
+        Some(b']') => {
+            r.eat_char();
+            Ok(false)
+        }
+        Some(_) => Err(r.peek_err("expected `,` or `]`")),
+        None => Err(r.peek_err("EOF while parsing a list")),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn parse_dep_struct(r: &mut JsonReader<'_>) -> Result<ParsedDep, SerdeErr> {
+    let Some(peek) = r.parse_whitespace() else {
+        return Err(r.peek_err("EOF while parsing a value"));
+    };
+    if peek != b'{' {
+        if peek == b'[' {
+            r.eat_char();
+            if r.parse_whitespace() == Some(b']') {
+                r.eat_char();
+                return Err(r.err("invalid length 0, expected struct Dependency with 7 elements"));
+            }
+            let issue_id = r.parse_string()?;
+            if !seq_next_elem(r)? {
+                return Err(r.err("invalid length 1, expected struct Dependency with 7 elements"));
+            }
+            let depends_on_id = r.parse_string()?;
+            if !seq_next_elem(r)? {
+                return Err(r.err("invalid length 2, expected struct Dependency with 7 elements"));
+            }
+            let (dep_type, dep_type_custom) = parse_dep_type_value(&r.parse_string()?);
+            if !seq_next_elem(r)? {
+                return Err(r.err("invalid length 3, expected struct Dependency with 7 elements"));
+            }
+            let created_at = r.parse_datetime()?;
+            let mut created_by = None;
+            let mut metadata = None;
+            let mut thread_id = None;
+            if seq_next_elem(r)? {
+                created_by = r.parse_opt_string()?;
+                if seq_next_elem(r)? {
+                    metadata = r.parse_opt_string()?;
+                    if seq_next_elem(r)? {
+                        thread_id = r.parse_opt_string()?;
+                        let _ = seq_next_elem(r)?;
+                    }
+                }
+            }
+            let metadata = match metadata {
+                Some(s) if trimmed_edge(s.as_bytes()).is_empty() => None,
+                other => other,
+            };
+            return Ok(ParsedDep {
+                issue_id,
+                depends_on_id,
+                dep_type,
+                dep_type_custom,
+                created_at,
+                created_by,
+                metadata,
+                thread_id,
+            });
+        }
+        return Err(r.unexpected_type("struct Dependency"));
+    }
+    r.eat_char();
+    let mut issue_id: Option<String> = None;
+    let mut depends_on_id: Option<String> = None;
+    let mut dep_type: Option<(String, bool)> = None;
+    let mut created_at: Option<ParsedDate> = None;
+    let mut created_by: Option<Option<String>> = None;
+    let mut metadata: Option<Option<String>> = None;
+    let mut thread_id: Option<Option<String>> = None;
+
+    if r.parse_whitespace() == Some(b'}') {
+        r.eat_char();
+    } else {
+        loop {
+            let key = match r.parse_whitespace() {
+                Some(b'"') => {
+                    r.eat_char();
+                    r.parse_str_body(true)?
+                }
+                Some(_) => return Err(r.peek_err("key must be a string")),
+                None => return Err(r.peek_err("EOF while parsing an object")),
+            };
+            let key_end = r.pos;
+            match r.parse_whitespace() {
+                Some(b':') => r.eat_char(),
+                Some(_) => return Err(r.peek_err("expected `:`")),
+                None => return Err(r.peek_err("EOF while parsing an object")),
+            }
+            match key.as_str() {
+                "issue_id" => {
+                    if issue_id.is_some() {
+                        return Err(r.err_at(key_end, "duplicate field `issue_id`"));
+                    }
+                    issue_id = Some(r.parse_string()?);
+                }
+                "depends_on_id" => {
+                    if depends_on_id.is_some() {
+                        return Err(r.err_at(key_end, "duplicate field `depends_on_id`"));
+                    }
+                    depends_on_id = Some(r.parse_string()?);
+                }
+                "type" => {
+                    if dep_type.is_some() {
+                        return Err(r.err_at(key_end, "duplicate field `type`"));
+                    }
+                    dep_type = Some(parse_dep_type_value(&r.parse_string()?));
+                }
+                "created_at" => {
+                    if created_at.is_some() {
+                        return Err(r.err_at(key_end, "duplicate field `created_at`"));
+                    }
+                    created_at = Some(r.parse_datetime()?);
+                }
+                "created_by" => {
+                    if created_by.is_some() {
+                        return Err(r.err_at(key_end, "duplicate field `created_by`"));
+                    }
+                    created_by = Some(r.parse_opt_string()?);
+                }
+                "metadata" => {
+                    if metadata.is_some() {
+                        return Err(r.err_at(key_end, "duplicate field `metadata`"));
+                    }
+                    let raw_m = r.parse_opt_string()?;
+                    let coerced = match raw_m {
+                        Some(s) if trimmed_edge(s.as_bytes()).is_empty() => None,
+                        other => other,
+                    };
+                    metadata = Some(coerced);
+                }
+                "thread_id" => {
+                    if thread_id.is_some() {
+                        return Err(r.err_at(key_end, "duplicate field `thread_id`"));
+                    }
+                    thread_id = Some(r.parse_opt_string()?);
+                }
+                _ => r.ignore_value()?,
+            }
+            match r.parse_whitespace() {
+                Some(b',') => {
+                    r.eat_char();
+                    if r.parse_whitespace() == Some(b'}') {
+                        return Err(r.peek_err("trailing comma"));
+                    }
+                }
+                Some(b'}') => {
+                    r.eat_char();
+                    break;
+                }
+                Some(_) => return Err(r.peek_err("expected `,` or `}`")),
+                None => return Err(r.peek_err("EOF while parsing an object")),
+            }
+        }
+    }
+    let Some(issue_id) = issue_id else {
+        return Err(r.err("missing field `issue_id`"));
+    };
+    let Some(depends_on_id) = depends_on_id else {
+        return Err(r.err("missing field `depends_on_id`"));
+    };
+    let Some((dep_type, dep_type_custom)) = dep_type else {
+        return Err(r.err("missing field `type`"));
+    };
+    let Some(created_at) = created_at else {
+        return Err(r.err("missing field `created_at`"));
+    };
+    Ok(ParsedDep {
+        issue_id,
+        depends_on_id,
+        dep_type,
+        dep_type_custom,
+        created_at,
+        created_by: created_by.unwrap_or(None),
+        metadata: metadata.unwrap_or(None),
+        thread_id: thread_id.unwrap_or(None),
+    })
+}
+
+#[unconfined]
+#[partial]
+fn parse_comment_struct(r: &mut JsonReader<'_>) -> Result<ParsedComment, SerdeErr> {
+    let Some(peek) = r.parse_whitespace() else {
+        return Err(r.peek_err("EOF while parsing a value"));
+    };
+    if peek != b'{' {
+        return Err(r.unexpected_type("struct Comment"));
+    }
+    r.eat_char();
+    let mut id: Option<i64> = None;
+    let mut issue_id: Option<String> = None;
+    let mut author: Option<String> = None;
+    let mut body: Option<String> = None;
+    let mut created_at: Option<ParsedDate> = None;
+
+    if r.parse_whitespace() == Some(b'}') {
+        r.eat_char();
+    } else {
+        loop {
+            let key = match r.parse_whitespace() {
+                Some(b'"') => {
+                    r.eat_char();
+                    r.parse_str_body(true)?
+                }
+                Some(_) => return Err(r.peek_err("key must be a string")),
+                None => return Err(r.peek_err("EOF while parsing an object")),
+            };
+            let key_end = r.pos;
+            match r.parse_whitespace() {
+                Some(b':') => r.eat_char(),
+                Some(_) => return Err(r.peek_err("expected `:`")),
+                None => return Err(r.peek_err("EOF while parsing an object")),
+            }
+            match key.as_str() {
+                "id" => {
+                    if id.is_some() {
+                        return Err(r.err_at(key_end, "duplicate field `id`"));
+                    }
+                    id = Some(r.parse_i64()?);
+                }
+                "issue_id" => {
+                    if issue_id.is_some() {
+                        return Err(r.err_at(key_end, "duplicate field `issue_id`"));
+                    }
+                    issue_id = Some(r.parse_string()?);
+                }
+                "author" => {
+                    if author.is_some() {
+                        return Err(r.err_at(key_end, "duplicate field `author`"));
+                    }
+                    author = Some(r.parse_string()?);
+                }
+                "text" => {
+                    if body.is_some() {
+                        return Err(r.err_at(key_end, "duplicate field `text`"));
+                    }
+                    body = Some(r.parse_string()?);
+                }
+                "created_at" => {
+                    if created_at.is_some() {
+                        return Err(r.err_at(key_end, "duplicate field `created_at`"));
+                    }
+                    created_at = Some(r.parse_datetime()?);
+                }
+                _ => r.ignore_value()?,
+            }
+            match r.parse_whitespace() {
+                Some(b',') => {
+                    r.eat_char();
+                    if r.parse_whitespace() == Some(b'}') {
+                        return Err(r.peek_err("trailing comma"));
+                    }
+                }
+                Some(b'}') => {
+                    r.eat_char();
+                    break;
+                }
+                Some(_) => return Err(r.peek_err("expected `,` or `}`")),
+                None => return Err(r.peek_err("EOF while parsing an object")),
+            }
+        }
+    }
+    let Some(id) = id else {
+        return Err(r.err("missing field `id`"));
+    };
+    let Some(issue_id) = issue_id else {
+        return Err(r.err("missing field `issue_id`"));
+    };
+    let Some(author) = author else {
+        return Err(r.err("missing field `author`"));
+    };
+    let Some(body) = body else {
+        return Err(r.err("missing field `text`"));
+    };
+    let Some(created_at) = created_at else {
+        return Err(r.err("missing field `created_at`"));
+    };
+    Ok(ParsedComment { id, issue_id, author, body, created_at })
+}
+
+#[unconfined]
+#[partial]
+fn parse_vec_dep(r: &mut JsonReader<'_>) -> Result<Vec<ParsedDep>, SerdeErr> {
+    let Some(peek) = r.parse_whitespace() else {
+        return Err(r.peek_err("EOF while parsing a value"));
+    };
+    if peek != b'[' {
+        return Err(r.unexpected_type("a sequence"));
+    }
+    r.eat_char();
+    let mut out = Vec::new();
+    if r.parse_whitespace() == Some(b']') {
+        r.eat_char();
+        return Ok(out);
+    }
+    loop {
+        out.push(parse_dep_struct(r)?);
+        match r.parse_whitespace() {
+            Some(b',') => {
+                r.eat_char();
+                if r.parse_whitespace() == Some(b']') {
+                    return Err(r.peek_err("trailing comma"));
+                }
+            }
+            Some(b']') => {
+                r.eat_char();
+                return Ok(out);
+            }
+            Some(_) => return Err(r.peek_err("expected `,` or `]`")),
+            None => return Err(r.peek_err("EOF while parsing a list")),
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn parse_vec_comment(r: &mut JsonReader<'_>) -> Result<Vec<ParsedComment>, SerdeErr> {
+    let Some(peek) = r.parse_whitespace() else {
+        return Err(r.peek_err("EOF while parsing a value"));
+    };
+    if peek != b'[' {
+        return Err(r.unexpected_type("a sequence"));
+    }
+    r.eat_char();
+    let mut out = Vec::new();
+    if r.parse_whitespace() == Some(b']') {
+        r.eat_char();
+        return Ok(out);
+    }
+    loop {
+        out.push(parse_comment_struct(r)?);
+        match r.parse_whitespace() {
+            Some(b',') => {
+                r.eat_char();
+                if r.parse_whitespace() == Some(b']') {
+                    return Err(r.peek_err("trailing comma"));
+                }
+            }
+            Some(b']') => {
+                r.eat_char();
+                return Ok(out);
+            }
+            Some(_) => return Err(r.peek_err("expected `,` or `]`")),
+            None => return Err(r.peek_err("EOF while parsing a list")),
+        }
+    }
+}
+
+/// Parses a `PartialId` (`struct PartialId { id: String }`) matching `br`'s `analyze_jsonl`.
+#[unconfined]
+#[partial]
+fn parse_partial_id(line: &str) -> Result<String, SerdeErr> {
+    let mut r = JsonReader::new(line.as_bytes());
+    let Some(peek) = r.parse_whitespace() else {
+        return Err(r.peek_err("EOF while parsing a value"));
+    };
+    if peek == b'[' {
+        r.eat_char();
+        if r.parse_whitespace() == Some(b']') {
+            r.eat_char();
+            return Err(r.err("invalid length 0, expected struct PartialId with 1 element"));
+        }
+        let id = r.parse_string()?;
+        match r.parse_whitespace() {
+            Some(b']') => r.eat_char(),
+            Some(b',') => {
+                r.eat_char();
+                return Err(r.peek_err("trailing comma"));
+            }
+            Some(_) => return Err(r.peek_err("expected `,` or `]`")),
+            None => return Err(r.peek_err("EOF while parsing a list")),
+        }
+        r.expect_eof()?;
+        return Ok(id);
+    }
+    if peek != b'{' {
+        return Err(r.unexpected_type("struct PartialId"));
+    }
+    r.eat_char();
+    let mut id: Option<String> = None;
+    if r.parse_whitespace() == Some(b'}') {
+        r.eat_char();
+    } else {
+        loop {
+            let key = match r.parse_whitespace() {
+                Some(b'"') => {
+                    r.eat_char();
+                    r.parse_str_body(true)?
+                }
+                Some(_) => return Err(r.peek_err("key must be a string")),
+                None => return Err(r.peek_err("EOF while parsing an object")),
+            };
+            let key_end = r.pos;
+            match r.parse_whitespace() {
+                Some(b':') => r.eat_char(),
+                Some(_) => return Err(r.peek_err("expected `:`")),
+                None => return Err(r.peek_err("EOF while parsing an object")),
+            }
+            if key == "id" {
+                if id.is_some() {
+                    return Err(r.err_at(key_end, "duplicate field `id`"));
+                }
+                id = Some(r.parse_string()?);
+            } else {
+                r.ignore_value()?;
+            }
+            match r.parse_whitespace() {
+                Some(b',') => {
+                    r.eat_char();
+                    if r.parse_whitespace() == Some(b'}') {
+                        return Err(r.peek_err("trailing comma"));
+                    }
+                }
+                Some(b'}') => {
+                    r.eat_char();
+                    break;
+                }
+                Some(_) => return Err(r.peek_err("expected `,` or `}`")),
+                None => return Err(r.peek_err("EOF while parsing an object")),
+            }
+        }
+    }
+    let Some(id) = id else {
+        return Err(r.err("missing field `id`"));
+    };
+    r.expect_eof()?;
+    Ok(id)
+}
+
+/// Parses an `Issue` struct from a trimmed JSONL line with exact `serde_json` errors (all 44 fields).
+#[unconfined]
+#[partial]
+fn parse_issue_line(trimmed: &str) -> Result<ParsedIssue, SerdeErr> {
+    let mut r = JsonReader::new(trimmed.as_bytes());
+    let Some(peek) = r.parse_whitespace() else {
+        return Err(r.peek_err("EOF while parsing a value"));
+    };
+    if peek == b'[' {
+        r.eat_char();
+        if r.parse_whitespace() == Some(b']') {
+            r.eat_char();
+            return Err(r.err("invalid length 0, expected struct Issue with 44 elements"));
+        }
+        let mut count = 0usize;
+        let _id = r.parse_string()?;
+        count = count.wrapping_add(1);
+        let mut ended = false;
+        while !ended {
+            match r.parse_whitespace() {
+                Some(b',') => {
+                    r.eat_char();
+                    if r.parse_whitespace() == Some(b']') {
+                        return Err(r.peek_err("trailing comma"));
+                    }
+                    if count == 1 {
+                        let _ = r.parse_string()?;
+                    } else {
+                        r.ignore_value()?;
+                    }
+                    count = count.wrapping_add(1);
+                }
+                Some(b']') => {
+                    r.eat_char();
+                    ended = true;
+                }
+                Some(_) => return Err(r.peek_err("expected `,` or `]`")),
+                None => return Err(r.peek_err("EOF while parsing a list")),
+            }
+        }
+        let missing_idx = if count < 2 { 1usize } else if count < 14 { 13usize } else { 15usize };
+        return Err(r.err_string(format!(
+            "invalid length {missing_idx}, expected struct Issue with 44 elements"
+        )));
+    }
+    if peek != b'{' {
+        return Err(r.unexpected_type("struct Issue"));
+    }
+    r.eat_char();
+
+    let mut id: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut description: Option<Option<String>> = None;
+    let mut design: Option<Option<String>> = None;
+    let mut acceptance_criteria: Option<Option<String>> = None;
+    let mut prerequisites: Option<Option<String>> = None;
+    let mut notes: Option<Option<String>> = None;
+    let mut status: Option<(String, bool)> = None;
+    let mut priority: Option<i32> = None;
+    let mut issue_type: Option<(String, bool)> = None;
+    let mut assignee: Option<Option<String>> = None;
+    let mut owner: Option<Option<String>> = None;
+    let mut estimated_minutes: Option<Option<i32>> = None;
+    let mut created_at: Option<ParsedDate> = None;
+    let mut created_by: Option<Option<String>> = None;
+    let mut updated_at: Option<ParsedDate> = None;
+    let mut closed_at: Option<Option<ParsedDate>> = None;
+    let mut close_reason_seen = false;
+    let mut closed_by_session_seen = false;
+    let mut bypassed_policy_seen = false;
+    let mut bypass_reason_seen = false;
+    let mut policy_gates_fired_seen = false;
+    let mut due_at: Option<Option<ParsedDate>> = None;
+    let mut defer_until: Option<Option<ParsedDate>> = None;
+    let mut external_ref: Option<Option<String>> = None;
+    let mut source_system: Option<Option<String>> = None;
+    let mut source_repo: Option<Option<String>> = None;
+    let mut source_repo_path_seen = false;
+    let mut agent_context: Option<Option<String>> = None;
+    let mut deleted_at: Option<Option<ParsedDate>> = None;
+    let mut deleted_by_seen = false;
+    let mut delete_reason_seen = false;
+    let mut original_type_seen = false;
+    let mut compaction_level_seen = false;
+    let mut compacted_at: Option<Option<ParsedDate>> = None;
+    let mut compacted_at_commit_seen = false;
+    let mut original_size_seen = false;
+    let mut sender_seen = false;
+    let mut ephemeral: Option<bool> = None;
+    let mut pinned_seen = false;
+    let mut is_template_seen = false;
+    let mut labels: Option<Vec<String>> = None;
+    let mut dependencies: Option<Vec<ParsedDep>> = None;
+    let mut comments: Option<Vec<ParsedComment>> = None;
+
+    if r.parse_whitespace() == Some(b'}') {
+        r.eat_char();
+    } else {
+        loop {
+            let key = match r.parse_whitespace() {
+                Some(b'"') => {
+                    r.eat_char();
+                    r.parse_str_body(true)?
+                }
+                Some(_) => return Err(r.peek_err("key must be a string")),
+                None => return Err(r.peek_err("EOF while parsing an object")),
+            };
+            let key_end = r.pos;
+            match r.parse_whitespace() {
+                Some(b':') => r.eat_char(),
+                Some(_) => return Err(r.peek_err("expected `:`")),
+                None => return Err(r.peek_err("EOF while parsing an object")),
+            }
+            match key.as_str() {
+                "id" => {
+                    if id.is_some() { return Err(r.err_at(key_end, "duplicate field `id`")); }
+                    id = Some(r.parse_string()?);
+                }
+                "title" => {
+                    if title.is_some() { return Err(r.err_at(key_end, "duplicate field `title`")); }
+                    title = Some(r.parse_string()?);
+                }
+                "description" => {
+                    if description.is_some() { return Err(r.err_at(key_end, "duplicate field `description`")); }
+                    description = Some(r.parse_opt_string()?);
+                }
+                "design" => {
+                    if design.is_some() { return Err(r.err_at(key_end, "duplicate field `design`")); }
+                    design = Some(r.parse_opt_string()?);
+                }
+                "acceptance_criteria" => {
+                    if acceptance_criteria.is_some() { return Err(r.err_at(key_end, "duplicate field `acceptance_criteria`")); }
+                    acceptance_criteria = Some(r.parse_opt_string()?);
+                }
+                "prerequisites" => {
+                    if prerequisites.is_some() { return Err(r.err_at(key_end, "duplicate field `prerequisites`")); }
+                    prerequisites = Some(r.parse_opt_string()?);
+                }
+                "notes" => {
+                    if notes.is_some() { return Err(r.err_at(key_end, "duplicate field `notes`")); }
+                    notes = Some(r.parse_opt_string()?);
+                }
+                "status" => {
+                    if status.is_some() { return Err(r.err_at(key_end, "duplicate field `status`")); }
+                    status = Some(parse_status_value(&r.parse_string()?));
+                }
+                "priority" => {
+                    if priority.is_some() { return Err(r.err_at(key_end, "duplicate field `priority`")); }
+                    priority = Some(r.parse_i32()?);
+                }
+                "issue_type" => {
+                    if issue_type.is_some() { return Err(r.err_at(key_end, "duplicate field `issue_type`")); }
+                    issue_type = Some(parse_issue_type_value(&r.parse_string()?));
+                }
+                "assignee" => {
+                    if assignee.is_some() { return Err(r.err_at(key_end, "duplicate field `assignee`")); }
+                    assignee = Some(r.parse_opt_string()?);
+                }
+                "owner" => {
+                    if owner.is_some() { return Err(r.err_at(key_end, "duplicate field `owner`")); }
+                    owner = Some(r.parse_opt_string()?);
+                }
+                "estimated_minutes" => {
+                    if estimated_minutes.is_some() { return Err(r.err_at(key_end, "duplicate field `estimated_minutes`")); }
+                    estimated_minutes = Some(r.parse_opt_i32()?);
+                }
+                "created_at" => {
+                    if created_at.is_some() { return Err(r.err_at(key_end, "duplicate field `created_at`")); }
+                    created_at = Some(r.parse_datetime()?);
+                }
+                "created_by" => {
+                    if created_by.is_some() { return Err(r.err_at(key_end, "duplicate field `created_by`")); }
+                    created_by = Some(r.parse_opt_string()?);
+                }
+                "updated_at" => {
+                    if updated_at.is_some() { return Err(r.err_at(key_end, "duplicate field `updated_at`")); }
+                    updated_at = Some(r.parse_datetime()?);
+                }
+                "closed_at" => {
+                    if closed_at.is_some() { return Err(r.err_at(key_end, "duplicate field `closed_at`")); }
+                    closed_at = Some(r.parse_opt_datetime()?);
+                }
+                "close_reason" => {
+                    if close_reason_seen { return Err(r.err_at(key_end, "duplicate field `close_reason`")); }
+                    close_reason_seen = true;
+                    let _ = r.parse_opt_string()?;
+                }
+                "closed_by_session" => {
+                    if closed_by_session_seen { return Err(r.err_at(key_end, "duplicate field `closed_by_session`")); }
+                    closed_by_session_seen = true;
+                    let _ = r.parse_opt_string()?;
+                }
+                "bypassed_policy" => {
+                    if bypassed_policy_seen { return Err(r.err_at(key_end, "duplicate field `bypassed_policy`")); }
+                    bypassed_policy_seen = true;
+                    let _ = r.parse_opt_bool()?;
+                }
+                "bypass_reason" => {
+                    if bypass_reason_seen { return Err(r.err_at(key_end, "duplicate field `bypass_reason`")); }
+                    bypass_reason_seen = true;
+                    let _ = r.parse_opt_string()?;
+                }
+                "policy_gates_fired" => {
+                    if policy_gates_fired_seen { return Err(r.err_at(key_end, "duplicate field `policy_gates_fired`")); }
+                    policy_gates_fired_seen = true;
+                    let _ = r.parse_opt_vec_string()?;
+                }
+                "due_at" => {
+                    if due_at.is_some() { return Err(r.err_at(key_end, "duplicate field `due_at`")); }
+                    due_at = Some(r.parse_opt_datetime()?);
+                }
+                "defer_until" => {
+                    if defer_until.is_some() { return Err(r.err_at(key_end, "duplicate field `defer_until`")); }
+                    defer_until = Some(r.parse_opt_datetime()?);
+                }
+                "external_ref" => {
+                    if external_ref.is_some() { return Err(r.err_at(key_end, "duplicate field `external_ref`")); }
+                    external_ref = Some(r.parse_opt_string()?);
+                }
+                "source_system" => {
+                    if source_system.is_some() { return Err(r.err_at(key_end, "duplicate field `source_system`")); }
+                    source_system = Some(r.parse_opt_string()?);
+                }
+                "source_repo" => {
+                    if source_repo.is_some() { return Err(r.err_at(key_end, "duplicate field `source_repo`")); }
+                    source_repo = Some(r.parse_opt_string()?);
+                }
+                "source_repo_path" => {
+                    if source_repo_path_seen { return Err(r.err_at(key_end, "duplicate field `source_repo_path`")); }
+                    source_repo_path_seen = true;
+                    let _ = r.parse_opt_string()?;
+                }
+                "agent_context" => {
+                    if agent_context.is_some() { return Err(r.err_at(key_end, "duplicate field `agent_context`")); }
+                    agent_context = Some(r.parse_opt_string()?);
+                }
+                "deleted_at" => {
+                    if deleted_at.is_some() { return Err(r.err_at(key_end, "duplicate field `deleted_at`")); }
+                    deleted_at = Some(r.parse_opt_datetime()?);
+                }
+                "deleted_by" => {
+                    if deleted_by_seen { return Err(r.err_at(key_end, "duplicate field `deleted_by`")); }
+                    deleted_by_seen = true;
+                    let _ = r.parse_opt_string()?;
+                }
+                "delete_reason" => {
+                    if delete_reason_seen { return Err(r.err_at(key_end, "duplicate field `delete_reason`")); }
+                    delete_reason_seen = true;
+                    let _ = r.parse_opt_string()?;
+                }
+                "original_type" => {
+                    if original_type_seen { return Err(r.err_at(key_end, "duplicate field `original_type`")); }
+                    original_type_seen = true;
+                    let _ = r.parse_opt_string()?;
+                }
+                "compaction_level" => {
+                    if compaction_level_seen { return Err(r.err_at(key_end, "duplicate field `compaction_level`")); }
+                    compaction_level_seen = true;
+                    let _ = r.parse_opt_i32()?;
+                }
+                "compacted_at" => {
+                    if compacted_at.is_some() { return Err(r.err_at(key_end, "duplicate field `compacted_at`")); }
+                    compacted_at = Some(r.parse_opt_datetime()?);
+                }
+                "compacted_at_commit" => {
+                    if compacted_at_commit_seen { return Err(r.err_at(key_end, "duplicate field `compacted_at_commit`")); }
+                    compacted_at_commit_seen = true;
+                    let _ = r.parse_opt_string()?;
+                }
+                "original_size" => {
+                    if original_size_seen { return Err(r.err_at(key_end, "duplicate field `original_size`")); }
+                    original_size_seen = true;
+                    let _ = r.parse_opt_i32()?;
+                }
+                "sender" => {
+                    if sender_seen { return Err(r.err_at(key_end, "duplicate field `sender`")); }
+                    sender_seen = true;
+                    let _ = r.parse_opt_string()?;
+                }
+                "ephemeral" => {
+                    if ephemeral.is_some() { return Err(r.err_at(key_end, "duplicate field `ephemeral`")); }
+                    ephemeral = Some(r.parse_bool()?);
+                }
+                "pinned" => {
+                    if pinned_seen { return Err(r.err_at(key_end, "duplicate field `pinned`")); }
+                    pinned_seen = true;
+                    let _ = r.parse_bool()?;
+                }
+                "is_template" => {
+                    if is_template_seen { return Err(r.err_at(key_end, "duplicate field `is_template`")); }
+                    is_template_seen = true;
+                    let _ = r.parse_bool()?;
+                }
+                "labels" => {
+                    if labels.is_some() { return Err(r.err_at(key_end, "duplicate field `labels`")); }
+                    labels = Some(r.parse_vec_string()?);
+                }
+                "dependencies" => {
+                    if dependencies.is_some() { return Err(r.err_at(key_end, "duplicate field `dependencies`")); }
+                    dependencies = Some(parse_vec_dep(&mut r)?);
+                }
+                "comments" => {
+                    if comments.is_some() { return Err(r.err_at(key_end, "duplicate field `comments`")); }
+                    comments = Some(parse_vec_comment(&mut r)?);
+                }
+                _ => r.ignore_value()?,
+            }
+            match r.parse_whitespace() {
+                Some(b',') => {
+                    r.eat_char();
+                    if r.parse_whitespace() == Some(b'}') {
+                        return Err(r.peek_err("trailing comma"));
+                    }
+                }
+                Some(b'}') => {
+                    r.eat_char();
+                    break;
+                }
+                Some(_) => return Err(r.peek_err("expected `,` or `}`")),
+                None => return Err(r.peek_err("EOF while parsing an object")),
+            }
+        }
+    }
+    let Some(id) = id else {
+        return Err(r.err("missing field `id`"));
+    };
+    let Some(title) = title else {
+        return Err(r.err("missing field `title`"));
+    };
+    let Some(created_at) = created_at else {
+        return Err(r.err("missing field `created_at`"));
+    };
+    let Some(updated_at) = updated_at else {
+        return Err(r.err("missing field `updated_at`"));
+    };
+    r.expect_eof()?;
+
+    let (status_s, status_custom) = match status {
+        Some(pair) => pair,
+        None => ("open".to_string(), false),
+    };
+    let (issue_type_s, issue_type_custom) = match issue_type {
+        Some(pair) => pair,
+        None => ("task".to_string(), false),
+    };
+    let labels_v = match labels {
+        Some(v) => v,
+        None => Vec::new(),
+    };
+    let deps_v = match dependencies {
+        Some(v) => v,
+        None => Vec::new(),
+    };
+    let comments_v = match comments {
+        Some(v) => v,
+        None => Vec::new(),
+    };
+    Ok(ParsedIssue {
+        id,
+        title,
+        description: description.unwrap_or(None),
+        design: design.unwrap_or(None),
+        acceptance_criteria: acceptance_criteria.unwrap_or(None),
+        prerequisites: prerequisites.unwrap_or(None),
+        notes: notes.unwrap_or(None),
+        status: status_s,
+        status_custom,
+        priority: priority.unwrap_or(2),
+        issue_type: issue_type_s,
+        issue_type_custom,
+        assignee: assignee.unwrap_or(None),
+        owner: owner.unwrap_or(None),
+        estimated_minutes: estimated_minutes.unwrap_or(None),
+        created_at,
+        created_by: created_by.unwrap_or(None),
+        updated_at,
+        closed_at: closed_at.unwrap_or(None),
+        due_at: due_at.unwrap_or(None),
+        defer_until: defer_until.unwrap_or(None),
+        external_ref: external_ref.unwrap_or(None),
+        source_system: source_system.unwrap_or(None),
+        source_repo: source_repo.unwrap_or(None),
+        agent_context: agent_context.unwrap_or(None),
+        deleted_at: deleted_at.unwrap_or(None),
+        compacted_at: compacted_at.unwrap_or(None),
+        ephemeral: ephemeral.unwrap_or(false),
+        labels: labels_v,
+        dependencies: deps_v,
+        comments: comments_v,
+    })
+}
+
+// ============================================================================
+// 7. `normalize_issue` & `IssueValidator::validate` (`br-src/src/sync/mod.rs` & `validation/mod.rs`)
+// ============================================================================
+
+#[unconfined]
+#[partial]
+fn is_terminal_status(status: &str) -> bool {
+    status == "closed" || status == "tombstone"
+}
+
+#[unconfined]
+#[partial]
+fn normalize_issue(issue: &mut ParsedIssue) {
+    if !issue.labels.is_empty() {
+        issue.labels.sort();
+        issue.labels.dedup();
+    }
+    for dep in issue.dependencies.iter_mut() {
+        if dep.dep_type_custom {
+            let mut cand_bytes = dep.dep_type.as_bytes().to_vec();
+            for b in cand_bytes.iter_mut() {
+                if *b == b'_' {
+                    *b = b'-';
+                }
+            }
+            let cand = String::from_utf8_lossy(&cand_bytes).into_owned();
+            let (norm, is_cust) = parse_dep_type_value(&cand);
+            if !is_cust {
+                dep.dep_type = norm;
+                dep.dep_type_custom = false;
+            }
+        }
+    }
+    if issue.dependencies.len() > 1 {
+        let mut best: HashMap<Vec<u8>, usize> = HashMap::new();
+        let mut i = 0usize;
+        while i < issue.dependencies.len() {
+            if let Some(dep) = issue.dependencies.get(i) {
+                let mut key: Vec<u8> = Vec::new();
+                key.extend_from_slice(dep.issue_id.as_bytes());
+                key.push(0);
+                key.extend_from_slice(dep.depends_on_id.as_bytes());
+                key.push(0);
+                key.extend_from_slice(dep.dep_type.as_bytes());
+                let replace = match best.get(&key).copied() {
+                    Some(prev_idx) => match issue.dependencies.get(prev_idx) {
+                        Some(prev_dep) => date_cmp(prev_dep.created_at, dep.created_at) < 0,
+                        None => true,
+                    },
+                    None => true,
+                };
+                if replace {
+                    best.insert(key, i);
+                }
+            }
+            i = i.wrapping_add(1);
+        }
+        if best.len() < issue.dependencies.len() {
+            let mut keep: Vec<usize> = Vec::new();
+            for &idx in best.values() {
+                keep.push(idx);
+            }
+            keep.sort();
+            let mut filtered = Vec::with_capacity(keep.len());
+            for &idx in keep.iter() {
+                if let Some(d) = issue.dependencies.get(idx) {
+                    filtered.push(d.clone());
+                }
+            }
+            issue.dependencies = filtered;
+        }
+    }
+    if issue.comments.len() > 1 {
+        let mut unique: Vec<ParsedComment> = Vec::with_capacity(issue.comments.len());
+        for c in issue.comments.iter() {
+            let mut dup = false;
+            for u in unique.iter() {
+                if comment_eq(u, c) {
+                    dup = true;
+                    break;
+                }
+            }
+            if !dup {
+                unique.push(c.clone());
+            }
+        }
+        issue.comments = unique;
+    }
+    if issue.status_custom {
+        let key_bytes = lowered(trimmed_edge(issue.status.as_bytes()));
+        let key = String::from_utf8_lossy(&key_bytes);
+        if key == "done" || key == "complete" || key == "completed" || key == "finished" || key == "resolved" {
+            issue.status = "closed".to_string();
+            issue.status_custom = false;
+        }
+    }
+    if issue.id.contains("-wisp-") {
+        issue.ephemeral = true;
+    }
+    if is_terminal_status(&issue.status) && issue.closed_at.is_none() {
+        issue.closed_at = Some(issue.updated_at);
+    }
+    if !is_terminal_status(&issue.status) {
+        issue.closed_at = None;
+    }
+    if let Some(ext) = &issue.external_ref {
+        let clean = trimmed_edge(ext.as_bytes());
+        if clean.is_empty() {
+            issue.external_ref = None;
+        } else {
+            issue.external_ref = Some(String::from_utf8_lossy(clean).into_owned());
+        }
+    }
+    if date_cmp(issue.updated_at, issue.created_at) < 0 {
+        issue.updated_at = issue.created_at;
+    }
+}
+
+#[unconfined]
+#[partial]
+fn is_valid_id_format(id: &str) -> bool {
+    let Some(dash_pos) = id.rfind('-') else {
+        return false;
+    };
+    let prefix = slice_str(id, 0, dash_pos);
+    let remainder = slice_str(id, dash_pos.wrapping_add(1), id.len());
+    if prefix.is_empty() || prefix.len() > 64 || remainder.is_empty() {
+        return false;
+    }
+    for &b in prefix.as_bytes() {
+        let ok = (b >= b'a' && b <= b'z')
+            || (b >= b'0' && b <= b'9')
+            || b == b'_'
+            || b == b'-'
+            || b == b'.'
+            || b == b':'
+            || b == b'#';
+        if !ok {
+            return false;
+        }
+    }
+    let mut parts = remainder.split('.');
+    let Some(hash) = parts.next() else {
+        return false;
+    };
+    if hash.is_empty() || hash.len() > 40 {
+        return false;
+    }
+    for &b in hash.as_bytes() {
+        if !((b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9')) {
+            return false;
+        }
+    }
+    for part in parts {
+        if part.is_empty() {
+            return false;
+        }
+        let mut val: u64 = 0;
+        for &b in part.as_bytes() {
+            if b < b'0' || b > b'9' {
+                return false;
+            }
+            val = val.saturating_mul(10).saturating_add(u64::from(b.wrapping_sub(b'0')));
+            if val > (u32::MAX as u64) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[unconfined]
+#[partial]
+fn is_uni_whitespace_cp(cp: u32) -> bool {
+    (cp >= 0x09 && cp <= 0x0D)
+        || cp == 0x20
+        || cp == 0x85
+        || cp == 0xA0
+        || cp == 0x1680
+        || (cp >= 0x2000 && cp <= 0x200A)
+        || cp == 0x2028
+        || cp == 0x2029
+        || cp == 0x202F
+        || cp == 0x205F
+        || cp == 0x3000
+}
+
+#[unconfined]
+#[partial]
+fn has_unicode_whitespace(s: &str) -> bool {
+    for ch in s.chars() {
+        if is_uni_whitespace_cp(ch as u32) {
+            return true;
+        }
+    }
+    false
+}
+
+#[unconfined]
+#[partial]
+fn reject_nul(field: &str, value: &str, errors: &mut Vec<(String, String)>) {
+    if value.as_bytes().contains(&0) {
+        errors.push((field.to_string(), "cannot contain NUL bytes".to_string()));
+    }
+}
+
+#[unconfined]
+#[partial]
+fn reject_bounded_opt(field: &str, value: &Option<String>, max_chars: usize, errors: &mut Vec<(String, String)>) {
+    if let Some(v) = value {
+        reject_nul(field, v, errors);
+        if v.chars().count() > max_chars {
+            errors.push((field.to_string(), format!("exceeds {max_chars} characters")));
+        }
+    }
+}
+
+/// Exact `IssueValidator::validate` (`br-src/src/validation/mod.rs:77-290`).
+#[unconfined]
+#[partial]
+fn validate_issue(issue: &ParsedIssue) -> Vec<(String, String)> {
+    let mut errors: Vec<(String, String)> = Vec::new();
+    if trimmed_edge(issue.id.as_bytes()).is_empty() {
+        errors.push(("id".to_string(), "cannot be empty".to_string()));
+    }
+    if issue.id.len() > 105 {
+        errors.push(("id".to_string(), "exceeds 105 characters".to_string()));
+    }
+    if !issue.id.is_empty() && !is_valid_id_format(&issue.id) {
+        errors.push(("id".to_string(), "invalid format (expected prefix-hash)".to_string()));
+    }
+
+    if trimmed_edge(issue.title.as_bytes()).is_empty() {
+        errors.push(("title".to_string(), "cannot be empty".to_string()));
+    }
+    if issue.title.chars().count() > 500 {
+        errors.push(("title".to_string(), "exceeds 500 characters".to_string()));
+    }
+    reject_nul("title", &issue.title, &mut errors);
+
+    if let Some(s) = &issue.description { reject_nul("description", s, &mut errors); }
+    if let Some(s) = &issue.design { reject_nul("design", s, &mut errors); }
+    if let Some(s) = &issue.acceptance_criteria { reject_nul("acceptance_criteria", s, &mut errors); }
+    if let Some(s) = &issue.prerequisites { reject_nul("prerequisites", s, &mut errors); }
+    if let Some(s) = &issue.notes { reject_nul("notes", s, &mut errors); }
+
+    reject_nul("status", &issue.status, &mut errors);
+    if issue.status_custom && issue.status.chars().count() > 50 {
+        errors.push(("status".to_string(), "custom status exceeds 50 characters".to_string()));
+    }
+    reject_nul("issue_type", &issue.issue_type, &mut errors);
+    if issue.issue_type_custom && issue.issue_type.chars().count() > 50 {
+        errors.push(("issue_type".to_string(), "custom issue type exceeds 50 characters".to_string()));
+    }
+
+    reject_bounded_opt("assignee", &issue.assignee, 200, &mut errors);
+    reject_bounded_opt("owner", &issue.owner, 200, &mut errors);
+    reject_bounded_opt("created_by", &issue.created_by, 200, &mut errors);
+
+    if let Some(ext) = &issue.external_ref {
+        reject_nul("external_ref", ext, &mut errors);
+        if ext.len() > 200 {
+            errors.push(("external_ref".to_string(), "exceeds 200 characters".to_string()));
+        }
+        if has_unicode_whitespace(ext) {
+            errors.push(("external_ref".to_string(), "cannot contain whitespace".to_string()));
+        }
+    }
+
+    reject_bounded_opt("source_system", &issue.source_system, 200, &mut errors);
+
+    if issue.labels.len() > 64 {
+        errors.push(("labels".to_string(), "exceeds 64 labels".to_string()));
+    }
+    let mut lidx = 0usize;
+    for lbl in issue.labels.iter() {
+        if lbl.is_empty() {
+            errors.push(("labels".to_string(), format!("label at index {lidx}: cannot be empty")));
+        } else if lbl.len() > 50 {
+            errors.push(("labels".to_string(), format!("label at index {lidx}: exceeds 50 characters")));
+        } else {
+            let mut valid = true;
+            for &b in lbl.as_bytes() {
+                if !((b >= b'a' && b <= b'z')
+                    || (b >= b'A' && b <= b'Z')
+                    || (b >= b'0' && b <= b'9')
+                    || b == b'-'
+                    || b == b'_'
+                    || b == b':')
+                {
+                    valid = false;
+                    break;
+                }
+            }
+            if !valid {
+                errors.push((
+                    "labels".to_string(),
+                    format!("label at index {lidx}: invalid characters (only alphanumeric, hyphen, underscore, colon allowed)"),
+                ));
+            }
+        }
+        lidx = lidx.wrapping_add(1);
+    }
+
+    if issue.priority < 0 || issue.priority > 4 {
+        errors.push(("priority".to_string(), "must be 0-4".to_string()));
+    }
+    if date_cmp(issue.updated_at, issue.created_at) < 0 {
+        errors.push(("updated_at".to_string(), "cannot be before created_at".to_string()));
+    }
+    if let Some(mins) = issue.estimated_minutes {
+        if mins < 0 {
+            errors.push(("estimated_minutes".to_string(), "cannot be negative".to_string()));
+        } else if mins > 525_960 {
+            errors.push((
+                "estimated_minutes".to_string(),
+                "exceeds maximum (525960 minutes / ~1 year)".to_string(),
+            ));
+        }
+    }
+    if issue.status == "closed" && issue.closed_at.is_none() {
+        errors.push(("closed_at".to_string(), "closed issues must set closed_at".to_string()));
+    }
+    if !is_terminal_status(&issue.status) && issue.closed_at.is_some() {
+        errors.push((
+            "closed_at".to_string(),
+            "only closed or tombstone issues may set closed_at".to_string(),
+        ));
+    }
+    if let Some(ca) = issue.closed_at {
+        if date_cmp(ca, issue.created_at) < 0 {
+            errors.push(("closed_at".to_string(), "cannot be before created_at".to_string()));
+        }
+    }
+    errors
+}
+
+#[unconfined]
+#[partial]
+fn format_validation_details(errs: &[(String, String)]) -> String {
+    let mut out = String::new();
+    let mut first = true;
+    for pair in errs.iter() {
+        if !first {
+            out.push_str(", ");
+        }
+        out.push_str(&pair.0);
+        out.push_str(": ");
+        out.push_str(&pair.1);
+        first = false;
+    }
+    out
+}
+
+// ============================================================================
+// 8. Preflight, Direct Import & PartialId Diagnostics
+// ============================================================================
+
+/// Exact `analyze_jsonl` (`PartialId` per line, NOT trimming leading whitespace!) for `sync --flush-only`.
+#[unconfined]
+#[partial]
+pub fn analyze_partial_ids(bytes: &[u8], jpath: &str) -> Result<(u64, Vec<String>), BrError> {
+    let markers = scan_conflict_markers(bytes)?;
+    if !markers.is_empty() {
+        return Err(conflict_markers_err(jpath, &markers));
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Err(brerror::io_error(b"stream did not contain valid UTF-8"));
+    };
+    let display = abs_jsonl_path(jpath);
+    let mut count: u64 = 0;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut ids: Vec<String> = Vec::new();
+    let lines = split_lines_lossless(text);
+    let mut line_num = 0usize;
+    for raw_line in lines.iter() {
+        line_num = line_num.wrapping_add(1);
+        if trimmed_edge(raw_line.as_bytes()).is_empty() {
+            continue;
+        }
+        match parse_partial_id(raw_line) {
+            Ok(id) => {
+                if !seen.insert(id.clone()) {
+                    let msg = format!("Duplicate issue id '{id}' in {display} at line {line_num}");
+                    return Err(brerror::config(msg.as_bytes()));
+                }
+                ids.push(id);
+                count = count.wrapping_add(1);
+            }
+            Err(e) => {
+                let msg = format!("Invalid JSON at line {line_num}: {}", format_serde_err(&e));
+                return Err(brerror::config(msg.as_bytes()));
+            }
+        }
+    }
+    Ok((count, ids))
+}
+
+/// Runs `preflight_import_snapshot` (`no_conflict_markers` + `json_valid`).
+#[unconfined]
+#[partial]
+fn preflight_check(text: &str, markers: &[ConflictMarker]) -> Option<BrError> {
+    let mut failed_checks: Vec<(String, String, String)> = Vec::new();
+    if !markers.is_empty() {
+        let mut preview = String::new();
+        let mut i = 0usize;
+        for m in markers.iter() {
+            if i >= 3 {
+                break;
+            }
+            if i > 0 {
+                preview.push_str("; ");
+            }
+            let kind = marker_kind_str(m.kind);
+            match &m.branch {
+                Some(b) => preview.push_str(&format!("line {}: {kind} ({b})", m.line)),
+                None => preview.push_str(&format!("line {}: {kind}", m.line)),
+            }
+            i = i.wrapping_add(1);
+        }
+        let more = if markers.len() > 3 { " ..." } else { "" };
+        failed_checks.push((
+            "no_conflict_markers".to_string(),
+            format!("Found {} conflict marker(s): {preview}{more}", markers.len()),
+            "Resolve git merge conflicts before importing.".to_string(),
+        ));
+    }
+
+    let mut invalid_count = 0usize;
+    let mut previews: Vec<String> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let lines = split_lines_lossless(text);
+    let mut line_num = 0usize;
+    for raw_line in lines.iter() {
+        line_num = line_num.wrapping_add(1);
+        let trimmed_bytes = trimmed_edge(raw_line.as_bytes());
+        if trimmed_bytes.is_empty() {
+            continue;
+        }
+        let trimmed = std::str::from_utf8(trimmed_bytes).unwrap_or("");
+        match parse_issue_line(trimmed) {
+            Ok(mut issue) => {
+                normalize_issue(&mut issue);
+                if !seen_ids.insert(issue.id.clone()) {
+                    invalid_count = invalid_count.wrapping_add(1);
+                    if previews.len() < 10 {
+                        previews.push(format!("line {line_num}: Duplicate issue id '{}'", issue.id));
+                    }
+                } else {
+                    let errs = validate_issue(&issue);
+                    if !errs.is_empty() {
+                        invalid_count = invalid_count.wrapping_add(1);
+                        if previews.len() < 10 {
+                            previews.push(format!("line {line_num}: {}", format_validation_details(&errs)));
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                invalid_count = invalid_count.wrapping_add(1);
+                if previews.len() < 10 {
+                    previews.push(format!("line {line_num}: {}", format_serde_err(&e)));
+                }
+            }
+        }
+    }
+
+    if invalid_count > 0 {
+        let mut joined = String::new();
+        let mut first = true;
+        for item in previews.iter() {
+            if !first {
+                joined.push_str("; ");
+            }
+            joined.push_str(item);
+            first = false;
+        }
+        let more = if invalid_count > previews.len() { " ..." } else { "" };
+        failed_checks.push((
+            "json_valid".to_string(),
+            format!("Found {invalid_count} invalid issue record(s): {joined}{more}"),
+            "Fix or remove malformed issue records before importing.".to_string(),
+        ));
+    }
+
+    if failed_checks.is_empty() {
+        return None;
+    }
+    let mut msg = String::from("Preflight checks failed:\n");
+    for (name, message, hint) in failed_checks.iter() {
+        msg.push_str(&format!("  - {name}: {message}\n    Hint: {hint}\n"));
+    }
+    Some(brerror::config(msg.as_bytes()))
+}
+
+#[unconfined]
+#[partial]
+fn check_unparseable_datetime(issue: &ParsedIssue) -> Option<BrError> {
+    let dates: [Option<ParsedDate>; 7] = [
+        Some(issue.created_at),
+        Some(issue.updated_at),
+        issue.closed_at,
+        issue.due_at,
+        issue.defer_until,
+        issue.deleted_at,
+        issue.compacted_at,
+    ];
+    for opt in dates.iter() {
+        if let Some(d) = opt {
+            if d.year < 0 || d.year > 9999 {
+                let s = format_rfc3339_utc(*d);
+                let msg = format!("unparseable datetime: {s}");
+                return Some(brerror::config(msg.as_bytes()));
+            }
+        }
+    }
+    None
+}
+
+/// Full JSONL diagnosis matching `br` (`preflight_import_snapshot` + `import_from_jsonl`).
+#[unconfined]
+#[partial]
+pub fn diagnose_jsonl(bytes: &[u8], jpath: &str, use_preflight: bool) -> Option<BrError> {
+    let markers = match scan_conflict_markers(bytes) {
+        Ok(m) => m,
+        Err(e) => return Some(e),
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Some(brerror::io_error(b"stream did not contain valid UTF-8"));
+    };
+
+    if use_preflight {
+        if let Some(err) = preflight_check(text, &markers) {
+            return Some(err);
+        }
+    } else if !markers.is_empty() {
+        return Some(conflict_markers_err(jpath, &markers));
+    }
+
+    let display = abs_jsonl_path(jpath);
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut issues: Vec<ParsedIssue> = Vec::new();
+    let lines = split_lines_lossless(text);
+    let mut line_num = 0usize;
+    for raw_line in lines.iter() {
+        line_num = line_num.wrapping_add(1);
+        let trimmed_bytes = trimmed_edge(raw_line.as_bytes());
+        if trimmed_bytes.is_empty() {
+            continue;
+        }
+        let trimmed = std::str::from_utf8(trimmed_bytes).unwrap_or("");
+        let mut issue = match parse_issue_line(trimmed) {
+            Ok(it) => it,
+            Err(e) => {
+                let msg = format!("Invalid JSON at line {line_num}: {}", format_serde_err(&e));
+                return Some(brerror::config(msg.as_bytes()));
+            }
+        };
+        normalize_issue(&mut issue);
+        let errs = validate_issue(&issue);
+        if !errs.is_empty() {
+            let msg = format!(
+                "Validation failed for issue {} at line {line_num}: {}",
+                issue.id,
+                format_validation_details(&errs)
+            );
+            return Some(brerror::config(msg.as_bytes()));
+        }
+        if !seen_ids.insert(issue.id.clone()) {
+            let msg = format!("Duplicate issue id '{}' in {display} at line {line_num}", issue.id);
+            return Some(brerror::config(msg.as_bytes()));
+        }
+        issues.push(issue);
+    }
+
+    let mut seen_ext_refs: HashSet<String> = HashSet::new();
+    for issue in issues.iter() {
+        if issue.ephemeral {
+            continue;
+        }
+        if let Some(ext) = &issue.external_ref {
+            if !seen_ext_refs.insert(ext.clone()) {
+                let msg = format!("Duplicate external_ref: {ext}");
+                return Some(brerror::config(msg.as_bytes()));
+            }
+        }
+        if !issue.comments.is_empty() {
+            let mut seen_cids: HashSet<i64> = HashSet::new();
+            for c in issue.comments.iter() {
+                if c.issue_id != issue.id {
+                    let reason = format!(
+                        "comment issue_id '{}' does not match import issue '{}'",
+                        c.issue_id, issue.id
+                    );
+                    return Some(brerror::validation(b"comment.issue_id", reason.as_bytes()));
+                }
+                if c.id > 0 && !seen_cids.insert(c.id) {
+                    let reason = format!("duplicate import comment id {}", c.id);
+                    return Some(brerror::validation(b"comment.id", reason.as_bytes()));
+                }
+            }
+        }
+    }
+
+    for issue in issues.iter() {
+        if issue.ephemeral {
+            continue;
+        }
+        let mut didx = 0usize;
+        for dep in issue.dependencies.iter() {
+            if dep.issue_id != issue.id {
+                let reason = format!(
+                    "dependency issue_id '{}' does not match import issue '{}'",
+                    dep.issue_id, issue.id
+                );
+                return Some(brerror::validation(b"dependency.issue_id", reason.as_bytes()));
+            }
+            if issue.id == dep.depends_on_id {
+                return Some(brerror::self_dependency(issue.id.as_bytes()));
+            }
+            if let Some(meta) = &dep.metadata {
+                let mut r = JsonReader::new(meta.as_bytes());
+                let res = match r.parse_strict_value(127) {
+                    Ok(()) => r.expect_eof(),
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = res {
+                    let field = format!("dependencies[{didx}].metadata");
+                    let val_shown = if meta.is_empty() {
+                        "empty string".to_string()
+                    } else {
+                        debug_quote_str(meta)
+                    };
+                    let hint = if trimmed_edge(meta.as_bytes()).is_empty() {
+                        " (suggested fix: replace \"\" with \"{}\")"
+                    } else {
+                        ""
+                    };
+                    let reason = format!(
+                        "dependency metadata must be valid JSON for issue {} -> {} (type={}); found {val_shown}: {}{hint}",
+                        issue.id,
+                        dep.depends_on_id,
+                        dep.dep_type,
+                        format_serde_err(&e)
+                    );
+                    return Some(brerror::validation(field.as_bytes(), reason.as_bytes()));
+                }
+            }
+            didx = didx.wrapping_add(1);
+        }
+
+        let mut seen_cids: HashSet<i64> = HashSet::new();
+        for c in issue.comments.iter() {
+            if c.issue_id != issue.id {
+                let reason = format!(
+                    "comment issue_id '{}' does not match import issue '{}'",
+                    c.issue_id, issue.id
+                );
+                return Some(brerror::validation(b"comment.issue_id", reason.as_bytes()));
+            }
+            let mut names: Vec<Vec<u8>> = Vec::new();
+            let mut msgs: Vec<Vec<u8>> = Vec::new();
+            if trimmed_edge(c.body.as_bytes()).is_empty() {
+                names.push(b"content".to_vec());
+                msgs.push(b"cannot be empty".to_vec());
+            }
+            if c.body.as_bytes().contains(&0) {
+                names.push(b"content".to_vec());
+                msgs.push(b"cannot contain NUL bytes".to_vec());
+            }
+            if trimmed_edge(c.author.as_bytes()).is_empty() {
+                names.push(b"author".to_vec());
+                msgs.push(b"cannot be empty".to_vec());
+            }
+            if c.author.len() > 200 {
+                names.push(b"author".to_vec());
+                msgs.push(b"exceeds 200 characters".to_vec());
+            }
+            if !names.is_empty() {
+                return Some(brerror::validation_errors(&names, &msgs));
+            }
+            if c.id > 0 && !seen_cids.insert(c.id) {
+                let reason = format!("duplicate import comment id {}", c.id);
+                return Some(brerror::validation(b"comment.id", reason.as_bytes()));
+            }
+        }
+    }
+
+    for issue in issues.iter() {
+        if issue.ephemeral {
+            continue;
+        }
+        if let Some(err) = check_unparseable_datetime(issue) {
+            return Some(err);
+        }
+    }
+
+    let mut imported_ids: HashSet<String> = HashSet::new();
+    for issue in issues.iter() {
+        if !issue.ephemeral {
+            imported_ids.insert(issue.id.clone());
+        }
+    }
+    for issue in issues.iter() {
+        if issue.ephemeral {
+            continue;
+        }
+        let mut diff_fields: Vec<&str> = Vec::new();
+        if issue.agent_context.as_deref() == Some("") {
+            diff_fields.push("agent_context");
+        }
+        if issue.source_repo.as_deref() == Some("") {
+            diff_fields.push("source_repo");
+        }
+        let mut has_mixed_ext_dep = false;
+        for dep in issue.dependencies.iter() {
+            let t = dep.depends_on_id.as_str();
+            let tb = t.as_bytes();
+            let is_ci_ext = match tb.get(..9) {
+                Some(head) => is_same(&lowered(head), b"external:"),
+                None => false,
+            };
+            if !imported_ids.contains(t) && is_ci_ext && !t.starts_with("external:") {
+                has_mixed_ext_dep = true;
+                break;
+            }
+        }
+        if has_mixed_ext_dep {
+            diff_fields.push("dependencies");
+        }
+        if !diff_fields.is_empty() {
+            diff_fields.sort();
+            let mut joined = String::new();
+            let mut first = true;
+            for f in diff_fields.iter() {
+                if !first {
+                    joined.push_str(", ");
+                }
+                joined.push_str(f);
+                first = false;
+            }
+            let msg = format!(
+                "Import semantic verification failed: issue {} does not match its normalized JSONL payload (differing fields: {joined}); rolling back the import",
+                issue.id
+            );
+            return Some(brerror::sync_conflict(msg.as_bytes()));
+        }
+    }
+
+    None
+}
+
+/// For `sync --flush-only` without an existing DB (or `--no-db`): detects stale export caused by skipped ephemeral/wisp issues.
+#[unconfined]
+#[partial]
+pub fn ephemeral_stale_err(bytes: &[u8]) -> Option<BrError> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return None;
+    };
+    let mut db_count: u64 = 0;
+    let mut total_unique: u64 = 0;
+    let mut missing: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let lines = split_lines_lossless(text);
+    for raw_line in lines.iter() {
+        let trimmed_bytes = trimmed_edge(raw_line.as_bytes());
+        if trimmed_bytes.is_empty() {
+            continue;
+        }
+        let trimmed = std::str::from_utf8(trimmed_bytes).unwrap_or("");
+        let Ok(mut issue) = parse_issue_line(trimmed) else {
+            return None;
+        };
+        normalize_issue(&mut issue);
+        if seen.insert(issue.id.clone()) {
+            total_unique = total_unique.wrapping_add(1);
+            if issue.ephemeral {
+                missing.push(issue.id);
+            } else {
+                db_count = db_count.wrapping_add(1);
+            }
+        }
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    missing.sort();
+    Some(stale_export_err(db_count, total_unique, &missing))
+}
+
+/// Reads SQLite `user_version` (bytes 60..64 BE) if `.beads/{name}` is an aged database (< 19).
+#[unconfined]
+#[partial]
+pub fn aged_schema_version(name: &str) -> Option<u32> {
+    if !store::is_aged_header(name) {
+        return None;
+    }
+    let path = store::db_file(name);
+    let bytes = fs::read(path.as_str()).ok()?;
+    if bytes.len() < 64 {
+        return None;
+    }
+    let b0 = u32::from(byte_at(&bytes, 60));
+    let b1 = u32::from(byte_at(&bytes, 61));
+    let b2 = u32::from(byte_at(&bytes, 62));
+    let b3 = u32::from(byte_at(&bytes, 63));
+    let ver = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+    if ver < 19 {
+        Some(ver)
+    } else {
+        None
+    }
+}
+
+/// Aged-schema fallback warning emitted to stderr before JSONL direct-read error (`db_list_aged_broken`, `db_show_aged_lived_*`).
+#[unconfined]
+#[partial]
+pub fn emit_aged_schema_warning(bytes: &[u8], found_version: u32) {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return;
+    };
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let lines = split_lines_lossless(text);
+    let mut line_num = 0usize;
+    let mut detail: Option<String> = None;
+    for raw_line in lines.iter() {
+        line_num = line_num.wrapping_add(1);
+        let trimmed_bytes = trimmed_edge(raw_line.as_bytes());
+        if trimmed_bytes.is_empty() {
+            continue;
+        }
+        let trimmed = std::str::from_utf8(trimmed_bytes).unwrap_or("");
+        match parse_issue_line(trimmed) {
+            Ok(mut issue) => {
+                normalize_issue(&mut issue);
+                if !seen_ids.insert(issue.id.clone()) {
+                    detail = Some(format!(
+                        "Configuration error: line {line_num}: duplicate issue id cannot certify a schema-heal source"
+                    ));
+                    break;
+                }
+            }
+            Err(e) => {
+                detail = Some(format!("Configuration error: line {line_num}: {}", format_serde_err(&e)));
+                break;
+            }
+        }
+    }
+    if let Some(reason) = detail {
+        let warn = format!(
+            "warning: automatic schema upgrade refused because issues.jsonl could not be parsed ({reason}). \
+             Run `br doctor migrate-schema heal`: it rebuilds the database from issues.jsonl, re-adds the database-only \
+             issues as unflushed changes (exported by the next flush), and keeps the old database in .beads/.br_recovery. \
+             `br doctor migrate-schema heal --dry-run` shows the audit without changing anything: Schema version mismatch: \
+             expected 19, found {found_version}. This read-only command reads issues.jsonl directly instead (as with --no-db).\n"
+        );
+        let _ = io::Write::write_all(&mut io::stderr(), warn.as_bytes());
+    }
+}
+
+/// Reports a JSONL refusal through `brerror::report`, falling back to `fail` if `diagnose_jsonl` sees no error.
+#[unconfined]
+#[partial]
+pub fn report_jsonl_err(line: &Line, jpath: &str, bytes: &[u8], use_preflight: bool, fallback_line: usize) -> u8 {
+    if let Some(err) = diagnose_jsonl(bytes, jpath, use_preflight) {
+        return brerror::report(&err, is_json_error_mode(line), false);
+    }
+    crate::fail(&format!("error: line {fallback_line} of {jpath} is refused\n"), 7)
+}
+
+/// Reports a JSONL refusal when only `json_mode: bool` is available (no `&Line`).
+#[unconfined]
+#[partial]
+pub fn report_jsonl_err_mode(json_mode: bool, jpath: &str, bytes: &[u8], use_preflight: bool, fallback_line: usize) -> u8 {
+    if let Some(err) = diagnose_jsonl(bytes, jpath, use_preflight) {
+        return brerror::report(&err, json_mode, false);
+    }
+    crate::fail(&format!("error: line {fallback_line} of {jpath} is refused\n"), 7)
+}
+
+/// Reports a JSONL refusal on a read command: computes `use_preflight`, emits aged-schema warning if applicable, and calls `brerror::report`.
+#[unconfined]
+#[partial]
+pub fn report_read_jsonl_err(
+    line: &Line,
+    jpath: &str,
+    bytes: &[u8],
+    it_no_db: bool,
+    in_folder: bool,
+    fallback_line: usize,
+) -> u8 {
+    let mut no_db = it_no_db;
+    let mut no_imp = false;
+    let mut no_fl = false;
+    let mut lt = None;
+    if in_folder {
+        let _ = setup::apply_config_flags(&mut no_db, &mut no_imp, &mut no_fl, &mut lt);
+    }
+    let db_name = if in_folder && !no_db {
+        match dbpath::db_arg(line) {
+            Some(p) => {
+                let s = p.to_string_lossy().into_owned();
+                if store::is_there(s.as_str()) {
+                    Some(s)
+                } else {
+                    setup::database_name()
+                }
+            }
+            None => setup::database_name(),
+        }
+    } else {
+        None
+    };
+    let has_db = match &db_name {
+        Some(name) => store::is_there(name.as_str()),
+        None => false,
+    };
+    if in_folder && !no_db && has_db && !is_plain_read_level(line.level) {
+        if let Some(ref name) = db_name {
+            if let Some(ver) = aged_schema_version(name.as_str()) {
+                emit_aged_schema_warning(bytes, ver);
+            }
+        }
+    }
+    let use_preflight = in_folder && !no_db && !has_db && !is_plain_read_level(line.level);
+    report_jsonl_err(line, jpath, bytes, use_preflight, fallback_line)
+}
+
+/// Loose ID scan over JSONL lines (even if a DB-originated row carries an uppercase ID refused by `fast::read`).
+#[unconfined]
+#[partial]
+pub fn text_has_id_loose(raw_id: &[u8], text: &[u8]) -> bool {
+    let needle = lowered(raw_id);
+    if needle.is_empty() {
+        return false;
+    }
+    let Ok(s) = std::str::from_utf8(text) else {
+        return false;
+    };
+    let lines = split_lines_lossless(s);
+    for raw_line in lines.iter() {
+        let trimmed_bytes = trimmed_edge(raw_line.as_bytes());
+        if trimmed_bytes.is_empty() {
+            continue;
+        }
+        if let Ok(line_s) = std::str::from_utf8(trimmed_bytes) {
+            if let Ok(id_s) = parse_partial_id(line_s) {
+                let low = lowered(id_s.as_bytes());
+                if is_same(&low, &needle) || beads_rattle::text::contains(&needle, &low) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether `raw_id` is genuinely absent from valid (or empty) `text` (not an ambiguous partial, tombstone, or wisp).
+#[unconfined]
+#[partial]
+pub fn is_genuinely_missing(raw_id: &[u8], text: &[u8]) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    if edge_misc::resolve_in_text(raw_id, text).is_some() {
+        return false;
+    }
+    let Ok(all) = beads_rattle::fast::read(text) else {
+        return false;
+    };
+    let needle = lowered(raw_id);
+    if needle.is_empty() {
+        return false;
+    }
+    for one in all.iter() {
+        if is_same(&one.id, &needle) || beads_rattle::text::contains(&needle, &one.id) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Reports `IssueNotFound` for `id` using `brerror::report`.
+#[unconfined]
+#[partial]
+pub fn report_issue_not_found(json_mode: bool, id: &[u8]) -> u8 {
+    brerror::report(&brerror::issue_not_found(id), json_mode, false)
+}
+
+/// Inspects `.beads/beads.db-wal` before opening DB to capture torn WAL sidecar metadata (`1..32` bytes).
+#[unconfined]
+#[partial]
+pub fn detect_torn_wal(no_db: bool) -> Option<(u64, bool)> {
+    if no_db {
+        return None;
+    }
+    let name = setup::database_name()?;
+    let main = store::db_file(name.as_str());
+    let wal = format!("{main}-wal");
+    let meta = fs::symlink_metadata(wal.as_str()).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let len = meta.len();
+    if len >= 1 && len < 32 {
+        let has_shm = fs::symlink_metadata(format!("{main}-shm").as_str()).is_ok();
+        Some((len, has_shm))
+    } else {
+        None
+    }
+}
+
+/// Emits `br`'s torn-WAL quarantine warning to stderr before a subsequent error (`sync_flush_beside_wal_short_marked`).
+#[unconfined]
+#[partial]
+pub fn emit_torn_wal_warning(wal_len: u64, has_shm: bool, moment: write::Moment, json_mode: bool) {
+    let total_secs = moment.seconds;
+    let day_offset = total_secs / 86400;
+    let sec_in_day = total_secs % 86400;
+    let days = civil_to_biased_days(1970, 1, 1).wrapping_add(day_offset);
+    let (year, month, day) = biased_days_to_civil(days);
+    let hour = sec_in_day / 3600;
+    let minute = (sec_in_day % 3600) / 60;
+    let second = sec_in_day % 60;
+    let name = match setup::database_name() {
+        Some(n) => n,
+        None => "beads.db".to_string(),
+    };
+    let beads_abs = match fs::canonicalize(setup::beads_dir()) {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(_) => setup::beads_dir().to_string(),
+    };
+    let stamp = format!(
+        "{}{}{}_{}{}{}_{}",
+        pad_zero_u64(u64::try_from(year).unwrap_or(1970), 4),
+        pad_zero_u64(u64::from(month), 2),
+        pad_zero_u64(u64::from(day), 2),
+        pad_zero_u64(hour, 2),
+        pad_zero_u64(minute, 2),
+        pad_zero_u64(second, 2),
+        pad_zero_u64(u64::from(moment.nanos), 9)
+    );
+    let wal_ret = format!("{beads_abs}/.br_recovery/{name}-wal.{stamp}.truncated-wal");
+    let shm_ret = format!("{beads_abs}/.br_recovery/{name}-shm.{stamp}.truncated-wal");
+    let message = format!(
+        "Moved a torn {wal_len}-byte WAL sidecar (shorter than its 32-byte header, so it held no committed frames) out of the database family; the database file is intact"
+    );
+    if !json_mode {
+        let retained = if has_shm {
+            format!("{wal_ret}, {shm_ret}")
+        } else {
+            wal_ret
+        };
+        let line = format!("warning: {message}. Original bytes retained at: {retained}\n");
+        let _ = io::Write::write_all(&mut io::stderr(), line.as_bytes());
+    }
+}

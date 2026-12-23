@@ -44,7 +44,7 @@ br 0.7.6  ==  the spec in AnTT  ==  the code in Rattle
        tested on goldens          proved by the compiler
 ```
 
-- **The spec equals `br`**: a script captures what `br` printed for each of 20,547 cases. Each answer that the core decides
+- **The spec equals `br`**: a script captures what `br` printed for each of 20,566 cases. Each answer that the core decides
   becomes an equation about the spec, 9,084 of them, which AnTT checks. The others, about the command line, the folder and
   `br`'s database, test the program itself.
 - **The code equals the spec**: every function carries `ensures { result ≡ spec … }`, but for one helper whose result is only a
@@ -186,34 +186,34 @@ say, from [docs/SURFACE.tsv](docs/SURFACE.tsv). A refusal that no case can hold 
 |---|---:|---:|---|
 | `show` | 143,015 | 756 | DISC-026 9, DISC-035 5 |
 | `comments add` | 71,033 | 2,920 | DISC-020 10, DISC-021 2, DISC-022 1, DISC-026 12 |
-| `update` | 62,117 | 2,018 | DISC-025 3, DISC-057 1 |
-| `list` | 45,832 | 2,580 | DISC-020 2, DISC-026 11, DISC-037 3 |
-| `sync` | 36,450 | 2,575 | DISC-021 5 |
-| `ready` | 31,147 | 992 | DISC-020 5, DISC-022 1, DISC-026 7, DISC-037 2 |
-| `create` | 23,864 | 992 | DISC-021 3 |
+| `update` | 62,117 | 2,019 | DISC-025 3, DISC-057 1 |
+| `list` | 45,832 | 2,582 | DISC-020 2, DISC-026 11, DISC-037 3 |
+| `sync` | 36,450 | 2,576 | DISC-021 5 |
+| `ready` | 31,147 | 994 | DISC-020 5, DISC-022 1, DISC-026 7, DISC-037 2 |
+| `create` | 23,864 | 994 | DISC-021 3 |
 | `close` | 18,979 | 641 | DISC-021 2 |
 | `dep cycles` | 11,395 | 182 | DISC-035 2 |
 | `search` | 8,052 | 298 | DISC-026 1, DISC-037 2 |
-| `comments` | 7,089 | 3,196 | DISC-020 10, DISC-021 2, DISC-022 1, DISC-026 12, DISC-035 2 |
+| `comments` | 7,089 | 3,197 | DISC-020 10, DISC-021 2, DISC-022 1, DISC-026 12, DISC-035 2 |
 | `dep add` | 6,839 | 601 | DISC-021 1 |
 | `comments list` | 5,893 | 24 | none |
 | `where` | 3,032 | 74 | DISC-041 1 |
-| `gate report` | 2,478 | 33 | none |
+| `gate report` | 2,478 | 34 | none |
 | `dep list` | 1,723 | 79 | DISC-045 2 |
 | `stats` | 1,638 | 138 | DISC-048 1 |
 | `gate list` | 814 | 67 | DISC-025 1, DISC-044 1 |
 | `blocked` | 745 | 315 | DISC-037 2 |
 | `lint` | 717 | 74 | DISC-049 1 |
-| `doctor` | 679 | 597 | DISC-069 1 |
+| `doctor` | 679 | 598 | DISC-069 1 |
 | `dep remove` | 673 | 450 | DISC-021 1 |
 | `dep tree` | 637 | 76 | DISC-045 1 |
 | `coordination status` | 636 | 80 | none |
 | `reopen` | 556 | 405 | DISC-021 1 |
-| `dep` | 551 | 1,478 | DISC-021 2, DISC-035 2, DISC-045 4 |
+| `dep` | 551 | 1,480 | DISC-021 2, DISC-035 2, DISC-045 4 |
 | `count` | 471 | 127 | DISC-048 2 |
 | `label add` | 404 | 55 | DISC-051 1 |
 | `init` | 376 | 61 | DISC-061 2 |
-| `gate` | 219 | 103 | DISC-025 1, DISC-044 1 |
+| `gate` | 219 | 104 | DISC-025 1, DISC-044 1 |
 | `status` | 212 | 56 | none |
 | `config list` | 109 | 41 | DISC-041 1 |
 | `history` | 85 | 131 | none |
@@ -221,16 +221,16 @@ say, from [docs/SURFACE.tsv](docs/SURFACE.tsv). A refusal that no case can hold 
 | `info` | 75 | 59 | DISC-041 2 |
 | `label remove` | 74 | 27 | DISC-051 1 |
 | `doctor migrate-schema plan` | 68 | 15 | none |
-| `dep import` | 62 | 73 | DISC-045 1 |
+| `dep import` | 62 | 74 | DISC-045 1 |
 | `doctor migrate-schema recover` | 61 | 12 | none |
 | `config get` | 60 | 35 | DISC-041 1 |
 | `epic status` | 47 | 50 | DISC-044 1 |
-| `config` | 44 | 208 | DISC-041 4 |
+| `config` | 44 | 209 | DISC-041 4 |
 | `delete` | 39 | 89 | DISC-051 1 |
 | `label list` | 38 | 44 | DISC-051 2 |
 | `doctor migrate-schema apply` | 33 | 15 | none |
 | `q` | 29 | 70 | DISC-029 1, DISC-051 1 |
-| `epic` | 28 | 127 | DISC-044 4 |
+| `epic` | 28 | 128 | DISC-044 4 |
 | `vcs-status` | 25 | 101 | none |
 | `capabilities` | 24 | 189 | none |
 | `config set` | 24 | 52 | DISC-041 1 |
@@ -251,7 +251,7 @@ say, from [docs/SURFACE.tsv](docs/SURFACE.tsv). A refusal that no case can hold 
 | `coordination` | 9 | 84 | none |
 | `doctor migrate-schema heal` | 8 | 68 | none |
 | `audit log` | 7 | 23 | DISC-054 1 |
-| `agents` | 6 | 133 | none |
+| `agents` | 6 | 134 | none |
 | `epic close-eligible` | 6 | 74 | DISC-044 3 |
 | `version` | 6 | 23 | DISC-041 1 |
 | `changelog` | 4 | 96 | DISC-049 1 |
@@ -283,7 +283,7 @@ say, from [docs/SURFACE.tsv](docs/SURFACE.tsv). A refusal that no case can hold 
 | `query list` | 0 | 26 | DISC-114 2 |
 | `query run` | 0 | 243 | DISC-114 1 |
 | `query save` | 0 | 98 | none |
-| `stale` | 0 | 60 | DISC-048 1 |
+| `stale` | 0 | 61 | DISC-048 1 |
 | `undefer` | 0 | 39 | DISC-051 1 |
 
 [docs/SPEC.md](docs/SPEC.md) has the decisions, by topic: S1 the command line, S2 the input, S4 what is computed, S5 the output,
@@ -328,8 +328,8 @@ rattle-mega-skill:
 | `check-spec.sh` | The spec type-checks with `antt` alone, and each golden that the core decides holds as an equation | ADMITTED, 9,084 equations from goldens, and 52 facts |
 | `bazel build //...` | Every function meets its contract, ends, and doesn't panic | exit 0 |
 | `plant-bugs.sh` | Each wrong spec, wrong program and wrong shell is caught | 690 of 690 specs, 367 of 367 programs, 987 of 987 shells, on the code before the join. On the join's slices: their wrong specs, and some of their wrong programs and shells, all caught; the rest not run (CHANGELOG) |
-| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 20,399 equal, 148 refused as agreed, 0 different, with both programs. What a refusal leaves is compared, too. An error is compared as an error: what it says is the next gate's |
-| `legacy/errors_gate.py` | What an error says: the status, standard output and standard error of each case that ends in an error of `br`'s, byte for byte, against `br`'s own, captured three times (DISC-001) | 6,217 of `br`'s errors captured, and 55 more that vary between its own runs: the port prints none of them the same yet. Slices 43 to 49 work on them |
+| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 20,418 equal, 148 refused as agreed, 0 different, with both programs. What a refusal leaves is compared, too. An error is compared as an error: what it says is the next gate's |
+| `legacy/errors_gate.py` | What an error says: the status, standard output and standard error of each case that ends in an error of `br`'s, byte for byte, against `br`'s own, captured three times (DISC-001) | 6,236 of `br`'s errors captured, and 55 more that vary between its own runs: the port prints 2,381 of them the same, among them each of the 2,086 that slices 43, 45 and 46 answered. Slices 43 to 49 work on them |
 | `compare_random.py` | Both programs on random files, and on each field with each kind of value | 2,500 random reads: 0 differ. 13,500 writes: 1 differs, where both refuse and `br` has made a copy of the file by then (DISC-009). 69 are refused. 21,000 of the table for reads and as many for writes: 0 differ (on e52763c) |
 | Real trackers | Both programs on the files of private trackers, `br` with a database that has just read the file | 462 real trackers, 38,393 questions in JSON and text: no wrong answer, and no refusal without a number (on the program of 0da6c50) |
 | `store_check.py` | The reader of `br`'s database, on copies of real ones, against SQLite and `br` | copies of 151 databases: no wrong answer; how many get one is below (on e52763c) |
@@ -410,7 +410,7 @@ Rattle builds only on x86-64-v3 Linux, and needs its compiler built at `3237c149
 
 ## Limitations
 
-- Of the 20,547 cases, 148 are refused, each with its number ([Commands](#commands)): 79 rich output on a terminal or in TOON for some
+- Of the 20,566 cases, 148 are refused, each with its number ([Commands](#commands)): 79 rich output on a terminal or in TOON for some
   commands (DISC-021, 035, 037, 041, 044, 045, 048, 049, 051, 054, 114), 40 damaged databases where `br` goes on (DISC-026), 17 a
   folder's setup that the port doesn't follow (DISC-020), and 12 others. Slices are at work on all of them
 - No program is started: `upgrade`, `doctor --selftest` and `doctor --bundle` start one, so the port refuses them (DISC-062). Rattle's
@@ -419,8 +419,9 @@ Rattle builds only on x86-64-v3 Linux, and needs its compiler built at `3237c149
   a tracker whose next reads differ from `br`'s (`legacy/db_after_check.py`). The cases compare the files, and leave the database out
   (DISC-018)
 - No configuration of its own: it reads `config.yaml` and `policy.yaml` as `br` does, or refuses where it can't (DISC-020, DISC-025)
-- The text and status of errors differ from `br`'s (DISC-001): of 6,217 of `br`'s errors that the errors gate compares, the port prints
-  none the same yet. Slices 43 to 49 work on them, with `br`'s printer of errors already in the shell (`shell/src/brerror.rt`)
+- The text and status of errors differ from `br`'s (DISC-001): of 6,236 of `br`'s errors that the errors gate compares, the port prints
+  2,381 the same (status, output and standard error): wrong use, the errors of writes and those of `issues.jsonl`. Slices 44 and
+  47 to 49 work on the rest, with `br`'s printer of errors already in the shell (`shell/src/brerror.rt`)
 - Only the core's meaning is proved. The shell's safety is proved and its meaning tested. Nothing about time or memory is proved
 - x86-64-v3 Linux only. Rattle is a research preview, pinned at `3237c149`
 - On large trackers `br search` loses some issues, through a bug in its SQL engine (DISC-017). The port doesn't, so there they
@@ -442,7 +443,7 @@ whether either would notice a wrong program.
 
 ### Can it replace `br`?
 
-Not yet. It has all 101 of `br`'s commands, and reads the command line as `br` does, but it refuses 148 of the 20,547 cases
+Not yet. It has all 101 of `br`'s commands, and reads the command line as `br` does, but it refuses 148 of the 20,566 cases
 ([Limitations](#limitations)), and after a write its database is not yet always `br`'s: 1,273 of 11,764 writes leave a tracker
 whose next reads differ. A refusal is safe, since it says so with status 7 and changes nothing; a difference after a write is not.
 

@@ -5,6 +5,23 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### `br`'s errors in its own words: wrong use, writes and `issues.jsonl`, slices 46, 45 and 43 (2026-12-23)
+
+Joined on 0cb356c, one after the other, and checked again as one port: the spec admitted (124 modules, 14,532 declarations, 0
+refused, 9,084 equations from goldens and 52 facts), `bazel build //...` exit 0, and all 20,566 cases with both programs: 20,418
+equal to `br`, 148 refused as agreed, 0 different. These are the first slices of the errors gate: of 6,236 errors of `br`'s that
+it compares, the port prints 2,381 the same, with status, standard output and standard error, and each of the 2,086 that the three
+slices answered.
+
+- Slice 46, the errors of writes: 809 of 809, in `br`'s order of checks, with its hints, its JSON context and its statuses
+- Slice 45, the errors of `issues.jsonl`: 578 of 578, the checks of `sync`'s modes, an issue not found, `sync --flush-only`'s errors,
+  the preflight, `serde_json`'s parse errors, the validation of an import, and a pinned file that can't be opened
+- Slice 43, wrong use: 680 of 680 and 19 new cases (`errusage_`), as clap 4.6.7 prints them (`shell/src/usage.rt`)
+- At the join slice 45's `let torn_wal` stood in `run_flush_only`, whose body slice 39 had moved into `run_flush_only_ex`: the build
+  stopped, and the line moved by hand
+
+**Not planted** (the owner's order).
+
 ### Environment variables and keys that no case had named: slice 42 (2026-12-23)
 
 Joined on 9828c7a and checked again as one port: the spec admitted (124 modules, 14,532 declarations, 0 refused, 9,084 equations

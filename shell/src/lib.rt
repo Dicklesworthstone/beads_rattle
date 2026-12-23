@@ -75,6 +75,10 @@ pub mod doctordb;
 pub mod doctor_writes;
 // br's errors as br prints them (S63, DISC-001): every slice that answers an error of br's uses it
 pub mod brerror;
+// clap 4.6.7 usage and parse errors (S64)
+mod usage;
+// slice 45: JSONL parse, validation, preflight, sync-mode, and missing-issue errors (S66)
+pub mod jsonlerr;
 
 /// DISC-015, DISC-020.
 const SET_UP_OTHERWISE: &str = "error: br would read something here that the port doesn't: its configuration, \
@@ -257,6 +261,7 @@ struct Asked {
     is_fixed: bool,
     no_daemon: bool,
     json: bool,
+    json_err: bool,
     toon: bool,
     stats: bool,
     /// `BR_OUTPUT_FORMAT=toon` or `TOON_DEFAULT_FORMAT=toon` won the outer mode (suppresses rich colors on `sync`).
@@ -343,7 +348,7 @@ pub fn words() -> Result<Line, u8> {
         args.push(text);
     }
     let found = match line::read(&args) {
-        line::Read::Wrong => return Err(fail(USAGE, 2)),
+        line::Read::Wrong(msg) => return Err(fail(msg.as_str(), 2)),
         line::Read::Help => return Err(fail("error: br prints its help or its version here, and the port doesn't\n", 7)),
         line::Read::Line(found) => found,
     };
@@ -396,6 +401,7 @@ fn asked(found: &Line) -> Result<Asked, u8> {
         is_fixed: false,
         no_daemon: false,
         json: false,
+        json_err: jsonlerr::is_json_error_mode(found),
         toon: false,
         stats: false,
         env_toon: false,
@@ -696,6 +702,8 @@ struct Opened {
     at: write::Moment,
     clock: Date,
     actor: Option<Vec<u8>>,
+    json_err: bool,
+    no_db: bool,
 }
 
 /// Whether the configured database file is hidden / unreadable.
@@ -822,11 +830,28 @@ fn enter_write(it: &mut Asked) -> Result<PathBuf, u8> {
     Ok(target.start)
 }
 
+/// Whether `br` renders errors as JSON (`should_render_errors_as_json`, `br-src/src/main.rs` line 2025).
+#[unconfined]
+#[partial]
+pub(crate) fn err_json_mode(it: &Asked) -> bool {
+    it.json
+        || it.toon
+        || it.env_toon
+        || matches!(toon::env_format(), Some(toon::Format::Json | toon::Format::Toon))
+}
+
+/// A pre-open refusal for a write command: either a port-only message or a `br` error.
+#[derive(Drop)]
+pub(crate) enum Wrong {
+    Raw(&'static str),
+    Br(brerror::BrError),
+}
+
 /// The first steps of a write, in `br`'s order: the locks, the setup, the question, the rules, the file. Or the status to end
 /// with. `wrong` is what `br` finds wrong with an `update` or a `close` before it opens anything, if there is such a thing.
 #[unconfined]
 #[partial]
-pub(crate) fn opened_from(it: &mut Asked, start: &Path, wrong: Option<&'static str>) -> Result<Opened, u8> {
+fn opened_from_inner(it: &mut Asked, start: &Path, wrong: Option<Wrong>, emit_heal: bool) -> Result<Opened, u8> {
     let is_creation = it.command == Some(Command::Create) || it.command == Some(Command::Later);
     let route_failed = if !is_creation {
         let route_ids: Vec<Vec<u8>> = if it.command == Some(Command::Add) {
@@ -868,7 +893,10 @@ pub(crate) fn opened_from(it: &mut Asked, start: &Path, wrong: Option<&'static s
         return Err(fail(LOCKED, 7));
     };
     if let Some(why) = wrong {
-        return Err(fail(why, 7));
+        return match why {
+            Wrong::Raw(text) => Err(fail(text, 7)),
+            Wrong::Br(err) => Err(brerror::report(&err, err_json_mode(it), false)),
+        };
     }
     if setup::is_jsonl_dead_link(jpath.as_str()) || setup::is_jsonl_unusable(jpath.as_str()) {
         return Err(fail(SET_UP_OTHERWISE, 7));
@@ -883,10 +911,11 @@ pub(crate) fn opened_from(it: &mut Asked, start: &Path, wrong: Option<&'static s
     if setup::is_prefix_unusable() {
         return Err(fail(SET_UP_OTHERWISE, 7));
     }
-    let (disk, has_disk) = match file_there_at(jpath.as_str()) {
+    let (disk, has_disk) = match file_there_at_io(jpath.as_str()) {
         Ok(Some(bytes)) => (bytes, true),
-        Ok(None) if locks.state.is_some() || is_creation => (Vec::new(), false),
-        _ => return Err(fail(&format!("error: cannot read {jpath}\n"), 7)),
+        Ok(None) => (Vec::new(), false),
+        Err(Some(io_err)) => return Err(brerror::report(&jsonlerr::pinned_jsonl_open_err(jpath.as_str(), &io_err), it.json_err, false)),
+        Err(None) => return Err(fail(&format!("error: cannot read {jpath}\n"), 7)),
     };
     let at = write::now(it.now);
     let Some(clock) = write::clock_of(at) else {
@@ -941,6 +970,30 @@ pub(crate) fn opened_from(it: &mut Asked, start: &Path, wrong: Option<&'static s
     let Ok(actor) = write::layer_actor(bytes_of(&it.actor)) else {
         return Err(fail(ODD_ACTOR, 7));
     };
+    if emit_heal && !it.no_db {
+        let is_rebuilt = match &locks.state {
+            Some(st) => st.olds.is_some(),
+            None => false,
+        };
+        if is_rebuilt {
+            let db_name = match setup::database_name() {
+                Some(n) => n,
+                None => "beads.db".to_string(),
+            };
+            if let Some(ver) = store::schema_version(db_name.as_str()) {
+                if ver < 19 {
+                    let rec_path = match fs::canonicalize(".beads") {
+                        Ok(dir) => format!("{}/.br_recovery", dir.to_string_lossy()),
+                        Err(_) => ".beads/.br_recovery".to_string(),
+                    };
+                    let notice = format!(
+                        "br: tracker database was on schema {ver} (this br uses 19); rebuilt it from the JSONL \u{2014} backup at {rec_path}\n"
+                    );
+                    let _ = io::stderr().write_all(notice.as_bytes());
+                }
+            }
+        }
+    }
     Ok(Opened {
         locks,
         text,
@@ -953,7 +1006,25 @@ pub(crate) fn opened_from(it: &mut Asked, start: &Path, wrong: Option<&'static s
         at,
         clock,
         actor,
+        json_err: it.json_err,
+        no_db: it.no_db,
     })
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn opened_from_br(it: &mut Asked, start: &Path, wrong: Option<Wrong>) -> Result<Opened, u8> {
+    opened_from_inner(it, start, wrong, true)
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn opened_from(it: &mut Asked, start: &Path, wrong: Option<&'static str>) -> Result<Opened, u8> {
+    let w = match wrong {
+        Some(text) => Some(Wrong::Raw(text)),
+        None => None,
+    };
+    opened_from_inner(it, start, w, false)
 }
 
 #[unconfined]
@@ -961,6 +1032,13 @@ pub(crate) fn opened_from(it: &mut Asked, start: &Path, wrong: Option<&'static s
 fn opened(it: &mut Asked, wrong: Option<&'static str>) -> Result<Opened, u8> {
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     opened_from(it, &cwd, wrong)
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn opened_br(it: &mut Asked, wrong: Option<Wrong>) -> Result<Opened, u8> {
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    opened_from_br(it, &cwd, wrong)
 }
 
 /// The last steps: the history and the file, if there is a new one, then `last-touched`, and the answer.
@@ -1077,7 +1155,8 @@ fn finished(it: &Asked, opened: &mut Opened, file: Option<&[u8]>, id: &[u8], out
 #[partial]
 fn refused(opened: &Opened, line: usize, wisp: bool, why: &str) -> u8 {
     if line != 0 {
-        return fail(&format!("error: line {line} of {} is refused\n", opened.jsonl), 7);
+        let use_preflight = !opened.no_db && opened.locks.state.is_none();
+        return jsonlerr::report_jsonl_err_mode(opened.json_err, opened.jsonl.as_str(), &opened.disk, use_preflight, line);
     }
     if wisp && opened.had_file {
         let _ = write::back_up_at(opened.at, &opened.disk, opened.jsonl.as_str());
@@ -1131,6 +1210,17 @@ where
         }
         Err(line) => {
             let wisp = line == 0 && it.no_db && add(&opened.clock, false, structured, id, &author, &words, &opened.text).is_ok();
+            if line == 0 && !wisp && !is_blank(&words) && jsonlerr::is_genuinely_missing(id, &opened.text) {
+                return jsonlerr::report_issue_not_found(opened.json_err, id);
+            }
+            if line != 0
+                && opened.plan.is_some()
+                && !is_blank(&words)
+                && jsonlerr::diagnose_jsonl(&opened.disk, opened.jsonl.as_str(), false).is_none()
+                && !jsonlerr::text_has_id_loose(id, &opened.text)
+            {
+                return jsonlerr::report_issue_not_found(opened.json_err, id);
+            }
             refused(
                 &opened,
                 line,
@@ -1145,19 +1235,57 @@ where
 /// Without an id it is the one of `last-touched`, and only for an answer in words (S14.1). Or what is wrong.
 #[unconfined]
 #[partial]
-fn named(it: &mut Asked) -> Option<&'static str> {
+fn named(it: &mut Asked) -> Option<Wrong> {
     if it.ids.len() != 0 {
         return None;
     }
+    let cmd: &[u8] = match it.command {
+        Some(Command::Update) => b"update",
+        Some(Command::Close) => b"close",
+        Some(Command::Reopen) => b"reopen",
+        _ => b"update",
+    };
+    let (id, recorded) = write::read_last_touched();
+    if id.is_empty() {
+        return Some(Wrong::Br(brerror::validation(
+            b"ids",
+            b"no issue IDs provided and no last-touched issue",
+        )));
+    }
     if it.json || it.toon {
-        return Some("error: with --json or TOON, this needs an id\n");
+        return Some(Wrong::Br(brerror::validation(
+            b"ids",
+            &brerror::cat(&[
+                b"refusing id-less `br ",
+                cmd,
+                b"` in --json/robot mode: automation must name its target; pass the issue id explicitly (the last-touched issue is ",
+                &id,
+                b")",
+            ]),
+        )));
     }
     let Ok(actor) = write::layer_actor(bytes_of(&it.actor)) else {
-        return Some(ODD_ACTOR);
+        return Some(Wrong::Raw(ODD_ACTOR));
     };
-    let Some(id) = write::last_id(bytes_of(&write::process_actor(bytes_of(&actor)))) else {
-        return Some("error: no id, and .beads/last-touched has none, or another actor touched it\n");
-    };
+    let current = write::process_actor(bytes_of(&actor));
+    if let (Some(rec), Some(cur)) = (&recorded, &current) {
+        if !is_same(rec, cur) {
+            return Some(Wrong::Br(brerror::validation(
+                b"ids",
+                &brerror::cat(&[
+                    b"refusing id-less `br ",
+                    cmd,
+                    b"`: the last-touched issue ",
+                    &id,
+                    b" was touched by actor '",
+                    rec,
+                    b"', not by you ('",
+                    cur,
+                    b"'); pass the issue id explicitly",
+                ]),
+            )));
+        }
+    }
     it.ids.push(id);
     None
 }
@@ -1171,27 +1299,89 @@ where
     requires updates_any { (arguments : _) → U-Fn.pre update arguments }
 {
     let mut it = it;
-    let is_ending = match &it.change.status {
-        Some(status) => beads_rattle::issues::is_terminal(&lowered(status)),
-        None => false,
+    let err_json = err_json_mode(&it);
+    let mut wrong: Option<Wrong> = match &it.change.status {
+        Some(status) => {
+            let low = lowered(status);
+            if is_same(&low, b"closed") {
+                Some(Wrong::Br(brerror::validation(
+                    b"status",
+                    b"refusing to close via `br update --status closed`: terminal-state transitions must go through `br close` so close-policy (close-reason / AC / attribution) is enforced. Use `br close <id> --reason \"...\"` instead, or `br close <id> --bypass-policy --bypass-reason \"...\"` to opt out explicitly. See https://github.com/Dicklesworthstone/beads_rust/issues/301.",
+                )))
+            } else if is_same(&low, b"tombstone") {
+                Some(Wrong::Br(brerror::validation(
+                    b"status",
+                    b"refusing to tombstone via `br update --status tombstone`: use `br delete <id>` instead so dependency rewiring and tombstone metadata are applied correctly.",
+                )))
+            } else {
+                None
+            }
+        }
+        None => None,
     };
-    let mut wrong = if is_ending {
-        Some("error: update closes and deletes nothing: closed and tombstone are for br close and br delete\n")
-    } else if it.change.unchanged.is_some() && 1 < it.ids.len() {
-        Some("error: --if-unchanged is about one issue\n")
-    } else {
-        None
-    };
-    if let Some(path) = &it.file {
-        match write::text_from(start, path.as_str(), usize::MAX) {
-            Some(text) => it.change.texts.push(Named { key: b"description".to_vec(), text }),
-            None => wrong = Some("error: the file of --description-file can't be read, or isn't UTF-8\n"),
+    if wrong.is_none() {
+        if let Some(path) = &it.file {
+            match write::text_from(start, path.as_str(), usize::MAX) {
+                Some(text) => it.change.texts.push(Named { key: b"description".to_vec(), text }),
+                None => {
+                    let msg = if path == "-" {
+                        "failed to read description from stdin: stream did not contain valid UTF-8".to_string()
+                    } else {
+                        let full = start.join(path.as_str());
+                        match fs::read_to_string(&full) {
+                            Err(e) => format!("failed to read description file '{path}': {e}"),
+                            Ok(_) => format!("failed to read description file '{path}': invalid input"),
+                        }
+                    };
+                    wrong = Some(Wrong::Br(brerror::validation(b"description_file", msg.as_bytes())));
+                }
+            }
         }
     }
-    let mut opened = match opened_from(&mut it, start, wrong) {
+    if wrong.is_none() && it.change.unchanged.is_some() && 1 < it.ids.len() {
+        wrong = Some(Wrong::Br(brerror::validation_with_hint(
+            b"if-unchanged",
+            format!("--if-unchanged applies to one issue, but {} were given", it.ids.len()).as_bytes(),
+            b"Run one `br update --if-unchanged` per issue, each with that issue's own updated_at.",
+        )));
+    }
+    let mut opened = match opened_from_br(&mut it, start, wrong) {
         Ok(opened) => opened,
         Err(status) => return status,
     };
+    let is_utc = zone::is_utc();
+    let mut agent_ctx_err: Option<brerror::BrError> = None;
+    if let Some(raw) = &it.agent_context {
+        match changing::agent_context_arg_checked(start, raw) {
+            Ok(named) => it.change.texts.push(named),
+            Err(e) => agent_ctx_err = Some(e),
+        }
+    }
+    if !is_utc {
+        it.change.texts.push(Named { key: b"non_utc".to_vec(), text: Vec::new() });
+    }
+    it.change.actor = write::actor_of(bytes_of(&opened.actor));
+    let active_waits = match &opened.plan {
+        Some(plan) => plan.active_waits.as_deref(),
+        None => None,
+    };
+    if it.session || agent_ctx_err.is_some() {
+        if let Some(err) = changing::diagnose_update_error(
+            &opened.clock,
+            is_utc,
+            &it.change,
+            it.session,
+            agent_ctx_err,
+            &it.ids,
+            &opened.text,
+            active_waits,
+            false,
+            &opened.disk,
+        ) {
+            return brerror::report(&err, err_json, false);
+        }
+        return fail("error: br update refuses --session or --agent-context here\n", 7);
+    }
     if let Ok(pol) = setup::load_policy() {
         if pol.has_workflow_gates || pol.has_workflow_other {
             return fail(RULED, 7);
@@ -1202,29 +1392,7 @@ where
             }
         }
     }
-    if it.session {
-        return fail("error: --session is for closing, and update closes nothing\n", 7);
-    }
-    if let Some(raw) = &it.agent_context {
-        match changing::agent_context_arg(start, raw) {
-            Some(named) => it.change.texts.push(named),
-            None => {
-                return fail(
-                    "error: --agent-context file can't be read, isn't UTF-8, or isn't supported YAML\n",
-                    7,
-                );
-            }
-        }
-    }
-    if !zone::is_utc() {
-        it.change.texts.push(Named { key: b"non_utc".to_vec(), text: Vec::new() });
-    }
-    it.change.actor = write::actor_of(bytes_of(&opened.actor));
     let is_start = !it.change.force && beads_rattle::update::is_start(&it.change);
-    let active_waits = match &opened.plan {
-        Some(plan) => plan.active_waits.as_deref(),
-        None => None,
-    };
     let mut resolved_ids: Vec<Vec<u8>> = Vec::new();
     for id in it.ids.iter() {
         resolved_ids.push(beads_rattle::edge_misc::resolve_in_text(id, &opened.text).unwrap_or_else(|| id.clone()));
@@ -1234,6 +1402,20 @@ where
         if let Some(waits) = active_waits {
             match dbread::has_start_blocker(&resolved_ids, waits) {
                 Some(true) => {
+                    if let Some(err) = changing::diagnose_update_error(
+                        &opened.clock,
+                        is_utc,
+                        &it.change,
+                        false,
+                        None,
+                        &it.ids,
+                        &opened.text,
+                        active_waits,
+                        false,
+                        &opened.disk,
+                    ) {
+                        return brerror::report(&err, err_json, false);
+                    }
                     return refused(
                         &opened,
                         0,
@@ -1279,6 +1461,30 @@ where
         }
         Err(line) => {
             let wisp = line == 0 && core_no_db && update(&opened.clock, false, structured, &it.change, &it.ids, &opened.text).is_ok();
+            if line == 0 && !wisp && !opened.had_file && opened.text.is_empty() {
+                if let Some(missing) = it.ids.first() {
+                    return jsonlerr::report_issue_not_found(opened.json_err, missing);
+                }
+            }
+            if line == 0 {
+                if wisp && opened.had_file {
+                    let _ = write::back_up_at(opened.at, &opened.disk, opened.jsonl.as_str());
+                }
+                if let Some(err) = changing::diagnose_update_error(
+                    &opened.clock,
+                    is_utc,
+                    &it.change,
+                    false,
+                    None,
+                    &it.ids,
+                    &opened.text,
+                    active_waits,
+                    wisp,
+                    &opened.disk,
+                ) {
+                    return brerror::report(&err, err_json, false);
+                }
+            }
             refused(
                 &opened,
                 line,
@@ -1301,18 +1507,30 @@ where
     requires closes_any { (arguments : _) → K-Fn.pre close arguments }
 {
     let mut it = it;
+    let err_json = err_json_mode(&it);
     let has_reason = match &it.bypass_reason {
         Some(reason) => !is_blank(reason),
         None => false,
     };
-    let wrong = if it.bypass != has_reason {
-        Some("error: --bypass-policy and --bypass-reason go together\n")
+    let wrong: Option<Wrong> = if it.bypass && !has_reason {
+        Some(Wrong::Br(brerror::validation(
+            b"bypass-reason",
+            b"--bypass-policy requires --bypass-reason \"<text>\"",
+        )))
+    } else if !it.bypass && has_reason {
+        Some(Wrong::Br(brerror::validation(
+            b"bypass-policy",
+            b"--bypass-reason was set without --bypass-policy",
+        )))
     } else if it.closing.next && 1 < it.ids.len() {
-        Some("error: --suggest-next is about one issue\n")
+        Some(Wrong::Br(brerror::validation(
+            b"suggest-next",
+            b"--suggest-next only works with a single issue ID",
+        )))
     } else {
         None
     };
-    let mut opened = match opened_from(&mut it, start, wrong) {
+    let mut opened = match opened_from_br(&mut it, start, wrong) {
         Ok(opened) => opened,
         Err(status) => return status,
     };
@@ -1325,7 +1543,14 @@ where
     let mut bypass_gates: Option<Vec<Vec<Vec<u8>>>> = None;
     if let Ok(pol) = setup::load_policy() {
         if it.bypass && !pol.allow_bypass {
-            return fail("error: policy bypass is disabled in .beads/policy.yaml\n", 7);
+            return brerror::report(
+                &brerror::validation(
+                    b"bypass-policy",
+                    b".beads/policy.yaml has allow_bypass: false; --bypass-policy is disabled",
+                ),
+                err_json,
+                false,
+            );
         }
         if pol.has_workflow_gates || pol.has_workflow_other || (pol.require_close_reason && pol.has_close_reason_regex) {
             return fail(RULED, 7);
@@ -1379,8 +1604,60 @@ where
         Some(plan) => plan.active_waits.as_deref(),
         None => None,
     };
+    let (waits, use_cache) = match &opened.plan {
+        Some(plan) => match &plan.active_waits {
+            Some(ws) => {
+                let mut out: Vec<Named> = Vec::new();
+                let mut valid = true;
+                for w in ws.iter() {
+                    if dbread::parse_wait_refs(&w.why).is_none() {
+                        valid = false;
+                        break;
+                    }
+                    out.push(Named { key: w.id.clone(), text: w.why.clone() });
+                }
+                if valid { (out, true) } else { (Vec::new(), false) }
+            }
+            None => (Vec::new(), false),
+        },
+        None => match &opened.locks.state {
+            Some(state) => {
+                let (ws, use_c) = store::cached_waits(state, it.no_import);
+                if use_c && ws.iter().any(|w| dbread::parse_wait_refs(&w.text).is_none()) {
+                    (Vec::new(), false)
+                } else {
+                    (ws, use_c)
+                }
+            }
+            None => (Vec::new(), false),
+        },
+    };
+    let unportable_active: &[(Vec<u8>, Vec<u8>, bool, Vec<Vec<u8>>)] = match &opened.plan {
+        Some(plan) => plan.unportable_active.as_slice(),
+        None => &[],
+    };
+    let structured = it.json || it.toon;
+    let core_no_db = it.no_db && opened.plan.is_none();
     if !it.closing.force {
         if opened.plan.as_ref().is_some_and(|plan| dbread::has_unportable_open_child(&resolved_ids, plan)) {
+            if let Some(code) = changing::emit_close_error(
+                &opened.clock,
+                &it.closing,
+                &it.ids,
+                gate_text,
+                &waits,
+                use_cache,
+                unportable_active,
+                core_no_db,
+                opened.had_file,
+                opened.at,
+                &opened.disk,
+                opened.jsonl.as_str(),
+                err_json,
+                it.quiet,
+            ) {
+                return code;
+            }
             return refused(
                 &opened,
                 0,
@@ -1389,8 +1666,6 @@ where
             );
         }
     }
-    let structured = it.json || it.toon;
-    let core_no_db = it.no_db && opened.plan.is_none();
     if 1 < it.ids.len() {
         if let Some(gates_list) = &bypass_gates {
             if opened.ahead_text.is_none() {
@@ -1416,34 +1691,6 @@ where
                 }
             }
         }
-        let (waits, use_cache) = match &opened.plan {
-            Some(plan) => match &plan.active_waits {
-                Some(ws) => {
-                    let mut out: Vec<Named> = Vec::new();
-                    let mut valid = true;
-                    for w in ws.iter() {
-                        if dbread::parse_wait_refs(&w.why).is_none() {
-                            valid = false;
-                            break;
-                        }
-                        out.push(Named { key: w.id.clone(), text: w.why.clone() });
-                    }
-                    if valid { (out, true) } else { (Vec::new(), false) }
-                }
-                None => (Vec::new(), false),
-            },
-            None => match &opened.locks.state {
-                Some(state) => {
-                    let (ws, use_c) = store::cached_waits(state, it.no_import);
-                    if use_c && ws.iter().any(|w| dbread::parse_wait_refs(&w.text).is_none()) {
-                        (Vec::new(), false)
-                    } else {
-                        (ws, use_c)
-                    }
-                }
-                None => (Vec::new(), false),
-            },
-        };
         let effective = opened.ahead_text.as_deref().unwrap_or(&opened.text);
         return match beads_rattle::edge_misc::issues_close_partial(
             &opened.clock,
@@ -1487,6 +1734,26 @@ where
                 finished(&it, &mut opened, bytes_of(&done.file), &done.last_id, &done.out)
             }
             Err(line) => {
+                if line == 0 {
+                    if let Some(code) = changing::emit_close_error(
+                        &opened.clock,
+                        &it.closing,
+                        &it.ids,
+                        effective,
+                        &waits,
+                        use_cache,
+                        unportable_active,
+                        core_no_db,
+                        opened.had_file,
+                        opened.at,
+                        &opened.disk,
+                        opened.jsonl.as_str(),
+                        err_json,
+                        it.quiet,
+                    ) {
+                        return code;
+                    }
+                }
                 let wisp = line == 0
                     && core_no_db
                     && beads_rattle::edge_misc::issues_close_partial(
@@ -1519,10 +1786,28 @@ where
         force: it.closing.force,
         actor: it.closing.actor.clone(),
     };
-    if let Some(waits) = active_waits {
+    if let Some(waits_raw) = active_waits {
         if !it.closing.force {
-            match dbread::close_allowed_by_waits(&resolved_ids, &opened.text, waits) {
+            match dbread::close_allowed_by_waits(&resolved_ids, &opened.text, waits_raw) {
                 Some(false) => {
+                    if let Some(code) = changing::emit_close_error(
+                        &opened.clock,
+                        &it.closing,
+                        &it.ids,
+                        &opened.text,
+                        &waits,
+                        use_cache,
+                        unportable_active,
+                        core_no_db,
+                        opened.had_file,
+                        opened.at,
+                        &opened.disk,
+                        opened.jsonl.as_str(),
+                        err_json,
+                        it.quiet,
+                    ) {
+                        return code;
+                    }
                     return refused(
                         &opened,
                         0,
@@ -1572,6 +1857,26 @@ where
             finished(&it, &mut opened, bytes_of(&updated.file), &touched, &out_bytes)
         }
         Err(line) => {
+            if line == 0 {
+                if let Some(code) = changing::emit_close_error(
+                    &opened.clock,
+                    &it.closing,
+                    &it.ids,
+                    &opened.text,
+                    &waits,
+                    use_cache,
+                    unportable_active,
+                    core_no_db,
+                    opened.had_file,
+                    opened.at,
+                    &opened.disk,
+                    opened.jsonl.as_str(),
+                    err_json,
+                    it.quiet,
+                ) {
+                    return code;
+                }
+            }
             let mut wisp = line == 0 && core_no_db && close(&opened.clock, false, structured, &closing_for_core, &it.ids, &opened.text).is_ok();
             // `br` finds all of the issues first. Then it closes those that it can, also if it skips others (DISC-028), and so gets
             // as far beside a wisp.
@@ -1583,6 +1888,11 @@ where
                         wisp = true;
                         break;
                     }
+                }
+            }
+            if line == 0 && !wisp && !opened.had_file && opened.text.is_empty() {
+                if let Some(missing) = it.ids.first() {
+                    return jsonlerr::report_issue_not_found(opened.json_err, missing);
                 }
             }
             refused(
@@ -1642,14 +1952,25 @@ where
             }
             finished(&it, &mut opened, bytes_of(&updated.file), &resolved_id, &updated.out)
         }
-        Err(line) => refused(
-            &opened,
-            line,
-            wisp,
-            "error: br dep refuses this, or the port does: an issue that isn't there, a tombstone or a wisp; an issue on itself; a \
-             kind that br doesn't know, or that has to be named, since the two have several links; metadata that isn't JSON; another \
-             parent; a ring of issues that wait for each other; a target in another project\n",
-        ),
+        Err(line) => {
+            if line == 0 && !wisp {
+                if jsonlerr::is_genuinely_missing(id, &opened.text) {
+                    return jsonlerr::report_issue_not_found(opened.json_err, id);
+                }
+                let ext_prefix = target.len() >= 9 && is_same(&lowered(&target[..9]), b"external:");
+                if !ext_prefix && jsonlerr::is_genuinely_missing(target, &opened.text) {
+                    return jsonlerr::report_issue_not_found(opened.json_err, target);
+                }
+            }
+            refused(
+                &opened,
+                line,
+                wisp,
+                "error: br dep refuses this, or the port does: an issue that isn't there, a tombstone or a wisp; an issue on itself; a \
+                 kind that br doesn't know, or that has to be named, since the two have several links; metadata that isn't JSON; another \
+                 parent; a ring of issues that wait for each other; a target in another project\n",
+            )
+        }
     }
 }
 
@@ -1662,7 +1983,8 @@ where
     requires reopens_any { (arguments : _) → O-Fn.pre reopen arguments }
 {
     let mut it = it;
-    let mut opened = match opened_from(&mut it, start, None) {
+    let err_json = err_json_mode(&it);
+    let mut opened = match opened_from_br(&mut it, start, None) {
         Ok(opened) => opened,
         Err(status) => return status,
     };
@@ -1674,6 +1996,27 @@ where
             let wisp = line == 0
                 && it.no_db
                 && reopen(&opened.clock, false, structured, &actor, &it.closing.reason, &it.ids, &opened.text).is_ok();
+            if line == 0 && !wisp && !opened.had_file && opened.text.is_empty() {
+                if let Some(missing) = it.ids.first() {
+                    return jsonlerr::report_issue_not_found(opened.json_err, missing);
+                }
+            }
+            if line == 0 {
+                if wisp && opened.had_file {
+                    let _ = write::back_up_at(opened.at, &opened.disk, opened.jsonl.as_str());
+                }
+                if let Some(err) = changing::diagnose_reopen_error(
+                    &opened.clock,
+                    &actor,
+                    &it.closing.reason,
+                    &it.ids,
+                    &opened.text,
+                    wisp,
+                    &opened.disk,
+                ) {
+                    return brerror::report(&err, err_json, false);
+                }
+            }
             refused(
                 &opened,
                 line,
@@ -1842,19 +2185,29 @@ where
     }
 }
 
-/// The file at `path`, or `None` if missing or a dangling symlink (reads treat both as empty).
+/// The file at `path`, preserving the OS `io::Error` when a regular file cannot be opened (e.g. mode 000).
 #[unconfined]
 #[partial]
-pub(crate) fn file_there_at(path: &str) -> Result<Option<Vec<u8>>, ()> {
+pub(crate) fn file_there_at_io(path: &str) -> Result<Option<Vec<u8>>, Option<io::Error>> {
     if setup::is_jsonl_dead_link(path) {
         return Ok(None);
     }
     if setup::is_jsonl_unusable(path) {
-        return Err(());
+        return Err(None);
     }
     match fs::read(path) {
         Ok(text) => Ok(Some(text)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Some(error)),
+    }
+}
+
+/// The file at `path`, or `None` if missing or a dangling symlink (reads treat both as empty).
+#[unconfined]
+#[partial]
+pub(crate) fn file_there_at(path: &str) -> Result<Option<Vec<u8>>, ()> {
+    match file_there_at_io(path) {
+        Ok(v) => Ok(v),
         Err(_) => Err(()),
     }
 }
@@ -2121,7 +2474,13 @@ where
             Ok(()) => 0,
             Err(_) => 1,
         },
-        Err(line) => fail(&format!("error: line {line} of {jpath} is refused\n"), 7),
+        Err(line_no) => jsonlerr::report_jsonl_err_mode(
+            it.json_err,
+            jpath.as_str(),
+            file.as_deref().unwrap_or(b""),
+            is_alone,
+            line_no,
+        ),
     }
 }
 
@@ -2471,7 +2830,7 @@ where
         };
         let shown_path = target.jsonl_path.to_string_lossy().into_owned();
         let is_plain = command == Command::Ready || command == Command::Blocked;
-        let file = match dbpath::read_jsonl_for(target, is_plain) {
+        let file = match dbpath::read_jsonl_for_mode(target, is_plain, it.json_err) {
             Ok(f) => f,
             Err(code) => return code,
         };
@@ -2607,6 +2966,6 @@ where
         },
         // DISC-001
         Err(0) => fail("error: there is no such issue or status, or the question can't be answered. Ids have to be whole\n", 7),
-        Err(line) => fail(&format!("error: line {line} of {path} is refused\n"), 7),
+        Err(line) => jsonlerr::report_read_jsonl_err(found, path.as_str(), &text, it.no_db, in_folder, line),
     }
 }
