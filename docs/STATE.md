@@ -3,23 +3,27 @@
 Phase: the join of all seventeen slices of a fleet (`slices/01` to `17`: text output, the options of the reads, settings, gates, links,
 figures, lint, labels, the swarm's commands, the options of `update` and `create`, the modes of `sync`, `init`, `history`, `agents`,
 `completions`, `capabilities`, `schema`, `query`, `doctor` without writing, TOON, help), at phase 4: all cases pass. Their planted wrong
-versions were stopped on the owner's order and only partly run (CHANGELOG). A second round of slices (18 to 31) works on what is still
-refused, by number: 18 (TOON for the other reads), 19 (the format variables), 20 (more of the database read), 21 (damaged databases), 24 (`doctor` beside a database),
+versions were stopped on the owner's order and only partly run (CHANGELOG). A second round of slices (18 to 39) works on what is still
+refused, by number: 18 (TOON for the other reads), 19 (the format variables), 20 (more of the database read), 21 (damaged databases),
+23 (the writer of `br`'s database), 24 (`doctor` beside a database),
 25 (git read by the port), 26 (text beyond ASCII), 27 (edge numbers and dates), 28 (ids, external dependencies, partial close, YAML),
-29 (every filter), 30 (`--db PATH`) and 31 (`init`, `history` and `agents` in TOON and in a terminal) are in.
+29 (every filter), 30 (`--db PATH`), 31 (`init`, `history` and `agents` in TOON and in a terminal) and 34 (the rare options of
+`doctor`, `status` and `scheduler`) are in.
 
 Gates of the join, on the build host, on the code of the commit that wrote these lines:
 
 ```
-cases:               19231, of which the slices' new ones captured again in the joined tree, each 3 times with equal results
-check-spec:          ADMITTED, 111 modules, 13044 declarations, 0 refused; 8296 equations from goldens, 15 facts about DISC-068, 9 about spec functions
-build:               bazel build //...  exit 0 (584 s)
-conform (beads):     {"verdict": "PASS", "passed": 18701, "refused_as_agreed": 530, "failed": 0, "unclear": 0, "pending": 0, "cases": 19231}
+cases:               19518, of which the slices' new ones captured again in the joined tree, each 3 times with equal results
+check-spec:          ADMITTED, 114 modules, 13285 declarations, 0 refused; 8431 equations from goldens, 15 facts about DISC-068, 9 about spec functions
+build:               bazel build //...  exit 0 (489 s)
+conform (beads):     {"verdict": "PASS", "passed": 19185, "refused_as_agreed": 333, "failed": 0, "unclear": 0, "pending": 0, "cases": 19518}
 conform (beads.o3):  the same
-agreed refusals:     530, of which the joined program answers 0
+agreed refusals:     333, of which the joined program answers 0
+state after writes:  legacy/db_after_check.py, the joined program against br: 11764 writes that pass every case, 10491 read the
+                     same after, 1273 don't (the cases leave br's database out of the state after a write, DISC-018)
 share of real calls: the program of 6604cd3 on the forms of 473,966 calls of 30 days: none refused for its form (it was
                      0.93 % on 17c9f26); 3.76 % wrong use, which br refuses too
-corpus_check:        the program of 5e93ac9 on 462 real trackers, JSON and text: 38,393 questions, 0 wrong, 0 refused
+corpus_check:        the program of 0da6c50 on 462 real trackers, JSON and text: 38,393 questions, 0 wrong, 0 refused
                      without a number
 plant-bugs:          wrong specs of each slice, all caught, but 07 and 09 have none run; wrong cores and shells of 01, 02, 04, 05 and
                      17 in part, all caught; the rest not run, and the older lists not run again on the joined code

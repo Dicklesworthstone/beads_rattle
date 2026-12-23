@@ -5,6 +5,37 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### `br`'s database written, and the rare options of `doctor`, `status` and `scheduler`: slices 23 and 34 (2026-12-23)
+
+Joined on cfb75a4, and checked again as one port: the spec admitted (114 modules, 13,285 declarations, 0 refused, 8,431 equations from
+goldens and the same 24 facts), `bazel build //...` exit 0, and all 19,518 cases with both programs: 19,185 equal to `br`, 333 refused
+as agreed, 0 different. Of the agreed refusals the joined program answers none.
+
+- 23: the port writes `br`'s database where `br` writes there: a writer of SQLite's B-tree pages in the shell (`shell/src/sqlwrite.rt`),
+  and the core's decisions about it proved (`DbWrite.antt`, `dbwrite.rt`, and parts of `sync` and `delete`). `sync --flush-only`,
+  `--import-only`, `--merge` and `--reconcile`; `--no-auto-flush` on each command that writes; `gate report`; `query save` and
+  `query delete`; `capacity exempt`, `renew` and `revoke`; `delete --hard --json`; `doctor --repair-indexes`, `doctor undo --dry-run`
+  and `doctor migrate-schema heal`. No case of DISC-019, 027, 043, 052, 055, 059, 060, 064 or 070 is refused now (197 cases). What is
+  left of DISC-052, 059, 060 and 070 has no case yet (docs/DISCREPANCIES.md); slices 38 and 39 work on it
+- 16 older equations stated refusals that 23 answers now: their cases are left to the running program, where they pass. 151 new
+  equations come from 23's and 34's goldens
+- 34: `doctor --selftest` and `--bundle` with their options, as far as `br` checks them before it starts itself again: the conflicts,
+  what they require, the failures before the start. The runs themselves start `br` (DISC-062) and vary from run to run, so no case
+  holds one. `status` and `stats` with `--activity` and `--activity-hours`, as `git log --since` reads the hours; `scheduler --robot`.
+  It also found that a `doctor` subcommand behind those options ran, where `br` refuses with status 2
+- Joined by hand: 23 and 34 both changed how `doctor`'s options are read (`--repair-indexes`, and `--selftest` and `--bundle`); the
+  join keeps both
+- DISC-034 had no row: slice 00 wrote it in its own table, and the join didn't carry it over. It has one now
+- `legacy/oracle_db.py` and `legacy/db_after_check.py`: what each program reads after its own write, `br` against the port. The cases
+  compare the files after a write and leave `br`'s database out (DISC-018), so a write whose only effect is in the database passed
+  every case. Of 11,764 writes that pass, 1,273 (10.8 %) leave a tracker whose next reads differ from `br`'s. Slices 40 and
+  41 work on them
+- `docs/SURFACE.tsv` again from `surface.py`: no option is refused in all its cases now; of 472, 407 are answered in all, 31 in some.
+  README: a table of all 101 commands from it, and the Commands, Comparison and Limitations sections, which still described the port
+  of e52763c, rewritten
+
+**Not planted** (the owner's order).
+
 ### More of `br`'s database read: slice 20 (2026-12-23)
 
 Joined on 2e32f3f, and checked again as one port: the spec admitted (111 modules, 13,044 declarations, 0 refused, the same 8,296

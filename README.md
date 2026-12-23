@@ -44,8 +44,8 @@ br 0.7.6  ==  the spec in AnTT  ==  the code in Rattle
        tested on goldens          proved by the compiler
 ```
 
-- **The spec equals `br`**: a script captures what `br` printed for each of 19,231 cases. Each answer that the core decides
-  becomes an equation about the spec, 8,296 of them, which AnTT checks. The others, about the command line, the folder and
+- **The spec equals `br`**: a script captures what `br` printed for each of 19,518 cases. Each answer that the core decides
+  becomes an equation about the spec, 8,431 of them, which AnTT checks. The others, about the command line, the folder and
   `br`'s database, test the program itself.
 - **The code equals the spec**: every function carries `ensures { result ≡ spec … }`, but for one helper whose result is only a
   hint, and `bazel build //...` exits with 0 only if every proof goes through. The core is `#![total]`, so it is also proved to
@@ -116,8 +116,8 @@ proved. They are short so that a person can read every line, and the goldens tes
 
 | | `br` (beads_rust) | beads_rattle |
 |---|---|---|
-| Commands | All 101 | 8 that read, from `.beads/issues.jsonl`; `comments add`, `create`, `update`, `close`, `reopen`, `dep add` and `dep remove`, which write it; and `sync`, where it writes nothing |
-| Storage | SQLite, exported to JSONL | The JSONL file. Beside `br`'s database a read answers from both, as `br` does after its import; a write needs the two to say the same ([DISC-022](docs/DISCREPANCIES.md)) |
+| Commands | All 101 | All 101 have cases: 42 answer as `br` in all of them, and 59 refuse some, each with a number ([Commands](#commands)) |
+| Storage | SQLite, exported to JSONL | The JSONL file, and `br`'s database beside it. A read answers from both, as `br` does after its import. A write changes the file as `br` does, and the database where `br` writes there, through the port's own SQLite writer (slice 23) |
 | Correctness | Tests | The core is proved equal to its spec; the spec is tested against `br` |
 | Ends without a panic | Tested | Proved for the core (`#![total]`) |
 | Platforms | Linux, macOS, Windows | x86-64-v3 Linux, as Rattle is |
@@ -171,42 +171,124 @@ diff <(br --no-db ready --json) <(bazel-bin/tool/beads.o3 ready --json) && echo 
 ## Commands
 
 ```
-beads_rattle [--jsonl FILE] [--now SECONDS] ready --json [--limit N]
-                 [--sort hybrid|priority|oldest] [--include-deferred]
-beads_rattle [--jsonl FILE] blocked --json [--limit N]
-beads_rattle [--jsonl FILE] show --json ID...
-beads_rattle [--jsonl FILE] list --json [--limit N] [-a|--all] [-s|--status STATUS]...
-                 [-t|--type TYPE]... [-l|--label LABEL]...
-beads_rattle [--jsonl FILE] comments [list] --json ID
-beads_rattle [--jsonl FILE] dep cycles --json [--include-closed] [--blocking-only]
-beads_rattle [--jsonl FILE] search --json [--limit N] [-a|--all] TEXT
-beads_rattle [--now SECONDS] comments add [--json] [--author NAME] [-m TEXT | -f FILE] ID [TEXT]...
-beads_rattle [--now SECONDS] create [--json|--silent] [TITLE | --title TEXT] [-t|--type TYPE] [-p|--priority PRIORITY]
-                 [-d|--description TEXT | --description-file FILE] [--slug TEXT] [--parent ID] [--deps [KIND:]ID,...]...
-                 [-l|--labels LABEL,...]... [-s|--status STATUS] [-a|--assignee NAME] [--owner NAME] [-e|--estimate MINUTES]
-                 [--external-ref TEXT] [--design TEXT] [--acceptance-criteria TEXT] [--prerequisites TEXT] [--notes TEXT]
-beads_rattle [--now SECONDS] update [--json] [-s|--status STATUS] [--claim] [-p|--priority PRIORITY] [--title TEXT]
-                 [--assignee NAME] [--owner NAME] [-d|--description TEXT | --description-file FILE] [--design TEXT]
-                 [--acceptance-criteria TEXT] [--prerequisites TEXT] [--notes TEXT | --append-notes TEXT...]
-                 [--check-acceptance TASK]... [--uncheck-acceptance TASK]... [--add-acceptance TEXT]...
-                 [--add-label LABEL]... [--remove-label LABEL]... [--set-labels LABEL,...]
-                 [--transition-comment TEXT] [--if-unchanged DATE] [--force] [ID]...
-beads_rattle [--now SECONDS] close [--json] [-r|--reason TEXT] [--transition-comment TEXT] [--session ID] [-f|--force]
-                 [--suggest-next] [ID]...
-beads_rattle [--now SECONDS] reopen [--json] [-r|--reason TEXT] [ID]...
-beads_rattle [--now SECONDS] dep add [--json] [-t|--type KIND] [--metadata JSON] ID TARGET
-beads_rattle [--now SECONDS] dep remove [--json] [-t|--type KIND] ID TARGET
-beads_rattle sync --status|--flush-only [--json]
-All take br's global options before the command or after it: --no-auto-flush, --no-auto-import, --allow-stale,
---no-daemon, --actor, --lock-timeout, -q, -v and --no-color, and all but show take --no-db. Options are read as clap
-reads them: --limit=5, -sopen, -as open, -- before the words. `comment` is `comments`, and --robot or --format json is
---json. --wrap, --no-wrap, --stats, --long, --pretty, --tree and --detailed change nothing beside JSON. br's other
-options, its other commands, its help and its other formats are refused with status 7 (docs/DISCREPANCIES.md, DISC-023
-and DISC-024).
+beads_rattle [--jsonl FILE] [--now SECONDS] COMMAND [OPTION]... [WORD]...
 ```
 
+The port takes `br` 0.7.6's command line: its 101 commands with their options, and its global options before the command or
+after it, read as clap reads them. Two options are its own: `--jsonl FILE` names the file to read, and `--now SECONDS` sets the
+clock. Where it can't answer as `br` does, it refuses with status 7, and the difference has a number in
+[docs/DISCREPANCIES.md](docs/DISCREPANCIES.md). Each command, with the calls that agents made of it in 30 days, and what its cases
+say, from [docs/SURFACE.tsv](docs/SURFACE.tsv). A refusal that no case can hold is in DISCREPANCIES alone: the runs of `upgrade`,
+`doctor --selftest` and `doctor --bundle`, which start a program (DISC-062), and the modes of `sync` and `doctor` that slices 38 and
+39 work on.
+
+| Command | Calls in 30 days | Cases answered as `br` answers | Cases refused, by number |
+|---|---:|---:|---|
+| `show` | 143,015 | 699 | DISC-015 2, DISC-020 2, DISC-025 5, DISC-026 9, DISC-035 5 |
+| `comments add` | 71,033 | 2,871 | DISC-020 55, DISC-021 2, DISC-022 1, DISC-025 1, DISC-026 12 |
+| `update` | 62,117 | 2,000 | DISC-015 1, DISC-025 1, DISC-057 1 |
+| `list` | 45,832 | 2,504 | DISC-020 38, DISC-025 6, DISC-026 11, DISC-037 3 |
+| `sync` | 36,450 | 2,397 | DISC-020 6, DISC-021 4, DISC-025 10 |
+| `ready` | 31,147 | 985 | DISC-020 6, DISC-022 1, DISC-025 4, DISC-026 7, DISC-037 2 |
+| `create` | 23,864 | 922 | DISC-015 1, DISC-020 44, DISC-021 3, DISC-025 1 |
+| `close` | 18,979 | 613 | DISC-015 1, DISC-021 2, DISC-025 2 |
+| `dep cycles` | 11,395 | 180 | DISC-035 2 |
+| `search` | 8,052 | 296 | DISC-026 1, DISC-037 2 |
+| `comments` | 7,089 | 3,144 | DISC-020 55, DISC-021 2, DISC-022 1, DISC-025 1, DISC-026 12, DISC-035 2 |
+| `dep add` | 6,839 | 599 | DISC-015 1, DISC-021 1, DISC-025 1 |
+| `comments list` | 5,893 | 24 | none |
+| `where` | 3,032 | 74 | DISC-041 1 |
+| `gate report` | 2,478 | 33 | none |
+| `dep list` | 1,723 | 76 | DISC-025 1, DISC-045 2 |
+| `stats` | 1,638 | 136 | DISC-048 1 |
+| `gate list` | 814 | 67 | DISC-025 1, DISC-044 1 |
+| `blocked` | 745 | 314 | DISC-025 1, DISC-037 2 |
+| `lint` | 717 | 72 | DISC-049 1 |
+| `doctor` | 679 | 400 | DISC-069 1 |
+| `dep remove` | 673 | 448 | DISC-015 1, DISC-021 1, DISC-025 1 |
+| `dep tree` | 637 | 73 | DISC-025 1, DISC-045 1 |
+| `coordination status` | 636 | 77 | none |
+| `reopen` | 556 | 402 | DISC-015 1, DISC-021 1, DISC-025 1 |
+| `dep` | 551 | 1,465 | DISC-015 2, DISC-021 2, DISC-025 5, DISC-035 2, DISC-045 4 |
+| `count` | 471 | 125 | DISC-048 2 |
+| `label add` | 404 | 54 | DISC-025 1, DISC-051 1 |
+| `init` | 376 | 61 | DISC-061 2 |
+| `gate` | 219 | 103 | DISC-025 1, DISC-044 1 |
+| `status` | 212 | 56 | none |
+| `config list` | 109 | 34 | DISC-041 1 |
+| `history` | 85 | 131 | none |
+| `label` | 85 | 191 | DISC-025 2, DISC-034 1, DISC-051 5 |
+| `info` | 75 | 59 | DISC-041 2 |
+| `label remove` | 74 | 27 | DISC-051 1 |
+| `doctor migrate-schema plan` | 68 | 15 | none |
+| `dep import` | 62 | 72 | DISC-025 1, DISC-045 1 |
+| `doctor migrate-schema recover` | 61 | 2 | none |
+| `config get` | 60 | 26 | DISC-041 1 |
+| `epic status` | 47 | 47 | DISC-025 1, DISC-044 1 |
+| `config` | 44 | 176 | DISC-041 4 |
+| `delete` | 39 | 88 | DISC-025 1, DISC-051 1 |
+| `label list` | 38 | 43 | DISC-025 1, DISC-051 2 |
+| `doctor migrate-schema apply` | 33 | 3 | none |
+| `q` | 29 | 66 | DISC-020 3, DISC-029 1, DISC-051 1 |
+| `epic` | 28 | 123 | DISC-025 2, DISC-044 4 |
+| `vcs-status` | 25 | 101 | none |
+| `capabilities` | 24 | 188 | none |
+| `config set` | 24 | 44 | DISC-041 1 |
+| `robot-docs` | 23 | 21 | none |
+| `graph` | 21 | 87 | DISC-025 1, DISC-045 4 |
+| `upgrade` | 21 | 9 | none |
+| `history prune` | 19 | 27 | none |
+| `doctor migrate-schema` | 18 | 36 | none |
+| `config schema` | 17 | 20 | none |
+| `defer` | 17 | 86 | DISC-025 1, DISC-051 1 |
+| `schema` | 17 | 64 | none |
+| `history list` | 16 | 30 | none |
+| `capacity` | 15 | 62 | DISC-054 1 |
+| `doctor health` | 15 | 34 | none |
+| `label list-all` | 15 | 33 | DISC-034 1 |
+| `robot-docs guide` | 15 | 18 | none |
+| `audit` | 9 | 103 | DISC-054 2 |
+| `coordination` | 9 | 81 | none |
+| `doctor migrate-schema heal` | 8 | 8 | none |
+| `audit log` | 7 | 23 | DISC-054 1 |
+| `agents` | 6 | 133 | none |
+| `epic close-eligible` | 6 | 73 | DISC-025 1, DISC-044 3 |
+| `version` | 6 | 23 | DISC-041 1 |
+| `changelog` | 4 | 94 | DISC-049 1 |
+| `audit record` | 3 | 26 | none |
+| `capacity exempt` | 3 | 22 | none |
+| `audit summary` | 2 | 22 | DISC-054 1 |
+| `config edit` | 2 | 3 | none |
+| `config path` | 2 | 17 | none |
+| `doctor capabilities` | 2 | 27 | none |
+| `history restore` | 2 | 22 | none |
+| `orphans` | 2 | 56 | DISC-049 1 |
+| `scheduler` | 2 | 72 | none |
+| `doctor migrate-schema undo` | 1 | 2 | none |
+| `audit coordination` | 0 | 20 | none |
+| `audit label` | 0 | 8 | none |
+| `capacity exemptions` | 0 | 26 | DISC-054 1 |
+| `capacity renew` | 0 | 6 | none |
+| `capacity revoke` | 0 | 5 | none |
+| `completions` | 0 | 20 | none |
+| `config delete` | 0 | 27 | DISC-041 1 |
+| `doctor explain` | 0 | 47 | none |
+| `doctor ls` | 0 | 18 | none |
+| `doctor robot-docs` | 0 | 14 | none |
+| `doctor undo` | 0 | 5 | none |
+| `history diff` | 0 | 47 | none |
+| `label rename` | 0 | 31 | DISC-051 1 |
+| `query` | 0 | 145 | DISC-114 6 |
+| `query delete` | 0 | 11 | none |
+| `query list` | 0 | 23 | DISC-114 2 |
+| `query run` | 0 | 89 | DISC-114 4 |
+| `query save` | 0 | 20 | none |
+| `stale` | 0 | 58 | DISC-048 1 |
+| `undefer` | 0 | 38 | DISC-051 1 |
+
 [docs/SPEC.md](docs/SPEC.md) has the decisions, by topic: S1 the command line, S2 the input, S4 what is computed, S5 the output,
-S6 the order. Each clause names its cases.
+S6 the order, and each slice's `slices/*/SPEC.md` those of its commands. Each clause names its cases. The first sixteen commands, and
+where their specs are:
 
 | Command | Spec in `beads_rattle/specs/` | Main clauses |
 |---|---|---|
@@ -228,9 +310,9 @@ All of them read the file with `Json.antt`, `Fields.antt`, `Issues.antt`, `Dates
 
 [docs/SURFACE.tsv](docs/SURFACE.tsv) lists every command and option of `br` 0.7.6, with how often agents used it in 30 days, and
 what the cases say of it: `surface.py` works each state out from `cases.tsv` and `differences.tsv`, and nothing in it is written by hand.
-Each of the 101 commands has cases: 35 are answered in all of them, and 66 have some cases that the port refuses, with their numbers. Of
-the 472 options (each command's own, and the global ones once), 359 are answered in all their cases, 54 in some, 6 in none, and 53 are
-named by no case. Those 53 had no use in 30 days, and they are the next work. What that is worth in real calls is counted apart: over
+Each of the 101 commands has cases: 42 are answered in all of them, and 59 have some cases that the port refuses, with their numbers. Of
+the 472 options (each command's own, and the global ones once), 407 are answered in all their cases, 31 in some, none in none, and 34
+are named by no case. Those 34 had no use in 30 days, and slices are at work on them. What that is worth in real calls is counted apart: over
 473,966 calls of 30 days, sorted by their form, the program of 6604cd3 answers 78.3 %, refuses 17.9 % only because of the state of the tracker it was
 tried on, and 3.8 % are usage errors in `br` too. None is refused for its form.
 
@@ -239,25 +321,26 @@ tried on, and 3.8 % are usage errors in `br` too. None is refused for its form.
 ## How It Is Checked
 
 The gates, and what each said last, are in [docs/STATE.md](docs/STATE.md). The commands come from the skills porting-to-rattle and
-rattle-mega-skill. All sixteen commands:
+rattle-mega-skill:
 
 | Gate | Shows | Last |
 |---|---|---|
-| `check-spec.sh` | The spec type-checks with `antt` alone, and each golden that the core decides holds as an equation | ADMITTED, 8,296 equations |
+| `check-spec.sh` | The spec type-checks with `antt` alone, and each golden that the core decides holds as an equation | ADMITTED, 8,431 equations |
 | `bazel build //...` | Every function meets its contract, ends, and doesn't panic | exit 0 |
 | `plant-bugs.sh` | Each wrong spec, wrong program and wrong shell is caught | 690 of 690 specs, 367 of 367 programs, 987 of 987 shells, on the code before the join. On the join's slices: their wrong specs, and some of their wrong programs and shells, all caught; the rest not run (CHANGELOG) |
-| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 18,701 equal, 530 refused as agreed, 0 different, with both programs. What a refusal leaves is compared, too |
-| `compare_random.py` | Both programs on random files, and on each field with each kind of value | 2,500 random reads: 0 differ. 13,500 writes: 1 differs, where both refuse and `br` has made a copy of the file by then (DISC-009). 69 are refused. 21,000 of the table for reads and as many for writes: 0 differ |
-| Real trackers | Both programs on the files of private trackers, `br` with a database that has just read the file | 462 real trackers, 38,393 questions in JSON and text: no wrong answer, and no refusal without a number (on the program of 5e93ac9, the join before this one) |
-| `store_check.py` | The reader of `br`'s database, on copies of real ones, against SQLite and `br` | copies of 151 databases: no wrong answer; how many get one is below |
-| `merge_check.py` | Reads and writes beside a database and a file that has changed since, on random pairs of the two, against `br` | 500 pairs, and 2,000 on the programs before: no answer differs |
+| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 19,185 equal, 333 refused as agreed, 0 different, with both programs. What a refusal leaves is compared, too |
+| `compare_random.py` | Both programs on random files, and on each field with each kind of value | 2,500 random reads: 0 differ. 13,500 writes: 1 differs, where both refuse and `br` has made a copy of the file by then (DISC-009). 69 are refused. 21,000 of the table for reads and as many for writes: 0 differ (on e52763c) |
+| Real trackers | Both programs on the files of private trackers, `br` with a database that has just read the file | 462 real trackers, 38,393 questions in JSON and text: no wrong answer, and no refusal without a number (on the program of 0da6c50) |
+| `store_check.py` | The reader of `br`'s database, on copies of real ones, against SQLite and `br` | copies of 151 databases: no wrong answer; how many get one is below (on e52763c) |
+| `merge_check.py` | Reads and writes beside a database and a file that has changed since, on random pairs of the two, against `br` | 500 pairs, and 2,000 on the programs before: no answer differs (on e52763c) |
+| `legacy/db_after_check.py` | What each program reads after its own write, `br` against the port, with the database: the cases' state after a write leaves it out (DISC-018) | 11,764 writes that pass every case: 10,491 read the same after, 1,273 (10.8 %) don't. That is the next work |
 
 What the real trackers hold stays out of this repository. Only counts are recorded. In place, `br` answers from its database,
 which can hold what the file doesn't: changes not yet written out, rows that its export drops, and the folder that each issue
 was made in, which it prints and keeps over the file's. If the file has changed, `br` imports it first. So for a read the port takes
 the rows from the database's file and its WAL, merges the file's lines into them as that import would, writes nothing, and answers
-from the result. It refuses where it can't tell what `br` would do. A write beside a changed file goes the same way, if after that
-import the database would hold the file and nothing else ([DISC-022](docs/DISCREPANCIES.md)). Of 151 real databases, 10 are refused by
+from the result. It refuses where it can't tell what `br` would do ([DISC-022](docs/DISCREPANCIES.md): 2 of its 840 cases). A write
+beside a database goes the same way, and where `br` writes the database the port does too (slice 23). Of 151 real databases, 10 are refused by
 their setup (DISC-020). Of the other 141, `list` answers on 95, as `br` does with its database, and refuses on 46, and on 37 of those `br`
 fails as well. `comments add`, `create`, `reopen`, `dep remove` and `update` for labels answer on 54, other forms of `update` on 45, `dep add` on 35, and
 `close` on 27.
@@ -275,7 +358,8 @@ beads_rattle/            the core: one crate, #![total]
 shell/                   files, clock and arguments: safety proved, meaning tested
 tool/                    the program
 alone/types.antt         stand-ins for the core's types, so that the spec checks with antt alone
-legacy/                  how br is run for goldens: oracle.py, fixed_clock.c, and br's license
+legacy/                  how br is run for goldens: oracle.py, fixed_clock.c, and br's license; oracle_db.py and
+                         db_after_check.py, what each program reads after its own write
 legacy/databases/        databases that br made for the cases, and make.py, which has br make them
 legacy/yamldiff/         the shell's YAML reader against br's library, on made-up and real files
 store_check.py           the shell's reader of br's database against SQLite and br, on copies of real databases
@@ -309,9 +393,8 @@ The port has no configuration. When one in `.beads/` could change the answer, it
 ### "br's database here and .beads/issues.jsonl differ", or "may hold what .beads/issues.jsonl doesn't"
 
 `br` answers from its database, into which it first imports the file if that has changed. The port reads the database too, and
-puts rows and lines together as that import does. It can't always tell what comes out, for example where `br` takes a line for
-an issue that has another id, and it writes no database, so a write needs one that says what the file says. There it
-refuses with status 7 (DISC-022). With `--no-db` both programs use the file alone, and answer the same but for `show` (DISC-015).
+puts rows and lines together as that import does, and it writes the database where `br` does. Where it can't tell what comes out,
+it refuses with status 7 (DISC-022: 2 of its 840 cases are left). With `--no-db` both programs use the file alone, and answer the same but for `show` (DISC-015).
 
 ### `bazel build` fails with goals
 
@@ -326,14 +409,16 @@ Rattle builds only on x86-64-v3 Linux, and needs its compiler built at `3237c149
 
 ## Limitations
 
-- Only 16 of `br`'s 101 commands: 8 that read, with `--json`; `comments add`, `create`, `update`, `close`, `reopen`, `dep add` and `dep remove`,
-  which write the file as `br` does; and two modes of `sync`, which don't write it
-- `close` closes all the issues that it's asked for, or none. `br` closes those that it can (DISC-028)
-- `create` makes one issue at a time, in a tracker that has an `issues.jsonl` already
-- No database of its own. It reads `br`'s, and never writes it: a write is refused where the file and the database differ, and a
-  read where the port can't tell what `br`'s import would make of them (DISC-022)
-- No `policy.yaml` or routes, and no setting of `config.yaml`, the environment or the home folder that changes the answer (DISC-020,
-  DISC-025). There it refuses, too
+- Of the 19,518 cases, 333 are refused, each with its number ([Commands](#commands)). Most are a folder's setup that the port doesn't follow
+  (`metadata.json` naming another file, `.beads/redirect`, a linked git worktree: DISC-020), rules in `policy.yaml` (DISC-025), damaged
+  databases where `br` goes on (DISC-026), and rich output on a terminal or in TOON for some commands (DISC-021, 035, 037, 041, 044,
+  045, 048, 049, 051, 054, 114). Slices are at work on all of them
+- No program is started: `upgrade`, `doctor --selftest` and `doctor --bundle` start one, so the port refuses them (DISC-062). Rattle's
+  standard library has no way to start a process, and none to speak TLS
+- What a write leaves in `br`'s database is not yet always what `br` leaves: of 11,764 writes that pass every case, 1,273 leave
+  a tracker whose next reads differ from `br`'s (`legacy/db_after_check.py`). The cases compare the files, and leave the database out
+  (DISC-018)
+- No configuration of its own: it reads `config.yaml` and `policy.yaml` as `br` does, or refuses where it can't (DISC-020, DISC-025)
 - The text and status of errors differ from `br`'s (DISC-001)
 - Only the core's meaning is proved. The shell's safety is proved and its meaning tested. Nothing about time or memory is proved
 - x86-64-v3 Linux only. Rattle is a research preview, pinned at `3237c149`
@@ -356,10 +441,9 @@ whether either would notice a wrong program.
 
 ### Can it replace `br`?
 
-Not yet. It answers eight of `br`'s questions, creates, updates, closes, reopens and links issues, and adds comments. It answers those questions only in JSON,
-and the other commands are missing. On those it has, it
-reads the command line as `br` does (`--status=open`, `-sopen`, `-q`, global options anywhere), and refuses with 7 what it
-doesn't take (`docs/PARITY.md`, rounds 15 and 16).
+Not yet. It has all 101 of `br`'s commands, and reads the command line as `br` does, but it refuses 333 of the 19,518 cases
+([Limitations](#limitations)), and after a write its database is not yet always `br`'s: 1,273 of 11,764 writes leave a tracker
+whose next reads differ. A refusal is safe, since it says so with status 7 and changes nothing; a difference after a write is not.
 
 ### What if `br` changes?
 

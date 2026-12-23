@@ -1,0 +1,2369 @@
+//! Slice 23 (`23-db-write`): shell handlers wired to `sqlwrite.rt` (the ONE SQLite 3 page writer)
+//! and `beads_rattle::dbwrite` (the proved core decisions).
+
+use crate::line::{Key, Line};
+use crate::sqlwrite::{self, Database};
+use crate::{
+    amount, asked, bytes_of, dbpath, fail, file_there, setup, store, write, Asked, LOCKED, ODD_ACTOR, RULED,
+    SET_UP_OTHERWISE, SHUT, UNSURE, USAGE,
+};
+use beads_rattle::asking::SavedFilters;
+use beads_rattle::auditing::Exemption;
+use beads_rattle::dates::{date, is_earlier};
+use beads_rattle::dbwrite::{
+    capacity_mutate, doctor_heal_answer, doctor_repair_indexes_text, doctor_undo_text, flush_export_answer, gate_report,
+    import_full_answer, import_recovery_answer, merge_answer, query_delete, query_save, reconcile_apply_text, CapPolicy,
+    GateRule,
+};
+use beads_rattle::fields::{find, text_in};
+use beads_rattle::issues::kept;
+use beads_rattle::record::{after_line, first_line, parts_of_line};
+use beads_rattle::sync::has_mark;
+use beads_rattle::text::{is_blank, is_same, lowered, natural, starts};
+use beads_rattle::{Date, Named};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write as _};
+use std::path::Path;
+
+const TO_1970: u64 = 865565 * 86400;
+
+#[unconfined]
+#[partial]
+fn write_out(out: &[u8]) -> u8 {
+    match io::stdout().write_all(out) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+// ---- Policy YAML readers (`workflow.gates` and `workflow.capacity`)
+
+fn strip_quotes(raw: &[u8]) -> &[u8] {
+    let s = write::trimmed(raw);
+    if s.len() >= 2 {
+        let first = s.first().copied().unwrap_or(0);
+        let last = s.last().copied().unwrap_or(0);
+        if (first == 34 && last == 34) || (first == 39 && last == 39) {
+            return s.get(1..s.len().wrapping_sub(1)).unwrap_or(b"");
+        }
+    }
+    s
+}
+
+fn strip_yaml_comment(raw: &[u8]) -> &[u8] {
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut i = 0usize;
+    while i < raw.len() {
+        let b = raw.get(i).copied().unwrap_or(0);
+        if b == 39 && !in_dq {
+            in_sq = !in_sq;
+        } else if b == 34 && !in_sq {
+            in_dq = !in_dq;
+        } else if b == 35 && !in_sq && !in_dq {
+            if i == 0 || raw.get(i.wrapping_sub(1)) == Some(&32) || raw.get(i.wrapping_sub(1)) == Some(&9) {
+                return write::trimmed(raw.get(..i).unwrap_or(b""));
+            }
+        }
+        i = i.wrapping_add(1);
+    }
+    write::trimmed(raw)
+}
+
+fn line_indent(raw: &[u8]) -> usize {
+    let mut n = 0usize;
+    while n < raw.len() && raw.get(n) == Some(&32) {
+        n = n.wrapping_add(1);
+    }
+    n
+}
+
+fn split_kv(content: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut i = 0usize;
+    while i < content.len() {
+        let b = content.get(i).copied().unwrap_or(0);
+        if b == 39 && !in_dq {
+            in_sq = !in_sq;
+        } else if b == 34 && !in_sq {
+            in_dq = !in_dq;
+        } else if b == 58 && !in_sq && !in_dq {
+            let next = content.get(i.wrapping_add(1)).copied();
+            if next.is_none() || next == Some(32) || next == Some(9) {
+                let k = strip_quotes(content.get(..i).unwrap_or(b""));
+                let v = write::trimmed(content.get(i.wrapping_add(1)..).unwrap_or(b""));
+                return Some((k, v));
+            }
+        }
+        i = i.wrapping_add(1);
+    }
+    None
+}
+
+fn split_arrow(key: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut i = 0usize;
+    while i.saturating_add(1) < key.len() {
+        if key.get(i) == Some(&45) && key.get(i.wrapping_add(1)) == Some(&62) {
+            let from = write::trimmed(key.get(..i).unwrap_or(b"")).to_vec();
+            let to = write::trimmed(key.get(i.wrapping_add(2)..).unwrap_or(b"")).to_vec();
+            if !from.is_empty() && !to.is_empty() {
+                return Some((from, to));
+            }
+        }
+        i = i.wrapping_add(1);
+    }
+    None
+}
+
+fn parse_flow_list(val: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let s = write::trimmed(val);
+    if !s.starts_with(b"[") || !s.ends_with(b"]") {
+        return None;
+    }
+    let inside = write::trimmed(s.get(1..s.len().wrapping_sub(1)).unwrap_or(b""));
+    let mut out = Vec::new();
+    if inside.is_empty() {
+        return Some(out);
+    }
+    for part in inside.split(|&b| b == 44) {
+        let item = strip_quotes(part);
+        if !item.is_empty() {
+            out.push(item.to_vec());
+        }
+    }
+    Some(out)
+}
+
+/// Parses `.beads/policy.yaml` `workflow.gates` into `Vec<GateRule>`.
+#[unconfined]
+#[partial]
+pub fn load_gate_rules() -> Result<Vec<GateRule>, ()> {
+    let text = match fs::read(".beads/policy.yaml") {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(()),
+    };
+    if std::str::from_utf8(&text).is_err() {
+        return Err(());
+    }
+    let mut rules: Vec<GateRule> = Vec::new();
+    let mut in_workflow = false;
+    let mut wf_indent = 0usize;
+    let mut in_gates = false;
+    let mut gates_indent = 0usize;
+    let mut cur_trans: Option<(Vec<u8>, Vec<u8>, usize)> = None;
+    let mut in_require_all = false;
+    let mut req_all_indent = 0usize;
+    let mut in_require_if = false;
+    let mut req_if_indent = 0usize;
+    let mut cur_cond_gate: Option<Vec<u8>> = None;
+    let mut cur_cond_label: Option<Vec<u8>> = None;
+    let mut cur_cond_prio: Option<u64> = None;
+
+    for raw_line in text.split(|&b| b == 10) {
+        let raw = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let indent = line_indent(raw);
+        let content = strip_yaml_comment(raw.get(indent..).unwrap_or(b""));
+        if content.is_empty() {
+            continue;
+        }
+        // Flush pending conditional rule if indentation drops out of require_if item
+        if in_require_if && indent <= req_if_indent {
+            if let (Some((f, t, _)), Some(g)) = (&cur_trans, &cur_cond_gate) {
+                rules.push(GateRule {
+                    from_status: f.clone(),
+                    to_status: t.clone(),
+                    gate: g.clone(),
+                    need_label: cur_cond_label.clone(),
+                    max_priority: cur_cond_prio,
+                });
+            }
+            cur_cond_gate = None;
+            cur_cond_label = None;
+            cur_cond_prio = None;
+            in_require_if = false;
+        }
+        if in_require_all && indent <= req_all_indent {
+            in_require_all = false;
+        }
+        if let Some((_, _, ti)) = &cur_trans {
+            if indent <= *ti {
+                cur_trans = None;
+            }
+        }
+        if in_gates && indent <= gates_indent {
+            in_gates = false;
+        }
+        if in_workflow && indent <= wf_indent {
+            in_workflow = false;
+        }
+
+        if !in_workflow {
+            if let Some((k, v)) = split_kv(content) {
+                if k == b"workflow" && v.is_empty() {
+                    in_workflow = true;
+                    wf_indent = indent;
+                }
+            }
+            continue;
+        }
+        if !in_gates {
+            if let Some((k, v)) = split_kv(content) {
+                if k == b"gates" && v.is_empty() {
+                    in_gates = true;
+                    gates_indent = indent;
+                }
+            }
+            continue;
+        }
+        if cur_trans.is_none() {
+            if let Some((k, _)) = split_kv(content) {
+                if let Some((from, to)) = split_arrow(k) {
+                    cur_trans = Some((from, to, indent));
+                }
+            }
+            continue;
+        }
+        if in_require_all {
+            if let Some(rest) = content.strip_prefix(b"-") {
+                let item = strip_quotes(rest);
+                if let Some((f, t, _)) = &cur_trans {
+                    if !item.is_empty() {
+                        if let Some((k, v)) = split_kv(item) {
+                            if k == b"gate" || k == b"id" || k == b"name" {
+                                let g = strip_quotes(v);
+                                if !g.is_empty() {
+                                    rules.push(GateRule {
+                                        from_status: f.clone(),
+                                        to_status: t.clone(),
+                                        gate: g.to_vec(),
+                                        need_label: None,
+                                        max_priority: None,
+                                    });
+                                }
+                            }
+                        } else {
+                            rules.push(GateRule {
+                                from_status: f.clone(),
+                                to_status: t.clone(),
+                                gate: item.to_vec(),
+                                need_label: None,
+                                max_priority: None,
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        if in_require_if {
+            let entry = if let Some(rest) = content.strip_prefix(b"-") {
+                if let (Some((f, t, _)), Some(g)) = (&cur_trans, &cur_cond_gate) {
+                    rules.push(GateRule {
+                        from_status: f.clone(),
+                        to_status: t.clone(),
+                        gate: g.clone(),
+                        need_label: cur_cond_label.clone(),
+                        max_priority: cur_cond_prio,
+                    });
+                }
+                cur_cond_gate = None;
+                cur_cond_label = None;
+                cur_cond_prio = None;
+                write::trimmed(rest)
+            } else {
+                content
+            };
+            if let Some((k, v)) = split_kv(entry) {
+                let val = strip_quotes(v);
+                if k == b"gate" || k == b"require" {
+                    cur_cond_gate = Some(val.to_vec());
+                } else if k == b"label" {
+                    cur_cond_label = Some(val.to_vec());
+                } else if k == b"priority" {
+                    if let Some(items) = parse_flow_list(v) {
+                        let mut mx = 0u64;
+                        let mut any = false;
+                        for item in items.iter() {
+                            let p = natural(item);
+                            if !any || p > mx {
+                                mx = p;
+                                any = true;
+                            }
+                        }
+                        if any {
+                            cur_cond_prio = Some(mx);
+                        }
+                    } else if !val.is_empty() {
+                        cur_cond_prio = Some(natural(val));
+                    }
+                } else if k == b"priority_max" || k == b"max_priority" || k == b"priority_le" {
+                    cur_cond_prio = Some(natural(val));
+                }
+            }
+            continue;
+        }
+        if let Some((k, v)) = split_kv(content) {
+            if k == b"require_all" {
+                if let Some(items) = parse_flow_list(v) {
+                    if let Some((f, t, _)) = &cur_trans {
+                        for item in items.iter() {
+                            rules.push(GateRule {
+                                from_status: f.clone(),
+                                to_status: t.clone(),
+                                gate: item.clone(),
+                                need_label: None,
+                                max_priority: None,
+                            });
+                        }
+                    }
+                } else {
+                    in_require_all = true;
+                    req_all_indent = indent;
+                }
+            } else if k == b"require_if" {
+                in_require_if = true;
+                req_if_indent = indent;
+            }
+        }
+    }
+    if in_require_if {
+        if let (Some((f, t, _)), Some(g)) = (&cur_trans, &cur_cond_gate) {
+            rules.push(GateRule {
+                from_status: f.clone(),
+                to_status: t.clone(),
+                gate: g.clone(),
+                need_label: cur_cond_label,
+                max_priority: cur_cond_prio,
+            });
+        }
+    }
+    Ok(rules)
+}
+
+/// Parses `.beads/policy.yaml` `workflow.capacity` into `CapPolicy`.
+#[unconfined]
+#[partial]
+pub fn load_capacity_policy() -> Result<CapPolicy, ()> {
+    let mut pol = CapPolicy {
+        providers: Vec::new(),
+        statuses: Vec::new(),
+        groups: Vec::new(),
+        require_expiry: false,
+        max_ttl_seconds: None,
+    };
+    let text = match fs::read(".beads/policy.yaml") {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(pol),
+        Err(_) => return Err(()),
+    };
+    if std::str::from_utf8(&text).is_err() {
+        return Err(());
+    }
+    let mut in_workflow = false;
+    let mut wf_indent = 0usize;
+    let mut in_cap = false;
+    let mut cap_indent = 0usize;
+    // section: 0=none, 1=statuses, 2=groups, 3=exemptions
+    let mut section = 0u8;
+    let mut sec_indent = 0usize;
+    let mut status_item_indent: Option<usize> = None;
+    let mut group_item_indent: Option<usize> = None;
+    let mut in_providers = false;
+    let mut prov_indent = 0usize;
+
+    for raw_line in text.split(|&b| b == 10) {
+        let raw = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let indent = line_indent(raw);
+        let content = strip_yaml_comment(raw.get(indent..).unwrap_or(b""));
+        if content.is_empty() {
+            continue;
+        }
+        if in_providers && indent <= prov_indent {
+            in_providers = false;
+        }
+        if section != 0 && indent <= sec_indent {
+            section = 0;
+            status_item_indent = None;
+            group_item_indent = None;
+        }
+        if in_cap && indent <= cap_indent {
+            in_cap = false;
+        }
+        if in_workflow && indent <= wf_indent {
+            in_workflow = false;
+        }
+
+        if !in_workflow {
+            if let Some((k, v)) = split_kv(content) {
+                if k == b"workflow" && v.is_empty() {
+                    in_workflow = true;
+                    wf_indent = indent;
+                }
+            }
+            continue;
+        }
+        if !in_cap {
+            if let Some((k, v)) = split_kv(content) {
+                if k == b"capacity" && v.is_empty() {
+                    in_cap = true;
+                    cap_indent = indent;
+                }
+            }
+            continue;
+        }
+        if section == 0 {
+            let Some((k, _)) = split_kv(content) else {
+                return Err(());
+            };
+            if k == b"statuses" {
+                section = 1;
+                sec_indent = indent;
+                status_item_indent = None;
+            } else if k == b"groups" {
+                section = 2;
+                sec_indent = indent;
+                group_item_indent = None;
+            } else if k == b"exemptions" {
+                section = 3;
+                sec_indent = indent;
+            } else if k == b"counting" || k == b"admission" || k == b"scopes" {
+                // recognized optional fields under workflow.capacity
+            } else {
+                return Err(());
+            }
+            continue;
+        }
+        if section == 1 {
+            let expected = match status_item_indent {
+                Some(ei) => ei,
+                None => {
+                    status_item_indent = Some(indent);
+                    indent
+                }
+            };
+            if indent == expected {
+                if let Some((k, _)) = split_kv(content) {
+                    if !k.is_empty() {
+                        pol.statuses.push(k.to_vec());
+                    }
+                }
+            }
+        } else if section == 2 {
+            let expected = match group_item_indent {
+                Some(ei) => ei,
+                None => {
+                    group_item_indent = Some(indent);
+                    indent
+                }
+            };
+            if indent == expected {
+                if let Some((k, _)) = split_kv(content) {
+                    if !k.is_empty() {
+                        pol.groups.push(k.to_vec());
+                    }
+                }
+            }
+        } else if section == 3 {
+            if in_providers {
+                if let Some(rest) = content.strip_prefix(b"-") {
+                    let p = strip_quotes(rest);
+                    if !p.is_empty() {
+                        pol.providers.push(p.to_vec());
+                    }
+                    continue;
+                }
+            }
+            if let Some((k, v)) = split_kv(content) {
+                if k == b"providers" {
+                    if let Some(items) = parse_flow_list(v) {
+                        for item in items.iter() {
+                            pol.providers.push(item.clone());
+                        }
+                    } else {
+                        in_providers = true;
+                        prov_indent = indent;
+                    }
+                } else if k == b"require_expiry" {
+                    let lv = lowered(strip_quotes(v));
+                    pol.require_expiry = is_same(&lv, b"true");
+                } else if k == b"max_ttl_seconds" {
+                    let val = strip_quotes(v);
+                    if !val.is_empty() && !is_same(&lowered(val), b"null") {
+                        pol.max_ttl_seconds = Some(natural(val));
+                    }
+                } else {
+                    return Err(());
+                }
+            }
+        }
+    }
+    Ok(pol)
+}
+
+// ---- Flexible timestamp parser for `capacity --expires`
+
+fn parse_expires_date(clock: &Date, raw: &[u8]) -> Option<Date> {
+    let s = write::trimmed(raw);
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix(b"+") {
+        if rest.len() >= 2 {
+            let unit = rest.last().copied().unwrap_or(0) | 32;
+            let digits = rest.get(..rest.len().wrapping_sub(1)).unwrap_or(b"");
+            let mult: u64 = match unit {
+                115 => 1,      // s
+                109 => 60,     // m
+                104 => 3600,   // h
+                100 => 86400,  // d
+                119 => 604800, // w
+                _ => 0,
+            };
+            let mut all_digits = !digits.is_empty();
+            for &b in digits {
+                if b < 48 || 57 < b {
+                    all_digits = false;
+                }
+            }
+            if mult > 0 && all_digits {
+                let n = natural(digits);
+                let base_secs = clock.at.checked_sub(TO_1970)?;
+                let target = base_secs.checked_add(n.checked_mul(mult)?)?;
+                return write::clock_of(write::Moment { seconds: target, nanos: clock.nanos });
+            }
+        }
+    }
+    let low = lowered(s);
+    if is_same(&low, b"tomorrow") {
+        let base_secs = clock.at.checked_sub(TO_1970)?;
+        let day_start = (base_secs / 86400).saturating_add(1).saturating_mul(86400);
+        return write::clock_of(write::Moment { seconds: day_start.saturating_add(9 * 3600), nanos: 0 });
+    }
+    if let Some(d) = date(s) {
+        return Some(d);
+    }
+    if s.len() == 10 {
+        let mut full = s.to_vec();
+        full.extend_from_slice(b"T00:00:00Z");
+        return date(&full);
+    }
+    None
+}
+
+/// Collects issue IDs that were added or changed between `old_text` and `new_text` (plus `fallback_id` if non-empty),
+/// for marking `dirty_issues` on `--no-auto-flush` mutations (DISC-019).
+#[unconfined]
+#[partial]
+pub fn dirty_ids_between(old_text: &[u8], new_text: &[u8], fallback_id: &[u8]) -> Vec<Vec<u8>> {
+    let mut old_lines: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    for raw in old_text.split(|&b| b == 10) {
+        let line = write::trimmed(raw);
+        if line.is_empty() {
+            continue;
+        }
+        let parts = parts_of_line(line);
+        let id = text_in(b"id", &parts);
+        if !id.is_empty() {
+            old_lines.insert(id.to_vec(), line.to_vec());
+        }
+    }
+    let mut dirty: Vec<Vec<u8>> = Vec::new();
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    for raw in new_text.split(|&b| b == 10) {
+        let line = write::trimmed(raw);
+        if line.is_empty() {
+            continue;
+        }
+        let parts = parts_of_line(line);
+        let id = text_in(b"id", &parts);
+        if id.is_empty() {
+            continue;
+        }
+        let changed = match old_lines.get(id) {
+            Some(prev) => prev.as_slice() != line,
+            None => true,
+        };
+        if changed && seen.insert(id.to_vec()) {
+            dirty.push(id.to_vec());
+        }
+    }
+    if dirty.is_empty() && !fallback_id.is_empty() {
+        dirty.push(lowered(fallback_id));
+    }
+    dirty
+}
+
+// ---- 1. `sync --flush-only` (normal & --force, DISC-027 & DISC-059)
+
+fn has_expired_tombstone_in_jsonl(jsonl: &[u8], now_secs: u64, retention_days: Option<u64>) -> bool {
+    let Some(days) = retention_days else {
+        return false;
+    };
+    if days == 0 {
+        return false;
+    }
+    let Ok(all) = beads_rattle::fast::read(jsonl) else {
+        return false;
+    };
+    let cutoff = now_secs.saturating_add(TO_1970).saturating_sub(days.saturating_mul(86400));
+    let (mut rest, mut line_no) = (jsonl, 1usize);
+    for it in all.iter() {
+        while line_no < it.line {
+            rest = after_line(rest);
+            line_no = line_no.wrapping_add(1);
+        }
+        if is_same(&it.status, b"tombstone") {
+            let parts = parts_of_line(first_line(rest));
+            let del = text_in(b"deleted_at", &parts);
+            if let Some(d) = date(del) {
+                if d.at < cutoff {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Counts non-empty JSONL lines and collects their exact-case `"id"` values (matching `br`'s `analyze_jsonl_snapshot`).
+fn analyze_jsonl_ids(jsonl: &[u8]) -> Option<(u64, HashSet<Vec<u8>>)> {
+    let _ = beads_rattle::fast::read(jsonl).ok()?;
+    let mut count = 0u64;
+    let mut ids: HashSet<Vec<u8>> = HashSet::new();
+    let mut rest = jsonl;
+    while !rest.is_empty() {
+        let line = first_line(rest);
+        rest = after_line(rest);
+        let trimmed_line = write::trimmed(line);
+        if trimmed_line.is_empty() {
+            continue;
+        }
+        count = count.saturating_add(1);
+        let parts = parts_of_line(trimmed_line);
+        let id = text_in(b"id", &parts);
+        if id.is_empty() {
+            return None;
+        }
+        ids.insert(id.to_vec());
+    }
+    Some((count, ids))
+}
+
+/// Unified handler for `sync --flush-only` (both normal and `--force`).
+#[unconfined]
+#[partial]
+pub fn run_flush_only(
+    json: bool,
+    quiet: bool,
+    no_db: bool,
+    force: bool,
+    wait: u64,
+    asked_now: Option<write::Moment>,
+    policy_word: &[u8],
+    has_cli_db: bool,
+    derived_db: bool,
+) -> u8 {
+    let Some(workspace) = write::workspace_locked(wait) else {
+        return fail(LOCKED, 7);
+    };
+    if setup::is_set_up_otherwise_db(setup::Kind::Write, has_cli_db, derived_db, None) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let Some(mut locks) = write::locked(workspace, wait, no_db, true, true, false) else {
+        return fail(LOCKED, 7);
+    };
+    if store::is_no_file(".beads/issues.jsonl") {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if setup::is_ruled(false) {
+        return fail(RULED, 7);
+    }
+    if locks.state.is_none() && setup::is_prefix_unusable() {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    // Validate --error-policy before inspecting files (matches br's ordering).
+    let Ok(noop_out) = beads_rattle::sync::flushed(json, quiet, policy_word) else {
+        return fail("error: no such --error-policy\n", 7);
+    };
+    let at = write::now(asked_now);
+    let Some(now_db) = write::stamp_of(at) else {
+        return fail("error: the clock doesn't give a date\n", 7);
+    };
+    let retention = setup::retention_days();
+    let cfg_prefix = match write::prefix(locks.state.as_ref()) {
+        Ok(p) => p,
+        Err(()) => None,
+    };
+    let Ok(file_opt) = file_there() else {
+        return fail("error: cannot read .beads/issues.jsonl\n", 7);
+    };
+
+    // Acquire JSONL file lock (whether file exists or not).
+    let file_lock_ok = match &file_opt {
+        Some(text) => write::file_locked(&mut locks, wait, text),
+        None => write::takes_file(&mut locks, wait),
+    };
+    if !file_lock_ok {
+        return fail(LOCKED, 7);
+    }
+
+    // Case A: Aged schema (v<13 or v13-18 with v19 deps PK) or duplicate-config rebuild — heal/rebuild v19 DB from JSONL!
+    if let Some(state) = &locks.state {
+        if state.olds.is_some() || state.is_replaced {
+            let Some(text) = &file_opt else {
+                return fail("error: older schema or duplicate-config database cannot be healed without .beads/issues.jsonl\n", 7);
+            };
+            if let Some(olds) = &state.olds {
+                if !store::old::is_carried(olds, text) {
+                    return fail("error: older schema database holds rows missing from .beads/issues.jsonl\n", 7);
+                }
+            }
+            if !force {
+                if has_mark(text) {
+                    return fail("error: .beads/issues.jsonl contains conflict markers\n", 7);
+                }
+                let Ok(all) = beads_rattle::fast::read(text) else {
+                    return fail("error: cannot parse .beads/issues.jsonl\n", 7);
+                };
+                if all.iter().any(|one| one.wisp) {
+                    return fail("error: .beads/issues.jsonl contains ephemeral/wisp issues\n", 7);
+                }
+                if has_expired_tombstone_in_jsonl(text, at.seconds, retention) {
+                    return fail("error: cannot apply tombstone retention during a clean flush when JSONL differs from canonical DB\n", 7);
+                }
+            }
+            let mut fresh = sqlwrite::db_empty();
+            if !sqlwrite::populate_from_jsonl(&mut fresh, text, &now_db, cfg_prefix.as_deref(), false) {
+                return fail("error: failed to rebuild database from .beads/issues.jsonl\n", 7);
+            }
+            if !sqlwrite::db_save(&mut fresh, "beads.db") {
+                return fail("error: failed to write rebuilt .beads/beads.db\n", 7);
+            }
+            if force {
+                // Proceed to force export from the freshly rebuilt DB below.
+                let Some(exp) = sqlwrite::export_db_jsonl(&fresh, at.seconds, retention) else {
+                    return fail("error: failed to export rebuilt database\n", 7);
+                };
+                if !write::back_up(at, text) || !write::replace(&exp.file) || !write::write_base(&exp.file, wait) {
+                    return fail("error: could not write exported files\n", 7);
+                }
+                let _ = sqlwrite::finalize_flush(None, &exp.file, &now_db, cfg_prefix.as_deref());
+                let hash = store::file_hash(&exp.file);
+                let Ok(out) = flush_export_answer(
+                    json, quiet, policy_word, &hash, exp.issues, exp.dependencies, exp.labels, exp.comments, 0,
+                ) else {
+                    return fail("error: no such --error-policy\n", 7);
+                };
+                return write_out(&out);
+            }
+            if !write::keep_base(text, wait) {
+                return fail("error: beads.base.jsonl can't be written\n", 7);
+            }
+            return write_out(&noop_out);
+        }
+    }
+
+    // Case B: `--no-db`, no existing `beads.db`, or 0-byte `beads.db`
+    if locks.state.is_none() || locks.state.as_ref().is_some_and(|s| s.is_empty_db) {
+        let Some(text) = &file_opt else {
+            // No issues.jsonl -> export empty tracker (0 issues), no .br_history!
+            if !no_db {
+                let mut fresh = sqlwrite::db_empty();
+                let _ = sqlwrite::populate_from_jsonl(&mut fresh, b"", &now_db, cfg_prefix.as_deref(), true);
+                let _ = sqlwrite::db_save(&mut fresh, "beads.db");
+            }
+            if !write::replace(b"") || !write::write_base(b"", wait) {
+                return fail("error: could not write .beads/issues.jsonl or beads.base.jsonl\n", 7);
+            }
+            let hash = store::file_hash(b"");
+            let Ok(out) = flush_export_answer(json, quiet, policy_word, &hash, 0, 0, 0, 0, 0) else {
+                return fail("error: no such --error-policy\n", 7);
+            };
+            return write_out(&out);
+        };
+        if force {
+            let exported = match beads_rattle::importing::export_file(text) {
+                Ok(e) => e,
+                Err(line) => return fail(&format!("error: line {line} of .beads/issues.jsonl is refused\n"), 7),
+            };
+            if !write::back_up(at, text) || !write::replace(&exported.file) || !write::write_base(&exported.file, wait) {
+                return fail("error: could not write exported files\n", 7);
+            }
+            if !no_db {
+                let _ = sqlwrite::finalize_flush(None, &exported.file, &now_db, cfg_prefix.as_deref());
+            }
+            let hash = store::file_hash(&exported.file);
+            let Ok(out) = flush_export_answer(
+                json, quiet, policy_word, &hash, exported.issues, exported.dependencies, exported.labels, exported.comments, 0,
+            ) else {
+                return fail("error: no such --error-policy\n", 7);
+            };
+            return write_out(&out);
+        }
+        // Non-force with existing issues.jsonl and no DB (or --no-db):
+        if has_mark(text) {
+            return fail("error: .beads/issues.jsonl contains conflict markers\n", 7);
+        }
+        let Ok(all) = beads_rattle::fast::read(text) else {
+            return fail("error: cannot parse .beads/issues.jsonl\n", 7);
+        };
+        if all.iter().any(|one| one.wisp) {
+            return fail("error: .beads/issues.jsonl contains ephemeral/wisp issues\n", 7);
+        }
+        if has_expired_tombstone_in_jsonl(text, at.seconds, retention) {
+            return fail("error: cannot apply tombstone retention during a clean flush when JSONL differs from canonical DB\n", 7);
+        }
+        if !no_db {
+            let mut fresh = sqlwrite::db_empty();
+            let _ = sqlwrite::populate_from_jsonl(&mut fresh, text, &now_db, cfg_prefix.as_deref(), false);
+            let _ = sqlwrite::db_save(&mut fresh, "beads.db");
+        }
+        if !write::keep_base(text, wait) {
+            return fail("error: beads.base.jsonl can't be written\n", 7);
+        }
+        return write_out(&noop_out);
+    }
+
+    // Case C: Existing schema-19 `beads.db`
+    let Some(state) = locks.state.as_ref() else {
+        return fail(UNSURE, 7);
+    };
+    if store::is_strange(state) {
+        return fail(UNSURE, 7);
+    }
+    if !force {
+        if let Some(text) = &file_opt {
+            if has_mark(text) {
+                return fail("error: .beads/issues.jsonl contains conflict markers\n", 7);
+            }
+        }
+    }
+    let db = sqlwrite::db_from_state(state);
+    let needs_flush = sqlwrite::db_get_metadata(&db, b"needs_flush").as_deref() == Some(b"true".as_slice());
+    let Some(exp) = sqlwrite::export_db_jsonl(&db, at.seconds, retention) else {
+        return fail(UNSURE, 7);
+    };
+    let exp_hash = store::file_hash(&exp.file);
+    let empty_sha = store::file_hash(b"");
+    let stored_h = match store::stored_hash(state) {
+        Some(h) if !h.is_empty() => Some(h),
+        _ => None,
+    };
+
+    let mut must_export = force || exp.dirty_count > 0 || needs_flush || file_opt.is_none();
+    if !must_export {
+        let Some(text) = &file_opt else {
+            return fail(UNSURE, 7);
+        };
+        let Some((existing_count, jsonl_ids)) = analyze_jsonl_ids(text) else {
+            return fail("error: cannot parse .beads/issues.jsonl\n", 7);
+        };
+        let db_issue_rows = sqlwrite::db_rows(&db, "issues");
+        if existing_count > 0 && db_issue_rows.is_empty() {
+            return fail("error: refusing to export empty database over non-empty .beads/issues.jsonl\n", 7);
+        }
+        if !jsonl_ids.is_empty() {
+            let mut db_all_ids: HashSet<Vec<u8>> = HashSet::new();
+            for r in db_issue_rows.iter() {
+                if let Some(id) = store::text_of(&r.values, store::ISSUE_ID) {
+                    db_all_ids.insert(id.to_vec());
+                }
+            }
+            for jid in jsonl_ids.iter() {
+                if !db_all_ids.contains(jid) {
+                    return fail("error: refusing to export stale database that would lose issues\n", 7);
+                }
+            }
+        }
+        let fhash = store::file_hash(text);
+        match stored_h {
+            Some(sh) => {
+                if sh != fhash.as_slice() {
+                    return fail("error: refusing a no-op flush because .beads/issues.jsonl changed since last certified sync\n", 7);
+                }
+            }
+            None if existing_count == 0 && db_issue_rows.is_empty() => {}
+            None => {
+                return fail("error: cannot certify a no-op flush without stored JSONL content hash\n", 7);
+            }
+        }
+        let mut retention_needed = false;
+        for r in db_issue_rows.iter() {
+            if store::text_of(&r.values, store::ISSUE_STATUS) != Some(b"tombstone".as_slice()) {
+                continue;
+            }
+            let Some(id) = store::text_of(&r.values, store::ISSUE_ID) else {
+                continue;
+            };
+            if matches!(r.values.get(store::ISSUE_EPHEMERAL), Some(store::Value::Number(1)))
+                || beads_rattle::text::contains(b"-wisp-", &lowered(id))
+            {
+                continue;
+            }
+            let is_retained = sqlwrite::is_row_exportable(&r.values, at.seconds, retention) == Some(true);
+            let in_jsonl = jsonl_ids.contains(id);
+            if (is_retained && !in_jsonl) || (!is_retained && in_jsonl) {
+                retention_needed = true;
+                break;
+            }
+        }
+        if retention_needed {
+            must_export = true;
+        } else {
+            let fresh_empty = stored_h.is_none() && fhash == empty_sha;
+            let unverified = (stored_h != Some(fhash.as_slice()) && !fresh_empty)
+                || store::is_stale(state)
+                || (!fresh_empty && !store::is_receipted(state));
+            if unverified && exp_hash != fhash {
+                return fail("error: JSONL contains changes that have not been imported; refusing flush\n", 7);
+            }
+        }
+    }
+
+    if !must_export {
+        if let Some(text) = &file_opt {
+            if !write::keep_base(text, wait) {
+                return fail("error: beads.base.jsonl can't be written\n", 7);
+            }
+        }
+        return write_out(&noop_out);
+    }
+
+    if !force {
+        if let Some(text) = &file_opt {
+            let fhash = store::file_hash(text);
+            let fresh_empty = stored_h.is_none() && fhash == empty_sha;
+            let unverified = (stored_h != Some(fhash.as_slice()) && !fresh_empty)
+                || store::is_stale(state)
+                || (!fresh_empty && !store::is_receipted(state));
+            if unverified && exp_hash != fhash {
+                return fail("error: JSONL contains changes that have not been imported; refusing full export\n", 7);
+            }
+        }
+    }
+
+    if let Some(old) = &file_opt {
+        if !write::back_up(at, old) {
+            return fail("error: could not back up .beads/issues.jsonl\n", 7);
+        }
+    }
+    if !write::replace(&exp.file) {
+        return fail("error: could not write .beads/issues.jsonl\n", 7);
+    }
+    if !write::write_base(&exp.file, wait) {
+        return fail("error: could not write .beads/beads.base.jsonl\n", 7);
+    }
+    if !sqlwrite::finalize_flush(Some(state), &exp.file, &now_db, cfg_prefix.as_deref()) {
+        return fail("error: could not update .beads/beads.db\n", 7);
+    }
+    let hash = store::file_hash(&exp.file);
+    let Ok(out) = flush_export_answer(
+        json, quiet, policy_word, &hash, exp.issues, exp.dependencies, exp.labels, exp.comments, exp.dirty_count,
+    ) else {
+        return fail("error: no such --error-policy\n", 7);
+    };
+    write_out(&out)
+}
+
+// ---- 2. `gate report` (DISC-043)
+
+#[unconfined]
+#[partial]
+pub fn run_gate_report(line: &Line) -> u8 {
+    let it = match asked(line) {
+        Ok(it) => it,
+        Err(status) => return status,
+    };
+    if it.path.is_some() {
+        return fail(USAGE, 2);
+    }
+    let mut gate_arg = Vec::new();
+    let mut prov_arg = Vec::new();
+    let mut status_arg = Vec::new();
+    let mut to_arg: Option<Vec<u8>> = None;
+    let mut note_arg: Option<Vec<u8>> = None;
+    let mut has_no_color = false;
+    for one in line.given.iter() {
+        if one.opt.key == Key::NoColor {
+            has_no_color = true;
+        } else if one.opt.key == Key::Own {
+            match one.opt.name {
+                "--gate" => gate_arg = one.value.as_bytes().to_vec(),
+                "--provider" => prov_arg = one.value.as_bytes().to_vec(),
+                "--status" => status_arg = one.value.as_bytes().to_vec(),
+                "--to" => to_arg = Some(one.value.as_bytes().to_vec()),
+                "--note" => note_arg = Some(one.value.as_bytes().to_vec()),
+                _ => {}
+            }
+        }
+    }
+    let passed = if is_same(&lowered(&status_arg), b"pass") {
+        true
+    } else if is_same(&lowered(&status_arg), b"fail") {
+        false
+    } else {
+        return fail("error: --status must be pass or fail\n", 2);
+    };
+    if !it.json && !it.quiet && (setup::is_in_another_format() || (setup::is_in_colors() && !has_no_color)) {
+        return fail("error: br prints TOON or colors here; add --json or --quiet\n", 7);
+    }
+    let Some(raw_id) = it.ids.first() else {
+        return fail(USAGE, 2);
+    };
+    let Some(target) = dbpath::enter(it.db.as_deref()) else {
+        return fail("error: no .beads/ here or in a folder above\n", 7);
+    };
+    if !target.is_standard {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if setup::is_unloadable_db(setup::Kind::Write, target.has_cli_db, target.derived_from_cli, None) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if !it.no_db && store::is_hidden("beads.db") {
+        return fail(SHUT, 7);
+    }
+    let wait = it.lock_timeout.unwrap_or(30000);
+    let Some(workspace) = write::workspace_locked(wait) else {
+        return fail(LOCKED, 7);
+    };
+    if setup::is_set_up_otherwise_db(setup::Kind::Write, target.has_cli_db, target.derived_from_cli, None) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    // Notice: for `--no-db`, `br` takes `.write.lock` + `.br-db-write-*` (NOT `.br-jsonl-write-*` -> pass `is_wrong=true` when `no_db`!).
+    let Some(locks) = write::locked(workspace, wait, it.no_db, it.no_import, false, it.no_db) else {
+        return fail(LOCKED, 7);
+    };
+    if store::is_no_file(".beads/issues.jsonl") || setup::is_prefix_unusable() {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let Ok(rules) = load_gate_rules() else {
+        return fail(RULED, 7);
+    };
+    let at = write::now(it.now);
+    let Some(clock) = write::clock_of(at) else {
+        return fail("error: the clock doesn't give a date\n", 7);
+    };
+    let Some(now_db) = write::stamp_of(at) else {
+        return fail("error: the clock doesn't give a date\n", 7);
+    };
+    let now_sql = sqlwrite::db_current_timestamp(&clock.shown);
+    let Ok(layer) = write::layer_actor(bytes_of(&it.actor)) else {
+        return fail(ODD_ACTOR, 7);
+    };
+    let actor = write::actor_of(bytes_of(&layer));
+    let Ok(file_opt) = file_there() else {
+        return fail("error: cannot read .beads/issues.jsonl\n", 7);
+    };
+    let cfg_prefix = match write::prefix(locks.state.as_ref()) {
+        Ok(p) => p,
+        Err(()) => None,
+    };
+
+    // Hydrate DB state (from existing beads.db or freshly populated from issues.jsonl).
+    let (mut db, rev) = match locks.state.as_ref() {
+        Some(st) if !store::is_replaced(st) && st.olds.is_none() && !st.is_empty_db => {
+            let db = sqlwrite::db_from_state(st);
+            let r = store::status_revision(st, &lowered(raw_id));
+            (db, r)
+        }
+        _ => {
+            let mut db = sqlwrite::db_empty();
+            let src = file_opt.as_deref().unwrap_or(b"");
+            if !sqlwrite::populate_from_jsonl(&mut db, src, &now_db, cfg_prefix.as_deref(), false) {
+                return fail("error: cannot parse .beads/issues.jsonl\n", 7);
+            }
+            (db, 0u64)
+        }
+    };
+
+    // Find issue row (case-insensitive ID match).
+    let want_id = lowered(raw_id);
+    let mut found_id: Option<Vec<u8>> = None;
+    let mut found_status = Vec::new();
+    let mut found_priority = 2u64;
+    for r in sqlwrite::db_rows(&db, "issues").iter() {
+        if let Some(iid) = store::text_of(&r.values, 0) {
+            if is_same(&lowered(iid), &want_id) {
+                found_id = Some(iid.to_vec());
+                found_status = store::text_of(&r.values, 7).unwrap_or(b"open").to_vec();
+                found_priority = match r.values.get(8) {
+                    Some(store::Value::Number(p)) => *p,
+                    _ => 2,
+                };
+                break;
+            }
+        }
+    }
+    let Some(issue_id) = found_id else {
+        return fail("error: issue not found\n", 7);
+    };
+    let mut labels: Vec<Vec<u8>> = Vec::new();
+    for r in sqlwrite::db_rows(&db, "labels").iter() {
+        if store::text_of(&r.values, 0) == Some(issue_id.as_slice()) {
+            if let Some(l) = store::text_of(&r.values, 1) {
+                labels.push(l.to_vec());
+            }
+        }
+    }
+    let next_id = sqlwrite::db_next_autoincrement(&db, "gate_result_history");
+    let reported = match gate_report(
+        it.json, it.quiet, &issue_id, &found_status, &to_arg, &gate_arg, &prov_arg, passed, &note_arg, rev, next_id,
+        &labels, found_priority, &rules,
+    ) {
+        Ok(r) => r,
+        Err(_) => return fail("error: gate report rejected by workflow.gates policy\n", 7),
+    };
+
+    let clean_note = match &note_arg {
+        Some(n) => {
+            let t = write::trimmed(n);
+            if t.is_empty() { None } else { Some(t) }
+        }
+        None => None,
+    };
+    let _ = sqlwrite::record_gate_verdict(
+        &mut db,
+        &issue_id,
+        &found_status,
+        &reported.to_status,
+        rev,
+        write::trimmed(&gate_arg),
+        write::trimmed(&prov_arg),
+        passed,
+        clean_note,
+        &actor,
+        &now_sql,
+    );
+    if !it.no_db && !sqlwrite::db_save(&mut db, "beads.db") {
+        return fail("error: failed to write .beads/beads.db\n", 7);
+    }
+    write::touch(&lowered(&issue_id), bytes_of(&write::process_actor(bytes_of(&layer))));
+    write_out(&reported.out)
+}
+
+// ---- 3. `query save` and `query delete` (DISC-064)
+
+#[unconfined]
+#[partial]
+pub(crate) fn run_query_mutate(it: &Asked, line: &Line, is_save: bool, filters: &SavedFilters, desc: &Option<Vec<u8>>) -> u8 {
+    let wait = it.lock_timeout.unwrap_or(30000);
+    let Some(workspace) = write::workspace_locked(wait) else {
+        return fail(LOCKED, 7);
+    };
+    if setup::is_set_up_otherwise_db(setup::Kind::Write, it.db.is_some(), it.derived_db, None) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let Some(locks) = write::locked(workspace, wait, it.no_db, it.no_import, false, true) else {
+        return fail(LOCKED, 7);
+    };
+    if it.no_db {
+        return fail("error: --no-db is not supported for query commands\n", 7);
+    }
+    let Some(name_str) = line.words.first() else {
+        return fail(USAGE, 2);
+    };
+    let at = write::now(it.now);
+    let Some(clock) = write::clock_of(at) else {
+        return fail("error: the clock doesn't give a date\n", 7);
+    };
+    let Some(now_db) = write::stamp_of(at) else {
+        return fail("error: the clock doesn't give a date\n", 7);
+    };
+    let cfg_prefix = match write::prefix(locks.state.as_ref()) {
+        Ok(p) => p,
+        Err(()) => None,
+    };
+    let mut db = match locks.state.as_ref() {
+        Some(st) if !store::is_replaced(st) && st.olds.is_none() => sqlwrite::db_from_state(st),
+        _ => {
+            let mut fresh = sqlwrite::db_empty();
+            let src = file_there().ok().flatten().unwrap_or(Vec::new());
+            let _ = sqlwrite::populate_from_jsonl(&mut fresh, &src, &now_db, cfg_prefix.as_deref(), false);
+            fresh
+        }
+    };
+    let mut existing: Vec<Named> = Vec::new();
+    for r in sqlwrite::db_rows(&db, "config").iter() {
+        if let (Some(k), Some(v)) = (store::text_of(&r.values, 0), store::text_of(&r.values, 1)) {
+            existing.push(Named { key: k.to_vec(), text: v.to_vec() });
+        }
+    }
+    let res = if is_save {
+        query_save(it.json, it.quiet, &clock, name_str.as_bytes(), desc, filters, &existing)
+    } else {
+        query_delete(it.json, it.quiet, name_str.as_bytes(), &existing)
+    };
+    let saved = match res {
+        Ok(s) => s,
+        Err(_) => return fail("error: query validation failed (duplicate, missing, or invalid name/filters)\n", 7),
+    };
+    if is_save {
+        sqlwrite::db_set_config(&mut db, &saved.key, &saved.value);
+    } else {
+        let _ = sqlwrite::db_delete_config(&mut db, &saved.key);
+    }
+    if !sqlwrite::db_save(&mut db, "beads.db") {
+        return fail("error: failed to write .beads/beads.db\n", 7);
+    }
+    write_out(&saved.out)
+}
+
+// ---- 4. `capacity exempt` / `renew` / `revoke` (DISC-055)
+
+#[unconfined]
+#[partial]
+pub(crate) fn run_capacity_mutate(
+    it: &Asked,
+    line: &Line,
+    action: u64, // 0=exempt, 1=renew, 2=revoke
+) -> u8 {
+    let mut status_opt: Option<Vec<u8>> = None;
+    let mut group_opt: Option<Vec<u8>> = None;
+    let mut provider = Vec::new();
+    let mut reason: Option<Vec<u8>> = None;
+    let mut expires_raw: Option<Vec<u8>> = None;
+    for one in line.given.iter() {
+        if one.opt.key == Key::Own {
+            match one.opt.name {
+                "--status" => status_opt = Some(one.value.as_bytes().to_vec()),
+                "--group" => group_opt = Some(one.value.as_bytes().to_vec()),
+                "--provider" => provider = one.value.as_bytes().to_vec(),
+                "--reason" => reason = Some(one.value.as_bytes().to_vec()),
+                "--expires" => expires_raw = Some(one.value.as_bytes().to_vec()),
+                _ => {}
+            }
+        }
+    }
+    let wait = it.lock_timeout.unwrap_or(30000);
+    let Some(workspace) = write::workspace_locked(wait) else {
+        return fail(LOCKED, 7);
+    };
+    let Some(locks) = write::locked(workspace, wait, it.no_db, it.no_import, false, it.no_db) else {
+        return fail(LOCKED, 7);
+    };
+    let (is_group, cap_name) = match (status_opt, group_opt) {
+        (Some(s), None) => (false, s),
+        (None, Some(g)) => (true, g),
+        _ => return fail("error: pass exactly one of --status <name> or --group <name>\n", 7),
+    };
+    let at = write::now(it.now);
+    let Some(clock) = write::clock_of(at) else {
+        return fail("error: the clock doesn't give a date\n", 7);
+    };
+    let Some(now_db) = write::stamp_of(at) else {
+        return fail("error: the clock doesn't give a date\n", 7);
+    };
+    let now_sql = sqlwrite::db_current_timestamp(&clock.shown);
+    let expires_date = if action == 2 {
+        None
+    } else {
+        let cls = beads_rattle::auditing::expires_class(&clock, &expires_raw);
+        if cls == 0 {
+            return fail("error: invalid --expires timestamp\n", 7);
+        }
+        if cls == 2 && !crate::zone::is_utc() {
+            return fail("error: local-time --expires requires UTC timezone (DISC-068)\n", 7);
+        }
+        match &expires_raw {
+            None => None,
+            Some(raw) if is_blank(raw) => None,
+            Some(raw) => match parse_expires_date(&clock, raw) {
+                Some(d) => Some(d),
+                None => return fail("error: invalid --expires timestamp\n", 7),
+            },
+        }
+    };
+    let Ok(pol) = load_capacity_policy() else {
+        return fail("error: failed to parse .beads/policy.yaml\n", 7);
+    };
+    let Some(raw_id) = it.ids.first() else {
+        return fail(USAGE, 2);
+    };
+    let Ok(layer) = write::layer_actor(bytes_of(&it.actor)) else {
+        return fail(ODD_ACTOR, 7);
+    };
+    let actor = write::actor_of(bytes_of(&layer));
+    let cfg_prefix = match write::prefix(locks.state.as_ref()) {
+        Ok(p) => p,
+        Err(()) => None,
+    };
+    let mut db = match locks.state.as_ref() {
+        Some(st) if !store::is_replaced(st) && st.olds.is_none() && !st.is_empty_db => sqlwrite::db_from_state(st),
+        _ => {
+            let mut fresh = sqlwrite::db_empty();
+            let src = file_there().ok().flatten().unwrap_or(Vec::new());
+            if !sqlwrite::populate_from_jsonl(&mut fresh, &src, &now_db, cfg_prefix.as_deref(), false) {
+                return fail("error: cannot parse .beads/issues.jsonl\n", 7);
+            }
+            fresh
+        }
+    };
+
+    // Resolve issue ID (case-insensitive)
+    let want_id = lowered(raw_id);
+    let mut found_id: Option<Vec<u8>> = None;
+    for r in sqlwrite::db_rows(&db, "issues").iter() {
+        if let Some(iid) = store::text_of(&r.values, 0) {
+            if is_same(&lowered(iid), &want_id) {
+                found_id = Some(iid.to_vec());
+                break;
+            }
+        }
+    }
+    let Some(issue_id) = found_id else {
+        return fail("error: issue not found\n", 7);
+    };
+
+    // Find existing exemption row for (issue_id, kind, cap_name)
+    let want_kind: &[u8] = if is_group { b"group" } else { b"status" };
+    let want_cap = lowered(write::trimmed(&cap_name));
+    let mut existing_ex: Option<Exemption> = None;
+    for r in sqlwrite::db_rows(&db, "capacity_exemptions").iter() {
+        let name_matches = match store::text_of(&r.values, 2) {
+            Some(n) => is_same(&lowered(n), &want_cap),
+            None => false,
+        };
+        if store::text_of(&r.values, 0) == Some(issue_id.as_slice())
+            && store::text_of(&r.values, 1) == Some(want_kind)
+            && name_matches
+        {
+            existing_ex = Some(Exemption {
+                issue_id: issue_id.clone(),
+                kind: want_kind.to_vec(),
+                name: store::text_of(&r.values, 2).unwrap_or(b"").to_vec(),
+                provider: store::text_of(&r.values, 3).unwrap_or(b"").to_vec(),
+                reason: store::text_of(&r.values, 4).unwrap_or(b"").to_vec(),
+                granted_by: store::text_of(&r.values, 5).unwrap_or(b"").to_vec(),
+                granted_at: store::text_of(&r.values, 6).unwrap_or(b"").to_vec(),
+                expires_at: match store::text_of(&r.values, 7) {
+                    Some(x) => Some(x.to_vec()),
+                    None => None,
+                },
+                ended_at: match store::text_of(&r.values, 8) {
+                    Some(x) => Some(x.to_vec()),
+                    None => None,
+                },
+                ended_action: match store::text_of(&r.values, 9) {
+                    Some(x) => Some(x.to_vec()),
+                    None => None,
+                },
+                ended_by: match store::text_of(&r.values, 10) {
+                    Some(x) => Some(x.to_vec()),
+                    None => None,
+                },
+            });
+            break;
+        }
+    }
+    // Check if existing exemption is already expired
+    if let Some(ex) = &existing_ex {
+        if ex.ended_at.is_none() {
+            if let Some(exp_raw) = &ex.expires_at {
+                if let Some(exp_d) = date(exp_raw) {
+                    if !is_earlier(&clock, &exp_d) {
+                        return fail("error: capacity exemption is expired\n", 7);
+                    }
+                }
+            }
+        }
+    }
+
+    let mutated = match capacity_mutate(
+        it.json, it.quiet, action, &clock, &now_sql, &issue_id, is_group, &cap_name, &provider, &reason, &expires_date, &actor,
+        &pol, &existing_ex,
+    ) {
+        Ok(m) => m,
+        Err(_) => return fail("error: capacity exemption request rejected by policy or state\n", 7),
+    };
+    let action_u8 = if action == 0 { 0u8 } else if action == 1 { 1u8 } else { 2u8 };
+    let db_prov: &[u8] = if action == 2 { write::trimmed(&provider) } else { &mutated.provider };
+    sqlwrite::apply_capacity_exemption(
+        &mut db,
+        action_u8,
+        &issue_id,
+        &mutated.kind,
+        &mutated.name,
+        db_prov,
+        mutated.reason.as_deref(),
+        &actor,
+        mutated.expires_rfc.as_deref(),
+        &now_sql,
+    );
+    if !it.no_db && !sqlwrite::db_save(&mut db, "beads.db") {
+        return fail("error: failed to write .beads/beads.db\n", 7);
+    }
+    write::touch(&lowered(&issue_id), bytes_of(&write::process_actor(bytes_of(&layer))));
+    write_out(&mutated.out)
+}
+
+// ---- 5. `sync --import-only` DB mutations, `--reconcile` apply, `--merge`, `--witness`, `--migrate-source-repo-path`
+
+#[unconfined]
+#[partial]
+pub fn run_import_nodb_rename(json: bool, quiet: bool, prefix: &[u8], text: &[u8]) -> u8 {
+    let Ok(all) = beads_rattle::fast::read(text) else {
+        return fail("error: cannot parse .beads/issues.jsonl\n", 7);
+    };
+    let mut tag = prefix.to_vec();
+    tag.push(45);
+    let mut created = 0u64;
+    let mut skipped = 0u64;
+    let mut renames: Vec<Named> = Vec::new();
+    for it in all.iter() {
+        if it.wisp {
+            skipped = skipped.saturating_add(1);
+            continue;
+        }
+        created = created.saturating_add(1);
+        if !is_same(&it.status, b"tombstone") && !starts(&tag, &it.id) {
+            let mut new_id = tag.clone();
+            let mut dash_pos: Option<usize> = None;
+            let mut idx = 0usize;
+            while idx < it.id.len() {
+                if it.id.get(idx).copied() == Some(45) {
+                    dash_pos = Some(idx);
+                    break;
+                }
+                idx = idx.wrapping_add(1);
+            }
+            if let Some(pos) = dash_pos {
+                new_id.extend_from_slice(it.id.get(pos.wrapping_add(1)..).unwrap_or(b""));
+            } else {
+                new_id.extend_from_slice(&it.id);
+            }
+            renames.push(Named { key: it.id.clone(), text: new_id });
+        }
+    }
+    let out = import_full_answer(json, quiet, created, 0, skipped, 0, &renames);
+    write_out(&out)
+}
+
+/// Handles `sync --import-only` when writing/creating/updating `beads.db` on disk (DISC-059).
+#[unconfined]
+#[partial]
+pub fn run_import_db_write(
+    state_opt: Option<&store::State>,
+    json: bool,
+    quiet: bool,
+    force: bool,
+    rebuild: bool,
+    rename_prefix: bool,
+    text: &[u8],
+    asked_now: Option<write::Moment>,
+) -> u8 {
+    if has_mark(text) {
+        return fail("error: .beads/issues.jsonl contains conflict markers\n", 7);
+    }
+    let Ok(seeds) = beads_rattle::importing::reconcile_seeds(text) else {
+        return fail("error: .beads/issues.jsonl is invalid or has duplicate external_ref\n", 7);
+    };
+    let Ok(all) = beads_rattle::fast::read(text) else {
+        return fail("error: cannot parse .beads/issues.jsonl\n", 7);
+    };
+    let at = write::now(asked_now);
+    let Some(now_db) = write::stamp_of(at) else {
+        return fail("error: the clock doesn't give a date\n", 7);
+    };
+    let cfg_prefix = match write::prefix(state_opt) {
+        Ok(p) => p,
+        Err(()) => None,
+    };
+
+    // Case 1: Missing or 0-byte DB -> automatic recovery!
+    if state_opt.is_none() || state_opt.is_some_and(|s| s.is_empty_db) {
+        let mut kept_count = 0u64;
+        for it in all.iter() {
+            if !it.wisp {
+                kept_count = kept_count.saturating_add(1);
+            }
+        }
+        let mut fresh = sqlwrite::db_empty();
+        if !sqlwrite::populate_from_jsonl(&mut fresh, text, &now_db, cfg_prefix.as_deref(), false) {
+            return fail("error: failed to populate .beads/beads.db\n", 7);
+        }
+        if !sqlwrite::db_save(&mut fresh, "beads.db") {
+            return fail("error: failed to write .beads/beads.db\n", 7);
+        }
+        return write_out(&import_recovery_answer(json, quiet, kept_count));
+    }
+
+    let Some(state) = state_opt else {
+        return fail(UNSURE, 7);
+    };
+
+    // Case 2: Aged schema or duplicate-config rebuild -> rebuild v19 DB from JSONL, then report current!
+    if state.olds.is_some() || state.is_replaced {
+        if let Some(olds) = &state.olds {
+            if !store::old::is_carried(olds, text) {
+                return fail("error: older schema database holds rows not in .beads/issues.jsonl\n", 7);
+            }
+        }
+        let mut fresh = sqlwrite::db_empty();
+        if !sqlwrite::populate_from_jsonl(&mut fresh, text, &now_db, cfg_prefix.as_deref(), false) {
+            return fail("error: failed to rebuild .beads/beads.db\n", 7);
+        }
+        if !sqlwrite::db_save(&mut fresh, "beads.db") {
+            return fail("error: failed to write .beads/beads.db\n", 7);
+        }
+        if !force && !rebuild {
+            return write_out(&beads_rattle::importing::import_current(json, quiet));
+        }
+    }
+
+    // Case 3: `--rebuild` without `--rename-prefix` -> delegates to auto-recovery rebuild!
+    if rebuild && !rename_prefix {
+        let mut kept_count = 0u64;
+        for it in all.iter() {
+            if !it.wisp {
+                kept_count = kept_count.saturating_add(1);
+            }
+        }
+        let mut fresh = sqlwrite::db_empty();
+        if !sqlwrite::populate_from_jsonl(&mut fresh, text, &now_db, cfg_prefix.as_deref(), false) {
+            return fail("error: failed to rebuild .beads/beads.db\n", 7);
+        }
+        if !sqlwrite::db_save(&mut fresh, "beads.db") {
+            return fail("error: failed to write .beads/beads.db\n", 7);
+        }
+        return write_out(&import_recovery_answer(json, quiet, kept_count));
+    }
+
+    // Case 4: Unchecked witness (without --force/--rebuild) -> stamp witness; if hash & count match, report current!
+    let mut db = sqlwrite::db_from_state(state);
+    if !force && !rebuild {
+        let stored_h = sqlwrite::db_get_metadata(&db, b"jsonl_content_hash");
+        let last_imp = sqlwrite::db_get_metadata(&db, b"last_import_time");
+        let fhash = store::file_hash(text);
+        let has_imp = match &last_imp {
+            Some(v) => !v.is_empty(),
+            None => false,
+        };
+        if has_imp && stored_h.as_deref() == Some(fhash.as_slice()) {
+            let mut db_out = 0u64;
+            for r in sqlwrite::db_rows(&db, "issues").iter() {
+                if sqlwrite::is_row_exportable(&r.values, at.seconds, None) == Some(true) {
+                    db_out = db_out.saturating_add(1);
+                }
+            }
+            let jsonl_unique = beads_rattle::dbwrite::lenient_ids(text);
+            if jsonl_unique == Some(db_out) {
+                let _ = sqlwrite::db_save(&mut db, "beads.db");
+                return write_out(&beads_rattle::importing::import_current(json, quiet));
+            }
+        }
+    }
+
+    // Case 5: `--force` -> re-import all kept issues (counted as created, wisps skipped).
+    if force {
+        let mut kept_count = 0u64;
+        let mut wisp_count = 0u64;
+        for it in all.iter() {
+            if it.wisp {
+                wisp_count = wisp_count.saturating_add(1);
+            } else {
+                kept_count = kept_count.saturating_add(1);
+            }
+        }
+        let mut fresh = sqlwrite::db_empty();
+        if !sqlwrite::populate_from_jsonl(&mut fresh, text, &now_db, cfg_prefix.as_deref(), false) {
+            return fail("error: failed to populate .beads/beads.db\n", 7);
+        }
+        if !sqlwrite::db_save(&mut fresh, "beads.db") {
+            return fail("error: failed to write .beads/beads.db\n", 7);
+        }
+        return write_out(&import_full_answer(json, quiet, kept_count, 0, wisp_count, 0, &[]));
+    }
+
+    // Case 6: Incremental DB import (match by external_ref / id / content_hash).
+    let mut existing_by_id: HashMap<Vec<u8>, (Date, bool, Vec<u8>)> = HashMap::new();
+    let mut existing_by_ref: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    let mut existing_by_hash: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    for r in sqlwrite::db_rows(&db, "issues").iter() {
+        let Some(id) = store::text_of(&r.values, 0) else { continue; };
+        let is_tomb = store::text_of(&r.values, 7) == Some(b"tombstone".as_slice());
+        let upd_raw = store::text_of(&r.values, 15).unwrap_or(b"");
+        let upd = match store::date_shown(&store::date_written(upd_raw)).and_then(|s| date(&s)) {
+            Some(d) => d,
+            None => continue,
+        };
+        let chash = store::text_of(&r.values, 1).unwrap_or(b"").to_vec();
+        existing_by_id.insert(id.to_vec(), (upd, is_tomb, chash.clone()));
+        if let Some(ext) = store::text_of(&r.values, 21) {
+            if !ext.is_empty() {
+                existing_by_ref.insert(ext.to_vec(), id.to_vec());
+            }
+        }
+        if !is_tomb && !chash.is_empty() {
+            existing_by_hash.insert(chash, id.to_vec());
+        }
+    }
+
+    let (mut created, mut updated, mut skipped, mut tomb_skipped) = (0u64, 0u64, 0u64, 0u64);
+    let mut idx = 0usize;
+    for it in all.iter() {
+        let seed_hash = match seeds.get(idx) {
+            Some(s) => write::sha256(s),
+            None => Vec::new(),
+        };
+        idx = idx.wrapping_add(1);
+        if it.wisp {
+            skipped = skipped.saturating_add(1);
+            continue;
+        }
+        let matched_id = if !it.external.is_empty() && existing_by_ref.contains_key(&it.external) {
+            existing_by_ref.get(&it.external).cloned()
+        } else if existing_by_id.contains_key(&it.id) {
+            Some(it.id.clone())
+        } else if !seed_hash.is_empty() && existing_by_hash.contains_key(&seed_hash) {
+            existing_by_hash.get(&seed_hash).cloned()
+        } else {
+            None
+        };
+        match matched_id.and_then(|mid| existing_by_id.get(&mid)) {
+            None => created = created.saturating_add(1),
+            Some((_, true, _)) => {
+                if is_same(&it.status, b"tombstone") {
+                    skipped = skipped.saturating_add(1);
+                } else {
+                    tomb_skipped = tomb_skipped.saturating_add(1);
+                }
+            }
+            Some((db_upd, false, _)) => {
+                if is_earlier(db_upd, &it.updated) {
+                    updated = updated.saturating_add(1);
+                } else {
+                    skipped = skipped.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    // Write merged DB state via sqlwrite.
+    let merged_src = match store::merge::source(state, Some(text), store::Use::Read, false) {
+        Some(store::merge::Source::Rows(rows_jsonl, _)) => rows_jsonl,
+        _ => text.to_vec(),
+    };
+    let old_events = sqlwrite::db_rows(&db, "events").to_vec();
+    let old_gates = sqlwrite::db_rows(&db, "gate_results").to_vec();
+    let old_ghist = sqlwrite::db_rows(&db, "gate_result_history").to_vec();
+    let old_cexs = sqlwrite::db_rows(&db, "capacity_exemptions").to_vec();
+    let old_chist = sqlwrite::db_rows(&db, "capacity_exemption_history").to_vec();
+    let old_cfg = sqlwrite::db_rows(&db, "config").to_vec();
+    let _ = sqlwrite::populate_from_jsonl(&mut db, &merged_src, &now_db, cfg_prefix.as_deref(), false);
+    sqlwrite::db_set_rows(&mut db, "events", old_events);
+    sqlwrite::db_set_rows(&mut db, "gate_results", old_gates);
+    sqlwrite::db_set_rows(&mut db, "gate_result_history", old_ghist);
+    sqlwrite::db_set_rows(&mut db, "capacity_exemptions", old_cexs);
+    sqlwrite::db_set_rows(&mut db, "capacity_exemption_history", old_chist);
+    if !old_cfg.is_empty() {
+        sqlwrite::db_set_rows(&mut db, "config", old_cfg);
+    }
+    sqlwrite::db_set_metadata(&mut db, b"jsonl_content_hash", &store::file_hash(text));
+    sqlwrite::db_set_metadata(&mut db, b"last_import_time", &now_db);
+    if !sqlwrite::db_save(&mut db, "beads.db") {
+        return fail("error: failed to write .beads/beads.db\n", 7);
+    }
+    write_out(&import_full_answer(json, quiet, created, updated, skipped, tomb_skipped, &[]))
+}
+
+/// Handles `sync --reconcile` (live apply, without `--dry-run`, text mode, DISC-059).
+#[unconfined]
+#[partial]
+pub fn run_reconcile_apply(
+    quiet: bool,
+    no_db: bool,
+    wait: u64,
+    asked_now: Option<write::Moment>,
+    db_arg: Option<&Path>,
+) -> u8 {
+    let Some(target) = dbpath::enter(db_arg) else {
+        return fail("error: no .beads/ here or in a folder above\n", 7);
+    };
+    if !target.is_standard {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if setup::is_unloadable_db(setup::Kind::Write, target.has_cli_db, target.derived_from_cli, None) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if !no_db && store::is_hidden("beads.db") {
+        return fail(SHUT, 7);
+    }
+    let Some(workspace) = write::workspace_locked(wait) else {
+        return fail(LOCKED, 7);
+    };
+    if setup::is_set_up_otherwise_db(setup::Kind::Write, target.has_cli_db, target.derived_from_cli, None) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    // `sync --reconcile` takes `.write.lock` + `.br-db-write-*` (NOT `.br-jsonl-write-*`!).
+    let Some(locks) = write::locked(workspace, wait, no_db, true, false, true) else {
+        return fail(LOCKED, 7);
+    };
+    if store::is_no_file(".beads/issues.jsonl") {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if setup::is_ruled(false) {
+        return fail(RULED, 7);
+    }
+    let Ok(Some(text)) = file_there() else {
+        return fail("error: .beads/issues.jsonl is missing or cannot be read\n", 7);
+    };
+    if has_mark(&text) {
+        return fail("error: .beads/issues.jsonl contains conflict markers\n", 7);
+    }
+    let Ok(seeds) = beads_rattle::importing::reconcile_seeds(&text) else {
+        return fail("error: .beads/issues.jsonl is invalid or has duplicate external_ref\n", 7);
+    };
+    let Ok(all) = beads_rattle::fast::read(&text) else {
+        return fail("error: cannot parse .beads/issues.jsonl\n", 7);
+    };
+    let at = write::now(asked_now);
+    let Some(now_db) = write::stamp_of(at) else {
+        return fail("error: the clock doesn't give a date\n", 7);
+    };
+    let cfg_prefix = match write::prefix(locks.state.as_ref()) {
+        Ok(p) => p,
+        Err(()) => None,
+    };
+
+    let (rows, events, stored_hash, from_file) = match locks.state.as_ref() {
+        Some(st) if !store::is_replaced(st) && st.olds.is_none() => match store::standing::reconcile_state(st) {
+            Some((r, ev, h)) => (r, ev, h, false),
+            None => return fail(UNSURE, 7),
+        },
+        _ => (Vec::new(), 0u64, None, true),
+    };
+    let hash_matches = if from_file { true } else { stored_hash == Some(store::file_hash(&text)) };
+    let mut hashes: Vec<Vec<u8>> = Vec::new();
+    for s in seeds.iter() {
+        hashes.push(write::sha256(s));
+    }
+
+    // Count plan actions identically to reconcile_dry_run.
+    let (mut created, mut updated, mut equal, mut older, mut tomb) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut ephemeral = 0u64;
+    let mut targets: HashSet<Vec<u8>> = HashSet::new();
+    let (mut rel_labels, mut rel_deps, mut rel_comments) = (0u64, 0u64, 0u64);
+    let mut idx = 0usize;
+    for it in all.iter() {
+        let h = match hashes.get(idx) {
+            Some(x) => x.as_slice(),
+            None => b"".as_slice(),
+        };
+        idx = idx.wrapping_add(1);
+        if it.wisp {
+            ephemeral = ephemeral.saturating_add(1);
+            continue;
+        }
+        if from_file {
+            equal = equal.saturating_add(1);
+            targets.insert(it.id.clone());
+            continue;
+        }
+        let mut matched: Option<&beads_rattle::KnownRow> = None;
+        if !it.external.is_empty() {
+            for r in rows.iter() {
+                if is_same(&r.reference, &it.external) {
+                    matched = Some(r);
+                    break;
+                }
+            }
+        }
+        if matched.is_none() {
+            for r in rows.iter() {
+                if is_same(&r.id, &it.id) {
+                    matched = Some(r);
+                    break;
+                }
+            }
+        }
+        if matched.is_none() && !h.is_empty() {
+            for r in rows.iter() {
+                if !r.tombstone && is_same(&r.hash, h) {
+                    matched = Some(r);
+                    break;
+                }
+            }
+        }
+        match matched {
+            None => {
+                created = created.saturating_add(1);
+                targets.insert(it.id.clone());
+                rel_labels = rel_labels.saturating_add(it.labels.len() as u64);
+                rel_deps = rel_deps.saturating_add(it.bonds.len() as u64);
+                rel_comments = rel_comments.saturating_add(it.numbers.len() as u64);
+            }
+            Some(r) => {
+                targets.insert(r.id.clone());
+                if r.tombstone {
+                    tomb = tomb.saturating_add(1);
+                } else if is_earlier(&r.updated, &it.updated) {
+                    updated = updated.saturating_add(1);
+                    rel_labels = rel_labels.saturating_add(it.labels.len() as u64);
+                    rel_deps = rel_deps.saturating_add(it.bonds.len() as u64);
+                    rel_comments = rel_comments.saturating_add(it.numbers.len() as u64);
+                } else if is_earlier(&it.updated, &r.updated) {
+                    older = older.saturating_add(1);
+                } else {
+                    equal = equal.saturating_add(1);
+                }
+            }
+        }
+    }
+    let mut db_only = 0u64;
+    for r in rows.iter() {
+        if r.exportable && !targets.contains(&r.id) {
+            db_only = db_only.saturating_add(1);
+        }
+    }
+    let needs_flush = older > 0 || db_only > 0;
+
+    if !no_db {
+        let mut db = match locks.state.as_ref() {
+            Some(st) if !store::is_replaced(st) && st.olds.is_none() && !st.is_empty_db => sqlwrite::db_from_state(st),
+            _ => sqlwrite::db_empty(),
+        };
+        if created > 0 || updated > 0 || from_file {
+            let merged_src = match locks.state.as_ref().and_then(|st| store::merge::source(st, Some(&text), store::Use::Read, false)) {
+                Some(store::merge::Source::Rows(rows_jsonl, _)) => rows_jsonl,
+                _ => text.clone(),
+            };
+            let old_events = sqlwrite::db_rows(&db, "events").to_vec();
+            let old_cfg = sqlwrite::db_rows(&db, "config").to_vec();
+            let _ = sqlwrite::populate_from_jsonl(&mut db, &merged_src, &now_db, cfg_prefix.as_deref(), false);
+            sqlwrite::db_set_rows(&mut db, "events", old_events);
+            if !old_cfg.is_empty() {
+                sqlwrite::db_set_rows(&mut db, "config", old_cfg);
+            }
+        }
+        sqlwrite::db_set_metadata(&mut db, b"jsonl_content_hash", &store::file_hash(&text));
+        sqlwrite::db_set_metadata(&mut db, b"last_import_time", &now_db);
+        if needs_flush {
+            sqlwrite::db_set_metadata(&mut db, b"needs_flush", b"true");
+        }
+        if !sqlwrite::db_save(&mut db, "beads.db") {
+            return fail("error: failed to write .beads/beads.db\n", 7);
+        }
+    }
+    let out = reconcile_apply_text(
+        quiet, all.len() as u64, ephemeral, created, updated, equal, older, tomb, db_only, events,
+        rel_labels, rel_deps, rel_comments, 0, hash_matches, true, needs_flush,
+    );
+    write_out(&out)
+}
+
+/// Handles `sync --merge` (settled, `--force-db`, `--force-jsonl`, `--force`, DISC-060).
+#[unconfined]
+#[partial]
+pub fn run_merge(
+    json: bool,
+    quiet: bool,
+    no_db: bool,
+    force: bool,
+    force_db: bool,
+    force_jsonl: bool,
+    wait: u64,
+    asked_now: Option<write::Moment>,
+    db_arg: Option<&Path>,
+) -> u8 {
+    let Some(target) = dbpath::enter(db_arg) else {
+        return fail("error: no .beads/ here or in a folder above\n", 7);
+    };
+    if !target.is_standard {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if setup::is_unloadable_db(setup::Kind::Write, target.has_cli_db, target.derived_from_cli, None) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if !no_db && store::is_hidden("beads.db") {
+        return fail(SHUT, 7);
+    }
+    let Some(workspace) = write::workspace_locked(wait) else {
+        return fail(LOCKED, 7);
+    };
+    if setup::is_set_up_otherwise_db(setup::Kind::Write, target.has_cli_db, target.derived_from_cli, None) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let Some(mut locks) = write::locked(workspace, wait, no_db, true, false, false) else {
+        return fail(LOCKED, 7);
+    };
+    if store::is_no_file(".beads/issues.jsonl") || setup::is_ruled(false) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let Ok(file_opt) = file_there() else {
+        return fail("error: cannot read .beads/issues.jsonl\n", 7);
+    };
+    let file_lock_ok = match &file_opt {
+        Some(t) => write::file_locked(&mut locks, wait, t),
+        None => write::takes_file(&mut locks, wait),
+    };
+    if !file_lock_ok {
+        return fail(LOCKED, 7);
+    }
+    write::take_base_lock(wait);
+    let at = write::now(asked_now);
+    let Some(now_db) = write::stamp_of(at) else {
+        return fail("error: the clock doesn't give a date\n", 7);
+    };
+    let cfg_prefix = match write::prefix(locks.state.as_ref()) {
+        Ok(p) => p,
+        Err(()) => None,
+    };
+    let retention = setup::retention_days();
+
+    let mut db = match locks.state.as_ref() {
+        Some(st) if !store::is_replaced(st) && st.olds.is_none() => sqlwrite::db_from_state(st),
+        _ => {
+            let mut fresh = sqlwrite::db_empty();
+            let src = file_opt.as_deref().unwrap_or(b"");
+            let _ = sqlwrite::populate_from_jsonl(&mut fresh, src, &now_db, cfg_prefix.as_deref(), false);
+            fresh
+        }
+    };
+    let base_opt = match fs::read(".beads/beads.base.jsonl") {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return fail("error: cannot read .beads/beads.base.jsonl\n", 7),
+    };
+    let Some(right_bytes) = &file_opt else {
+        if !force_db && !force_jsonl {
+            return fail("error: issues.jsonl is missing\n", 7);
+        }
+        return fail("error: merge without issues.jsonl is not ported (DISC-060)\n", 7);
+    };
+    if has_mark(right_bytes) {
+        return fail("error: .beads/issues.jsonl contains conflict markers\n", 7);
+    }
+    let Some(left_exp) = sqlwrite::export_db_jsonl(&db, at.seconds, None) else {
+        return fail(UNSURE, 7);
+    };
+    let Ok(right_issues) = beads_rattle::fast::read(right_bytes) else {
+        return fail("error: cannot parse .beads/issues.jsonl\n", 7);
+    };
+    let right_kept = kept(right_issues);
+    let Ok(left_issues) = beads_rattle::fast::read(&left_exp.file) else {
+        return fail(UNSURE, 7);
+    };
+    let left_kept = kept(left_issues);
+
+    let resolution: &[u8] = if force_db {
+        b"force-db"
+    } else if force_jsonl {
+        b"force-jsonl"
+    } else if force {
+        b"force-newer"
+    } else {
+        b"manual"
+    };
+
+    let mut base_ids: HashSet<Vec<u8>> = HashSet::new();
+    if let Some(base_bytes) = &base_opt {
+        if let Ok(bi) = beads_rattle::fast::read(base_bytes) {
+            for one in bi.iter() {
+                base_ids.insert(one.id.clone());
+            }
+        }
+    }
+
+    // Build merged database + notes
+    let mut notes: Vec<Named> = Vec::new();
+    if base_opt.is_none() && (force_db || force_jsonl) {
+        let mut right_map: HashSet<Vec<u8>> = HashSet::new();
+        for it in right_kept.iter() {
+            right_map.insert(it.id.clone());
+        }
+        let note_text: &[u8] = if force_db {
+            b"Convergent creation - kept local"
+        } else {
+            b"Convergent creation - kept external"
+        };
+        if force_jsonl {
+            let _ = sqlwrite::populate_from_jsonl(&mut db, right_bytes, &now_db, cfg_prefix.as_deref(), false);
+        }
+        let mut shared_ids: Vec<Vec<u8>> = Vec::new();
+        for it in left_kept.iter() {
+            if right_map.contains(&it.id) {
+                shared_ids.push(it.id.clone());
+            }
+        }
+        shared_ids.sort_unstable();
+        let mut cmts = sqlwrite::db_rows(&db, "comments").to_vec();
+        let mut next_cid = sqlwrite::db_next_autoincrement(&db, "comments");
+        let mut irows = sqlwrite::db_rows(&db, "issues").to_vec();
+        for sid in shared_ids.iter() {
+            notes.push(Named { key: sid.clone(), text: note_text.to_vec() });
+            cmts.push(store::Row {
+                number: next_cid,
+                values: vec![
+                    store::Value::Null,
+                    store::Value::Text(sid.clone()),
+                    store::Value::Text(b"br-sync".to_vec()),
+                    store::Value::Text(note_text.to_vec()),
+                    store::Value::Text(now_db.clone()),
+                ],
+            });
+            next_cid = next_cid.saturating_add(1);
+            for r in irows.iter_mut() {
+                if store::text_of(&r.values, 0) == Some(sid.as_slice()) {
+                    if let Some(slot) = r.values.get_mut(15) {
+                        *slot = store::Value::Text(now_db.clone());
+                    }
+                }
+            }
+        }
+        sqlwrite::db_set_rows(&mut db, "issues", irows);
+        sqlwrite::db_set_rows(&mut db, "comments", cmts);
+        if next_cid > 1 {
+            sqlwrite::db_set_sequence(&mut db, b"comments", next_cid.wrapping_sub(1));
+        }
+    } else if base_opt.is_some() {
+        // Settled / identical case: base == left == right (or merge without conflict).
+        let mut left_ids: Vec<Vec<u8>> = Vec::new();
+        for i in left_kept.iter() {
+            left_ids.push(i.id.clone());
+        }
+        let mut right_ids: Vec<Vec<u8>> = Vec::new();
+        for i in right_kept.iter() {
+            right_ids.push(i.id.clone());
+        }
+        left_ids.sort_unstable();
+        right_ids.sort_unstable();
+        if left_ids != right_ids && !force_db && !force_jsonl {
+            return fail("error: merge conflicts require --force-db or --force-jsonl (DISC-060)\n", 7);
+        }
+        if force_jsonl {
+            let _ = sqlwrite::populate_from_jsonl(&mut db, right_bytes, &now_db, cfg_prefix.as_deref(), false);
+        }
+    } else {
+        return fail("error: beads.base.jsonl is missing; pass --force-db or --force-jsonl\n", 7);
+    }
+
+    let Some(final_exp) = sqlwrite::export_db_jsonl(&db, at.seconds, retention) else {
+        return fail(UNSURE, 7);
+    };
+    if !write::back_up(at, right_bytes) || !write::replace(&final_exp.file) || !write::write_base(&final_exp.file, wait) {
+        return fail("error: could not write merged JSONL or base snapshot\n", 7);
+    }
+    if !no_db {
+        sqlwrite::db_set_rows(&mut db, "dirty_issues", Vec::new());
+        sqlwrite::db_set_metadata(&mut db, b"needs_flush", b"false");
+        sqlwrite::db_set_metadata(&mut db, b"jsonl_content_hash", &store::file_hash(&final_exp.file));
+        sqlwrite::db_set_metadata(&mut db, b"last_export_time", &now_db);
+        if !sqlwrite::db_save(&mut db, "beads.db") {
+            return fail("error: failed to write .beads/beads.db\n", 7);
+        }
+    }
+    let out = merge_answer(json, quiet, resolution, final_exp.issues, 0, &notes);
+    write_out(&out)
+}
+
+/// Handles `sync --witness -q` (DISC-060).
+#[unconfined]
+#[partial]
+pub fn run_witness_quiet(db_arg: Option<&Path>) -> u8 {
+    let Some(target) = dbpath::enter(db_arg) else {
+        return fail("error: no .beads/ here or in a folder above\n", 7);
+    };
+    if !target.is_standard {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if setup::is_set_up_otherwise_db(setup::Kind::Read, target.has_cli_db, target.derived_from_cli, None)
+        || store::is_no_file(".beads/issues.jsonl")
+    {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let Ok(Some(text)) = file_there() else {
+        return fail("error: .beads/issues.jsonl not found\n", 7);
+    };
+    if has_mark(&text) {
+        return fail("error: .beads/issues.jsonl contains conflict markers\n", 7);
+    }
+    if let Ok(meta) = fs::symlink_metadata(".beads/beads.base.jsonl") {
+        if !meta.file_type().is_file() {
+            return fail("error: beads.base.jsonl must be a regular file\n", 7);
+        }
+    }
+    0
+}
+
+/// Handles `sync --migrate-source-repo-path -q` (DISC-060).
+#[unconfined]
+#[partial]
+pub fn run_migrate_source_repo_path_quiet(
+    no_db: bool,
+    wait: u64,
+    asked_now: Option<write::Moment>,
+    db_arg: Option<&Path>,
+) -> u8 {
+    let Some(target) = dbpath::enter(db_arg) else {
+        return fail("error: no .beads/ here or in a folder above\n", 7);
+    };
+    if !target.is_standard {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if setup::is_unloadable_db(setup::Kind::Write, target.has_cli_db, target.derived_from_cli, None) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if !no_db && store::is_hidden("beads.db") {
+        return fail(SHUT, 7);
+    }
+    let Some(workspace) = write::workspace_locked(wait) else {
+        return fail(LOCKED, 7);
+    };
+    if setup::is_set_up_otherwise_db(setup::Kind::Write, target.has_cli_db, target.derived_from_cli, None) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let Some(mut locks) = write::locked(workspace, wait, no_db, true, false, false) else {
+        return fail(LOCKED, 7);
+    };
+    if store::is_no_file(".beads/issues.jsonl") || setup::is_ruled(false) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    if !write::takes_file(&mut locks, wait) {
+        return fail(LOCKED, 7);
+    }
+    let at = write::now(asked_now);
+    let Some(now_db) = write::stamp_of(at) else {
+        return fail("error: the clock doesn't give a date\n", 7);
+    };
+    if !no_db {
+        if let Some(st) = locks.state.as_ref() {
+            if !store::is_replaced(st) && st.olds.is_none() && !st.is_empty_db {
+                let mut db = sqlwrite::db_from_state(st);
+                let cwd_bytes = match fs::canonicalize(".") {
+                    Ok(p) => p.to_string_lossy().into_owned().into_bytes(),
+                    Err(_) => b".".to_vec(),
+                };
+                sqlwrite::normalize_source_repo_paths(&mut db, &cwd_bytes);
+                let _ = now_db;
+                if !sqlwrite::db_save(&mut db, "beads.db") {
+                    return fail("error: failed to write .beads/beads.db\n", 7);
+                }
+            }
+        }
+    }
+    0
+}
+
+// ---- 6. `doctor --repair-indexes`, `doctor undo`, `doctor migrate-schema heal` (DISC-070)
+
+#[unconfined]
+#[partial]
+pub fn run_doctor_repair_indexes(dry_run: bool, wait: u64, db_arg: Option<&Path>) -> u8 {
+    let Some(target) = dbpath::enter(db_arg) else {
+        return fail("error: no .beads/ here or in a folder above\n", 7);
+    };
+    if !target.is_standard {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let Some(workspace) = write::workspace_locked(wait) else {
+        return fail(LOCKED, 7);
+    };
+    let Some(locks) = write::locked(workspace, wait, false, true, false, true) else {
+        return fail(LOCKED, 7);
+    };
+    let db_path = match fs::canonicalize(".beads") {
+        Ok(dir) => format!("{}/beads.db", dir.to_string_lossy()),
+        Err(_) => ".beads/beads.db".to_string(),
+    };
+    if dry_run {
+        let out = doctor_repair_indexes_text(true, db_path.as_bytes(), 44);
+        return write_out(&out);
+    }
+    let Some(st) = locks.state.as_ref() else {
+        return fail("error: no database found to repair\n", 7);
+    };
+    if store::is_replaced(st) || st.olds.is_some() {
+        return fail("error: database schema must be healed before repairing indexes\n", 7);
+    }
+    // Snapshot beads.db -> beads.db.pre-repair-indexes (refusing symlink/non-file target).
+    let snap = ".beads/beads.db.pre-repair-indexes";
+    if store::is_no_file(snap) {
+        return fail("error: refusing to overwrite non-file pre-snapshot target\n", 7);
+    }
+    let Ok(orig) = fs::read(".beads/beads.db") else {
+        return fail("error: cannot read .beads/beads.db\n", 7);
+    };
+    let Ok(mut sf) = OpenOptions::new().create(true).write(true).truncate(true).open(snap) else {
+        return fail("error: cannot write pre-snapshot backup\n", 7);
+    };
+    if sf.write_all(&orig).is_err() || sf.sync_all().is_err() {
+        return fail("error: cannot write pre-snapshot backup\n", 7);
+    }
+    drop(sf);
+    let mut db = sqlwrite::db_from_state(st);
+    if !sqlwrite::db_save(&mut db, "beads.db") {
+        return fail("error: failed to rebuild database indexes\n", 7);
+    }
+    // 55 total indexes minus 11 sqlite_autoindex_* = 44 user indexes.
+    let out = doctor_repair_indexes_text(false, db_path.as_bytes(), 44);
+    write_out(&out)
+}
+
+#[unconfined]
+#[partial]
+pub fn run_doctor_undo(line: &Line, wait: u64, db_arg: Option<&Path>) -> u8 {
+    let mut dry_run = false;
+    let mut is_json = false;
+    for one in line.given.iter() {
+        if one.opt.key == Key::Json {
+            is_json = true;
+        } else if one.opt.name == "--dry-run" {
+            dry_run = true;
+        }
+    }
+    if is_json || !dry_run {
+        return fail("error: doctor undo live/json is not ported (DISC-070)\n", 7);
+    }
+    let Some(target) = dbpath::enter(db_arg) else {
+        return fail("error: no .beads/ here or in a folder above\n", 7);
+    };
+    if !target.is_standard {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let Some(workspace) = write::workspace_locked(wait) else {
+        return fail(LOCKED, 7);
+    };
+    let _locks = write::locked(workspace, wait, true, true, false, true);
+    let Some(req_id) = line.words.first() else {
+        return fail(USAGE, 2);
+    };
+    let runs_root = Path::new(".doctor/runs");
+    let run_id = if req_id == "latest" {
+        let Ok(entries) = fs::read_dir(runs_root) else {
+            return fail("error: no runs found in .doctor/runs/\n", 7);
+        };
+        let mut names: Vec<String> = Vec::new();
+        for entry in entries {
+            if let Ok(e) = entry {
+                if e.path().is_dir() {
+                    if let Ok(name) = e.file_name().into_string() {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+        names.sort_unstable();
+        match names.last() {
+            Some(n) => n.clone(),
+            None => return fail("error: no runs found in .doctor/runs/\n", 7),
+        }
+    } else {
+        if req_id.is_empty() || req_id.contains('/') || req_id.contains("..") {
+            return fail("error: invalid run-id\n", 7);
+        }
+        req_id.clone()
+    };
+    let run_dir = runs_root.join(&run_id);
+    if !run_dir.is_dir() {
+        return fail("error: run-id not found\n", 7);
+    }
+    let actions_path = run_dir.join("actions.jsonl");
+    let Ok(actions_bytes) = fs::read(&actions_path) else {
+        return fail("error: actions.jsonl missing or unreadable\n", 7);
+    };
+    let mut restored = 0u64;
+    let mut skipped = 0u64;
+    let mut failed = 0u64;
+    for raw in actions_bytes.split(|&b| b == 10) {
+        let trimmed = write::trimmed(raw);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts = parts_of_line(trimmed);
+        if parts.is_empty() {
+            failed = failed.saturating_add(1);
+        } else {
+            skipped = skipped.saturating_add(1);
+        }
+    }
+    let _ = &mut restored;
+    let out = doctor_undo_text(run_id.as_bytes(), restored, skipped, failed);
+    write_out(&out)
+}
+
+#[unconfined]
+#[partial]
+pub fn run_doctor_migrate_heal(line: &Line, wait: u64, asked_now: Option<write::Moment>, db_arg: Option<&Path>) -> u8 {
+    let mut dry_run = false;
+    let mut is_json = false;
+    let mut discard = false;
+    for one in line.given.iter() {
+        if one.opt.key == Key::Json {
+            is_json = true;
+        } else if one.opt.name == "--dry-run" {
+            dry_run = true;
+        } else if one.opt.name == "--discard-db-only" {
+            discard = true;
+        }
+    }
+    let Some(target) = dbpath::enter(db_arg) else {
+        return fail("error: no .beads/ here or in a folder above\n", 7);
+    };
+    if !target.is_standard {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let Some(workspace) = write::workspace_locked(wait) else {
+        return fail(LOCKED, 7);
+    };
+    let Some(mut locks) = write::locked(workspace, wait, false, true, false, true) else {
+        return fail(LOCKED, 7);
+    };
+    let Some(ver) = store::schema_version("beads.db") else {
+        return fail("error: cannot inspect .beads/beads.db schema\n", 7);
+    };
+    if ver >= 19 {
+        let out = doctor_heal_answer(is_json, dry_run, None, 0, 0, b"");
+        return write_out(&out);
+    }
+    if ver >= 13 || is_json || discard {
+        return fail("error: doctor migrate-schema heal for schema >= 13 or --json is not ported (DISC-070)\n", 7);
+    }
+    let Ok(Some(text)) = file_there() else {
+        return fail("error: .beads/issues.jsonl required to heal schema < 13\n", 7);
+    };
+    if !write::file_locked(&mut locks, wait, &text) {
+        return fail(LOCKED, 7);
+    }
+    let Some(st) = locks.state.as_ref() else {
+        return fail(UNSURE, 7);
+    };
+    let Some(olds) = &st.olds else {
+        return fail("error: stale database contains unreadable or unowned rows\n", 7);
+    };
+    if !store::old::is_carried(olds, &text) {
+        return fail("error: stale database has db-only rows missing from issues.jsonl\n", 7);
+    }
+    let Ok(all) = beads_rattle::fast::read(&text) else {
+        return fail("error: cannot parse .beads/issues.jsonl\n", 7);
+    };
+    let db_count = olds.len() as u64;
+    let jsonl_count = all.len() as u64;
+    let rec_path = match fs::canonicalize(".beads") {
+        Ok(dir) => format!("{}/.br_recovery", dir.to_string_lossy()),
+        Err(_) => ".beads/.br_recovery".to_string(),
+    };
+    if dry_run {
+        let out = doctor_heal_answer(false, true, Some(ver as u64), db_count, jsonl_count, rec_path.as_bytes());
+        return write_out(&out);
+    }
+    let at = write::now(asked_now);
+    let Some(now_db) = write::stamp_of(at) else {
+        return fail("error: the clock doesn't give a date\n", 7);
+    };
+    let cfg_prefix = match write::prefix(Some(st)) {
+        Ok(p) => p,
+        Err(()) => None,
+    };
+    let mut fresh = sqlwrite::db_empty();
+    if !sqlwrite::populate_from_jsonl(&mut fresh, &text, &now_db, cfg_prefix.as_deref(), false) {
+        return fail("error: failed to rebuild .beads/beads.db\n", 7);
+    }
+    if !sqlwrite::db_save(&mut fresh, "beads.db") {
+        return fail("error: failed to write .beads/beads.db\n", 7);
+    }
+    let out = doctor_heal_answer(false, false, Some(ver as u64), db_count, jsonl_count, rec_path.as_bytes());
+    write_out(&out)
+}

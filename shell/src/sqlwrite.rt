@@ -1,0 +1,2169 @@
+//! The ONE SQLite 3 page writer for `beads_rattle` (S42), standing beside `store.rt` (the reader).
+//!
+//! Writes standards-compliant SQLite 3 files (4096-byte pages, rollback journal mode 1/1, `user_version = 19`,
+//! `schema_format = 4`, `schema_cookie = 62`, exact 73-row schema-19 `sqlite_master` matching `store::OWN_ROWS`,
+//! and all 55 indexes rebuilt deterministically via `store::INDEXES` and `store::is_taken`).
+//! Every write is atomic: temp file -> sync -> rename -> remove stale WAL/SHM/cert sidecars.
+
+use crate::store::{
+    self, date_shown, date_written, is_taken, link_shown, push_key, text_of, Row, State, Value, INDEXES, NUMBER, SCHEMA,
+    WITNESS,
+};
+use crate::write;
+use beads_rattle::answer::{
+    push_always, push_behind, push_count, push_listed, push_name, push_number, push_plain, push_quoted,
+};
+use beads_rattle::fields::{find, flag_in, text_in};
+use beads_rattle::issues::{kept, kind_of, priority_in, reference_in, status_in};
+use beads_rattle::json::parts_of;
+use beads_rattle::record::{after_line, first_line, parts_of_line};
+use beads_rattle::text::{contains, is_same, lowered};
+use beads_rattle::Part;
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions, Permissions};
+use std::io::Write as _;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+const PAGE_SIZE: usize = 4096;
+const USABLE: usize = 4096;
+const SCHEMA_COOKIE: u32 = 62;
+const SQLITE_VERSION: u32 = 3052000;
+const TO_1970: u64 = 865565 * 86400;
+
+/// One row of `sqlite_master` for schema 19 (verbatim from `br` 0.7.6 `clean/beads.db`).
+struct MasterEntry {
+    kind: &'static str,
+    name: &'static str,
+    tbl: &'static str,
+    sql: Option<&'static str>,
+}
+
+const MASTER_19: [MasterEntry; 73] = [
+    MasterEntry {
+        kind: "table",
+        name: "issues",
+        tbl: "issues",
+        sql: Some(
+            "CREATE TABLE issues (\n        id TEXT PRIMARY KEY,\n        content_hash TEXT,\n        title TEXT NOT NULL CHECK(length(title) <= 500),\n        description TEXT NOT NULL DEFAULT '',\n        design TEXT NOT NULL DEFAULT '',\n        acceptance_criteria TEXT NOT NULL DEFAULT '',\n        notes TEXT NOT NULL DEFAULT '',\n        status TEXT NOT NULL DEFAULT 'open',\n        priority INTEGER NOT NULL DEFAULT 2 CHECK(priority >= 0 AND priority <= 4),\n        issue_type TEXT NOT NULL DEFAULT 'task',\n        assignee TEXT,\n        owner TEXT DEFAULT '',\n        estimated_minutes INTEGER,\n        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,\n        created_by TEXT DEFAULT '',\n        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,\n        closed_at DATETIME,\n        close_reason TEXT DEFAULT '',\n        closed_by_session TEXT DEFAULT '',\n        due_at DATETIME,\n        defer_until DATETIME,\n        external_ref TEXT,\n        source_system TEXT DEFAULT '',\n        source_repo TEXT NOT NULL DEFAULT '.',\n        deleted_at DATETIME,\n        deleted_by TEXT DEFAULT '',\n        delete_reason TEXT DEFAULT '',\n        original_type TEXT DEFAULT '',\n        compaction_level INTEGER DEFAULT 0,\n        compacted_at DATETIME,\n        compacted_at_commit TEXT,\n        original_size INTEGER,\n        sender TEXT DEFAULT '',\n        ephemeral INTEGER NOT NULL DEFAULT 0,\n        pinned INTEGER NOT NULL DEFAULT 0,\n        is_template INTEGER NOT NULL DEFAULT 0,\n        -- The repo-path column is appended at the end (after the template\n        -- flag) to match the position SQLite assigns to ALTER TABLE ADD\n        -- COLUMN on existing DBs. This keeps `EXPECTED_ISSUE_COLUMN_ORDER`\n        -- consistent for both freshly-created and migrated databases.\n        -- Column names are deliberately not repeated in these comments:\n        -- fsqlite 0.3+ stores the CREATE TABLE text faithfully (comments\n        -- included), and schema audits count declaration tokens. See #289.\n        source_repo_path TEXT,\n        -- agent_context (schema v11, #297) carries canonical-JSON governing\n        -- instructions inherited by descendants on br update --status\n        -- in_progress / --claim and br show. The on-disk shape is a JSON\n        -- string; serde_json validation happens at the CLI boundary so the\n        -- column itself stays a TEXT bag. NULL means no inherited context;\n        -- emission for descendants silently skips ancestors with NULL.\n        agent_context TEXT,\n        prerequisites TEXT NOT NULL DEFAULT '',\n        CHECK (\n            (status = 'closed' AND closed_at IS NOT NULL) OR\n            (status = 'tombstone') OR\n            (status NOT IN ('closed', 'tombstone') AND closed_at IS NULL)\n        )\n    )",
+        ),
+    },
+    MasterEntry { kind: "index", name: "sqlite_autoindex_issues_1", tbl: "issues", sql: None },
+    MasterEntry { kind: "index", name: "idx_issues_status", tbl: "issues", sql: Some("CREATE INDEX idx_issues_status ON issues(status)") },
+    MasterEntry { kind: "index", name: "idx_issues_priority", tbl: "issues", sql: Some("CREATE INDEX idx_issues_priority ON issues(priority)") },
+    MasterEntry { kind: "index", name: "idx_issues_issue_type", tbl: "issues", sql: Some("CREATE INDEX idx_issues_issue_type ON issues(issue_type)") },
+    MasterEntry { kind: "index", name: "idx_issues_assignee", tbl: "issues", sql: Some("CREATE INDEX idx_issues_assignee ON issues(assignee) WHERE assignee IS NOT NULL") },
+    MasterEntry { kind: "index", name: "idx_issues_created_at", tbl: "issues", sql: Some("CREATE INDEX idx_issues_created_at ON issues(created_at)") },
+    MasterEntry { kind: "index", name: "idx_issues_updated_at", tbl: "issues", sql: Some("CREATE INDEX idx_issues_updated_at ON issues(updated_at)") },
+    MasterEntry { kind: "index", name: "idx_issues_content_hash", tbl: "issues", sql: Some("CREATE INDEX idx_issues_content_hash ON issues(content_hash)") },
+    MasterEntry { kind: "index", name: "idx_issues_external_ref_unique", tbl: "issues", sql: Some("CREATE UNIQUE INDEX idx_issues_external_ref_unique ON issues(external_ref) WHERE external_ref IS NOT NULL") },
+    MasterEntry { kind: "index", name: "idx_issues_ephemeral", tbl: "issues", sql: Some("CREATE INDEX idx_issues_ephemeral ON issues(ephemeral) WHERE ephemeral = 1") },
+    MasterEntry { kind: "index", name: "idx_issues_pinned", tbl: "issues", sql: Some("CREATE INDEX idx_issues_pinned ON issues(pinned) WHERE pinned = 1") },
+    MasterEntry { kind: "index", name: "idx_issues_tombstone", tbl: "issues", sql: Some("CREATE INDEX idx_issues_tombstone ON issues(status) WHERE status = 'tombstone'") },
+    MasterEntry { kind: "index", name: "idx_issues_due_at", tbl: "issues", sql: Some("CREATE INDEX idx_issues_due_at ON issues(due_at) WHERE due_at IS NOT NULL") },
+    MasterEntry { kind: "index", name: "idx_issues_defer_until", tbl: "issues", sql: Some("CREATE INDEX idx_issues_defer_until ON issues(defer_until) WHERE defer_until IS NOT NULL") },
+    MasterEntry { kind: "index", name: "idx_issues_ready", tbl: "issues", sql: Some("CREATE INDEX idx_issues_ready\n        ON issues(status, priority, created_at)\n        WHERE status = 'open'\n        AND ephemeral = 0\n        AND pinned = 0\n        AND is_template = 0") },
+    MasterEntry { kind: "index", name: "idx_issues_status_priority_created", tbl: "issues", sql: Some("CREATE INDEX idx_issues_status_priority_created\n        ON issues(status, priority, created_at)") },
+    MasterEntry { kind: "index", name: "idx_issues_list_active_order", tbl: "issues", sql: Some("CREATE INDEX idx_issues_list_active_order\n        ON issues(priority, created_at)\n        WHERE status NOT IN ('closed', 'tombstone')\n        AND (is_template = 0 OR is_template IS NULL)") },
+    MasterEntry {
+        kind: "table",
+        name: "dependencies",
+        tbl: "dependencies",
+        sql: Some("CREATE TABLE dependencies (\n        issue_id TEXT NOT NULL,\n        depends_on_id TEXT NOT NULL,\n        type TEXT NOT NULL DEFAULT 'blocks',\n        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,\n        created_by TEXT NOT NULL DEFAULT '',\n        metadata TEXT DEFAULT '{}',\n        thread_id TEXT DEFAULT '',\n        PRIMARY KEY (issue_id, depends_on_id, type),\n        FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE\n        -- Note: depends_on_id FK intentionally removed to allow external issue references\n    )"),
+    },
+    MasterEntry { kind: "index", name: "sqlite_autoindex_dependencies_1", tbl: "dependencies", sql: None },
+    MasterEntry { kind: "index", name: "idx_dependencies_issue", tbl: "dependencies", sql: Some("CREATE INDEX idx_dependencies_issue ON dependencies(issue_id)") },
+    MasterEntry { kind: "index", name: "idx_dependencies_depends_on", tbl: "dependencies", sql: Some("CREATE INDEX idx_dependencies_depends_on ON dependencies(depends_on_id)") },
+    MasterEntry { kind: "index", name: "idx_dependencies_type", tbl: "dependencies", sql: Some("CREATE INDEX idx_dependencies_type ON dependencies(type)") },
+    MasterEntry { kind: "index", name: "idx_dependencies_depends_on_type", tbl: "dependencies", sql: Some("CREATE INDEX idx_dependencies_depends_on_type ON dependencies(depends_on_id, type)") },
+    MasterEntry { kind: "index", name: "idx_dependencies_thread", tbl: "dependencies", sql: Some("CREATE INDEX idx_dependencies_thread ON dependencies(thread_id) WHERE thread_id != ''") },
+    MasterEntry { kind: "index", name: "idx_dependencies_blocking", tbl: "dependencies", sql: Some("CREATE INDEX idx_dependencies_blocking\n        ON dependencies(depends_on_id, issue_id)\n        WHERE (type = 'blocks' OR type = 'parent-child' OR type = 'conditional-blocks' OR type = 'waits-for')") },
+    MasterEntry {
+        kind: "table",
+        name: "labels",
+        tbl: "labels",
+        sql: Some("CREATE TABLE labels (\n        issue_id TEXT NOT NULL,\n        label TEXT NOT NULL,\n        PRIMARY KEY (issue_id, label),\n        FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE\n    )"),
+    },
+    MasterEntry { kind: "index", name: "sqlite_autoindex_labels_1", tbl: "labels", sql: None },
+    MasterEntry { kind: "index", name: "idx_labels_label", tbl: "labels", sql: Some("CREATE INDEX idx_labels_label ON labels(label)") },
+    MasterEntry { kind: "index", name: "idx_labels_issue", tbl: "labels", sql: Some("CREATE INDEX idx_labels_issue ON labels(issue_id)") },
+    MasterEntry {
+        kind: "table",
+        name: "comments",
+        tbl: "comments",
+        sql: Some("CREATE TABLE comments (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        issue_id TEXT NOT NULL,\n        author TEXT NOT NULL,\n        text TEXT NOT NULL,\n        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,\n        FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE\n    )"),
+    },
+    MasterEntry { kind: "index", name: "idx_comments_issue", tbl: "comments", sql: Some("CREATE INDEX idx_comments_issue ON comments(issue_id)") },
+    MasterEntry { kind: "index", name: "idx_comments_created_at", tbl: "comments", sql: Some("CREATE INDEX idx_comments_created_at ON comments(created_at)") },
+    MasterEntry { kind: "table", name: "sqlite_sequence", tbl: "sqlite_sequence", sql: Some("CREATE TABLE sqlite_sequence(name,seq)") },
+    MasterEntry {
+        kind: "table",
+        name: "events",
+        tbl: "events",
+        sql: Some("CREATE TABLE events (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        issue_id TEXT NOT NULL,\n        event_type TEXT NOT NULL,\n        actor TEXT NOT NULL DEFAULT '',\n        old_value TEXT,\n        new_value TEXT,\n        comment TEXT,\n        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,\n        -- Tier 1 attribution captured on status-mutating commands (issue #312,\n        -- Layer 3 capture-only). Self-reported agent/harness/model identity is\n        -- recorded as an audit trail ONLY — never gated/enforced on. All three\n        -- are nullable so events without attribution (the common case) and\n        -- older databases stay valid. Like `close_metadata` attribution these\n        -- columns are DB-only and are not part of the JSONL sync surface.\n        agent_name TEXT,\n        harness TEXT,\n        model TEXT,\n        FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE\n    )"),
+    },
+    MasterEntry { kind: "index", name: "idx_events_issue", tbl: "events", sql: Some("CREATE INDEX idx_events_issue ON events(issue_id)") },
+    MasterEntry { kind: "index", name: "idx_events_type", tbl: "events", sql: Some("CREATE INDEX idx_events_type ON events(event_type)") },
+    MasterEntry { kind: "index", name: "idx_events_created_at", tbl: "events", sql: Some("CREATE INDEX idx_events_created_at ON events(created_at)") },
+    MasterEntry { kind: "index", name: "idx_events_actor", tbl: "events", sql: Some("CREATE INDEX idx_events_actor ON events(actor) WHERE actor != ''") },
+    MasterEntry { kind: "table", name: "config", tbl: "config", sql: Some("CREATE TABLE config (\n        key TEXT NOT NULL,\n        value TEXT NOT NULL\n    )") },
+    MasterEntry { kind: "index", name: "idx_config_key", tbl: "config", sql: Some("CREATE INDEX idx_config_key ON config(key)") },
+    MasterEntry { kind: "table", name: "metadata", tbl: "metadata", sql: Some("CREATE TABLE metadata (\n        key TEXT NOT NULL,\n        value TEXT NOT NULL\n    )") },
+    MasterEntry { kind: "index", name: "idx_metadata_key", tbl: "metadata", sql: Some("CREATE INDEX idx_metadata_key ON metadata(key)") },
+    MasterEntry {
+        kind: "table",
+        name: "dirty_issues",
+        tbl: "dirty_issues",
+        sql: Some("CREATE TABLE dirty_issues (\n        issue_id TEXT PRIMARY KEY,\n        marked_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,\n        FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE\n    )"),
+    },
+    MasterEntry { kind: "index", name: "sqlite_autoindex_dirty_issues_1", tbl: "dirty_issues", sql: None },
+    MasterEntry { kind: "index", name: "idx_dirty_issues_marked_at", tbl: "dirty_issues", sql: Some("CREATE INDEX idx_dirty_issues_marked_at ON dirty_issues(marked_at)") },
+    MasterEntry {
+        kind: "table",
+        name: "export_hashes",
+        tbl: "export_hashes",
+        sql: Some("CREATE TABLE export_hashes (\n        issue_id TEXT PRIMARY KEY,\n        content_hash TEXT NOT NULL,\n        exported_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,\n        FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE\n    )"),
+    },
+    MasterEntry { kind: "index", name: "sqlite_autoindex_export_hashes_1", tbl: "export_hashes", sql: None },
+    MasterEntry {
+        kind: "table",
+        name: "blocked_issues_cache",
+        tbl: "blocked_issues_cache",
+        sql: Some("CREATE TABLE blocked_issues_cache (\n        issue_id TEXT PRIMARY KEY,\n        blocked_by TEXT NOT NULL,\n        blocked_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,\n        FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE\n    )"),
+    },
+    MasterEntry { kind: "index", name: "sqlite_autoindex_blocked_issues_cache_1", tbl: "blocked_issues_cache", sql: None },
+    MasterEntry { kind: "index", name: "idx_blocked_cache_blocked_at", tbl: "blocked_issues_cache", sql: Some("CREATE INDEX idx_blocked_cache_blocked_at ON blocked_issues_cache(blocked_at)") },
+    MasterEntry {
+        kind: "table",
+        name: "child_counters",
+        tbl: "child_counters",
+        sql: Some("CREATE TABLE child_counters (\n        parent_id TEXT PRIMARY KEY,\n        last_child INTEGER NOT NULL DEFAULT 0,\n        FOREIGN KEY (parent_id) REFERENCES issues(id) ON DELETE CASCADE\n    )"),
+    },
+    MasterEntry { kind: "index", name: "sqlite_autoindex_child_counters_1", tbl: "child_counters", sql: None },
+    MasterEntry {
+        kind: "table",
+        name: "close_metadata",
+        tbl: "close_metadata",
+        sql: Some("CREATE TABLE close_metadata (\n        issue_id TEXT PRIMARY KEY,\n        closed_by_agent_name TEXT,\n        closed_by_harness TEXT,\n        closed_by_model TEXT,\n        bypassed_policy INTEGER NOT NULL DEFAULT 0,\n        bypass_reason TEXT,\n        policy_gates_fired TEXT,\n        recorded_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,\n        FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE\n    )"),
+    },
+    MasterEntry { kind: "index", name: "sqlite_autoindex_close_metadata_1", tbl: "close_metadata", sql: None },
+    MasterEntry { kind: "index", name: "idx_close_metadata_recorded_at", tbl: "close_metadata", sql: Some("CREATE INDEX idx_close_metadata_recorded_at ON close_metadata(recorded_at)") },
+    MasterEntry { kind: "index", name: "idx_close_metadata_bypassed", tbl: "close_metadata", sql: Some("CREATE INDEX idx_close_metadata_bypassed\n        ON close_metadata(bypassed_policy)\n        WHERE bypassed_policy = 1") },
+    MasterEntry {
+        kind: "table",
+        name: "gate_results",
+        tbl: "gate_results",
+        sql: Some("CREATE TABLE gate_results (\n        issue_id TEXT NOT NULL,\n        gate TEXT NOT NULL,\n        provider TEXT NOT NULL,\n        passed INTEGER NOT NULL DEFAULT 0,\n        note TEXT,\n        recorded_by TEXT,\n        recorded_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,\n        PRIMARY KEY (issue_id, gate, provider),\n        FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE\n    )"),
+    },
+    MasterEntry { kind: "index", name: "sqlite_autoindex_gate_results_1", tbl: "gate_results", sql: None },
+    MasterEntry { kind: "index", name: "idx_gate_results_issue", tbl: "gate_results", sql: Some("CREATE INDEX idx_gate_results_issue ON gate_results(issue_id)") },
+    MasterEntry {
+        kind: "table",
+        name: "gate_result_history",
+        tbl: "gate_result_history",
+        sql: Some("CREATE TABLE gate_result_history (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        issue_id TEXT NOT NULL,\n        from_status TEXT NOT NULL,\n        to_status TEXT NOT NULL,\n        status_revision INTEGER NOT NULL,\n        gate TEXT NOT NULL,\n        provider TEXT NOT NULL,\n        passed INTEGER NOT NULL DEFAULT 0,\n        note TEXT,\n        recorded_by TEXT,\n        recorded_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,\n        FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE\n    )"),
+    },
+    MasterEntry { kind: "index", name: "idx_gate_result_history_issue", tbl: "gate_result_history", sql: Some("CREATE INDEX idx_gate_result_history_issue\n        ON gate_result_history(issue_id, id)") },
+    MasterEntry { kind: "index", name: "idx_gate_result_history_scope", tbl: "gate_result_history", sql: Some("CREATE INDEX idx_gate_result_history_scope\n        ON gate_result_history(issue_id, from_status, to_status, status_revision, id)") },
+    MasterEntry {
+        kind: "table",
+        name: "capacity_exemptions",
+        tbl: "capacity_exemptions",
+        sql: Some("CREATE TABLE capacity_exemptions (\n        issue_id TEXT NOT NULL,\n        capacity_kind TEXT NOT NULL,\n        capacity_name TEXT NOT NULL,\n        provider TEXT NOT NULL,\n        reason TEXT NOT NULL,\n        granted_by TEXT NOT NULL,\n        granted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,\n        expires_at DATETIME,\n        ended_at DATETIME,\n        ended_action TEXT,\n        ended_by TEXT,\n        PRIMARY KEY (issue_id, capacity_kind, capacity_name),\n        FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE\n    )"),
+    },
+    MasterEntry { kind: "index", name: "sqlite_autoindex_capacity_exemptions_1", tbl: "capacity_exemptions", sql: None },
+    MasterEntry { kind: "index", name: "idx_capacity_exemptions_capacity", tbl: "capacity_exemptions", sql: Some("CREATE INDEX idx_capacity_exemptions_capacity\n        ON capacity_exemptions(capacity_kind, capacity_name)") },
+    MasterEntry {
+        kind: "table",
+        name: "capacity_exemption_history",
+        tbl: "capacity_exemption_history",
+        sql: Some("CREATE TABLE capacity_exemption_history (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        issue_id TEXT NOT NULL,\n        capacity_kind TEXT NOT NULL,\n        capacity_name TEXT NOT NULL,\n        action TEXT NOT NULL,\n        provider TEXT NOT NULL,\n        reason TEXT,\n        actor TEXT NOT NULL,\n        expires_at DATETIME,\n        recorded_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,\n        FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE\n    )"),
+    },
+    MasterEntry { kind: "index", name: "idx_capacity_exemption_history_issue", tbl: "capacity_exemption_history", sql: Some("CREATE INDEX idx_capacity_exemption_history_issue\n        ON capacity_exemption_history(issue_id, id)") },
+    MasterEntry {
+        kind: "table",
+        name: "capacity_occupancy",
+        tbl: "capacity_occupancy",
+        sql: Some("CREATE TABLE capacity_occupancy (\n        issue_id TEXT PRIMARY KEY,\n        actor TEXT,\n        agent_name TEXT,\n        harness TEXT,\n        session TEXT,\n        recorded_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,\n        FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE\n    )"),
+    },
+    MasterEntry { kind: "index", name: "sqlite_autoindex_capacity_occupancy_1", tbl: "capacity_occupancy", sql: None },
+    MasterEntry { kind: "index", name: "idx_capacity_occupancy_actor", tbl: "capacity_occupancy", sql: Some("CREATE INDEX idx_capacity_occupancy_actor\n        ON capacity_occupancy(actor) WHERE actor IS NOT NULL") },
+    MasterEntry { kind: "index", name: "idx_capacity_occupancy_harness", tbl: "capacity_occupancy", sql: Some("CREATE INDEX idx_capacity_occupancy_harness\n        ON capacity_occupancy(harness) WHERE harness IS NOT NULL") },
+    MasterEntry { kind: "index", name: "idx_capacity_occupancy_session", tbl: "capacity_occupancy", sql: Some("CREATE INDEX idx_capacity_occupancy_session\n        ON capacity_occupancy(session) WHERE session IS NOT NULL") },
+];
+
+// ---- Low-level SQLite 3 binary encoding
+
+fn copy_into(dst: &mut [u8], at: usize, src: &[u8]) {
+    let mut i = 0usize;
+    while i < src.len() {
+        if let (Some(slot), Some(&b)) = (dst.get_mut(at.wrapping_add(i)), src.get(i)) {
+            *slot = b;
+        }
+        i = i.wrapping_add(1);
+    }
+}
+
+fn put_be16(buf: &mut [u8], at: usize, v: u16) {
+    if let Some(slot) = buf.get_mut(at) {
+        *slot = ((v >> 8) & 0xff) as u8;
+    }
+    if let Some(slot) = buf.get_mut(at.wrapping_add(1)) {
+        *slot = (v & 0xff) as u8;
+    }
+}
+
+fn put_be32(buf: &mut [u8], at: usize, v: u32) {
+    if let Some(slot) = buf.get_mut(at) {
+        *slot = ((v >> 24) & 0xff) as u8;
+    }
+    if let Some(slot) = buf.get_mut(at.wrapping_add(1)) {
+        *slot = ((v >> 16) & 0xff) as u8;
+    }
+    if let Some(slot) = buf.get_mut(at.wrapping_add(2)) {
+        *slot = ((v >> 8) & 0xff) as u8;
+    }
+    if let Some(slot) = buf.get_mut(at.wrapping_add(3)) {
+        *slot = (v & 0xff) as u8;
+    }
+}
+
+fn push_be32(out: &mut Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 0xff) as u8);
+    out.push(((v >> 16) & 0xff) as u8);
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push((v & 0xff) as u8);
+}
+
+/// Encodes an unsigned 64-bit integer as a SQLite varint (exact inverse of `store::varint`).
+#[partial]
+fn push_varint(out: &mut Vec<u8>, v: u64) {
+    if v >= (1u64 << 56) {
+        out.push((((v >> 57) & 0x7f) as u8) | 0x80);
+        out.push((((v >> 50) & 0x7f) as u8) | 0x80);
+        out.push((((v >> 43) & 0x7f) as u8) | 0x80);
+        out.push((((v >> 36) & 0x7f) as u8) | 0x80);
+        out.push((((v >> 29) & 0x7f) as u8) | 0x80);
+        out.push((((v >> 22) & 0x7f) as u8) | 0x80);
+        out.push((((v >> 15) & 0x7f) as u8) | 0x80);
+        out.push((((v >> 8) & 0x7f) as u8) | 0x80);
+        out.push((v & 0xff) as u8);
+        return;
+    }
+    let mut parts: [u8; 8] = [0; 8];
+    let mut n = 0usize;
+    let mut cur = v;
+    loop {
+        if let Some(slot) = parts.get_mut(n) {
+            *slot = (cur & 0x7f) as u8;
+        }
+        n = n.wrapping_add(1);
+        cur >>= 7;
+        if cur == 0 || n == 8 {
+            break;
+        }
+    }
+    let mut i = n;
+    while i > 0 {
+        i = i.wrapping_sub(1);
+        let b = parts.get(i).copied().unwrap_or(0);
+        if i > 0 {
+            out.push(b | 0x80);
+        } else {
+            out.push(b);
+        }
+    }
+}
+
+#[partial]
+fn varint_len(v: u64) -> usize {
+    let mut tmp = Vec::new();
+    push_varint(&mut tmp, v);
+    tmp.len()
+}
+
+fn push_be_u64_bytes(body: &mut Vec<u8>, u: u64, nbytes: u8) {
+    if nbytes >= 8 { body.push(((u >> 56) & 0xff) as u8); }
+    if nbytes >= 7 { body.push(((u >> 48) & 0xff) as u8); }
+    if nbytes >= 6 { body.push(((u >> 40) & 0xff) as u8); }
+    if nbytes >= 5 { body.push(((u >> 32) & 0xff) as u8); }
+    if nbytes >= 4 { body.push(((u >> 24) & 0xff) as u8); }
+    if nbytes >= 3 { body.push(((u >> 16) & 0xff) as u8); }
+    if nbytes >= 2 { body.push(((u >> 8) & 0xff) as u8); }
+    if nbytes >= 1 { body.push((u & 0xff) as u8); }
+}
+
+#[partial]
+fn push_int(body: &mut Vec<u8>, types: &mut Vec<u8>, is_neg: bool, mag: u64) {
+    if !is_neg {
+        if mag == 0 {
+            push_varint(types, 8);
+        } else if mag == 1 {
+            push_varint(types, 9);
+        } else if mag <= 127 {
+            push_varint(types, 1);
+            push_be_u64_bytes(body, mag, 1);
+        } else if mag <= 32767 {
+            push_varint(types, 2);
+            push_be_u64_bytes(body, mag, 2);
+        } else if mag <= 8388607 {
+            push_varint(types, 3);
+            push_be_u64_bytes(body, mag, 3);
+        } else if mag <= 2147483647 {
+            push_varint(types, 4);
+            push_be_u64_bytes(body, mag, 4);
+        } else if mag <= 140737488355327 {
+            push_varint(types, 5);
+            push_be_u64_bytes(body, mag, 6);
+        } else {
+            push_varint(types, 6);
+            push_be_u64_bytes(body, mag, 8);
+        }
+    } else {
+        let u = 0u64.wrapping_sub(mag);
+        if mag == 0 {
+            push_varint(types, 8);
+        } else if mag <= 128 {
+            push_varint(types, 1);
+            push_be_u64_bytes(body, u, 1);
+        } else if mag <= 32768 {
+            push_varint(types, 2);
+            push_be_u64_bytes(body, u, 2);
+        } else if mag <= 8388608 {
+            push_varint(types, 3);
+            push_be_u64_bytes(body, u, 3);
+        } else if mag <= 2147483648 {
+            push_varint(types, 4);
+            push_be_u64_bytes(body, u, 4);
+        } else if mag <= 140737488355328 {
+            push_varint(types, 5);
+            push_be_u64_bytes(body, u, 6);
+        } else {
+            push_varint(types, 6);
+            push_be_u64_bytes(body, u, 8);
+        }
+    }
+}
+
+#[partial]
+fn encode_record(values: &[Value]) -> Vec<u8> {
+    let mut types = Vec::new();
+    let mut body = Vec::new();
+    for v in values.iter() {
+        match v {
+            Value::Null | Value::Other => push_varint(&mut types, 0),
+            Value::Number(n) => push_int(&mut body, &mut types, false, *n),
+            Value::Below(neg) => push_int(&mut body, &mut types, true, *neg),
+            Value::Text(bytes) => {
+                let st = 13u64.saturating_add((bytes.len() as u64).saturating_mul(2));
+                push_varint(&mut types, st);
+                body.extend_from_slice(bytes);
+            }
+        }
+    }
+    let mut hlen_bytes = 1usize;
+    let mut tries = 0usize;
+    while tries < 10 {
+        let total = types.len().saturating_add(hlen_bytes);
+        let need = varint_len(total as u64);
+        if need == hlen_bytes {
+            break;
+        }
+        hlen_bytes = need;
+        tries = tries.wrapping_add(1);
+    }
+    let mut out = Vec::new();
+    push_varint(&mut out, types.len().saturating_add(hlen_bytes) as u64);
+    out.extend_from_slice(&types);
+    out.extend_from_slice(&body);
+    out
+}
+
+// ---- Page allocator and B-tree writer (pure free functions)
+
+#[derive(Drop)]
+struct Pager {
+    pages: Vec<Vec<u8>>,
+}
+
+fn pager_new() -> Pager {
+    let mut p = Pager { pages: Vec::new() };
+    let _ = pager_alloc(&mut p); // Reserve page 1
+    p
+}
+
+fn pager_alloc(p: &mut Pager) -> usize {
+    p.pages.push(vec![0u8; PAGE_SIZE]);
+    p.pages.len()
+}
+
+fn pager_set(p: &mut Pager, number: usize, data: Vec<u8>) {
+    if let Some(slot) = p.pages.get_mut(number.wrapping_sub(1)) {
+        *slot = data;
+    }
+}
+
+const MOST_INDEX: usize = 985;
+const LEAST_INDEX: usize = 489;
+const MOST_TABLE: usize = 4061;
+const OVERFLOW_ROOM: usize = 4092;
+
+#[partial]
+fn cell_payload(p: &mut Pager, payload: &[u8], is_index: bool) -> Vec<u8> {
+    let total = payload.len();
+    let most = if is_index { MOST_INDEX } else { MOST_TABLE };
+    let local = if total <= most {
+        total
+    } else {
+        let more = LEAST_INDEX.saturating_add(total.saturating_sub(LEAST_INDEX) % OVERFLOW_ROOM);
+        if more <= most { more } else { LEAST_INDEX }
+    };
+    let mut out = payload.get(..local).unwrap_or(b"").to_vec();
+    if local < total {
+        let mut chunks: Vec<&[u8]> = Vec::new();
+        let mut at = local;
+        while at < total {
+            let next_at = at.saturating_add(OVERFLOW_ROOM);
+            let end = if next_at < total { next_at } else { total };
+            chunks.push(payload.get(at..end).unwrap_or(b""));
+            at = end;
+        }
+        let mut next_page = 0u32;
+        let mut idx = chunks.len();
+        while idx > 0 {
+            idx = idx.wrapping_sub(1);
+            let pnum = pager_alloc(p);
+            let mut page = vec![0u8; PAGE_SIZE];
+            put_be32(&mut page, 0, next_page);
+            if let Some(chunk) = chunks.get(idx) {
+                copy_into(&mut page, 4, chunk);
+            }
+            pager_set(p, pnum, page);
+            next_page = u32::try_from(pnum).unwrap_or(0);
+        }
+        push_be32(&mut out, next_page);
+    }
+    out
+}
+
+#[partial]
+fn make_btree_page(kind: u8, head: usize, right_child: Option<u32>, cells: &[Vec<u8>]) -> Vec<u8> {
+    let mut page = vec![0u8; PAGE_SIZE];
+    let is_interior = kind == 0x05 || kind == 0x02;
+    let hdr_len = if is_interior { 12usize } else { 8usize };
+    let ptr_start = head.saturating_add(hdr_len);
+    if let Some(slot) = page.get_mut(head) {
+        *slot = kind;
+    }
+    put_be16(&mut page, head.saturating_add(1), 0);
+    put_be16(&mut page, head.saturating_add(3), u16::try_from(cells.len()).unwrap_or(0));
+    if let Some(rc) = right_child {
+        put_be32(&mut page, head.saturating_add(8), rc);
+    }
+    let mut content = USABLE;
+    let mut i = 0usize;
+    for cell in cells.iter() {
+        content = content.saturating_sub(cell.len());
+        copy_into(&mut page, content, cell);
+        put_be16(&mut page, ptr_start.saturating_add(i.saturating_mul(2)), u16::try_from(content).unwrap_or(0));
+        i = i.wrapping_add(1);
+    }
+    let start_u16 = if content == 65536 { 0u16 } else { u16::try_from(content).unwrap_or(0) };
+    put_be16(&mut page, head.saturating_add(5), start_u16);
+    if let Some(slot) = page.get_mut(head.saturating_add(7)) {
+        *slot = 0;
+    }
+    page
+}
+
+#[partial]
+fn write_table_btree(p: &mut Pager, rows: &[Row], on_page_1: bool) -> usize {
+    let mut leaf_cells: Vec<(u64, Vec<u8>)> = Vec::new();
+    for row in rows.iter() {
+        let rec = encode_record(&row.values);
+        let mut cell = Vec::new();
+        push_varint(&mut cell, rec.len() as u64);
+        push_varint(&mut cell, row.number);
+        let stored = cell_payload(p, &rec, false);
+        cell.extend_from_slice(&stored);
+        leaf_cells.push((row.number, cell));
+    }
+    let root_cap = USABLE.saturating_sub(if on_page_1 { 108 } else { 8 });
+    let mut total_need = 0usize;
+    for (_, c) in leaf_cells.iter() {
+        total_need = total_need.saturating_add(c.len().saturating_add(2));
+    }
+    if total_need <= root_cap {
+        let mut raw = Vec::new();
+        for (_, c) in leaf_cells.iter() {
+            raw.push(c.clone());
+        }
+        let pnum = if on_page_1 { 1usize } else { pager_alloc(p) };
+        let page = make_btree_page(0x0d, if on_page_1 { 100 } else { 0 }, None, &raw);
+        pager_set(p, pnum, page);
+        return pnum;
+    }
+    let leaf_cap = USABLE.saturating_sub(8);
+    let mut children: Vec<(usize, u64)> = Vec::new();
+    let mut cur_cells: Vec<Vec<u8>> = Vec::new();
+    let mut cur_used = 0usize;
+    let mut last_rowid = 0u64;
+    for (rid, cell) in leaf_cells.iter() {
+        let need = cell.len().saturating_add(2);
+        if !cur_cells.is_empty() && cur_used.saturating_add(need) > leaf_cap {
+            let pnum = pager_alloc(p);
+            let page = make_btree_page(0x0d, 0, None, &cur_cells);
+            pager_set(p, pnum, page);
+            children.push((pnum, last_rowid));
+            cur_cells.clear();
+            cur_used = 0;
+        }
+        cur_cells.push(cell.clone());
+        cur_used = cur_used.saturating_add(need);
+        last_rowid = *rid;
+    }
+    if !cur_cells.is_empty() {
+        let pnum = pager_alloc(p);
+        let page = make_btree_page(0x0d, 0, None, &cur_cells);
+        pager_set(p, pnum, page);
+        children.push((pnum, last_rowid));
+    }
+    let inner_cap_root = USABLE.saturating_sub(if on_page_1 { 112 } else { 12 });
+    let inner_cap = USABLE.saturating_sub(12);
+    loop {
+        let mut need_all = 0usize;
+        if children.len() > 1 {
+            let mut i = 0usize;
+            while i < children.len().wrapping_sub(1) {
+                let rid = match children.get(i) { Some(&(_, r)) => r, None => 0 };
+                need_all = need_all.saturating_add(6usize.saturating_add(varint_len(rid)));
+                i = i.wrapping_add(1);
+            }
+        }
+        if need_all <= inner_cap_root {
+            let mut icells: Vec<Vec<u8>> = Vec::new();
+            if children.len() > 1 {
+                let mut i = 0usize;
+                while i < children.len().wrapping_sub(1) {
+                    let (cp, rid) = children.get(i).copied().unwrap_or((0, 0));
+                    let mut c = Vec::new();
+                    push_be32(&mut c, u32::try_from(cp).unwrap_or(0));
+                    push_varint(&mut c, rid);
+                    icells.push(c);
+                    i = i.wrapping_add(1);
+                }
+            }
+            let right_p = match children.last() { Some(&(cp, _)) => u32::try_from(cp).unwrap_or(0), None => 0 };
+            let pnum = if on_page_1 { 1usize } else { pager_alloc(p) };
+            let page = make_btree_page(0x05, if on_page_1 { 100 } else { 0 }, Some(right_p), &icells);
+            pager_set(p, pnum, page);
+            return pnum;
+        }
+        let mut next_level: Vec<(usize, u64)> = Vec::new();
+        let mut idx = 0usize;
+        while idx < children.len() {
+            let mut icells: Vec<Vec<u8>> = Vec::new();
+            let mut used = 0usize;
+            let mut group_end = idx;
+            while group_end.saturating_add(1) < children.len() {
+                let (cp, rid) = children.get(group_end).copied().unwrap_or((0, 0));
+                let need = 6usize.saturating_add(varint_len(rid));
+                if !icells.is_empty() && used.saturating_add(need) > inner_cap {
+                    break;
+                }
+                let mut c = Vec::new();
+                push_be32(&mut c, u32::try_from(cp).unwrap_or(0));
+                push_varint(&mut c, rid);
+                icells.push(c);
+                used = used.saturating_add(need);
+                group_end = group_end.saturating_add(1);
+            }
+            let (right_p, max_rid) = children.get(group_end).copied().unwrap_or((0, 0));
+            let pnum = pager_alloc(p);
+            let page = make_btree_page(0x05, 0, Some(u32::try_from(right_p).unwrap_or(0)), &icells);
+            pager_set(p, pnum, page);
+            next_level.push((pnum, max_rid));
+            idx = group_end.saturating_add(1);
+        }
+        children = next_level;
+    }
+}
+
+#[partial]
+fn write_index_from_leaves(p: &mut Pager, mut child_pages: Vec<usize>, mut seps: Vec<Vec<u8>>) -> usize {
+    let inner_cap = USABLE.saturating_sub(12);
+    loop {
+        if child_pages.len() <= 1 {
+            return child_pages.first().copied().unwrap_or(0);
+        }
+        let mut need_all = 0usize;
+        for s in seps.iter() {
+            need_all = need_all.saturating_add(s.len().saturating_add(6));
+        }
+        if need_all <= inner_cap {
+            let mut icells: Vec<Vec<u8>> = Vec::new();
+            let mut i = 0usize;
+            for s in seps.iter() {
+                let mut c = Vec::new();
+                push_be32(&mut c, u32::try_from(child_pages.get(i).copied().unwrap_or(0)).unwrap_or(0));
+                c.extend_from_slice(s);
+                icells.push(c);
+                i = i.wrapping_add(1);
+            }
+            let right_p = u32::try_from(child_pages.last().copied().unwrap_or(0)).unwrap_or(0);
+            let pnum = pager_alloc(p);
+            let page = make_btree_page(0x02, 0, Some(right_p), &icells);
+            pager_set(p, pnum, page);
+            return pnum;
+        }
+        let mut next_pages: Vec<usize> = Vec::new();
+        let mut next_seps: Vec<Vec<u8>> = Vec::new();
+        let mut pos = 0usize;
+        while pos < seps.len() {
+            let mut icells: Vec<Vec<u8>> = Vec::new();
+            let mut used = 0usize;
+            while pos < seps.len() {
+                let s = match seps.get(pos) { Some(s) => s, None => break };
+                let need = s.len().saturating_add(6);
+                if !icells.is_empty() && used.saturating_add(need) > inner_cap {
+                    break;
+                }
+                let mut c = Vec::new();
+                push_be32(&mut c, u32::try_from(child_pages.get(pos).copied().unwrap_or(0)).unwrap_or(0));
+                c.extend_from_slice(s);
+                icells.push(c);
+                used = used.saturating_add(need);
+                pos = pos.wrapping_add(1);
+            }
+            if pos < seps.len() {
+                let right_p = u32::try_from(child_pages.get(pos).copied().unwrap_or(0)).unwrap_or(0);
+                let pnum = pager_alloc(p);
+                let page = make_btree_page(0x02, 0, Some(right_p), &icells);
+                pager_set(p, pnum, page);
+                next_pages.push(pnum);
+                next_seps.push(seps.get(pos).cloned().unwrap_or(Vec::new()));
+                pos = pos.wrapping_add(1);
+                if pos == seps.len() {
+                    next_pages.push(child_pages.get(pos).copied().unwrap_or(0));
+                }
+            } else {
+                let right_p = u32::try_from(child_pages.get(pos).copied().unwrap_or(0)).unwrap_or(0);
+                let pnum = pager_alloc(p);
+                let page = make_btree_page(0x02, 0, Some(right_p), &icells);
+                pager_set(p, pnum, page);
+                next_pages.push(pnum);
+            }
+        }
+        child_pages = next_pages;
+        seps = next_seps;
+    }
+}
+
+#[partial]
+fn write_index_btree(p: &mut Pager, entries: &[Vec<Value>]) -> usize {
+    let mut cells: Vec<Vec<u8>> = Vec::new();
+    for vals in entries.iter() {
+        let rec = encode_record(vals);
+        let mut cell = Vec::new();
+        push_varint(&mut cell, rec.len() as u64);
+        let stored = cell_payload(p, &rec, true);
+        cell.extend_from_slice(&stored);
+        cells.push(cell);
+    }
+    let leaf_cap = USABLE.saturating_sub(8);
+    let mut total_need = 0usize;
+    for c in cells.iter() {
+        total_need = total_need.saturating_add(c.len().saturating_add(2));
+    }
+    if total_need <= leaf_cap {
+        let pnum = pager_alloc(p);
+        let page = make_btree_page(0x0a, 0, None, &cells);
+        pager_set(p, pnum, page);
+        return pnum;
+    }
+    let mut child_pages: Vec<usize> = Vec::new();
+    let mut seps: Vec<Vec<u8>> = Vec::new();
+    let mut pos = 0usize;
+    while pos < cells.len() {
+        let mut cur: Vec<Vec<u8>> = Vec::new();
+        let mut used = 0usize;
+        while pos < cells.len() {
+            let cell = match cells.get(pos) { Some(c) => c, None => break };
+            let need = cell.len().saturating_add(2);
+            if !cur.is_empty() && used.saturating_add(need) > leaf_cap {
+                break;
+            }
+            cur.push(cell.clone());
+            used = used.saturating_add(need);
+            pos = pos.wrapping_add(1);
+        }
+        if pos < cells.len() {
+            if pos.saturating_add(1) == cells.len() && cur.len() > 1 {
+                let sep = cur.pop().unwrap_or(Vec::new());
+                let pnum = pager_alloc(p);
+                let page = make_btree_page(0x0a, 0, None, &cur);
+                pager_set(p, pnum, page);
+                child_pages.push(pnum);
+                seps.push(sep);
+            } else {
+                let pnum = pager_alloc(p);
+                let page = make_btree_page(0x0a, 0, None, &cur);
+                pager_set(p, pnum, page);
+                child_pages.push(pnum);
+                seps.push(cells.get(pos).cloned().unwrap_or(Vec::new()));
+                pos = pos.wrapping_add(1);
+            }
+        } else {
+            let pnum = pager_alloc(p);
+            let page = make_btree_page(0x0a, 0, None, &cur);
+            pager_set(p, pnum, page);
+            child_pages.push(pnum);
+        }
+    }
+    write_index_from_leaves(p, child_pages, seps)
+}
+
+#[partial]
+fn pager_finish(mut p: Pager) -> Vec<u8> {
+    let count = u32::try_from(p.pages.len()).unwrap_or(0);
+    if let Some(p1) = p.pages.get_mut(0) {
+        copy_into(p1, 0, b"SQLite format 3\0");
+        put_be16(p1, 16, 4096u16);
+        if let Some(s) = p1.get_mut(18) { *s = 1; }
+        if let Some(s) = p1.get_mut(19) { *s = 1; }
+        if let Some(s) = p1.get_mut(20) { *s = 0; }
+        if let Some(s) = p1.get_mut(21) { *s = 64; }
+        if let Some(s) = p1.get_mut(22) { *s = 32; }
+        if let Some(s) = p1.get_mut(23) { *s = 32; }
+        put_be32(p1, 24, 1);
+        put_be32(p1, 28, count);
+        put_be32(p1, 32, 0);
+        put_be32(p1, 36, 0);
+        put_be32(p1, 40, SCHEMA_COOKIE);
+        put_be32(p1, 44, 4);
+        put_be32(p1, 48, 0);
+        put_be32(p1, 52, 0);
+        put_be32(p1, 56, 1);
+        put_be32(p1, 60, SCHEMA);
+        put_be32(p1, 64, 0);
+        put_be32(p1, 68, 0);
+        put_be32(p1, 92, 1);
+        put_be32(p1, 96, SQLITE_VERSION);
+    }
+    let mut out = Vec::new();
+    for page in p.pages.iter() {
+        out.extend_from_slice(page);
+    }
+    out
+}
+
+// ---- High-level in-memory SQLite 3 schema-19 database
+
+#[derive(Drop)]
+pub struct Database {
+    pub tables: HashMap<String, Vec<Row>>,
+}
+
+pub fn db_empty() -> Database {
+    let mut tables: HashMap<String, Vec<Row>> = HashMap::new();
+    for m in MASTER_19.iter() {
+        if m.kind == "table" {
+            tables.insert(m.name.to_string(), Vec::new());
+        }
+    }
+    let mut db = Database { tables };
+    db_stamp_witness(&mut db);
+    db
+}
+
+pub fn db_from_state(state: &State) -> Database {
+    let mut db = db_empty();
+    for t in store::tables_of(state).iter() {
+        if let Ok(name) = std::str::from_utf8(&t.name) {
+            db.tables.insert(name.to_string(), t.rows.clone());
+        }
+    }
+    db_stamp_witness(&mut db);
+    db
+}
+
+pub fn db_rows<'a>(db: &'a Database, name: &str) -> &'a [Row] {
+    match db.tables.get(name) {
+        Some(r) => r.as_slice(),
+        None => &[],
+    }
+}
+
+pub fn db_set_rows(db: &mut Database, name: &str, rows: Vec<Row>) {
+    db.tables.insert(name.to_string(), rows);
+}
+
+pub fn db_get_metadata(db: &Database, key: &[u8]) -> Option<Vec<u8>> {
+    for r in db_rows(db, "metadata").iter() {
+        if text_of(&r.values, 0) == Some(key) {
+            return match text_of(&r.values, 1) {
+                Some(v) => Some(v.to_vec()),
+                None => None,
+            };
+        }
+    }
+    None
+}
+
+pub fn db_set_metadata(db: &mut Database, key: &[u8], val: &[u8]) {
+    let mut rows = db_rows(db, "metadata").to_vec();
+    let mut found = false;
+    let mut max_id = 0u64;
+    for r in rows.iter_mut() {
+        if r.number > max_id {
+            max_id = r.number;
+        }
+        if text_of(&r.values, 0) == Some(key) {
+            r.values = vec![Value::Text(key.to_vec()), Value::Text(val.to_vec())];
+            found = true;
+        }
+    }
+    if !found {
+        rows.push(Row {
+            number: max_id.saturating_add(1),
+            values: vec![Value::Text(key.to_vec()), Value::Text(val.to_vec())],
+        });
+    }
+    db_set_rows(db, "metadata", rows);
+}
+
+pub fn db_stamp_witness(db: &mut Database) {
+    let val = format!("{WITNESS}{SCHEMA_COOKIE}");
+    db_set_metadata(db, b"runtime_schema_witness_v1", val.as_bytes());
+}
+
+pub fn db_get_config(db: &Database, key: &[u8]) -> Option<Vec<u8>> {
+    for r in db_rows(db, "config").iter() {
+        if text_of(&r.values, 0) == Some(key) {
+            return match text_of(&r.values, 1) {
+                Some(v) => Some(v.to_vec()),
+                None => None,
+            };
+        }
+    }
+    None
+}
+
+pub fn db_set_config(db: &mut Database, key: &[u8], val: &[u8]) {
+    let mut rows = db_rows(db, "config").to_vec();
+    let mut found = false;
+    let mut max_id = 0u64;
+    for r in rows.iter_mut() {
+        if r.number > max_id {
+            max_id = r.number;
+        }
+        if text_of(&r.values, 0) == Some(key) {
+            r.values = vec![Value::Text(key.to_vec()), Value::Text(val.to_vec())];
+            found = true;
+        }
+    }
+    if !found {
+        rows.push(Row {
+            number: max_id.saturating_add(1),
+            values: vec![Value::Text(key.to_vec()), Value::Text(val.to_vec())],
+        });
+    }
+    db_set_rows(db, "config", rows);
+}
+
+pub fn db_delete_config(db: &mut Database, key: &[u8]) -> bool {
+    let before = db_rows(db, "config").len();
+    let mut kept_rows = Vec::new();
+    for r in db_rows(db, "config").iter() {
+        if text_of(&r.values, 0) != Some(key) {
+            kept_rows.push(r.clone());
+        }
+    }
+    let changed = kept_rows.len() != before;
+    db_set_rows(db, "config", kept_rows);
+    changed
+}
+
+pub fn db_set_sequence(db: &mut Database, table: &[u8], seq: u64) {
+    let mut rows = db_rows(db, "sqlite_sequence").to_vec();
+    let mut found = false;
+    let mut max_id = 0u64;
+    for r in rows.iter_mut() {
+        if r.number > max_id {
+            max_id = r.number;
+        }
+        if text_of(&r.values, 0) == Some(table) {
+            let cur = match r.values.get(1) {
+                Some(Value::Number(v)) => *v,
+                _ => 0,
+            };
+            let next = if seq > cur { seq } else { cur };
+            r.values = vec![Value::Text(table.to_vec()), Value::Number(next)];
+            found = true;
+        }
+    }
+    if !found && seq > 0 {
+        rows.push(Row {
+            number: max_id.saturating_add(1),
+            values: vec![Value::Text(table.to_vec()), Value::Number(seq)],
+        });
+    }
+    db_set_rows(db, "sqlite_sequence", rows);
+}
+
+pub fn db_next_autoincrement(db: &Database, table: &str) -> u64 {
+    let mut max_id = 0u64;
+    for r in db_rows(db, table).iter() {
+        if r.number > max_id {
+            max_id = r.number;
+        }
+    }
+    for r in db_rows(db, "sqlite_sequence").iter() {
+        if text_of(&r.values, 0) == Some(table.as_bytes()) {
+            if let Some(Value::Number(v)) = r.values.get(1) {
+                if *v > max_id {
+                    max_id = *v;
+                }
+            }
+        }
+    }
+    max_id.saturating_add(1)
+}
+
+pub fn db_to_bytes(db: &mut Database) -> Vec<u8> {
+    db_stamp_witness(db);
+    let mut pager = pager_new();
+    let mut roots: HashMap<String, usize> = HashMap::new();
+    let mut norm_tables: HashMap<String, Vec<Row>> = HashMap::new();
+
+    for m in MASTER_19.iter() {
+        if m.kind != "table" {
+            continue;
+        }
+        let raw_rows = db_rows(db, m.name).to_vec();
+        let preserve_rowid = m.name == "comments"
+            || m.name == "events"
+            || m.name == "gate_result_history"
+            || m.name == "capacity_exemption_history";
+        let mut rows: Vec<Row> = Vec::new();
+        if preserve_rowid {
+            let mut order: Vec<(u64, usize)> = Vec::new();
+            let mut idx = 0usize;
+            for r in raw_rows.iter() {
+                order.push((r.number, idx));
+                idx = idx.wrapping_add(1);
+            }
+            order.sort_unstable();
+            let mut prev = 0u64;
+            for &(_, i) in order.iter() {
+                if let Some(orig) = raw_rows.get(i) {
+                    let mut r = orig.clone();
+                    if r.number <= prev {
+                        r.number = prev.saturating_add(1);
+                    }
+                    prev = r.number;
+                    rows.push(r);
+                }
+            }
+        } else {
+            let mut idx = 1u64;
+            for orig in raw_rows.iter() {
+                let mut r = orig.clone();
+                r.number = idx;
+                idx = idx.saturating_add(1);
+                rows.push(r);
+            }
+        }
+        let root = write_table_btree(&mut pager, &rows, false);
+        roots.insert(m.name.to_string(), root);
+        norm_tables.insert(m.name.to_string(), rows);
+    }
+
+    for &(idx_name, tbl_name, cols, takes) in INDEXES.iter() {
+        let empty_rows: Vec<Row> = Vec::new();
+        let trows = norm_tables.get(tbl_name).unwrap_or(&empty_rows);
+        let mut all_vals: Vec<Vec<Value>> = Vec::new();
+        let mut order: Vec<(Vec<u8>, usize)> = Vec::new();
+        for row in trows.iter() {
+            let first_col = cols.first().copied().unwrap_or(0);
+            if !is_taken(takes, &row.values, first_col) {
+                continue;
+            }
+            let mut sort_key = Vec::new();
+            let mut vals: Vec<Value> = Vec::new();
+            let mut ok = true;
+            for &col in cols.iter() {
+                let v = if col == NUMBER {
+                    Value::Number(row.number)
+                } else {
+                    row.values.get(col).cloned().unwrap_or(Value::Null)
+                };
+                if !push_key(&mut sort_key, Some(&v)) {
+                    ok = false;
+                    break;
+                }
+                vals.push(v);
+            }
+            if !ok {
+                continue;
+            }
+            let rv = Value::Number(row.number);
+            let _ = push_key(&mut sort_key, Some(&rv));
+            vals.push(rv);
+            let pos = all_vals.len();
+            all_vals.push(vals);
+            order.push((sort_key, pos));
+        }
+        order.sort_unstable();
+        let mut entries: Vec<Vec<Value>> = Vec::new();
+        for (_, pos) in order.iter() {
+            if let Some(vals) = all_vals.get(*pos) {
+                entries.push(vals.clone());
+            }
+        }
+        let root = write_index_btree(&mut pager, &entries);
+        roots.insert(idx_name.to_string(), root);
+    }
+
+    let mut master_rows: Vec<Row> = Vec::new();
+    let mut rowid = 1u64;
+    for m in MASTER_19.iter() {
+        let root = roots.get(m.name).copied().unwrap_or(0) as u64;
+        let sql_val = match m.sql {
+            Some(s) => Value::Text(s.as_bytes().to_vec()),
+            None => Value::Null,
+        };
+        master_rows.push(Row {
+            number: rowid,
+            values: vec![
+                Value::Text(m.kind.as_bytes().to_vec()),
+                Value::Text(m.name.as_bytes().to_vec()),
+                Value::Text(m.tbl.as_bytes().to_vec()),
+                Value::Number(root),
+                sql_val,
+            ],
+        });
+        rowid = rowid.saturating_add(1);
+    }
+    let _ = write_table_btree(&mut pager, &master_rows, true);
+    pager_finish(pager)
+}
+
+#[unconfined]
+#[partial]
+pub fn db_save(db: &mut Database, db_name: &str) -> bool {
+    let bytes = db_to_bytes(db);
+    let target = format!(".beads/{db_name}");
+    let tmp = format!(".beads/.{db_name}.beads_rattle_tmp");
+    let Ok(mut file) = OpenOptions::new().create(true).write(true).truncate(true).mode(0o644).open(&tmp) else {
+        return false;
+    };
+    let ok = file.set_permissions(Permissions::from_mode(0o644)).is_ok()
+        && file.write_all(&bytes).is_ok()
+        && file.sync_all().is_ok();
+    drop(file);
+    if !ok || fs::rename(&tmp, &target).is_err() {
+        return false;
+    }
+    for suf in ["-wal", "-shm", "-journal", "-wal-cert", "-wal-cert-head"] {
+        let side = format!("{target}{suf}");
+        let _ = fs::remove_file(&side);
+    }
+    true
+}
+
+// ---- Converting JSONL issues <-> SQLite schema-19 table rows
+
+pub fn rfc3339_to_db(shown: &[u8]) -> Vec<u8> {
+    if let Some(prefix) = shown.strip_suffix(b"Z") {
+        let mut out = prefix.to_vec();
+        out.extend_from_slice(b"+00:00");
+        out
+    } else {
+        shown.to_vec()
+    }
+}
+
+/// Formats `YYYY-MM-DDTHH:MM:SS...Z` into SQLite `CURRENT_TIMESTAMP` format `YYYY-MM-DD HH:MM:SS`.
+pub fn db_current_timestamp(shown: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < 19 && i < shown.len() {
+        let b = shown.get(i).copied().unwrap_or(0);
+        out.push(if i == 10 && b == 84 { 32 } else { b });
+        i = i.wrapping_add(1);
+    }
+    out
+}
+
+fn opt_date_val(key: &[u8], parts: &[Part]) -> Value {
+    let raw = text_in(key, parts);
+    if raw.is_empty() {
+        return Value::Null;
+    }
+    match beads_rattle::dates::date(raw) {
+        Some(d) => Value::Text(rfc3339_to_db(&d.shown)),
+        None => Value::Text(rfc3339_to_db(raw)),
+    }
+}
+
+fn opt_text_val(key: &[u8], parts: &[Part]) -> Value {
+    let raw = text_in(key, parts);
+    if raw.is_empty() {
+        Value::Null
+    } else {
+        Value::Text(raw.to_vec())
+    }
+}
+
+fn given_text_val(key: &[u8], parts: &[Part]) -> Value {
+    match find(key, parts) {
+        [beads_rattle::Token::Text(t)] => Value::Text(t.clone()),
+        _ => Value::Null,
+    }
+}
+
+fn opt_int_val(key: &[u8], parts: &[Part]) -> Value {
+    match find(key, parts) {
+        [beads_rattle::Token::Number(digits)] => {
+            if let Some(rest) = digits.strip_prefix(b"-") {
+                Value::Below(beads_rattle::text::natural(rest))
+            } else {
+                Value::Number(beads_rattle::text::natural(digits))
+            }
+        }
+        _ => Value::Null,
+    }
+}
+
+fn int_default_zero(key: &[u8], parts: &[Part]) -> Value {
+    match opt_int_val(key, parts) {
+        Value::Null => Value::Number(0),
+        other => other,
+    }
+}
+
+fn push_sized_u64(key: &mut Vec<u8>, text: &[u8]) {
+    let mut rest = text.len() as u64;
+    let mut k = 0usize;
+    while k < 8 {
+        key.push((rest & 0xff) as u8);
+        rest >>= 8;
+        k = k.wrapping_add(1);
+    }
+    key.extend_from_slice(text);
+}
+
+pub fn content_hash_of_parts(parts: &[Part]) -> Vec<u8> {
+    let mut key = Vec::new();
+    for name in ["title", "description", "design", "acceptance_criteria", "notes"] {
+        push_sized_u64(&mut key, text_in(name.as_bytes(), parts));
+    }
+    push_sized_u64(&mut key, &status_in(parts));
+    let mut digits = Vec::new();
+    push_number(&mut digits, priority_in(parts));
+    push_sized_u64(&mut key, &digits);
+    push_sized_u64(&mut key, &kind_of(parts));
+    for name in ["assignee", "owner", "created_by"] {
+        push_sized_u64(&mut key, text_in(name.as_bytes(), parts));
+    }
+    push_sized_u64(&mut key, &reference_in(parts));
+    push_sized_u64(&mut key, text_in(b"source_system", parts));
+    for (name, word) in [("pinned", "pinned"), ("is_template", "template")] {
+        push_sized_u64(&mut key, if flag_in(name.as_bytes(), parts) { word.as_bytes() } else { b"".as_slice() });
+    }
+    for unused in ["", "", "", "", "0", "", "", "", "", "", "", "", "", "", "", "", ""] {
+        push_sized_u64(&mut key, unused.as_bytes());
+    }
+    let prerequisites = text_in(b"prerequisites", parts);
+    if !prerequisites.is_empty() {
+        push_sized_u64(&mut key, b"prerequisites");
+        push_sized_u64(&mut key, prerequisites);
+    }
+    write::sha256(&key)
+}
+
+fn last_dot(bytes: &[u8]) -> Option<usize> {
+    let mut i = bytes.len();
+    while i > 0 {
+        i = i.wrapping_sub(1);
+        if bytes.get(i) == Some(&46) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn is_all_digits(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    for &b in bytes.iter() {
+        if !(48 <= b && b <= 57) {
+            return false;
+        }
+    }
+    true
+}
+
+fn format_row_hashes(pairs: &mut Vec<(Vec<u8>, Vec<u8>)>) -> Vec<u8> {
+    pairs.sort_unstable();
+    let mut rh_json = Vec::new();
+    rh_json.push(123);
+    let mut first = true;
+    for (k, v) in pairs.iter() {
+        if !first {
+            rh_json.push(44);
+        }
+        first = false;
+        push_quoted(&mut rh_json, k);
+        rh_json.push(58);
+        push_quoted(&mut rh_json, v);
+    }
+    rh_json.push(125);
+    rh_json
+}
+
+/// Populates `issues`, `labels`, `dependencies`, `comments`, `close_metadata`, `blocked_issues_cache`,
+/// `child_counters`, `export_hashes`, `sqlite_sequence`, and sync `metadata` from `jsonl` bytes.
+pub fn populate_from_jsonl(
+    db: &mut Database,
+    jsonl: &[u8],
+    now_db: &[u8],
+    prefix: Option<&[u8]>,
+    mark_exported: bool,
+) -> bool {
+    let Ok(all) = beads_rattle::fast::read(jsonl) else {
+        return false;
+    };
+    let all = kept(all);
+    let given = beads_rattle::comments::all_given(&all);
+
+    let mut id_set: HashMap<Vec<u8>, bool> = HashMap::new();
+    for it in all.iter() {
+        id_set.insert(it.id.clone(), true);
+    }
+
+    let mut issue_rows: Vec<Row> = Vec::new();
+    let mut label_rows: Vec<Row> = Vec::new();
+    let mut dep_rows: Vec<Row> = Vec::new();
+    let mut comment_rows: Vec<Row> = Vec::new();
+    let mut close_rows: Vec<Row> = Vec::new();
+    let mut hash_rows: Vec<Row> = Vec::new();
+    let mut child_map: HashMap<Vec<u8>, u64> = HashMap::new();
+    let mut row_hashes: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+
+    let (mut rest, mut line_no, mut before) = (jsonl, 1usize, 0usize);
+    let mut max_comment = 0u64;
+    let mut issue_rowid = 1u64;
+    let mut label_rowid = 1u64;
+    let mut dep_rowid = 1u64;
+    let mut close_rowid = 1u64;
+    let mut hash_rowid = 1u64;
+
+    for it in all.iter() {
+        while line_no < it.line {
+            rest = after_line(rest);
+            line_no = line_no.wrapping_add(1);
+        }
+        let raw_line = first_line(rest);
+        row_hashes.push((it.id.clone(), write::sha256(write::trimmed(raw_line))));
+
+        let parts = parts_of_line(raw_line);
+        let chash = content_hash_of_parts(&parts);
+        let status = status_in(&parts);
+        let kind = kind_of(&parts);
+        let repo = {
+            let r = text_in(b"source_repo", &parts);
+            if r.is_empty() { b".".to_vec() } else { r.to_vec() }
+        };
+        let created_db = rfc3339_to_db(&it.created.shown);
+        let updated_db = rfc3339_to_db(&it.updated.shown);
+
+        let vals = vec![
+            Value::Text(it.id.clone()),
+            Value::Text(chash.clone()),
+            Value::Text(it.title.clone()),
+            Value::Text(text_in(b"description", &parts).to_vec()),
+            Value::Text(text_in(b"design", &parts).to_vec()),
+            Value::Text(text_in(b"acceptance_criteria", &parts).to_vec()),
+            Value::Text(text_in(b"notes", &parts).to_vec()),
+            Value::Text(status),
+            Value::Number(priority_in(&parts)),
+            Value::Text(kind),
+            opt_text_val(b"assignee", &parts),
+            Value::Text(text_in(b"owner", &parts).to_vec()),
+            opt_int_val(b"estimated_minutes", &parts),
+            Value::Text(created_db),
+            Value::Text(text_in(b"created_by", &parts).to_vec()),
+            Value::Text(updated_db),
+            opt_date_val(b"closed_at", &parts),
+            Value::Text(text_in(b"close_reason", &parts).to_vec()),
+            Value::Text(text_in(b"closed_by_session", &parts).to_vec()),
+            opt_date_val(b"due_at", &parts),
+            opt_date_val(b"defer_until", &parts),
+            given_text_val(b"external_ref", &parts),
+            Value::Text(text_in(b"source_system", &parts).to_vec()),
+            Value::Text(repo),
+            opt_date_val(b"deleted_at", &parts),
+            Value::Text(text_in(b"deleted_by", &parts).to_vec()),
+            Value::Text(text_in(b"delete_reason", &parts).to_vec()),
+            Value::Text(text_in(b"original_type", &parts).to_vec()),
+            int_default_zero(b"compaction_level", &parts),
+            opt_date_val(b"compacted_at", &parts),
+            given_text_val(b"compacted_at_commit", &parts),
+            int_default_zero(b"original_size", &parts),
+            Value::Text(text_in(b"sender", &parts).to_vec()),
+            Value::Number(if flag_in(b"ephemeral", &parts) { 1 } else { 0 }),
+            Value::Number(if flag_in(b"pinned", &parts) { 1 } else { 0 }),
+            Value::Number(if flag_in(b"is_template", &parts) { 1 } else { 0 }),
+            opt_text_val(b"source_repo_path", &parts),
+            opt_text_val(b"agent_context", &parts),
+            Value::Text(text_in(b"prerequisites", &parts).to_vec()),
+        ];
+        issue_rows.push(Row { number: issue_rowid, values: vals });
+        issue_rowid = issue_rowid.saturating_add(1);
+
+        if let Some(dot) = last_dot(&it.id) {
+            let parent = it.id.get(..dot).unwrap_or(b"");
+            let suffix = it.id.get(dot.wrapping_add(1)..).unwrap_or(b"");
+            if !parent.is_empty() && is_all_digits(suffix) {
+                let n = beads_rattle::text::natural(suffix);
+                let cur = child_map.get(&parent.to_vec()).copied().unwrap_or(0);
+                if n > cur {
+                    child_map.insert(parent.to_vec(), n);
+                }
+            }
+        }
+
+        hash_rows.push(Row {
+            number: hash_rowid,
+            values: vec![Value::Text(it.id.clone()), Value::Text(chash), Value::Text(now_db.to_vec())],
+        });
+        hash_rowid = hash_rowid.saturating_add(1);
+
+        let mut seen_lbl: Vec<&[u8]> = Vec::new();
+        for lbl in it.labels.iter() {
+            let mut dup = false;
+            for x in seen_lbl.iter() {
+                if *x == lbl.as_slice() {
+                    dup = true;
+                    break;
+                }
+            }
+            if !dup {
+                seen_lbl.push(lbl.as_slice());
+                label_rows.push(Row {
+                    number: label_rowid,
+                    values: vec![Value::Text(it.id.clone()), Value::Text(lbl.clone())],
+                });
+                label_rowid = label_rowid.saturating_add(1);
+            }
+        }
+
+        let deps = beads_rattle::issues::deps_in(&parts);
+        let bonds = beads_rattle::issues::bonds_of(&deps);
+        let mut bi = 0usize;
+        for bond in bonds.iter() {
+            let front = bonds.get(..bi).unwrap_or(&[]);
+            let back = bonds.get(bi.saturating_add(1)..).unwrap_or(&[]);
+            let beaten = beads_rattle::issues::is_beaten(true, bond, front)
+                || beads_rattle::issues::is_beaten(false, bond, back);
+            if !beaten {
+                let target_ok = id_set.contains_key(&bond.target)
+                    || beads_rattle::text::starts(b"external:", &bond.target);
+                if target_ok {
+                    if let Some(dep_parts) = deps.get(bi) {
+                        let d_created = {
+                            let raw = text_in(b"created_at", dep_parts);
+                            match beads_rattle::dates::date(raw) {
+                                Some(d) => rfc3339_to_db(&d.shown),
+                                None => rfc3339_to_db(&it.created.shown),
+                            }
+                        };
+                        let d_by = text_in(b"created_by", dep_parts).to_vec();
+                        let d_meta = {
+                            let m = text_in(b"metadata", dep_parts);
+                            if m.is_empty() { b"{}".to_vec() } else { m.to_vec() }
+                        };
+                        let d_thread = text_in(b"thread_id", dep_parts).to_vec();
+                        dep_rows.push(Row {
+                            number: dep_rowid,
+                            values: vec![
+                                Value::Text(it.id.clone()),
+                                Value::Text(bond.target.clone()),
+                                Value::Text(bond.kind.clone()),
+                                Value::Text(d_created),
+                                Value::Text(d_by),
+                                Value::Text(d_meta),
+                                Value::Text(d_thread),
+                            ],
+                        });
+                        dep_rowid = dep_rowid.saturating_add(1);
+                    }
+                }
+            }
+            bi = bi.wrapping_add(1);
+        }
+
+        let cparts = parts_of(find(b"comments", &parts));
+        for said in beads_rattle::comments::said_from(before, &given, &cparts).iter() {
+            if said.number > max_comment {
+                max_comment = said.number;
+            }
+            comment_rows.push(Row {
+                number: said.number,
+                values: vec![
+                    Value::Null,
+                    Value::Text(it.id.clone()),
+                    Value::Text(said.author.clone()),
+                    Value::Text(said.text.clone()),
+                    Value::Text(rfc3339_to_db(&said.created.shown)),
+                ],
+            });
+        }
+        before = before.saturating_add(it.numbers.len());
+
+        if flag_in(b"bypassed_policy", &parts) {
+            let reason = opt_text_val(b"bypass_reason", &parts);
+            let gtoks = find(b"policy_gates_fired", &parts);
+            let gates_val = if gtoks.is_empty() {
+                Value::Null
+            } else {
+                let mut arr = Vec::new();
+                for t in gtoks.iter() {
+                    match t {
+                        beads_rattle::Token::Mark(m) => arr.push(*m),
+                        beads_rattle::Token::Text(s) => push_quoted(&mut arr, s),
+                        beads_rattle::Token::Number(n) => arr.extend_from_slice(n),
+                        beads_rattle::Token::Yes => arr.extend_from_slice(b"true"),
+                        beads_rattle::Token::No => arr.extend_from_slice(b"false"),
+                        beads_rattle::Token::Null => arr.extend_from_slice(b"null"),
+                    }
+                }
+                Value::Text(arr)
+            };
+            close_rows.push(Row {
+                number: close_rowid,
+                values: vec![
+                    Value::Text(it.id.clone()),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Number(1),
+                    reason,
+                    gates_val,
+                    Value::Text(now_db.to_vec()),
+                ],
+            });
+            close_rowid = close_rowid.saturating_add(1);
+        }
+    }
+
+    let reasons = beads_rattle::graph::blockers(&all, &beads_rattle::fast::all_links(&all));
+    let mut blocked_rows: Vec<Row> = Vec::new();
+    let mut blk_rowid = 1u64;
+    let mut idx = 0usize;
+    for it in all.iter() {
+        if !beads_rattle::issues::is_terminal(&it.status) {
+            if let Some(own) = reasons.get(idx) {
+                if !own.is_empty() {
+                    let mut why = Vec::new();
+                    why.push(91);
+                    push_listed(&mut why, own);
+                    blocked_rows.push(Row {
+                        number: blk_rowid,
+                        values: vec![Value::Text(it.id.clone()), Value::Text(why), Value::Text(now_db.to_vec())],
+                    });
+                    blk_rowid = blk_rowid.saturating_add(1);
+                }
+            }
+        }
+        idx = idx.wrapping_add(1);
+    }
+
+    let mut child_pairs: Vec<(Vec<u8>, u64)> = Vec::new();
+    for (p, last) in child_map.iter() {
+        if id_set.contains_key(p) {
+            child_pairs.push((p.clone(), *last));
+        }
+    }
+    child_pairs.sort_unstable();
+    let mut counter_rows: Vec<Row> = Vec::new();
+    let mut c_rowid = 1u64;
+    for (p, last) in child_pairs.iter() {
+        counter_rows.push(Row {
+            number: c_rowid,
+            values: vec![Value::Text(p.clone()), Value::Number(*last)],
+        });
+        c_rowid = c_rowid.saturating_add(1);
+    }
+
+    let rh_json = format_row_hashes(&mut row_hashes);
+    db_set_rows(db, "issues", issue_rows);
+    db_set_rows(db, "labels", label_rows);
+    db_set_rows(db, "dependencies", dep_rows);
+    db_set_rows(db, "comments", comment_rows);
+    db_set_rows(db, "close_metadata", close_rows);
+    db_set_rows(db, "blocked_issues_cache", blocked_rows);
+    db_set_rows(db, "child_counters", counter_rows);
+    db_set_rows(db, "export_hashes", hash_rows);
+    db_set_rows(db, "dirty_issues", Vec::new());
+    if max_comment > 0 {
+        db_set_sequence(db, b"comments", max_comment);
+    }
+
+    let fhash = store::file_hash(jsonl);
+    db_set_metadata(db, b"blocked_cache_state", b"");
+    db_set_metadata(db, b"jsonl_content_hash", &fhash);
+    db_set_metadata(db, b"jsonl_row_hashes", &rh_json);
+    db_set_metadata(db, b"jsonl_row_receipt_version", b"1");
+    db_set_metadata(db, b"jsonl_unimported_source", b"false");
+    db_set_metadata(db, b"needs_flush", b"false");
+    if mark_exported {
+        db_set_metadata(db, b"last_export_time", now_db);
+    } else {
+        db_set_metadata(db, b"last_import_time", now_db);
+        if db_get_metadata(db, b"last_export_time").is_none() {
+            db_set_metadata(db, b"last_export_time", b"");
+        }
+    }
+    if let Some(p) = prefix {
+        db_set_config(db, b"issue_prefix", p);
+    }
+    true
+}
+
+// ---- DB -> canonical sorted JSONL export (`sync --flush-only`)
+
+/// Result of exporting a `Database` to canonical JSONL bytes.
+#[derive(Drop)]
+pub struct DbExport {
+    pub file: Vec<u8>,
+    pub issues: u64,
+    pub dependencies: u64,
+    pub labels: u64,
+    pub comments: u64,
+    pub dirty_count: u64,
+    pub ids: Vec<Vec<u8>>,
+}
+
+/// Whether a DB `issues` row is exportable at `now_secs` (since 1970) under `retention_days`.
+pub fn is_row_exportable(values: &[Value], now_secs: u64, retention_days: Option<u64>) -> Option<bool> {
+    let id = text_of(values, store::ISSUE_ID)?;
+    if contains(b"-wisp-", &lowered(id)) {
+        return Some(false);
+    }
+    if matches!(values.get(store::ISSUE_EPHEMERAL), Some(Value::Number(1))) {
+        return Some(false);
+    }
+    if text_of(values, store::ISSUE_STATUS) == Some(b"tombstone".as_slice()) {
+        if let Some(days) = retention_days {
+            if days > 0 {
+                if let Some(del_raw) = text_of(values, 24) {
+                    if let Some(shown) = date_shown(del_raw) {
+                        if let Some(del_date) = beads_rattle::dates::date(&shown) {
+                            let cutoff = now_secs
+                                .saturating_add(TO_1970)
+                                .saturating_sub(days.saturating_mul(86400));
+                            if del_date.at < cutoff {
+                                return Some(false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(true)
+}
+
+fn push_db_field_text(out: &mut Vec<u8>, name: &[u8], values: &[Value], col: usize) {
+    if let Some(Value::Text(text)) = values.get(col) {
+        push_behind(out, name, text);
+    }
+}
+
+fn push_db_field_always(out: &mut Vec<u8>, name: &[u8], values: &[Value], col: usize) -> bool {
+    match values.get(col) {
+        Some(Value::Text(text)) => {
+            push_always(out, name, text);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn push_db_field_given(out: &mut Vec<u8>, name: &[u8], values: &[Value], col: usize) {
+    if let Some(Value::Text(text)) = values.get(col) {
+        push_always(out, name, text);
+    }
+}
+
+fn push_db_field_date(out: &mut Vec<u8>, name: &[u8], values: &[Value], col: usize, required: bool) -> bool {
+    match values.get(col) {
+        None | Some(Value::Null) => !required,
+        Some(Value::Text(text)) => match date_shown(&date_written(text)) {
+            Some(shown) => {
+                push_always(out, name, &shown);
+                true
+            }
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+fn push_db_field_int(out: &mut Vec<u8>, name: &[u8], values: &[Value], col: usize, required: bool) -> bool {
+    match values.get(col) {
+        None | Some(Value::Null) => !required,
+        Some(Value::Number(n)) => {
+            push_count(out, name, *n);
+            true
+        }
+        Some(Value::Below(n)) => {
+            let mut s = b"-".to_vec();
+            push_number(&mut s, *n);
+            push_plain(out, name, &s);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn push_db_field_flag(out: &mut Vec<u8>, name: &[u8], values: &[Value], col: usize) {
+    if let Some(Value::Number(1)) = values.get(col) {
+        push_plain(out, name, b"true");
+    }
+}
+
+/// Exports all exportable rows of `db` in canonical ID order (matching `br sync --flush-only`).
+pub fn export_db_jsonl(db: &Database, now_secs: u64, retention_days: Option<u64>) -> Option<DbExport> {
+    let issue_rows = db_rows(db, "issues");
+    let mut order: Vec<(Vec<u8>, usize)> = Vec::new();
+    let mut idx = 0usize;
+    for r in issue_rows.iter() {
+        if is_row_exportable(&r.values, now_secs, retention_days)? {
+            let id = text_of(&r.values, 0)?.to_vec();
+            order.push((id, idx));
+        }
+        idx = idx.wrapping_add(1);
+    }
+    order.sort_unstable();
+
+    let mut labels_by: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
+    for r in db_rows(db, "labels").iter() {
+        let iid = text_of(&r.values, 0)?.to_vec();
+        let lbl = text_of(&r.values, 1)?.to_vec();
+        labels_by.entry(iid).or_insert(Vec::new()).push(lbl);
+    }
+    let mut deps_by: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
+    for r in db_rows(db, "dependencies").iter() {
+        let iid = text_of(&r.values, 0)?.to_vec();
+        let shown = link_shown(&r.values)?;
+        deps_by.entry(iid).or_insert(Vec::new()).push(shown);
+    }
+    let mut comments_by: HashMap<Vec<u8>, Vec<(u64, u32, u64, Vec<u8>, Vec<u8>, Vec<u8>)>> = HashMap::new();
+    for r in db_rows(db, "comments").iter() {
+        let iid = text_of(&r.values, 1)?.to_vec();
+        let author = text_of(&r.values, 2)?.to_vec();
+        let text = text_of(&r.values, 3)?.to_vec();
+        let created_raw = text_of(&r.values, 4)?;
+        let created_norm = date_written(created_raw);
+        let created_z = date_shown(&created_norm)?;
+        let d = beads_rattle::dates::date(&created_z)?;
+        comments_by
+            .entry(iid)
+            .or_insert(Vec::new())
+            .push((d.at, d.nanos, r.number, author, text, created_z));
+    }
+    let mut bypass_by: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    for r in db_rows(db, "close_metadata").iter() {
+        if matches!(r.values.get(4), Some(Value::Number(1))) {
+            let iid = text_of(&r.values, 0)?.to_vec();
+            let mut extra = Vec::new();
+            push_plain(&mut extra, b"bypassed_policy", b"true");
+            if let Some(Value::Text(reason)) = r.values.get(5) {
+                push_always(&mut extra, b"bypass_reason", reason);
+            }
+            if let Some(Value::Text(gates)) = r.values.get(6) {
+                push_plain(&mut extra, b"policy_gates_fired", gates);
+            }
+            bypass_by.insert(iid, extra);
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut ids: Vec<Vec<u8>> = Vec::new();
+    let (mut n_issues, mut n_deps, mut n_labels, mut n_comments) = (0u64, 0u64, 0u64, 0u64);
+
+    for (id, pos) in order.iter() {
+        let row = issue_rows.get(*pos)?;
+        let v = &row.values;
+        out.push(123);
+        push_name(&mut out, b"id");
+        push_quoted(&mut out, id);
+        if !push_db_field_always(&mut out, b"title", v, 2) { return None; }
+        push_db_field_text(&mut out, b"description", v, 3);
+        push_db_field_text(&mut out, b"design", v, 4);
+        push_db_field_text(&mut out, b"acceptance_criteria", v, 5);
+        push_db_field_text(&mut out, b"prerequisites", v, 38);
+        push_db_field_text(&mut out, b"notes", v, 6);
+        if !push_db_field_always(&mut out, b"status", v, 7) { return None; }
+        if !push_db_field_int(&mut out, b"priority", v, 8, true) { return None; }
+        if !push_db_field_always(&mut out, b"issue_type", v, 9) { return None; }
+        push_db_field_text(&mut out, b"assignee", v, 10);
+        push_db_field_text(&mut out, b"owner", v, 11);
+        if !push_db_field_int(&mut out, b"estimated_minutes", v, 12, false) { return None; }
+        if !push_db_field_date(&mut out, b"created_at", v, 13, true) { return None; }
+        push_db_field_text(&mut out, b"created_by", v, 14);
+        if !push_db_field_date(&mut out, b"updated_at", v, 15, true) { return None; }
+        if !push_db_field_date(&mut out, b"closed_at", v, 16, false) { return None; }
+        push_db_field_text(&mut out, b"close_reason", v, 17);
+        push_db_field_text(&mut out, b"closed_by_session", v, 18);
+        if let Some(extra) = bypass_by.get(id) {
+            out.extend_from_slice(extra);
+        }
+        if !push_db_field_date(&mut out, b"due_at", v, 19, false) { return None; }
+        if !push_db_field_date(&mut out, b"defer_until", v, 20, false) { return None; }
+        push_db_field_given(&mut out, b"external_ref", v, 21);
+        push_db_field_text(&mut out, b"source_system", v, 22);
+        if !push_db_field_always(&mut out, b"source_repo", v, 23) { return None; }
+        push_db_field_text(&mut out, b"agent_context", v, 37);
+        if !push_db_field_date(&mut out, b"deleted_at", v, 24, false) { return None; }
+        push_db_field_text(&mut out, b"deleted_by", v, 25);
+        push_db_field_text(&mut out, b"delete_reason", v, 26);
+        push_db_field_text(&mut out, b"original_type", v, 27);
+        if !push_db_field_int(&mut out, b"compaction_level", v, 28, true) { return None; }
+        if !push_db_field_date(&mut out, b"compacted_at", v, 29, false) { return None; }
+        push_db_field_given(&mut out, b"compacted_at_commit", v, 30);
+        if !push_db_field_int(&mut out, b"original_size", v, 31, true) { return None; }
+        push_db_field_text(&mut out, b"sender", v, 32);
+        push_db_field_flag(&mut out, b"pinned", v, 34);
+        push_db_field_flag(&mut out, b"is_template", v, 35);
+
+        if let Some(lbls) = labels_by.get_mut(id) {
+            lbls.sort_unstable();
+            if !lbls.is_empty() {
+                push_plain(&mut out, b"labels", b"[");
+                push_listed(&mut out, lbls);
+                n_labels = n_labels.saturating_add(lbls.len() as u64);
+            }
+        }
+        if let Some(deps) = deps_by.get(id) {
+            if !deps.is_empty() {
+                push_plain(&mut out, b"dependencies", b"[");
+                let mut first = true;
+                for d in deps.iter() {
+                    if !first { out.push(44); }
+                    first = false;
+                    out.extend_from_slice(d);
+                }
+                out.push(93);
+                n_deps = n_deps.saturating_add(deps.len() as u64);
+            }
+        }
+        if let Some(cmts) = comments_by.get_mut(id) {
+            cmts.sort_unstable();
+            if !cmts.is_empty() {
+                push_plain(&mut out, b"comments", b"[");
+                let mut first = true;
+                for (_, _, cid, author, text, created_z) in cmts.iter() {
+                    if !first { out.push(44); }
+                    first = false;
+                    out.push(123);
+                    push_name(&mut out, b"id");
+                    push_number(&mut out, *cid);
+                    push_always(&mut out, b"issue_id", id);
+                    push_always(&mut out, b"author", author);
+                    push_always(&mut out, b"text", text);
+                    push_always(&mut out, b"created_at", created_z);
+                    out.push(125);
+                }
+                out.push(93);
+                n_comments = n_comments.saturating_add(cmts.len() as u64);
+            }
+        }
+        out.push(125);
+        out.push(10);
+        ids.push(id.clone());
+        n_issues = n_issues.saturating_add(1);
+    }
+
+    let dirty_count = db_rows(db, "dirty_issues").len() as u64;
+    Some(DbExport {
+        file: out,
+        issues: n_issues,
+        dependencies: n_deps,
+        labels: n_labels,
+        comments: n_comments,
+        dirty_count,
+        ids,
+    })
+}
+
+// ---- Command-level DB mutations
+
+/// Applies a mutating command's resulting JSONL to `beads.db` when `--no-auto-flush` is set (keeping `issues.jsonl` untouched).
+#[unconfined]
+#[partial]
+pub fn apply_deferred_mutation(
+    state: Option<&State>,
+    old_jsonl: &[u8],
+    new_jsonl: &[u8],
+    dirty_ids: &[Vec<u8>],
+    now_db: &[u8],
+    prefix: Option<&[u8]>,
+) -> bool {
+    let mut db = match state {
+        Some(s) if !store::is_replaced(s) && s.olds.is_none() && !s.is_empty_db => db_from_state(s),
+        _ => db_empty(),
+    };
+    let old_hash = match db_get_metadata(&db, b"jsonl_content_hash") {
+        Some(h) => h,
+        None => store::file_hash(old_jsonl),
+    };
+    let old_import = match db_get_metadata(&db, b"last_import_time") {
+        Some(t) => t,
+        None => now_db.to_vec(),
+    };
+    let old_export = db_get_metadata(&db, b"last_export_time").unwrap_or(Vec::new());
+    let old_dirty = db_rows(&db, "dirty_issues").to_vec();
+    let old_events = db_rows(&db, "events").to_vec();
+    let old_gates = db_rows(&db, "gate_results").to_vec();
+    let old_ghist = db_rows(&db, "gate_result_history").to_vec();
+    let old_cexs = db_rows(&db, "capacity_exemptions").to_vec();
+    let old_chist = db_rows(&db, "capacity_exemption_history").to_vec();
+    let old_cocc = db_rows(&db, "capacity_occupancy").to_vec();
+    let old_cfg = db_rows(&db, "config").to_vec();
+
+    if !populate_from_jsonl(&mut db, new_jsonl, now_db, prefix, false) {
+        return false;
+    }
+    db_set_rows(&mut db, "events", old_events);
+    db_set_rows(&mut db, "gate_results", old_gates);
+    db_set_rows(&mut db, "gate_result_history", old_ghist);
+    db_set_rows(&mut db, "capacity_exemptions", old_cexs);
+    db_set_rows(&mut db, "capacity_exemption_history", old_chist);
+    db_set_rows(&mut db, "capacity_occupancy", old_cocc);
+    if !old_cfg.is_empty() {
+        db_set_rows(&mut db, "config", old_cfg);
+    }
+    db_set_metadata(&mut db, b"jsonl_content_hash", &old_hash);
+    db_set_metadata(&mut db, b"last_import_time", &old_import);
+    db_set_metadata(&mut db, b"last_export_time", &old_export);
+
+    let mut existing_ids: HashMap<Vec<u8>, bool> = HashMap::new();
+    for r in db_rows(&db, "issues").iter() {
+        if let Some(id) = text_of(&r.values, 0) {
+            existing_ids.insert(id.to_vec(), true);
+        }
+    }
+    let mut dirty_rows: Vec<Row> = Vec::new();
+    let mut seen_dirty: HashMap<Vec<u8>, bool> = HashMap::new();
+    let mut rid = 1u64;
+    for r in old_dirty.iter() {
+        if let Some(id) = text_of(&r.values, 0) {
+            let key = id.to_vec();
+            if existing_ids.contains_key(&key) && !seen_dirty.contains_key(&key) {
+                seen_dirty.insert(key, true);
+                dirty_rows.push(Row { number: rid, values: r.values.clone() });
+                rid = rid.saturating_add(1);
+            }
+        }
+    }
+    for id in dirty_ids.iter() {
+        if existing_ids.contains_key(id) && !seen_dirty.contains_key(id) {
+            seen_dirty.insert(id.clone(), true);
+            dirty_rows.push(Row {
+                number: rid,
+                values: vec![Value::Text(id.clone()), Value::Text(now_db.to_vec())],
+            });
+            rid = rid.saturating_add(1);
+        }
+    }
+    if dirty_rows.is_empty() && !is_same(old_jsonl, new_jsonl) {
+        db_set_metadata(&mut db, b"needs_flush", b"true");
+    }
+    db_set_rows(&mut db, "dirty_issues", dirty_rows);
+    db_save(&mut db, "beads.db")
+}
+
+/// Updates `beads.db` after a flush export (`sync --flush-only`).
+#[unconfined]
+#[partial]
+pub fn finalize_flush(state: Option<&State>, exported_jsonl: &[u8], now_db: &[u8], prefix: Option<&[u8]>) -> bool {
+    let mut db = match state {
+        Some(s) if !store::is_replaced(s) && s.olds.is_none() => db_from_state(s),
+        _ => {
+            let mut fresh = db_empty();
+            if !populate_from_jsonl(&mut fresh, exported_jsonl, now_db, prefix, true) {
+                return false;
+            }
+            return db_save(&mut fresh, "beads.db");
+        }
+    };
+    db_set_rows(&mut db, "dirty_issues", Vec::new());
+    db_set_metadata(&mut db, b"needs_flush", b"false");
+    db_set_metadata(&mut db, b"jsonl_unimported_source", b"false");
+    db_set_metadata(&mut db, b"jsonl_content_hash", &store::file_hash(exported_jsonl));
+    db_set_metadata(&mut db, b"last_export_time", now_db);
+    db_set_metadata(&mut db, b"jsonl_row_receipt_version", b"1");
+    if let Ok(all) = beads_rattle::fast::read(exported_jsonl) {
+        let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let (mut rest, mut line_no) = (exported_jsonl, 1usize);
+        for it in all.iter() {
+            while line_no < it.line {
+                rest = after_line(rest);
+                line_no = line_no.wrapping_add(1);
+            }
+            pairs.push((it.id.clone(), write::sha256(write::trimmed(first_line(rest)))));
+        }
+        let rh = format_row_hashes(&mut pairs);
+        db_set_metadata(&mut db, b"jsonl_row_hashes", &rh);
+    }
+    db_save(&mut db, "beads.db")
+}
+
+/// Records a scoped gate verdict in `gate_result_history` and mirrors it in `gate_results` (`gate report`).
+#[unconfined]
+#[partial]
+pub fn record_gate_verdict(
+    db: &mut Database,
+    issue_id: &[u8],
+    from_status: &[u8],
+    to_status: &[u8],
+    status_revision: u64,
+    gate: &[u8],
+    provider: &[u8],
+    passed: bool,
+    note: Option<&[u8]>,
+    actor: &[u8],
+    now_sqlite: &[u8],
+) -> u64 {
+    let next_id = db_next_autoincrement(db, "gate_result_history");
+    let passed_n = if passed { 1u64 } else { 0u64 };
+    let note_v = match note {
+        Some(n) => Value::Text(n.to_vec()),
+        None => Value::Null,
+    };
+    let mut hist = db_rows(db, "gate_result_history").to_vec();
+    hist.push(Row {
+        number: next_id,
+        values: vec![
+            Value::Null,
+            Value::Text(issue_id.to_vec()),
+            Value::Text(from_status.to_vec()),
+            Value::Text(to_status.to_vec()),
+            Value::Number(status_revision),
+            Value::Text(gate.to_vec()),
+            Value::Text(provider.to_vec()),
+            Value::Number(passed_n),
+            note_v.clone(),
+            Value::Text(actor.to_vec()),
+            Value::Text(now_sqlite.to_vec()),
+        ],
+    });
+    db_set_rows(db, "gate_result_history", hist);
+    db_set_sequence(db, b"gate_result_history", next_id);
+
+    let mut legacy = db_rows(db, "gate_results").to_vec();
+    let mut found = false;
+    let mut max_r = 0u64;
+    for r in legacy.iter_mut() {
+        if r.number > max_r { max_r = r.number; }
+        if text_of(&r.values, 0) == Some(issue_id)
+            && text_of(&r.values, 1) == Some(gate)
+            && text_of(&r.values, 2) == Some(provider)
+        {
+            r.values = vec![
+                Value::Text(issue_id.to_vec()),
+                Value::Text(gate.to_vec()),
+                Value::Text(provider.to_vec()),
+                Value::Number(passed_n),
+                note_v.clone(),
+                Value::Text(actor.to_vec()),
+                Value::Text(now_sqlite.to_vec()),
+            ];
+            found = true;
+        }
+    }
+    if !found {
+        legacy.push(Row {
+            number: max_r.saturating_add(1),
+            values: vec![
+                Value::Text(issue_id.to_vec()),
+                Value::Text(gate.to_vec()),
+                Value::Text(provider.to_vec()),
+                Value::Number(passed_n),
+                note_v,
+                Value::Text(actor.to_vec()),
+                Value::Text(now_sqlite.to_vec()),
+            ],
+        });
+    }
+    db_set_rows(db, "gate_results", legacy);
+    next_id
+}
+
+/// Applies a capacity exemption grant/renew/revoke to `capacity_exemptions` and `capacity_exemption_history`.
+pub fn apply_capacity_exemption(
+    db: &mut Database,
+    action: u8, // 0 = grant, 1 = renew, 2 = revoke
+    issue_id: &[u8],
+    kind: &[u8],
+    name: &[u8],
+    provider: &[u8],
+    reason: Option<&[u8]>,
+    actor: &[u8],
+    expires_db: Option<&[u8]>,
+    now_sqlite: &[u8],
+) {
+    let exp_v = match expires_db {
+        Some(e) => Value::Text(e.to_vec()),
+        None => Value::Null,
+    };
+    let reason_v = match reason {
+        Some(r) => Value::Text(r.to_vec()),
+        None => Value::Null,
+    };
+    let mut rows = db_rows(db, "capacity_exemptions").to_vec();
+    let mut found = false;
+    let mut max_r = 0u64;
+    for r in rows.iter_mut() {
+        if r.number > max_r { max_r = r.number; }
+        if text_of(&r.values, 0) == Some(issue_id)
+            && text_of(&r.values, 1) == Some(kind)
+            && text_of(&r.values, 2) == Some(name)
+        {
+            found = true;
+            if action == 0 {
+                r.values = vec![
+                    Value::Text(issue_id.to_vec()),
+                    Value::Text(kind.to_vec()),
+                    Value::Text(name.to_vec()),
+                    Value::Text(provider.to_vec()),
+                    Value::Text(reason.unwrap_or(b"").to_vec()),
+                    Value::Text(actor.to_vec()),
+                    Value::Text(now_sqlite.to_vec()),
+                    exp_v.clone(),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                ];
+            } else if action == 1 {
+                if let Some(s) = r.values.get_mut(3) { *s = Value::Text(provider.to_vec()); }
+                if let Some(s) = r.values.get_mut(7) { *s = exp_v.clone(); }
+            } else {
+                if let Some(s) = r.values.get_mut(8) { *s = Value::Text(now_sqlite.to_vec()); }
+                if let Some(s) = r.values.get_mut(9) { *s = Value::Text(b"revoked".to_vec()); }
+                if let Some(s) = r.values.get_mut(10) { *s = Value::Text(actor.to_vec()); }
+            }
+        }
+    }
+    if !found && action == 0 {
+        rows.push(Row {
+            number: max_r.saturating_add(1),
+            values: vec![
+                Value::Text(issue_id.to_vec()),
+                Value::Text(kind.to_vec()),
+                Value::Text(name.to_vec()),
+                Value::Text(provider.to_vec()),
+                Value::Text(reason.unwrap_or(b"").to_vec()),
+                Value::Text(actor.to_vec()),
+                Value::Text(now_sqlite.to_vec()),
+                exp_v.clone(),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ],
+        });
+    }
+    db_set_rows(db, "capacity_exemptions", rows);
+
+    let act_str: &[u8] = if action == 0 { b"grant" } else if action == 1 { b"renew" } else { b"revoke" };
+    let next_id = db_next_autoincrement(db, "capacity_exemption_history");
+    let mut hist = db_rows(db, "capacity_exemption_history").to_vec();
+    hist.push(Row {
+        number: next_id,
+        values: vec![
+            Value::Null,
+            Value::Text(issue_id.to_vec()),
+            Value::Text(kind.to_vec()),
+            Value::Text(name.to_vec()),
+            Value::Text(act_str.to_vec()),
+            Value::Text(provider.to_vec()),
+            reason_v,
+            Value::Text(actor.to_vec()),
+            exp_v,
+            Value::Text(now_sqlite.to_vec()),
+        ],
+    });
+    db_set_rows(db, "capacity_exemption_history", hist);
+    db_set_sequence(db, b"capacity_exemption_history", next_id);
+}
+
+/// Removes rows belonging to `deleted_ids` across all issue-scoped tables (`delete --hard`).
+pub fn delete_hard_rows(db: &mut Database, deleted_ids: &[Vec<u8>]) {
+    let tables_col0 = [
+        "issues", "labels", "dirty_issues", "export_hashes", "blocked_issues_cache",
+        "child_counters", "close_metadata", "gate_results", "capacity_exemptions", "capacity_occupancy",
+    ];
+    for tbl in tables_col0.iter() {
+        let mut kept_rows = Vec::new();
+        for r in db_rows(db, tbl).iter() {
+            let drop_it = match text_of(&r.values, 0) {
+                Some(id) => deleted_ids.iter().any(|d| d.as_slice() == id),
+                None => false,
+            };
+            if !drop_it {
+                kept_rows.push(r.clone());
+            }
+        }
+        db_set_rows(db, tbl, kept_rows);
+    }
+    let tables_col1 = ["comments", "events", "gate_result_history", "capacity_exemption_history"];
+    for tbl in tables_col1.iter() {
+        let mut kept_rows = Vec::new();
+        for r in db_rows(db, tbl).iter() {
+            let drop_it = match text_of(&r.values, 1) {
+                Some(id) => deleted_ids.iter().any(|d| d.as_slice() == id),
+                None => false,
+            };
+            if !drop_it {
+                kept_rows.push(r.clone());
+            }
+        }
+        db_set_rows(db, tbl, kept_rows);
+    }
+    // Dependencies touching any deleted issue on either side
+    let mut kept_deps = Vec::new();
+    for r in db_rows(db, "dependencies").iter() {
+        let hit0 = match text_of(&r.values, 0) {
+            Some(id) => deleted_ids.iter().any(|d| d.as_slice() == id),
+            None => false,
+        };
+        let hit1 = match text_of(&r.values, 1) {
+            Some(id) => deleted_ids.iter().any(|d| d.as_slice() == id),
+            None => false,
+        };
+        if !hit0 && !hit1 {
+            kept_deps.push(r.clone());
+        }
+    }
+    db_set_rows(db, "dependencies", kept_deps);
+}
+
+/// Normalizes `source_repo_path` on all rows of `issues` (`sync --migrate-source-repo-path`).
+pub fn normalize_source_repo_paths(db: &mut Database, canonical_root: &[u8]) {
+    let mut rows = db_rows(db, "issues").to_vec();
+    for r in rows.iter_mut() {
+        if let Some(Value::Text(p)) = r.values.get(store::ISSUE_PATH) {
+            if !p.is_empty() && p.as_slice() != canonical_root {
+                if let Some(slot) = r.values.get_mut(store::ISSUE_PATH) {
+                    *slot = Value::Text(canonical_root.to_vec());
+                }
+            }
+        }
+    }
+    db_set_rows(db, "issues", rows);
+}
