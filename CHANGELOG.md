@@ -5,6 +5,25 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Environment variables and keys that no case had named: slice 42 (2026-12-23)
+
+Joined on 9828c7a and checked again as one port: the spec admitted (124 modules, 14,532 declarations, 0 refused, 9,084 equations
+from goldens and 52 facts), `bazel build //...` exit 0, and all 20,547 cases with both programs: 20,399 equal to `br`, 148 refused as
+agreed, 0 different.
+
+- Slice 42 takes the 31 environment variables and keys of `config.yaml` that `docs/SURFACE.tsv` listed with no case. 15 now have
+  cases, 192 of them, of which 189 equal `br`'s and 3 are refused (DISC-025: `update` under a `policy.yaml` with `BR_SESSION`):
+  `BR_DOCTOR_STALE_LOCK_THRESHOLD_SECS`, `BR_STARTUP_CACHE_DIR`, `BR_DISABLE_READ_ONLY_FAST_OPEN`, `BR_DISABLE_PARALLEL_JSONL_EXPORT`,
+  `BR_MCP_READ_SNAPSHOT`, `BR_SESSION`, `inherited_context.enabled` and `BR_INHERITED_CONTEXT`, and the keys `json`, `no-git-ops`,
+  `no-push`, `hierarchy.max-depth`, `git.*`, `routing.*`, `validation.*` and `directory.*`
+- 9 can't be set through `legacy/oracle.py`, which keeps the surroundings of each run fixed: `TZ`, `COLUMNS`, `XDG_CACHE_HOME`, `HOME`,
+  `PATH`, `TMPDIR`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_NOSYSTEM`. They have no case yet
+- 7 act only where no case compares: `TOON_STATS` and `RUST_LOG` on stderr, `EDITOR` and `VISUAL` start an editor (DISC-042),
+  `GITHUB_TOKEN` and `GH_TOKEN` serve `upgrade`, which the port refuses (DISC-062), and `COMPLETE` starts the completion of
+  `clap_complete` before anything else
+
+**Not planted** (the owner's order).
+
 ### `doctor`'s writes, and the rest of `sync`: slices 38 and 39 (2026-12-23)
 
 Joined on a5a13d1, one after the other, and checked again as one port: the spec admitted (122 modules, 14,271 declarations, 0 refused,

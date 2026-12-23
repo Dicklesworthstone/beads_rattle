@@ -839,7 +839,11 @@ fn parse_simple_yaml(text: &[u8]) -> Option<Vec<YamlKv>> {
             if within != usize::MAX && within < indent {
                 return None;
             }
-            let _ = opened.pop();
+            if let Some(popped) = opened.pop() {
+                if popped.within == usize::MAX {
+                    out.push(YamlKv { key: popped.full, value: String::new() });
+                }
+            }
         }
         let colon_pos = find_yaml_colon(content)?;
         let raw_key = content.get(..colon_pos)?.trim();
@@ -866,7 +870,9 @@ fn parse_simple_yaml(text: &[u8]) -> Option<Vec<YamlKv>> {
         out.push(YamlKv { key: full, value: raw_val.to_string() });
     }
     for top in opened {
-        out.push(YamlKv { key: top.full, value: String::new() });
+        if top.within == usize::MAX {
+            out.push(YamlKv { key: top.full, value: String::new() });
+        }
     }
     Some(out)
 }
@@ -2622,13 +2628,11 @@ fn check_orphaned_write_lock(beads_dir: &Path, now: write::Moment, checks: &mut 
         );
         return;
     }
-    let threshold = match env::var("BR_DOCTOR_STALE_LOCK_THRESHOLD_SECS") {
-        Ok(s) => match parse_u64_ascii(s.trim()) {
-            Some(v) => v,
-            None => DEFAULT_STALE_LOCK_THRESHOLD_SECS,
-        },
-        Err(_) => DEFAULT_STALE_LOCK_THRESHOLD_SECS,
+    let threshold_raw = match env::var("BR_DOCTOR_STALE_LOCK_THRESHOLD_SECS") {
+        Ok(s) => Some(s.into_bytes()),
+        Err(_) => None,
     };
+    let threshold = beads_rattle::envkeys::stale_lock_threshold(&threshold_raw);
     let Some(modified) = mtime_moment(&meta) else {
         push_check(
             checks,
@@ -4144,6 +4148,7 @@ struct PreparedFlat {
     meta_info: MetaInfo,
     db_name: String,
     db_path: PathBuf,
+    db_override: Option<PathBuf>,
     configured_jsonl: PathBuf,
     no_db: bool,
     now: write::Moment,
@@ -4242,6 +4247,10 @@ fn prepare_flat(
     let Ok(meta_info) = read_metadata_json(&beads_dir) else {
         return Err(fail(DISC_069, 7));
     };
+    let db_override_path = match &db_override {
+        Some((p, _, _)) => Some(p.clone()),
+        None => None,
+    };
     let (db_name, db_path, configured_jsonl) = if let Some((abs_db, abs_jsonl, is_standard)) = db_override {
         if !is_standard && !no_db {
             return Err(fail(DISC_069, 7));
@@ -4297,6 +4306,7 @@ fn prepare_flat(
         meta_info,
         db_name,
         db_path,
+        db_override: db_override_path,
         configured_jsonl,
         no_db,
         now,
@@ -4331,6 +4341,146 @@ fn check_early_group(prep: &PreparedFlat, checks: &mut Vec<CheckItem>) -> Result
 
 #[unconfined]
 #[partial]
+fn startup_cache_dir_from_env() -> PathBuf {
+    if let Some(val) = env::var_os("BR_STARTUP_CACHE_DIR") {
+        if val.as_bytes().len() != 0 {
+            return PathBuf::from(val);
+        }
+    }
+    if let Some(val) = env::var_os("XDG_CACHE_HOME") {
+        if val.as_bytes().len() != 0 {
+            return PathBuf::from(val).join("beads").join("startup");
+        }
+    }
+    if let Some(val) = env::var_os("HOME") {
+        if val.as_bytes().len() != 0 {
+            return PathBuf::from(val).join(".cache").join("beads").join("startup");
+        }
+    }
+    env::temp_dir().join("beads-startup-cache")
+}
+
+#[unconfined]
+#[partial]
+fn startup_cache_key(beads_dir: &Path, db_override: Option<&Path>) -> String {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"br-startup-cache-v2");
+    buf.extend_from_slice(beads_dir.to_string_lossy().as_bytes());
+    buf.push(0);
+    if let Some(ov) = db_override {
+        buf.extend_from_slice(ov.to_string_lossy().as_bytes());
+    }
+    buf.push(0);
+    let mut keys: Vec<String> = vec![
+        "BEADS_AUTO_START_DAEMON".to_string(),
+        "BEADS_CACHE_DIR".to_string(),
+        "BEADS_DIR".to_string(),
+        "BEADS_FLUSH_DEBOUNCE".to_string(),
+        "BEADS_IDENTITY".to_string(),
+        "BEADS_JSONL".to_string(),
+        "BEADS_REMOTE_SYNC_INTERVAL".to_string(),
+        "HOME".to_string(),
+    ];
+    for (k, _) in env::vars() {
+        if k.starts_with("BD_") {
+            keys.push(k);
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    for k in &keys {
+        buf.extend_from_slice(k.as_bytes());
+        buf.push(61);
+        if let Ok(v) = env::var(k.as_str()) {
+            buf.extend_from_slice(v.as_bytes());
+        }
+        buf.push(0);
+    }
+    let hex = write::sha256(&buf);
+    match String::from_utf8(hex) {
+        Ok(s) => s,
+        Err(_) => String::new(),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn is_valid_startup_cache_json(contents: &[u8]) -> bool {
+    let Some(tokens) = scan(contents) else {
+        return false;
+    };
+    if !is_json(&tokens) {
+        return false;
+    }
+    if !matches!(tokens.first(), Some(Token::Mark(123))) {
+        return false;
+    }
+    let parts = parts_of(&tokens);
+    find(b"version", &parts).len() != 0
+        && find(b"key", &parts).len() != 0
+        && find(b"witness", &parts).len() != 0
+        && find(b"paths", &parts).len() != 0
+        && find(b"layers", &parts).len() != 0
+        && find(b"merged_config", &parts).len() != 0
+}
+
+#[unconfined]
+#[partial]
+fn check_startup_cache(beads_dir: &Path, db_override: Option<&Path>, checks: &mut Vec<CheckItem>) {
+    let cache_dir = startup_cache_dir_from_env();
+    let key = startup_cache_key(beads_dir, db_override);
+    let cache_path = cache_dir.join(format!("startup-{key}.json"));
+    let cache_dir_str = path_str(&cache_dir);
+    let cache_path_str = path_str(&cache_path);
+    match fs::read_to_string(&cache_path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            push_check(checks, "startup_cache.health", 0, None, None);
+        }
+        Err(err) => {
+            let msg = match String::from_utf8(beads_rattle::envkeys::startup_cache_warn_msg(cache_dir_str.as_bytes())) {
+                Ok(s) => s,
+                Err(_) => String::new(),
+            };
+            let err_str = err.to_string();
+            push_check(
+                checks,
+                "startup_cache.health",
+                1,
+                Some(msg),
+                Some(format!(
+                    "\"poisoned\":[{{\"path\":{},\"kind\":\"unreadable\",\"error\":{}}}],\"cache_dir\":{}",
+                    json_str(&cache_path_str),
+                    json_str(&err_str),
+                    json_str(&cache_dir_str)
+                )),
+            );
+        }
+        Ok(contents) => {
+            if is_valid_startup_cache_json(contents.as_bytes()) {
+                push_check(checks, "startup_cache.health", 0, None, None);
+            } else {
+                let msg = match String::from_utf8(beads_rattle::envkeys::startup_cache_warn_msg(cache_dir_str.as_bytes())) {
+                    Ok(s) => s,
+                    Err(_) => String::new(),
+                };
+                push_check(
+                    checks,
+                    "startup_cache.health",
+                    1,
+                    Some(msg),
+                    Some(format!(
+                        "\"poisoned\":[{{\"path\":{},\"kind\":\"parse_error\",\"error\":\"invalid startup cache record\"}}],\"cache_dir\":{}",
+                        json_str(&cache_path_str),
+                        json_str(&cache_dir_str)
+                    )),
+                );
+            }
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
 fn check_late_group(
     prep: &PreparedFlat,
     local_routes: Option<&[RouteEntry]>,
@@ -4345,7 +4495,7 @@ fn check_late_group(
     check_binary_version_mismatch(&prep.beads_dir, checks);
     check_orphaned_write_lock(&prep.beads_dir, prep.now, checks);
     check_routes_targets(&prep.beads_dir, local_routes, checks);
-    push_check(checks, "startup_cache.health", 0, None, None);
+    check_startup_cache(&prep.beads_dir, prep.db_override.as_deref(), checks);
 
     if !prep.db_path.exists() {
         let dp = path_str(&prep.db_path);
@@ -4457,7 +4607,7 @@ pub(crate) fn collect_for_explain(
     asked_now: Option<write::Moment>,
     cli_db: Option<&Path>,
 ) -> Result<Vec<CheckItem>, u8> {
-    if env::var_os("BR_STARTUP_CACHE").is_some()
+    if setup::is_startup_cache_enabled()
         || (cli_db.is_none() && (env_nonempty("BD_DB") || env_nonempty("BD_DATABASE") || env_nonempty("BEADS_DB")))
     {
         return Err(fail(DISC_069, 7));
@@ -4542,7 +4692,7 @@ where
     if !is_json && !f.is_quiet && !f.no_color && !env_is_toon() && setup::is_in_colors() {
         return fail(DISC_069, 7);
     }
-    if env::var_os("BR_STARTUP_CACHE").is_some()
+    if setup::is_startup_cache_enabled()
         || (f.db.is_none() && (env_nonempty("BD_DB") || env_nonempty("BD_DATABASE") || env_nonempty("BEADS_DB")))
     {
         return fail(DISC_069, 7);
