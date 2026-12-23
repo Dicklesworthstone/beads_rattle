@@ -51,6 +51,16 @@ plant-bugs (shell):  987 of 987 caught, 12 only after new cases (round 33)
 
 conform runs with `--no-stderr --refuses differences.tsv --answers 5,3 --refusal 7 --state-after 1e --refusal-leaves '\.beads/\.[a-z<>-]*\.lock'`.
 
+**Errors, since join-21.** The oracle turns each error that `br` reports (a JSON object with `error` on standard output, or a line
+`Error:` on standard error) into a refusal: status 7, or 2 for wrong use, and the files after. The port now runs through
+`legacy/oracle_port.py`, which takes its run by the same rules, with the oracle's own functions. For the port's own refusals nothing
+changes: status 7 and no output compare as they did. What it lets through: where `br` fails, a port that reports an error as `br` does,
+with any status but 0, passes the main gate whatever its error says and whatever its status, as `br`'s own errors always did. That is
+the errors gate's: `legacy/errors_gate.py` compares status, standard output and standard error of each case that ends in an error of
+`br`'s (6,100 cases, `br`'s answers captured three times each in `errors-goldens.json`), with the tokens of a run masked (a hash of
+the run's folder, a process or thread id, a temporary name). A case listed in a slice's `errors.txt` has to be the same, or the gate
+fails. So a wrong error passes the main gate, and the errors gate catches it only where a slice has answered it.
+
 The real trackers are private, and are read where they are. Only counts are recorded. Each was compared in a new folder with
 `br` and a database that has just read the file, which the port then checks as it does in place. In place `br` answers from
 its own database, after an import if the file has changed. Since round 28 the port reads there what `br` reads (S13.3.10), and

@@ -5,6 +5,29 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### A folder's setup, the rare writes of `audit` and `capacity`, and a gate for what errors say: slices 22 and 35 (2026-12-23)
+
+Joined on 249f94e, and checked again as one port: the spec admitted (118 modules, 13,923 declarations, 0 refused, 8,795 equations from
+goldens and the same 24 facts), `bazel build //...` exit 0, and all 20,033 cases with both programs: 19,889 equal to `br`, 144 refused
+as agreed, 0 different. Of the agreed refusals the joined program answers none.
+
+- Slice 22, a folder's setup: `inherited_context` in `config.yaml` (DISC-015, all 8), the rules of `policy.yaml` and the five
+  `close_policy` gates (DISC-025, 44 of 45), and `metadata.json` naming another file, `.beads/redirect` and linked worktrees (DISC-020,
+  137 of 152). 189 refusals answered, and 72 cases of its own
+- Slice 35, the rare writes: `audit record` with all its options, `audit coordination --command`, `audit label --reason`, and
+  `capacity exempt`, `renew` and `revoke` in each output; 213 cases. Where `br`'s answer holds an id hashed from its process id, the
+  port refuses (DISC-056)
+- An error is compared as an error on both sides: the port's run goes through `legacy/oracle_port.py`, which takes its errors by the
+  oracle's rule for `br`'s. And what an error says has a gate of its own, `legacy/errors_gate.py`: `br`'s errors of 6,100 cases, captured
+  three times each, against the port's, byte for byte. None is the same yet. `shell/src/brerror.rt` prints them as `br` does: 4,283 of
+  4,323 of `br`'s JSON errors in a survey rebuilt byte for byte by a plain-Rust copy of it; the other 40 need a wrapper that the test's
+  driver lacks
+- What each program reads after its own write: of the 229 writes of slices 22 and 35, 218 read the same; in 11, `br`'s next
+  `list --json` has the `source_repo_path` that its database keeps, and the port's not
+- `docs/SURFACE.tsv` again: of 472 options, 439 are answered in all their cases, 31 in some, and 2 are named by no case
+
+**Not planted** (the owner's order).
+
 ### Text beyond ASCII in `query run`, and `query save` with all its options: slice 33 (2026-12-23)
 
 Joined on d7725b9, and checked again as one port: the spec admitted (115 modules, 13,500 declarations, 0 refused, 8,646 equations from

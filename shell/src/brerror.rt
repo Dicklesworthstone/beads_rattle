@@ -1,0 +1,1011 @@
+//! S63: br's errors as br prints them (DISC-001), for every command that fails where br fails.
+//!
+//! br-src `src/main.rs` `handle_error` and `src/error/structured.rs`: an error has a code, a message, an optional hint, whether a
+//! retry can help, and an optional context. In JSON mode (`--json`, a robot flag, `--format json|toon`, or `BR_OUTPUT_FORMAT` /
+//! `TOON_DEFAULT_FORMAT` saying json or toon: `should_render_errors_as_json`, which the caller decides) br prints the envelope
+//! `{"error": {"code", "message", "hint", "retryable", "context"}}` as `serde_json::to_string_pretty` does, and a newline, on standard
+//! output. Otherwise it prints `Error: MESSAGE`, and `\nHint: HINT` if there is one, and a newline, on standard error, with the
+//! message's and the hint's control characters escaped (`sanitize_terminal_text`). Either way it ends with the code's status
+//! (`ErrorCode::exit_code`). br's `serde_json` keeps the order of keys as written (`preserve_order`), and so does this.
+//!
+//! Use: take the constructor of the `BeadsError` that br raises there (`issue_not_found(id)`, `config(text)`, …), or `error(CODE,
+//! message)` and its fields for one that has none, and `return brerror::report(&e, json_mode, color_mode)`. `color_mode` is true
+//! only where br's standard error is a terminal and colors are not turned off (`should_color_human_errors`).
+//! A context is a JSON object in compact form, built with `object`, `jtext`, `jnumber`, `jflag`, `jtexts` and `jlist`.
+
+use beads_rattle::answer::push_quoted;
+use beads_rattle::text::is_same;
+use std::io::{self, Write as _};
+
+#[derive(Clone, Drop)]
+pub struct BrError {
+    pub code: Vec<u8>,
+    pub message: Vec<u8>,
+    pub hint: Option<Vec<u8>>,
+    pub retryable: bool,
+    /// A JSON object in compact form (`{"key":value,…}`), keys in br's order. None prints `null`.
+    pub context: Option<Vec<u8>>,
+}
+
+// === JSON values in compact form ===
+
+/// A JSON string.
+#[unconfined]
+#[partial]
+pub fn jtext(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_quoted(&mut out, text);
+    out
+}
+
+/// A JSON number.
+#[unconfined]
+#[partial]
+pub fn jnumber(n: i64) -> Vec<u8> {
+    format!("{}", n).into_bytes()
+}
+
+/// `true` or `false`.
+#[unconfined]
+#[partial]
+pub fn jflag(b: bool) -> Vec<u8> {
+    if b { b"true".to_vec() } else { b"false".to_vec() }
+}
+
+/// `null`.
+#[unconfined]
+#[partial]
+pub fn jnull() -> Vec<u8> {
+    b"null".to_vec()
+}
+
+/// A list of JSON values, each already in compact form.
+#[unconfined]
+#[partial]
+pub fn jlist(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = vec![b'['];
+    let mut first = true;
+    for item in items.iter() {
+        if !first {
+            out.push(b',');
+        }
+        out.extend_from_slice(item);
+        first = false;
+    }
+    out.push(b']');
+    out
+}
+
+/// A list of JSON strings.
+#[unconfined]
+#[partial]
+pub fn jtexts(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut all = Vec::new();
+    for item in items.iter() {
+        all.push(jtext(item));
+    }
+    jlist(&all)
+}
+
+/// A JSON object: each name with its value in compact form, in this order.
+#[unconfined]
+#[partial]
+pub fn object(fields: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = vec![b'{'];
+    let mut first = true;
+    for &(name, value) in fields.iter() {
+        if !first {
+            out.push(b',');
+        }
+        push_quoted(&mut out, name.as_bytes());
+        out.push(b':');
+        out.extend_from_slice(value);
+        first = false;
+    }
+    out.push(b'}');
+    out
+}
+
+#[unconfined]
+#[partial]
+fn indent(out: &mut Vec<u8>, level: u64) {
+    let mut left = level;
+    while left > 0 {
+        out.extend_from_slice(b"  ");
+        left -= 1;
+    }
+}
+
+/// COMPACT, JSON with no space outside its strings, as `serde_json`'s `PrettyFormatter` writes it: two spaces a level, one item a
+/// line, `"key": value`, and `{}` and `[]` when empty.
+#[unconfined]
+#[partial]
+pub fn pretty(compact: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut level: u64 = 0;
+    let mut at = 0;
+    let mut in_string = false;
+    while at < compact.len() {
+        let byte = compact[at];
+        if in_string {
+            out.push(byte);
+            if byte == b'\\' && at + 1 < compact.len() {
+                out.push(compact[at + 1]);
+                at += 2;
+                continue;
+            }
+            if byte == b'"' {
+                in_string = false;
+            }
+            at += 1;
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            out.push(byte);
+        } else if byte == b'{' || byte == b'[' {
+            let close = if byte == b'{' { b'}' } else { b']' };
+            if at + 1 < compact.len() && compact[at + 1] == close {
+                out.push(byte);
+                out.push(close);
+                at += 2;
+                continue;
+            }
+            level = level.saturating_add(1);
+            out.push(byte);
+            out.push(b'\n');
+            indent(&mut out, level);
+        } else if byte == b'}' || byte == b']' {
+            if level > 0 {
+                level -= 1;
+            }
+            out.push(b'\n');
+            indent(&mut out, level);
+            out.push(byte);
+        } else if byte == b',' {
+            out.push(b',');
+            out.push(b'\n');
+            indent(&mut out, level);
+        } else if byte == b':' {
+            out.extend_from_slice(b": ");
+        } else {
+            out.push(byte);
+        }
+        at += 1;
+    }
+    out
+}
+
+// === Codes ===
+
+/// `ErrorCode::exit_code`: the status br ends with for CODE. A code that br doesn't have ends with 1, as br's internal errors do.
+#[unconfined]
+#[partial]
+pub fn status_of(code: &[u8]) -> u8 {
+    let groups: [(&[&str], u8); 8] = [
+        (&["DATABASE_NOT_FOUND", "DATABASE_LOCKED", "SCHEMA_MISMATCH", "DATABASE_ERROR", "NOT_INITIALIZED", "ALREADY_INITIALIZED"], 2),
+        (&["ISSUE_NOT_FOUND", "AMBIGUOUS_ID", "ID_COLLISION", "INVALID_ID", "NOTHING_TO_DO", "CLOSE_INCOMPLETE"], 3),
+        (&["VALIDATION_FAILED", "INVALID_STATUS", "INVALID_TYPE", "INVALID_PRIORITY", "REQUIRED_FIELD", "POLICY_VIOLATION",
+           "WORKFLOW_CAPACITY_EXCEEDED"], 4),
+        (&["CYCLE_DETECTED", "DEPENDENCY_NOT_FOUND", "HAS_DEPENDENTS", "SELF_DEPENDENCY", "DUPLICATE_DEPENDENCY"], 5),
+        (&["JSONL_PARSE_ERROR", "PREFIX_MISMATCH", "IMPORT_COLLISION", "SYNC_CONFLICT", "UPDATE_PRECONDITION_FAILED", "CONFLICT_MARKERS",
+           "PATH_TRAVERSAL"], 6),
+        (&["CONFIG_ERROR", "CONFIG_NOT_FOUND", "CONFIG_PARSE_ERROR"], 7),
+        (&["IO_ERROR", "JSON_ERROR", "YAML_ERROR"], 8),
+        (&["SHUTTING_DOWN"], 130),
+    ];
+    for &(names, status) in groups.iter() {
+        for name in names.iter() {
+            if is_same(code, name.as_bytes()) {
+                return status;
+            }
+        }
+    }
+    1
+}
+
+/// `ErrorCode::is_retryable`.
+#[unconfined]
+#[partial]
+pub fn is_retryable(code: &[u8]) -> bool {
+    let names: [&str; 10] = [
+        "DATABASE_LOCKED", "VALIDATION_FAILED", "INVALID_STATUS", "INVALID_TYPE", "INVALID_PRIORITY", "REQUIRED_FIELD", "AMBIGUOUS_ID",
+        "WORKFLOW_CAPACITY_EXCEEDED", "UPDATE_PRECONDITION_FAILED", "SHUTTING_DOWN",
+    ];
+    for name in names.iter() {
+        if is_same(code, name.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+// === Printing ===
+
+/// `println!("{}", serde_json::to_string_pretty(&structured.to_json()))`.
+#[unconfined]
+#[partial]
+pub fn json_of(e: &BrError) -> Vec<u8> {
+    let hint = match &e.hint {
+        Some(h) => jtext(h),
+        None => jnull(),
+    };
+    let context = match &e.context {
+        Some(c) => c.clone(),
+        None => jnull(),
+    };
+    let inner = object(&[
+        ("code", &jtext(&e.code)),
+        ("message", &jtext(&e.message)),
+        ("hint", &hint),
+        ("retryable", &jflag(e.retryable)),
+        ("context", &context),
+    ]);
+    let mut out = pretty(&object(&[("error", &inner)]));
+    out.push(b'\n');
+    out
+}
+
+/// `\u{HEX}`, in lower case and without leading zeros, as Rust's `char` escapes write it.
+#[unconfined]
+#[partial]
+fn push_hex_escape(out: &mut Vec<u8>, n: u8) {
+    let digits = b"0123456789abcdef";
+    out.extend_from_slice(b"\\u{");
+    if n >= 16 {
+        out.push(digits[(n / 16) as usize]);
+    }
+    out.push(digits[(n % 16) as usize]);
+    out.push(b'}');
+}
+
+/// `sanitize_terminal_text`: each control character but newline and tab as `char::escape_default` writes it (`\r`, NUL as `\u{0}`,
+/// the others as `\u{hex}`), and the C1 controls U+0080 to U+009F too, which UTF-8 writes as 0xC2 and a byte from 0x80 to 0x9F.
+#[unconfined]
+#[partial]
+fn push_sanitized(out: &mut Vec<u8>, text: &[u8]) {
+    let mut at = 0;
+    while at < text.len() {
+        let byte = text[at];
+        if byte == b'\n' || byte == b'\t' {
+            out.push(byte);
+            at += 1;
+        } else if byte == b'\r' {
+            out.extend_from_slice(b"\\r");
+            at += 1;
+        } else if byte < 0x20 || byte == 0x7f {
+            push_hex_escape(out, byte);
+            at += 1;
+        } else if byte == 0xc2 && at + 1 < text.len() && text[at + 1] >= 0x80 && text[at + 1] <= 0x9f {
+            push_hex_escape(out, text[at + 1]);
+            at += 2;
+        } else {
+            out.push(byte);
+            at += 1;
+        }
+    }
+}
+
+/// `eprintln!("{}", structured.to_human(color))`.
+#[unconfined]
+#[partial]
+pub fn human_of(e: &BrError, color: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(if color { b"\x1b[31mError:\x1b[0m ".as_slice() } else { b"Error: ".as_slice() });
+    push_sanitized(&mut out, &e.message);
+    if let Some(hint) = &e.hint {
+        out.push(b'\n');
+        out.extend_from_slice(if color { b"\x1b[33mHint:\x1b[0m ".as_slice() } else { b"Hint: ".as_slice() });
+        push_sanitized(&mut out, hint);
+    }
+    out.push(b'\n');
+    out
+}
+
+/// br's `handle_error`: prints E where br does, and gives back the status br ends with.
+#[unconfined]
+#[partial]
+pub fn report(e: &BrError, json_mode: bool, color_mode: bool) -> u8 {
+    if json_mode {
+        let _ = io::stdout().write_all(&json_of(e));
+        let _ = io::stdout().flush();
+    } else {
+        let _ = io::stderr().write_all(&human_of(e, color_mode));
+    }
+    status_of(&e.code)
+}
+
+// === Building errors ===
+
+/// An error with CODE and MESSAGE, no hint and no context, retryable as `ErrorCode::is_retryable` says: add what br's code for it
+/// adds. The constructors below do that for each `BeadsError` (br-src `src/error/mod.rs`, and `structured.rs`
+/// `extract_code_and_context` and `generate_hint`).
+#[unconfined]
+#[partial]
+pub fn error(code: &str, message: &[u8]) -> BrError {
+    BrError {
+        code: code.as_bytes().to_vec(),
+        message: message.to_vec(),
+        hint: None,
+        retryable: is_retryable(code.as_bytes()),
+        context: None,
+    }
+}
+
+/// The parts, one after another.
+#[unconfined]
+#[partial]
+pub fn cat(parts: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for part in parts.iter() {
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn with(code: &str, message: &[u8], hint: Option<Vec<u8>>, context: Vec<u8>) -> BrError {
+    let mut e = error(code, message);
+    e.hint = hint;
+    e.context = Some(context);
+    e
+}
+
+#[unconfined]
+#[partial]
+fn hint(text: &[u8]) -> Option<Vec<u8>> {
+    Some(text.to_vec())
+}
+
+/// `{:?}` of a `String`: in quotes, with `"`, `\`, tab, newline, carriage return and NUL escaped, and the other control characters
+/// as `\u{hex}` (`char::escape_debug`; text beyond ASCII is kept as it is).
+#[unconfined]
+#[partial]
+fn push_debug_str(out: &mut Vec<u8>, text: &[u8]) {
+    out.push(b'"');
+    for &byte in text.iter() {
+        if byte == b'"' || byte == b'\\' {
+            out.push(b'\\');
+            out.push(byte);
+        } else if byte == b'\t' {
+            out.extend_from_slice(b"\\t");
+        } else if byte == b'\n' {
+            out.extend_from_slice(b"\\n");
+        } else if byte == b'\r' {
+            out.extend_from_slice(b"\\r");
+        } else if byte == 0 {
+            out.extend_from_slice(b"\\0");
+        } else if byte < 0x20 || byte == 0x7f {
+            push_hex_escape(out, byte);
+        } else {
+            out.push(byte);
+        }
+    }
+    out.push(b'"');
+}
+
+/// `{:?}` of a `Vec<String>`: `["a", "b"]`.
+#[unconfined]
+#[partial]
+fn debug_list(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = vec![b'['];
+    let mut first = true;
+    for item in items.iter() {
+        if !first {
+            out.extend_from_slice(b", ");
+        }
+        push_debug_str(&mut out, item);
+        first = false;
+    }
+    out.push(b']');
+    out
+}
+
+/// `DatabaseNotFound { path }`.
+#[unconfined]
+#[partial]
+pub fn database_not_found(path: &[u8]) -> BrError {
+    with("DATABASE_NOT_FOUND", &cat(&[b"Database not found at '", path, b"'"]), hint(b"Check path or run: br init"),
+        object(&[("path", &jtext(path))]))
+}
+
+/// `DatabaseLocked { path }`.
+#[unconfined]
+#[partial]
+pub fn database_locked(path: &[u8]) -> BrError {
+    with("DATABASE_LOCKED", &cat(&[b"Database is locked: ", path]), None, object(&[("path", &jtext(path))]))
+}
+
+/// `WriteLockTimeout { role, path_display, timeout_ms, retryable }`.
+#[unconfined]
+#[partial]
+pub fn write_lock_timeout(role: &[u8], path: &[u8], timeout_ms: i64, retryable: bool) -> BrError {
+    let said: &[u8] = if retryable {
+        b"Retry after the active writer finishes; investigate a stuck process if contention persists. Do not delete the lock file."
+    } else {
+        b"Inspect the operation state before retrying: this authority may be acquired after writes. Do not delete the lock file or blindly repeat the primary mutation."
+    };
+    let mut e = with("DATABASE_LOCKED",
+        &cat(&[b"Timed out after ", &jnumber(timeout_ms), b"ms waiting for write lock (", role, b") at ", path]), hint(said),
+        object(&[("lock_role", &jtext(role)), ("path", &jtext(path)), ("timeout_ms", &jnumber(timeout_ms))]));
+    e.retryable = retryable;
+    e
+}
+
+/// `SchemaMismatch { expected, found }`.
+#[unconfined]
+#[partial]
+pub fn schema_mismatch(expected: i64, found: i64) -> BrError {
+    with("SCHEMA_MISMATCH", &cat(&[b"Schema version mismatch: expected ", &jnumber(expected), b", found ", &jnumber(found)]), None,
+        object(&[("expected", &jnumber(expected)), ("found", &jnumber(found))]))
+}
+
+/// `Database(FrankenError)`: SAID is the engine's own message.
+#[unconfined]
+#[partial]
+pub fn database(said: &[u8]) -> BrError {
+    error("DATABASE_ERROR", &cat(&[b"Database error: ", said]))
+}
+
+/// `Database(FrankenError::BusyRecovery)`: the engine's `database is busy (recovery in progress)`, with br's
+/// `WAL_INDEX_RECOVERY_REMEDIATION` as the hint.
+#[unconfined]
+#[partial]
+pub fn database_busy_recovery() -> BrError {
+    let mut e = database(b"database is busy (recovery in progress)");
+    e.hint = hint(b"The WAL index (.beads/beads.db-shm) must be rebuilt before br can read the database. Run `br doctor migrate-schema recover`: it rebuilds the index, keeps the pre-recovery files under .beads/.br_recovery, and does not change issue data. If another br process is recovering the database right now, retry after it finishes.");
+    e
+}
+
+/// `NotInitialized`.
+#[unconfined]
+#[partial]
+pub fn not_initialized() -> BrError {
+    let mut e = error("NOT_INITIALIZED", b"Beads not initialized: run 'br init' first");
+    e.hint = hint(b"Run: br init");
+    e
+}
+
+/// `AlreadyInitialized { path }`.
+#[unconfined]
+#[partial]
+pub fn already_initialized(path: &[u8]) -> BrError {
+    with("ALREADY_INITIALIZED", &cat(&[b"Already initialized at '", path, b"'"]), hint(b"Use --force to reinitialize"),
+        object(&[("path", &jtext(path))]))
+}
+
+/// `IssueNotFound { id }`. (Only br's MCP server suggests similar ids.)
+#[unconfined]
+#[partial]
+pub fn issue_not_found(id: &[u8]) -> BrError {
+    with("ISSUE_NOT_FOUND", &cat(&[b"Issue not found: ", id]), hint(b"Run 'br list' to see available issues."),
+        object(&[("searched_id", &jtext(id))]))
+}
+
+/// `AmbiguousId { partial, matches }`.
+#[unconfined]
+#[partial]
+pub fn ambiguous_id(partial: &[u8], matches: &[Vec<u8>]) -> BrError {
+    with("AMBIGUOUS_ID", &cat(&[b"Ambiguous ID '", partial, b"': matches ", &debug_list(matches)]),
+        hint(b"Provide more characters of the ID"), object(&[("partial_id", &jtext(partial)), ("matches", &jtexts(matches))]))
+}
+
+/// `IdCollision { id }`.
+#[unconfined]
+#[partial]
+pub fn id_collision(id: &[u8]) -> BrError {
+    with("ID_COLLISION", &cat(&[b"Issue ID collision: ", id]), None, object(&[("id", &jtext(id))]))
+}
+
+/// `InvalidId { id }`.
+#[unconfined]
+#[partial]
+pub fn invalid_id(id: &[u8]) -> BrError {
+    with("INVALID_ID", &cat(&[b"Invalid issue ID format: ", id]), None, object(&[("id", &jtext(id))]))
+}
+
+/// `Validation { field, reason }` (`BeadsError::validation`).
+#[unconfined]
+#[partial]
+pub fn validation(name: &[u8], reason: &[u8]) -> BrError {
+    with("VALIDATION_FAILED", &cat(&[b"Validation failed: ", name, b": ", reason]), None,
+        object(&[("field", &jtext(name)), ("reason", &jtext(reason))]))
+}
+
+/// `ValidationWithHint { field, reason, hint }` (`BeadsError::validation_with_hint`).
+#[unconfined]
+#[partial]
+pub fn validation_with_hint(name: &[u8], reason: &[u8], said: &[u8]) -> BrError {
+    with("VALIDATION_FAILED", &cat(&[b"Validation failed: ", name, b": ", reason]), hint(said),
+        object(&[("field", &jtext(name)), ("reason", &jtext(reason)), ("hint", &jtext(said))]))
+}
+
+/// `BeadsError::from_validation_errors`, with NAMES and SAID side by side: one error is a `Validation`; none, or more than one, is
+/// `ValidationErrors`, whose message is the `{:?}` of the list.
+#[unconfined]
+#[partial]
+pub fn validation_errors(names: &[Vec<u8>], said: &[Vec<u8>]) -> BrError {
+    if names.len() == 1 && said.len() == 1 {
+        return validation(&names[0], &said[0]);
+    }
+    let mut message = b"Validation errors: [".to_vec();
+    let mut rows = Vec::new();
+    let mut at = 0;
+    while at < names.len() && at < said.len() {
+        if at > 0 {
+            message.extend_from_slice(b", ");
+        }
+        message.extend_from_slice(b"ValidationError { field: ");
+        push_debug_str(&mut message, &names[at]);
+        message.extend_from_slice(b", message: ");
+        push_debug_str(&mut message, &said[at]);
+        message.extend_from_slice(b" }");
+        rows.push(object(&[("field", &jtext(&names[at])), ("message", &jtext(&said[at]))]));
+        at += 1;
+    }
+    message.push(b']');
+    with("VALIDATION_FAILED", &message, None, object(&[("errors", &jlist(&rows))]))
+}
+
+/// ASCII lower case. (br's `to_lowercase` lowers all of Unicode; beyond ASCII only U+212A, the Kelvin sign, lowers into ASCII, to
+/// `k`, which begins no status, type or priority word.)
+#[unconfined]
+#[partial]
+fn lower(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &byte in text.iter() {
+        out.push(if byte >= b'A' && byte <= b'Z' { byte + 32 } else { byte });
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn starts(whole: &[u8], start: &[u8]) -> bool {
+    whole.len() >= start.len() && is_same(&whole[..start.len()], start)
+}
+
+/// `detect_status_intent` / `detect_type_intent`: a valid name, a synonym, or the first name that the input begins. br looks for
+/// that name in a `HashSet`, whose order is new in each process: where two names begin so (a status of `d`, or an empty input) br's
+/// answer varies from run to run (DISC-243), and this takes the first in br's list of valid names.
+#[unconfined]
+#[partial]
+fn detect(input: &[u8], valid: &[&str], synonyms: &[(&str, &str)]) -> Option<Vec<u8>> {
+    let low = lower(input);
+    for name in valid.iter() {
+        if is_same(&low, name.as_bytes()) {
+            return Some(name.as_bytes().to_vec());
+        }
+    }
+    for &(said, meant) in synonyms.iter() {
+        if is_same(&low, said.as_bytes()) {
+            return Some(meant.as_bytes().to_vec());
+        }
+    }
+    for name in valid.iter() {
+        if starts(name.as_bytes(), &low) {
+            return Some(name.as_bytes().to_vec());
+        }
+    }
+    None
+}
+
+/// `flag_value_hint`.
+#[unconfined]
+#[partial]
+fn did_you_mean(flag: &[u8], detected: &[u8]) -> Vec<u8> {
+    cat(&[b"Did you mean --", flag, b" ", detected, b"?"])
+}
+
+#[unconfined]
+#[partial]
+fn guess_or_null(flag: &[u8], detected: Option<Vec<u8>>) -> Vec<u8> {
+    match detected {
+        Some(d) => jtext(&did_you_mean(flag, &d)),
+        None => jnull(),
+    }
+}
+
+/// `InvalidStatus { status }`: the hint is br's list of statuses; the context's hint guesses what was meant.
+#[unconfined]
+#[partial]
+pub fn invalid_status(status: &[u8]) -> BrError {
+    let valid: [&str; 8] = ["open", "in_progress", "blocked", "deferred", "draft", "closed", "tombstone", "pinned"];
+    let synonyms: [(&str, &str); 17] = [
+        ("done", "closed"), ("complete", "closed"), ("completed", "closed"), ("finished", "closed"), ("resolved", "closed"),
+        ("wontfix", "closed"), ("wip", "in_progress"), ("working", "in_progress"), ("active", "in_progress"),
+        ("started", "in_progress"), ("new", "open"), ("todo", "open"), ("pending", "open"), ("waiting", "blocked"),
+        ("hold", "deferred"), ("later", "deferred"), ("postponed", "deferred"),
+    ];
+    let guess = guess_or_null(b"status", detect(status, &valid, &synonyms));
+    with("INVALID_STATUS", &cat(&[b"Invalid status: ", status]),
+        hint(b"Valid statuses: open, in_progress, blocked, deferred, draft, closed, tombstone, pinned"),
+        object(&[("status", &jtext(status)), ("hint", &guess)]))
+}
+
+/// `InvalidType { issue_type }`.
+#[unconfined]
+#[partial]
+pub fn invalid_type(issue_type: &[u8]) -> BrError {
+    let valid: [&str; 7] = ["task", "bug", "feature", "epic", "chore", "docs", "question"];
+    let synonyms: [(&str, &str); 19] = [
+        ("story", "feature"), ("enhancement", "feature"), ("improvement", "feature"), ("issue", "bug"), ("defect", "bug"),
+        ("problem", "bug"), ("ticket", "task"), ("item", "task"), ("work", "task"), ("documentation", "docs"), ("doc", "docs"),
+        ("readme", "docs"), ("cleanup", "chore"), ("refactor", "chore"), ("maintenance", "chore"), ("parent", "epic"),
+        ("initiative", "epic"), ("ask", "question"), ("help", "question"),
+    ];
+    let guess = guess_or_null(b"type", detect(issue_type, &valid, &synonyms));
+    with("INVALID_TYPE", &cat(&[b"Invalid issue type: ", issue_type]),
+        hint(b"Valid types: task, bug, feature, epic, chore, docs, question"),
+        object(&[("issue_type", &jtext(issue_type)), ("hint", &guess)]))
+}
+
+/// `detect_priority_intent`.
+#[unconfined]
+#[partial]
+fn detect_priority(input: &[u8]) -> Option<Vec<u8>> {
+    let low = lower(input);
+    if low.len() == 1 && low[0] >= b'0' && low[0] <= b'4' {
+        return Some(low);
+    }
+    if low.len() == 2 && low[0] == b'p' && low[1] >= b'0' && low[1] <= b'4' {
+        return Some(vec![low[1]]);
+    }
+    let synonyms: [(&str, &str); 14] = [
+        ("critical", "0"), ("crit", "0"), ("urgent", "0"), ("highest", "0"), ("high", "1"), ("important", "1"), ("medium", "2"),
+        ("normal", "2"), ("default", "2"), ("low", "3"), ("minor", "3"), ("backlog", "4"), ("lowest", "4"), ("trivial", "4"),
+    ];
+    for &(said, meant) in synonyms.iter() {
+        if is_same(&low, said.as_bytes()) {
+            return Some(meant.as_bytes().to_vec());
+        }
+    }
+    None
+}
+
+const PRIORITY_SHORT_HINT: &[u8] =
+    b"Priority must be 0-4 or P0-P4 (0=critical, 4=backlog); list filters also accept ranges and comma lists such as 0-1 or 0,2.";
+
+/// `str::trim` (of the white space that ASCII has) and `parse::<u8>`: digits, after at most one `+`, up to 255.
+#[unconfined]
+#[partial]
+fn small_number(text: &[u8]) -> Option<u64> {
+    let (mut from, mut to) = (0, text.len());
+    while from < to && is_ascii_white(byte_at(text, from)) {
+        from += 1;
+    }
+    while to > from && is_ascii_white(byte_at(text, to.wrapping_sub(1))) {
+        to -= 1;
+    }
+    if from < to && byte_at(text, from) == b'+' {
+        from += 1;
+    }
+    if from == to {
+        return None;
+    }
+    let mut n: u64 = 0;
+    let mut at = from;
+    while at < to {
+        let byte = byte_at(text, at);
+        if byte < b'0' || byte > b'9' {
+            return None;
+        }
+        n = n.saturating_mul(10).saturating_add(u64::from(byte.wrapping_sub(b'0')));
+        if n > 255 {
+            return None;
+        }
+        at += 1;
+    }
+    Some(n)
+}
+
+/// The byte at I, or 0 past the end (each caller reads only inside, which the build can't see across a loop).
+#[unconfined]
+#[partial]
+fn byte_at(s: &[u8], i: usize) -> u8 {
+    match s.get(i) {
+        Some(&b) => b,
+        None => 0,
+    }
+}
+
+/// White space of ASCII, as `str::trim` takes it: space, and tab to carriage return.
+#[unconfined]
+#[partial]
+fn is_ascii_white(byte: u8) -> bool {
+    byte == b' ' || (byte >= 9 && byte <= 13)
+}
+
+/// `priority_hint`: a range written high to low is named; otherwise what was meant, or the forms that br takes.
+#[unconfined]
+#[partial]
+fn priority_hint(provided: &[u8]) -> Vec<u8> {
+    let mut dash = 0;
+    while dash < provided.len() && provided[dash] != b'-' {
+        dash += 1;
+    }
+    if dash < provided.len() {
+        match small_number(&provided[..dash]) {
+            Some(low) => match small_number(&provided[dash + 1..]) {
+                Some(high) => {
+                    if low > high {
+                        return cat(&[b"Ranges run low to high: use ", format!("{}", high).as_bytes(), b"-",
+                            format!("{}", low).as_bytes(), b"."]);
+                    }
+                }
+                None => {}
+            },
+            None => {}
+        }
+    }
+    match detect_priority(provided) {
+        Some(d) => did_you_mean(b"priority", &d),
+        None => PRIORITY_SHORT_HINT.to_vec(),
+    }
+}
+
+/// `InvalidPriority { priority }`.
+#[unconfined]
+#[partial]
+pub fn invalid_priority(priority: &[u8]) -> BrError {
+    let in_context = match detect_priority(priority) {
+        Some(d) => did_you_mean(b"priority", &d),
+        None => PRIORITY_SHORT_HINT.to_vec(),
+    };
+    with("INVALID_PRIORITY", &cat(&[b"Priority must be 0-4, got: ", priority]), Some(priority_hint(priority)),
+        object(&[("priority", &jtext(priority)), ("hint", &jtext(&in_context))]))
+}
+
+/// `JsonlParse { line, reason }`.
+#[unconfined]
+#[partial]
+pub fn jsonl_parse(line: i64, reason: &[u8]) -> BrError {
+    with("JSONL_PARSE_ERROR", &cat(&[b"JSONL parse error at line ", &jnumber(line), b": ", reason]),
+        Some(cat(&[b"Check line ", &jnumber(line), b" of the JSONL file for syntax errors."])),
+        object(&[("line", &jnumber(line)), ("reason", &jtext(reason))]))
+}
+
+/// `PrefixMismatch { expected, found }`.
+#[unconfined]
+#[partial]
+pub fn prefix_mismatch(expected: &[u8], found: &[u8]) -> BrError {
+    with("PREFIX_MISMATCH", &cat(&[b"Prefix mismatch: expected '", expected, b"', found '", found, b"'"]), None,
+        object(&[("expected", &jtext(expected)), ("found", &jtext(found))]))
+}
+
+/// `ImportCollision { count }`.
+#[unconfined]
+#[partial]
+pub fn import_collision(count: i64) -> BrError {
+    with("IMPORT_COLLISION", &cat(&[b"Import collision: ", &jnumber(count), b" issues have conflicting content"]),
+        hint(b"Use --force to overwrite or resolve manually"), object(&[("collision_count", &jnumber(count))]))
+}
+
+/// `SyncConflict { message }`.
+#[unconfined]
+#[partial]
+pub fn sync_conflict(message: &[u8]) -> BrError {
+    with("SYNC_CONFLICT", &cat(&[b"Sync conflict: ", message]), None, object(&[("message", &jtext(message))]))
+}
+
+/// `UpdatePreconditionFailed { id, expected, actual }`.
+#[unconfined]
+#[partial]
+pub fn update_precondition_failed(id: &[u8], expected: &[u8], actual: &[u8]) -> BrError {
+    with("UPDATE_PRECONDITION_FAILED",
+        &cat(&[id, b" changed since you read it: expected updated_at ", expected, b", found ", actual,
+            b". Nothing was written \xe2\x80\x94 re-read the issue and reapply your edit to the current value."]),
+        Some(cat(&[b"Re-read it (`br show ", id,
+            b" --json`), reapply your edit to the current value, and retry with the new --if-unchanged token."])),
+        object(&[("issue_id", &jtext(id)), ("expected_updated_at", &jtext(expected)), ("actual_updated_at", &jtext(actual)),
+            ("written", &jflag(false))]))
+}
+
+/// `DependencyCycle { path }`.
+#[unconfined]
+#[partial]
+pub fn dependency_cycle(path: &[u8]) -> BrError {
+    with("CYCLE_DETECTED", &cat(&[b"Cycle detected in dependencies: ", path]),
+        hint(b"Remove one dependency to break the cycle. Note: epic containment participates in blocking cycles \xe2\x80\x94 depending on an epic implies depending on its entire subtree, so the cycle may traverse parent-child edges that the message does not list (see docs/CLI_REFERENCE.md, `dep add`)"),
+        object(&[("cycle_path", &jtext(path))]))
+}
+
+/// `HasDependents { id, count }`: br's suggestion comes before its hint that names the count, so that one is never seen.
+#[unconfined]
+#[partial]
+pub fn has_dependents(id: &[u8], count: i64) -> BrError {
+    with("HAS_DEPENDENTS", &cat(&[b"Cannot delete: ", id, b" has ", &jnumber(count), b" dependents"]),
+        hint(b"Use --force or --cascade to delete anyway"), object(&[("id", &jtext(id)), ("dependent_count", &jnumber(count))]))
+}
+
+/// `SelfDependency { id }`.
+#[unconfined]
+#[partial]
+pub fn self_dependency(id: &[u8]) -> BrError {
+    with("SELF_DEPENDENCY", &cat(&[b"Issue cannot depend on itself: ", id]), hint(b"An issue cannot depend on itself"),
+        object(&[("id", &jtext(id))]))
+}
+
+/// `DependencyNotFound { id }`.
+#[unconfined]
+#[partial]
+pub fn dependency_not_found(id: &[u8]) -> BrError {
+    with("DEPENDENCY_NOT_FOUND", &cat(&[b"Dependency target not found: ", id]), None, object(&[("id", &jtext(id))]))
+}
+
+/// `DuplicateDependency { from, to }`.
+#[unconfined]
+#[partial]
+pub fn duplicate_dependency(from: &[u8], to: &[u8]) -> BrError {
+    with("DUPLICATE_DEPENDENCY", &cat(&[b"Dependency already exists: ", from, b" -> ", to]), None,
+        object(&[("from", &jtext(from)), ("to", &jtext(to))]))
+}
+
+/// `Config(text)`: br's most common error, with no hint and no context.
+#[unconfined]
+#[partial]
+pub fn config(said: &[u8]) -> BrError {
+    error("CONFIG_ERROR", &cat(&[b"Configuration error: ", said]))
+}
+
+/// `ExternalCommand { command, reason }`.
+#[unconfined]
+#[partial]
+pub fn external_command(command: &[u8], reason: &[u8]) -> BrError {
+    with("IO_ERROR", &cat(&[b"External command failed: ", command, b": ", reason]), None,
+        object(&[("command", &jtext(command)), ("reason", &jtext(reason))]))
+}
+
+/// `Upgrade { reason }`.
+#[unconfined]
+#[partial]
+pub fn upgrade(reason: &[u8]) -> BrError {
+    with("IO_ERROR", &cat(&[b"Upgrade failed: ", reason]), None, object(&[("operation", &jtext(b"upgrade")), ("reason", &jtext(reason))]))
+}
+
+/// `Internal { message }`.
+#[unconfined]
+#[partial]
+pub fn internal(message: &[u8]) -> BrError {
+    with("INTERNAL_ERROR", &cat(&[b"Internal error: ", message]), None, object(&[("message", &jtext(message))]))
+}
+
+/// `Io(std::io::Error)`: SAID is the error's own text, as `No such file or directory (os error 2)`.
+#[unconfined]
+#[partial]
+pub fn io_error(said: &[u8]) -> BrError {
+    error("IO_ERROR", &cat(&[b"I/O error: ", said]))
+}
+
+/// `Json(serde_json::Error)`: SAID as `expected value at line 1 column 1`.
+#[unconfined]
+#[partial]
+pub fn json_error(said: &[u8]) -> BrError {
+    error("JSON_ERROR", &cat(&[b"JSON error: ", said]))
+}
+
+/// `Yaml(serde_yml::Error)`.
+#[unconfined]
+#[partial]
+pub fn yaml_error(said: &[u8]) -> BrError {
+    error("YAML_ERROR", &cat(&[b"YAML error: ", said]))
+}
+
+/// `WithContext { context, source }` around another `BeadsError`: its code, hint and retry stay; the message is `CONTEXT: inner`;
+/// the context is the inner one with `wrapper_context` added last, or only `wrapper_context` where the inner has none
+/// (`add_wrapper_context`).
+#[unconfined]
+#[partial]
+pub fn with_context(context: &[u8], inner: &BrError) -> BrError {
+    let wrapper = jtext(context);
+    let fields = match &inner.context {
+        Some(c) => {
+            if c.len() >= 2 && c[0] == b'{' && c[c.len() - 1] == b'}' {
+                let mut out = c[..c.len() - 1].to_vec();
+                if c.len() > 2 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(b"\"wrapper_context\":");
+                out.extend_from_slice(&wrapper);
+                out.push(b'}');
+                out
+            } else {
+                object(&[("wrapper_context", &wrapper), ("source_context", c)])
+            }
+        }
+        None => object(&[("wrapper_context", &wrapper)]),
+    };
+    BrError {
+        code: inner.code.clone(),
+        message: cat(&[context, b": ", &inner.message]),
+        hint: inner.hint.clone(),
+        retryable: inner.retryable,
+        context: Some(fields),
+    }
+}
+
+/// `WithContext { context, source }` around an error that isn't br's own: CODE is `IO_ERROR` for an `io::Error`, `JSON_ERROR` or
+/// `YAML_ERROR` for those, `INTERNAL_ERROR` for any other; SAID is the source's own text. No hint.
+#[unconfined]
+#[partial]
+pub fn with_context_of(code: &str, context: &[u8], said: &[u8]) -> BrError {
+    with(code, &cat(&[context, b": ", said]), None, object(&[("wrapper_context", &jtext(context))]))
+}
+
+#[unconfined]
+#[partial]
+fn holds(whole: &[u8], part: &[u8]) -> bool {
+    if part.len() > whole.len() {
+        return false;
+    }
+    let last = whole.len() - part.len();
+    let mut at: usize = 0;
+    while at <= last {
+        match whole.get(at..at.wrapping_add(part.len())) {
+            Some(window) => {
+                if is_same(window, part) {
+                    return true;
+                }
+            }
+            None => return false,
+        }
+        at = at.wrapping_add(1);
+    }
+    false
+}
+
+/// `skip_reason_hint`.
+#[unconfined]
+#[partial]
+fn skip_reason_hint(reasons: &[u8]) -> Vec<u8> {
+    if holds(reasons, b"blocked by") {
+        b"Skipped issue(s) have open blocking dependencies. Close the blockers first, or re-run with --force to close anyway.".to_vec()
+    } else if holds(reasons, b"open children") || holds(reasons, b"child issue") {
+        b"Skipped issue(s) have open children. Close the children first, or re-run with --force to close anyway.".to_vec()
+    } else {
+        b"Skipped issue(s) were already closed or not found.".to_vec()
+    }
+}
+
+/// `NothingToDo { reason }`.
+#[unconfined]
+#[partial]
+pub fn nothing_to_do(reason: &[u8]) -> BrError {
+    with("NOTHING_TO_DO", &cat(&[b"Nothing to do: ", reason]), Some(skip_reason_hint(reason)), object(&[("reason", &jtext(reason))]))
+}
+
+/// `CloseIncomplete { closed, skipped, summary }`.
+#[unconfined]
+#[partial]
+pub fn close_incomplete(closed: i64, skipped: i64, summary: &[u8]) -> BrError {
+    with("CLOSE_INCOMPLETE",
+        &cat(&[b"Partially applied: ", &jnumber(closed), b" closed, ", &jnumber(skipped), b" skipped \xe2\x80\x94 ", summary]),
+        Some(skip_reason_hint(summary)),
+        object(&[("closed", &jnumber(closed)), ("skipped", &jnumber(skipped)), ("reason", &jtext(summary))]))
+}
+
+/// `ShuttingDown`.
+#[unconfined]
+#[partial]
+pub fn shutting_down() -> BrError {
+    with("SHUTTING_DOWN", b"Shutdown requested", hint(b"Retry after starting a fresh br process."),
+        object(&[("shutdown_requested", &jflag(true))]))
+}
+
+/// `PolicyViolation { issue_id, summary, violations }`: VIOLATIONS is br's serialized list, in compact form.
+#[unconfined]
+#[partial]
+pub fn policy_violation(issue_id: &[u8], summary: &[u8], violations: &[u8]) -> BrError {
+    with("POLICY_VIOLATION", &cat(&[b"Policy violation for ", issue_id, b": ", summary]),
+        hint(b"Fix the violation(s) above. For a transition gate, scope the requirement in .beads/policy.yaml: workflow.required_fields takes \"from -> to\" and bare target-status keys, and acceptance_criteria_present requires the field without requiring its checklist to be complete (acceptance_criteria requires both). `br close` additionally accepts --bypass-policy --bypass-reason \"<text>\" when the policy allows bypass; those flags are close-only."),
+        object(&[("issue_id", &jtext(issue_id)), ("summary", &jtext(summary)), ("violations", violations)]))
+}
+
+/// `WorkflowCapacityExceeded { violation }`: MESSAGE is the violation's `Display`, and CONTEXT its serialized form, in compact form.
+#[unconfined]
+#[partial]
+pub fn workflow_capacity_exceeded(message: &[u8], context: Vec<u8>) -> BrError {
+    with("WORKFLOW_CAPACITY_EXCEEDED", message,
+        hint(b"Drain the named queue before admitting fresh work; inspect it with `br list --status <status>`."), context)
+}

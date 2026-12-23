@@ -69,6 +69,8 @@ mod gitread;
 mod dbpath;
 // modules of slice 24: doctor-db
 pub mod doctordb;
+// br's errors as br prints them (S63, DISC-001): every slice that answers an error of br's uses it
+pub mod brerror;
 
 /// DISC-015, DISC-020.
 const SET_UP_OTHERWISE: &str = "error: br would read something here that the port doesn't: its configuration, \
@@ -680,6 +682,8 @@ struct Opened {
     locks: write::Locks,
     /// Input JSONL passed to the core command (`plan.db_jsonl` when `plan.is_some()`, else on-disk `issues.jsonl`).
     text: Vec<u8>,
+    jsonl: String,
+    had_file: bool,
     /// Original on-disk `.beads/issues.jsonl` bytes (for backups, locking, and incremental auto-flush).
     disk: Vec<u8>,
     plan: Option<dbread::WritePlan>,
@@ -688,6 +692,116 @@ struct Opened {
     at: write::Moment,
     clock: Date,
     actor: Option<Vec<u8>>,
+}
+
+/// Whether the configured database file is hidden / unreadable.
+#[unconfined]
+#[partial]
+pub(crate) fn is_db_hidden() -> bool {
+    match setup::database_name() {
+        Some(name) => store::is_hidden(name.as_str()),
+        None => false,
+    }
+}
+
+/// Parses `min_hash_length`, `max_hash_length`, `max_collision_prob`, `default_priority`, and `default_type`
+/// from the merged config layers (including DB `config` table rows when open).
+#[unconfined]
+#[partial]
+pub(crate) fn creation_config(
+    state: Option<&store::State>,
+) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>, u8, u8, u128), &'static str> {
+    let db_rows = match state {
+        Some(st) if !(st.olds.is_some() || st.is_replaced || st.has_dup_config || st.is_empty_db) => {
+            store::saved_queries(st).unwrap_or(Vec::new())
+        }
+        _ => Vec::new(),
+    };
+    let Ok(cfg) = setup::load_config(if db_rows.is_empty() { None } else { Some(&db_rows) }) else {
+        return Err(SET_UP_OTHERWISE);
+    };
+    let def_priority = match &cfg.default_priority {
+        Some(raw) => match beads_rattle::setup_more::validate_default_priority(raw) {
+            Some(valid) => Some(valid),
+            None => return Err("error: invalid default_priority in configuration\n"),
+        },
+        None => None,
+    };
+    let def_type = match &cfg.default_type {
+        Some(raw) => match beads_rattle::setup_more::validate_default_type(raw) {
+            Some(valid) => Some(valid),
+            None => return Err("error: invalid default_type in configuration\n"),
+        },
+        None => None,
+    };
+    let parse_len = |opt: &Option<Vec<u8>>, default: u8| -> u8 {
+        match opt {
+            Some(raw) => {
+                let t = write::trimmed(raw);
+                if t.is_empty() || t.iter().any(|&b| b < 48 || 57 < b) {
+                    return default;
+                }
+                let n = natural(t);
+                if n == 0 || 254 < n { default } else { n as u8 }
+            }
+            None => default,
+        }
+    };
+    let min_len = parse_len(&cfg.min_hash_length, 3);
+    let max_len = parse_len(&cfg.max_hash_length, 8);
+    let prob_p12 = match &cfg.max_collision_prob {
+        Some(raw) => beads_rattle::setup_more::parse_prob_p12(raw).unwrap_or(250_000_000_000),
+        None => 250_000_000_000,
+    };
+    Ok((def_priority, def_type, min_len, max_len, prob_p12))
+}
+
+/// Splices `"inherited_context":[...]` right before the closing `}` of each top-level object in `show --json` output.
+#[unconfined]
+#[partial]
+pub(crate) fn splice_inherited_json(show_json: &[u8], ids: &[Vec<u8>], text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(show_json.len());
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    let mut obj_idx = 0usize;
+    for &b in show_json {
+        if in_str {
+            out.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == 92 {
+                escaped = true;
+            } else if b == 34 {
+                in_str = false;
+            }
+            continue;
+        }
+        if b == 34 {
+            in_str = true;
+            out.push(b);
+        } else if b == 91 || b == 123 {
+            depth = depth.saturating_add(1);
+            out.push(b);
+        } else if b == 93 || b == 125 {
+            if b == 125 && depth == 2 {
+                if let Some(id) = ids.get(obj_idx) {
+                    if let Ok(blocks) = beads_rattle::setup_more::collect_inherited(id, text) {
+                        if !blocks.is_empty() {
+                            let field = beads_rattle::setup_more::inherited_json_field(&blocks);
+                            out.extend_from_slice(&field);
+                        }
+                    }
+                }
+                obj_idx = obj_idx.saturating_add(1);
+            }
+            depth = depth.saturating_sub(1);
+            out.push(b);
+        } else {
+            out.push(b);
+        }
+    }
+    out
 }
 
 /// Enters the workspace for a write command, refusing non-standard `--db` targets (DISC-018 / DISC-020).
@@ -708,45 +822,67 @@ fn enter_write(it: &mut Asked) -> Result<PathBuf, u8> {
 /// with. `wrong` is what `br` finds wrong with an `update` or a `close` before it opens anything, if there is such a thing.
 #[unconfined]
 #[partial]
-fn opened(it: &mut Asked, wrong: Option<&'static str>) -> Result<Opened, u8> {
+pub(crate) fn opened_from(it: &mut Asked, start: &Path, wrong: Option<&'static str>) -> Result<Opened, u8> {
+    let is_creation = it.command == Some(Command::Create) || it.command == Some(Command::Later);
+    let route_failed = if !is_creation {
+        let route_ids: Vec<Vec<u8>> = if it.command == Some(Command::Add) {
+            it.ids.first().cloned().into_iter().collect()
+        } else {
+            it.ids.clone()
+        };
+        setup::switch_to_route(&route_ids).is_err()
+    } else {
+        false
+    };
+    if setup::apply_config_flags(&mut it.no_db, &mut it.no_import, &mut it.no_flush, &mut it.lock_timeout).is_err() {
+        return Err(fail(SET_UP_OTHERWISE, 7));
+    }
     let wait = it.lock_timeout.unwrap_or(30000);
     let Some(workspace) = write::workspace_locked(wait) else {
         return Err(fail(LOCKED, 7));
     };
-    if setup::is_set_up_otherwise_db(setup::Kind::Write, it.db.is_some(), it.derived_db, None) {
+    let Ok(jpath) = (if it.db.is_some() {
+        Ok(setup::beads_path("issues.jsonl"))
+    } else {
+        setup::jsonl_path(start)
+    }) else {
+        return Err(fail(SET_UP_OTHERWISE, 7));
+    };
+    if setup::is_set_up_otherwise_db(setup::Kind::Write, it.db.is_some(), it.derived_db, None)
+        || setup::is_history_blocked(it.no_db)
+    {
         return Err(fail(SET_UP_OTHERWISE, 7));
     }
     let is_nameless = it.ids.is_empty();
-    let is_creation = it.command == Some(Command::Create) || it.command == Some(Command::Later);
     let wrong = match wrong {
         Some(why) => Some(why),
         None if is_creation => None,
         None => named(it),
     };
     let write_use = if it.command == Some(Command::Add) { store::Use::Add } else { store::Use::Write };
-    let Some(mut locks) = write::locked_for(workspace, wait, it.no_db, it.no_import, false, wrong.is_some(), write_use) else {
+    let Some(mut locks) = write::locked_for_at(workspace, wait, it.no_db, it.no_import, false, wrong.is_some(), write_use, jpath.as_str()) else {
         return Err(fail(LOCKED, 7));
     };
     if let Some(why) = wrong {
         return Err(fail(why, 7));
     }
-    if store::is_no_file(".beads/issues.jsonl") {
+    if setup::is_jsonl_dead_link(jpath.as_str()) || setup::is_jsonl_unusable(jpath.as_str()) {
         return Err(fail(SET_UP_OTHERWISE, 7));
     }
     // Without this one `br` keeps the change in its database, and leaves the file as it was.
-    if !it.no_db && !it.no_flush && !store::is_open(".beads/.sync.lock") {
+    if !it.no_db && !it.no_flush && !write::open_sync_lock() {
         return Err(fail(LOCKED, 7));
     }
-    if setup::is_ruled(true) {
+    if route_failed || setup::is_ruled(!is_creation) {
         return Err(fail(RULED, 7));
     }
     if setup::is_prefix_unusable() {
         return Err(fail(SET_UP_OTHERWISE, 7));
     }
-    let (disk, has_disk) = match file_there() {
+    let (disk, has_disk) = match file_there_at(jpath.as_str()) {
         Ok(Some(bytes)) => (bytes, true),
-        Ok(None) if locks.state.is_some() => (Vec::new(), false),
-        _ => return Err(fail("error: cannot read .beads/issues.jsonl\n", 7)),
+        Ok(None) if locks.state.is_some() || is_creation => (Vec::new(), false),
+        _ => return Err(fail(&format!("error: cannot read {jpath}\n"), 7)),
     };
     let at = write::now(it.now);
     let Some(clock) = write::clock_of(at) else {
@@ -801,7 +937,26 @@ fn opened(it: &mut Asked, wrong: Option<&'static str>) -> Result<Opened, u8> {
     let Ok(actor) = write::layer_actor(bytes_of(&it.actor)) else {
         return Err(fail(ODD_ACTOR, 7));
     };
-    Ok(Opened { locks, text, disk, plan, dummy_id: None, ahead_text, at, clock, actor })
+    Ok(Opened {
+        locks,
+        text,
+        jsonl: jpath,
+        had_file: has_disk,
+        disk,
+        plan,
+        dummy_id: None,
+        ahead_text,
+        at,
+        clock,
+        actor,
+    })
+}
+
+#[unconfined]
+#[partial]
+fn opened(it: &mut Asked, wrong: Option<&'static str>) -> Result<Opened, u8> {
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    opened_from(it, &cwd, wrong)
 }
 
 /// The last steps: the history and the file, if there is a new one, then `last-touched`, and the answer.
@@ -861,9 +1016,9 @@ fn finished(it: &Asked, opened: &mut Opened, file: Option<&[u8]>, id: &[u8], out
         if needs_lock {
             let wait = it.lock_timeout.unwrap_or(30000);
             let locked_ok = if plan.has_disk {
-                write::file_locked(&mut opened.locks, wait, &opened.disk)
+                write::file_locked_at(&mut opened.locks, wait, &opened.disk, opened.jsonl.as_str())
             } else {
-                write::takes_file(&mut opened.locks, wait)
+                write::takes_file_at(&mut opened.locks, wait, opened.jsonl.as_str())
             };
             if !locked_ok {
                 return fail(LOCKED, 7);
@@ -871,22 +1026,25 @@ fn finished(it: &Asked, opened: &mut Opened, file: Option<&[u8]>, id: &[u8], out
         }
         match outcome {
             dbread::FlushOutcome::Write(new_bytes) => {
-                if (plan.has_disk && !write::back_up(opened.at, &opened.disk)) || !write::replace(&new_bytes) {
+                if (plan.has_disk && !write::back_up_at(opened.at, &opened.disk, opened.jsonl.as_str()))
+                    || !write::replace_at(&new_bytes, opened.jsonl.as_str())
+                {
                     return fail("error: the history or the new file can't be written, and nothing is changed\n", 7);
                 }
             }
             dbread::FlushOutcome::BackupOnly => {
                 if plan.has_disk {
-                    let _ = write::back_up(opened.at, &opened.disk);
+                    let _ = write::back_up_at(opened.at, &opened.disk, opened.jsonl.as_str());
                 }
             }
             dbread::FlushOutcome::NoChange | dbread::FlushOutcome::Skipped => {}
         }
     } else if let Some(file) = file {
-        if !write::file_locked(&mut opened.locks, it.lock_timeout.unwrap_or(30000), &opened.disk) {
+        if !write::file_locked_at(&mut opened.locks, it.lock_timeout.unwrap_or(30000), &opened.disk, opened.jsonl.as_str()) {
             return fail(LOCKED, 7);
         }
-        if !write::back_up(opened.at, &opened.disk) || !write::replace(file) {
+        let backed = if opened.had_file { write::back_up_at(opened.at, &opened.disk, opened.jsonl.as_str()) } else { true };
+        if !backed || !write::replace_at(file, opened.jsonl.as_str()) {
             // DISC-020. `br` would keep the change in its database, and the port has none.
             return fail("error: the history or the new file can't be written, and nothing is changed\n", 7);
         }
@@ -915,10 +1073,10 @@ fn finished(it: &Asked, opened: &mut Opened, file: Option<&[u8]>, id: &[u8], out
 #[partial]
 fn refused(opened: &Opened, line: usize, wisp: bool, why: &str) -> u8 {
     if line != 0 {
-        return fail(&format!("error: line {line} of .beads/issues.jsonl is refused\n"), 7);
+        return fail(&format!("error: line {line} of {} is refused\n", opened.jsonl), 7);
     }
-    if wisp {
-        let _ = write::back_up(opened.at, &opened.disk);
+    if wisp && opened.had_file {
+        let _ = write::back_up_at(opened.at, &opened.disk, opened.jsonl.as_str());
     }
     fail(why, 7)
 }
@@ -932,7 +1090,7 @@ where
     requires adds_any { (arguments : _) → A-Fn.pre add arguments }
 {
     let mut it = it;
-    let mut opened = match opened(&mut it, None) {
+    let mut opened = match opened_from(&mut it, start, None) {
         Ok(opened) => opened,
         Err(status) => return status,
     };
@@ -1026,10 +1184,17 @@ where
             None => wrong = Some("error: the file of --description-file can't be read, or isn't UTF-8\n"),
         }
     }
-    let mut opened = match opened(&mut it, wrong) {
+    let mut opened = match opened_from(&mut it, start, wrong) {
         Ok(opened) => opened,
         Err(status) => return status,
     };
+    if let Ok(pol) = setup::load_policy() {
+        if let Some(ref st) = it.change.status {
+            if !beads_rattle::setup_more::policy_allows_status(pol.strict, &pol.statuses, st) {
+                return fail("error: status is not allowed by workflow policy\n", 7);
+            }
+        }
+    }
     if it.session {
         return fail("error: --session is for closing, and update closes nothing\n", 7);
     }
@@ -1098,7 +1263,38 @@ where
                 return fail(USAGE, 2);
             };
             let touched = beads_rattle::edge_misc::resolve_in_text(last, &opened.text).unwrap_or_else(|| last.clone());
-            finished(&it, &mut opened, bytes_of(&updated.file), &touched, &updated.out)
+            let mut out = updated.out;
+            let is_in_prog = it.change.claim
+                || match &it.change.status {
+                    Some(s) => {
+                        let l = lowered(s);
+                        is_same(&l, b"in_progress") || is_same(&l, b"inprogress")
+                    }
+                    None => false,
+                };
+            if is_in_prog && !it.json && !it.toon && !it.quiet && !it.no_db && setup::is_inherited_enabled() {
+                let src = match &updated.file {
+                    Some(f) => f.as_slice(),
+                    None => opened.text.as_slice(),
+                };
+                let mut seen: Vec<Vec<u8>> = Vec::new();
+                let mut blocks: Vec<beads_rattle::setup_more::InheritedBlock> = Vec::new();
+                for id in &resolved_ids {
+                    if let Ok(found) = beads_rattle::setup_more::collect_inherited(id, src) {
+                        for b in found {
+                            if !seen.iter().any(|s| is_same(s, &b.source_id)) {
+                                seen.push(b.source_id.clone());
+                                blocks.push(b);
+                            }
+                        }
+                    }
+                }
+                if !blocks.is_empty() {
+                    out.push(10);
+                    out.extend_from_slice(&beads_rattle::setup_more::render_inherited_text(&blocks));
+                }
+            }
+            finished(&it, &mut opened, bytes_of(&updated.file), &touched, &out)
         }
         Err(line) => {
             let wisp = line == 0 && core_no_db && update(&opened.clock, false, structured, &it.change, &it.ids, &opened.text).is_ok();
@@ -1118,7 +1314,7 @@ where
 /// `close` (S16).
 #[unconfined]
 #[partial]
-fn closing<K>(it: Asked, close: K) -> u8
+fn closing<K>(it: Asked, start: &Path, close: K) -> u8
 where
     K: Fn(&Date, bool, bool, &Closing, &[Vec<u8>], &[u8]) -> Result<Updated, usize> + Drop,
     requires closes_any { (arguments : _) → K-Fn.pre close arguments }
@@ -1135,19 +1331,73 @@ where
     } else {
         None
     };
-    let mut opened = match opened(&mut it, wrong) {
+    let mut opened = match opened_from(&mut it, start, wrong) {
         Ok(opened) => opened,
         Err(status) => return status,
     };
     it.closing.actor = write::actor_of(bytes_of(&opened.actor));
+    let gate_text = opened.ahead_text.as_deref().unwrap_or(&opened.text);
+    let mut resolved_ids: Vec<Vec<u8>> = Vec::new();
+    for id in it.ids.iter() {
+        resolved_ids.push(beads_rattle::edge_misc::resolve_in_text(id, gate_text).unwrap_or_else(|| id.clone()));
+    }
+    let mut bypass_gates: Option<Vec<Vec<Vec<u8>>>> = None;
+    if let Ok(pol) = setup::load_policy() {
+        if it.bypass && !pol.allow_bypass {
+            return fail("error: policy bypass is disabled in .beads/policy.yaml\n", 7);
+        }
+        if pol.has_workflow_gates || pol.has_workflow_other || (pol.require_close_reason && pol.has_close_reason_regex) {
+            return fail(RULED, 7);
+        }
+        let any_gate = pol.require_close_reason
+            || pol.require_acceptance
+            || pol.forbid_self_close
+            || pol.forbid_deferred_dependents
+            || pol.require_typed_refs;
+        if any_gate {
+            let mut ip_actors: Vec<Option<Vec<u8>>> = Vec::new();
+            if pol.forbid_self_close {
+                for id in resolved_ids.iter() {
+                    let found = match &opened.locks.state {
+                        Some(state) => match store::last_in_progress_actor(state, id) {
+                            Ok(a) => a,
+                            Err(()) => return fail(RULED, 7),
+                        },
+                        None => None,
+                    };
+                    ip_actors.push(found);
+                }
+            }
+            let gates_per_id = match beads_rattle::setup_more::eval_close_gates_all(
+                pol.require_close_reason,
+                pol.min_close_reason_len as u64,
+                pol.require_acceptance,
+                pol.forbid_self_close,
+                pol.require_typed_refs,
+                pol.forbid_deferred_dependents,
+                &pol.required_ref_kinds,
+                &it.closing.reason,
+                &it.closing.actor,
+                &resolved_ids,
+                &ip_actors,
+                gate_text,
+            ) {
+                Ok(g) => g,
+                Err(line) => return refused(&opened, line, false, "error: invalid issues.jsonl\n"),
+            };
+            let any_fired = gates_per_id.iter().any(|gs| !gs.is_empty());
+            if any_fired {
+                if !it.bypass {
+                    return fail("error: close blocked by .beads/policy.yaml close_policy gate\n", 7);
+                }
+                bypass_gates = Some(gates_per_id);
+            }
+        }
+    }
     let active_waits = match &opened.plan {
         Some(plan) => plan.active_waits.as_deref(),
         None => None,
     };
-    let mut resolved_ids: Vec<Vec<u8>> = Vec::new();
-    for id in it.ids.iter() {
-        resolved_ids.push(beads_rattle::edge_misc::resolve_in_text(id, &opened.text).unwrap_or_else(|| id.clone()));
-    }
     if !it.closing.force {
         if opened.plan.as_ref().is_some_and(|plan| dbread::has_unportable_open_child(&resolved_ids, plan)) {
             return refused(
@@ -1161,6 +1411,30 @@ where
     let structured = it.json || it.toon;
     let core_no_db = it.no_db && opened.plan.is_none();
     if 1 < it.ids.len() {
+        if let Some(gates_list) = &bypass_gates {
+            if opened.ahead_text.is_none() {
+                let br_bytes = match &it.bypass_reason {
+                    Some(r) => r.as_slice(),
+                    None => b"",
+                };
+                if let Ok(updated) = beads_rattle::close::issues_close_bypass(
+                    &opened.clock,
+                    core_no_db,
+                    structured,
+                    &it.closing,
+                    &it.ids,
+                    br_bytes,
+                    gates_list,
+                    &opened.text,
+                ) {
+                    let Some(last) = it.ids.last() else {
+                        return fail(USAGE, 2);
+                    };
+                    let touched = beads_rattle::edge_misc::resolve_in_text(last, &opened.text).unwrap_or_else(|| last.clone());
+                    return finished(&it, &mut opened, bytes_of(&updated.file), &touched, &updated.out);
+                }
+            }
+        }
         let (waits, use_cache) = match &opened.plan {
             Some(plan) => match &plan.active_waits {
                 Some(ws) => {
@@ -1206,10 +1480,11 @@ where
                 }
                 if done.status == 3 {
                     if let Some(ref file) = done.file {
-                        if !write::file_locked(&mut opened.locks, it.lock_timeout.unwrap_or(30000), &opened.disk) {
+                        if !write::file_locked_at(&mut opened.locks, it.lock_timeout.unwrap_or(30000), &opened.disk, opened.jsonl.as_str()) {
                             return fail(LOCKED, 7);
                         }
-                        if !write::back_up(opened.at, &opened.disk) || !write::replace(file) {
+                        let backed = if opened.had_file { write::back_up_at(opened.at, &opened.disk, opened.jsonl.as_str()) } else { true };
+                        if !backed || !write::replace_at(file, opened.jsonl.as_str()) {
                             return fail("error: the history or the new file can't be written, and nothing is changed\n", 7);
                         }
                     }
@@ -1279,7 +1554,26 @@ where
             }
         }
     }
-    match close(&opened.clock, core_no_db, structured, &closing_for_core, &it.ids, &opened.text) {
+    let close_res = match &bypass_gates {
+        Some(gates_list) => {
+            let br_bytes = match &it.bypass_reason {
+                Some(r) => r.as_slice(),
+                None => b"",
+            };
+            beads_rattle::close::issues_close_bypass(
+                &opened.clock,
+                core_no_db,
+                structured,
+                &closing_for_core,
+                &it.ids,
+                br_bytes,
+                gates_list,
+                &opened.text,
+            )
+        }
+        None => close(&opened.clock, core_no_db, structured, &closing_for_core, &it.ids, &opened.text),
+    };
+    match close_res {
         Ok(updated) => {
             let Some(last) = it.ids.last() else {
                 return fail(USAGE, 2);
@@ -1325,7 +1619,7 @@ where
 /// `dep add` and `dep remove` (S18).
 #[unconfined]
 #[partial]
-fn linking<G, H>(it: Asked, link: G, unlink: H) -> u8
+fn linking<G, H>(it: Asked, start: &Path, link: G, unlink: H) -> u8
 where
     G: Fn(&Date, bool, bool, &[u8], &[u8], &[u8], &[u8], &Option<Vec<u8>>, &[u8]) -> Result<Updated, usize> + Drop,
     H: Fn(&Date, bool, bool, &[u8], &[u8], &Option<Vec<u8>>, &[u8]) -> Result<Updated, usize> + Drop,
@@ -1333,7 +1627,7 @@ where
     requires unlinks_any { (arguments : _) → H-Fn.pre unlink arguments }
 {
     let mut it = it;
-    let mut opened = match opened(&mut it, None) {
+    let mut opened = match opened_from(&mut it, start, None) {
         Ok(opened) => opened,
         Err(status) => return status,
     };
@@ -1381,13 +1675,13 @@ where
 /// `reopen` (S19).
 #[unconfined]
 #[partial]
-fn reopening<O>(it: Asked, reopen: O) -> u8
+fn reopening<O>(it: Asked, start: &Path, reopen: O) -> u8
 where
     O: Fn(&Date, bool, bool, &[u8], &Option<Vec<u8>>, &[Vec<u8>], &[u8]) -> Result<Reopened, usize> + Drop,
     requires reopens_any { (arguments : _) → O-Fn.pre reopen arguments }
 {
     let mut it = it;
-    let mut opened = match opened(&mut it, None) {
+    let mut opened = match opened_from(&mut it, start, None) {
         Ok(opened) => opened,
         Err(status) => return status,
     };
@@ -1430,12 +1724,28 @@ where
     requires creates_any { (arguments : _) → N-Fn.pre create arguments }
 {
     let mut it = it;
-    let mut opened = match opened(&mut it, None) {
+    let mut opened = match opened_from(&mut it, start, None) {
         Ok(opened) => opened,
         Err(status) => return status,
     };
-    if setup::is_creation_set_otherwise() {
-        return fail(SET_UP_OTHERWISE, 7);
+    let (def_prio, def_type, min_len, max_len, prob_p12) = match creation_config(opened.locks.state.as_ref()) {
+        Ok(cfg) => cfg,
+        Err(why) => return fail(why, 7),
+    };
+    if it.new.level.is_none() {
+        it.new.level = def_prio;
+    }
+    if it.new.kind.is_none() {
+        it.new.kind = def_type;
+    }
+    if let Ok(pol) = setup::load_policy() {
+        let status_check = match &it.new.status {
+            Some(st) => st.as_slice(),
+            None => b"open",
+        };
+        if !beads_rattle::setup_more::policy_allows_status(pol.strict, &pol.statuses, status_check) {
+            return fail("error: status is not allowed by workflow policy\n", 7);
+        }
     }
     if let Some(name) = it.unported {
         // DISC-024
@@ -1491,7 +1801,19 @@ where
         opened.text.clone()
     };
     let core_no_db = it.no_db && opened.plan.is_none();
-    match create(&opened.clock, core_no_db, structured, &it.new, &numbers, &create_text) {
+    let max_len = if max_len < 255 { max_len } else { 8 };
+    let use_sized = min_len != 3 || max_len != 8 || prob_p12 != 250_000_000_000;
+    let result = if use_sized {
+        let count = match beads_rattle::issues::read(&opened.text) {
+            Ok(all) => beads_rattle::issues::kept(all).len() as u64,
+            Err(line) => return refused(&opened, line, false, "error: invalid issues.jsonl\n"),
+        };
+        let size = beads_rattle::setup_more::optimal_hash_len(count, min_len, max_len, prob_p12);
+        beads_rattle::create::issue_create_sized(&opened.clock, core_no_db, structured, &it.new, &numbers, &create_text, size, max_len)
+    } else {
+        create(&opened.clock, core_no_db, structured, &it.new, &numbers, &create_text)
+    };
+    match result {
         Ok(created) => {
             if opened.plan.is_none() {
                 if let Some(state) = &opened.locks.state {
@@ -1506,9 +1828,9 @@ where
                 finished(&it, &mut opened, None, &created.id, &created.out)
             } else if beads_rattle::text::contains(b"-wisp-", &created.id) && !it.no_db {
                 let locked_ok = if opened.plan.as_ref().is_some_and(|p| !p.has_disk) {
-                    write::takes_file(&mut opened.locks, it.lock_timeout.unwrap_or(30000))
+                    write::takes_file_at(&mut opened.locks, it.lock_timeout.unwrap_or(30000), opened.jsonl.as_str())
                 } else {
-                    write::file_locked(&mut opened.locks, it.lock_timeout.unwrap_or(30000), &opened.disk)
+                    write::file_locked_at(&mut opened.locks, it.lock_timeout.unwrap_or(30000), &opened.disk, opened.jsonl.as_str())
                 };
                 if !locked_ok {
                     return fail(LOCKED, 7);
@@ -1539,15 +1861,30 @@ where
     }
 }
 
-/// The file, or `None` if there is none. An error is one that can't be read.
+/// The file at `path`, or `None` if missing or a dangling symlink (reads treat both as empty).
 #[unconfined]
 #[partial]
-fn file_there() -> Result<Option<Vec<u8>>, ()> {
-    match fs::read(".beads/issues.jsonl") {
+pub(crate) fn file_there_at(path: &str) -> Result<Option<Vec<u8>>, ()> {
+    if setup::is_jsonl_dead_link(path) {
+        return Ok(None);
+    }
+    if setup::is_jsonl_unusable(path) {
+        return Err(());
+    }
+    match fs::read(path) {
         Ok(text) => Ok(Some(text)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(()),
     }
+}
+
+/// The file, or `None` if there is none. An error is one that can't be read.
+#[unconfined]
+#[partial]
+fn file_there() -> Result<Option<Vec<u8>>, ()> {
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let path = setup::jsonl_path(&cwd)?;
+    file_there_at(path.as_str())
 }
 
 /// Whether the file has a wisp, and each of these ids once, as an issue that is none.
@@ -1568,18 +1905,23 @@ fn are_beside_a_wisp(ids: &[Vec<u8>], text: &[u8]) -> bool {
 
 /// The issues of the file that an import would keep: `None` if a line is refused.
 fn outgoing_in(text: &[u8]) -> Option<(u64, bool)> {
-    let Ok(issues) = beads_rattle::fast::read(text) else {
-        return None;
-    };
-    let (mut kept, mut is_whole) = (0u64, true);
-    for one in issues.iter() {
-        if one.wisp {
-            is_whole = false;
-        } else {
-            kept = kept.saturating_add(1);
+    match beads_rattle::fast::read(text) {
+        Ok(issues) => {
+            let (mut kept, mut is_whole) = (0u64, true);
+            for one in issues.iter() {
+                if one.wisp {
+                    is_whole = false;
+                } else {
+                    kept = kept.saturating_add(1);
+                }
+            }
+            Some((kept, is_whole))
+        }
+        Err(_) => {
+            let info = beads_rattle::setup_more::sync_external_info(text)?;
+            Some((info.outgoing, info.is_whole))
         }
     }
-    Some((kept, is_whole))
 }
 
 /// `sync --status` (S15.3): what the database says of itself, and what lies beside it. Without a database `br` makes one, from the
@@ -1675,18 +2017,30 @@ fn standing_of(name: &str, file: Option<&[u8]>, now: Option<write::Moment>, no_d
 
 #[unconfined]
 #[partial]
-fn standing<T>(it: Asked, target: Option<&dbpath::Target>, status: T) -> u8
+fn standing<T>(mut it: Asked, target: Option<&dbpath::Target>, status: T) -> u8
 where
     T: Fn(bool, &Option<Vec<u8>>, &Standing) -> Result<Vec<u8>, usize> + Drop,
     requires states_any { (arguments : _) → T-Fn.pre status arguments }
 {
+    if setup::apply_config_flags(&mut it.no_db, &mut it.no_import, &mut it.no_flush, &mut it.lock_timeout).is_err() {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let Ok(jpath) = (match target {
+        Some(t) if t.has_cli_db => match t.jsonl_path.to_str() {
+            Some(s) => Ok(s.to_string()),
+            None => Err(()),
+        },
+        Some(t) => setup::jsonl_path(&t.start),
+        None => setup::jsonl_path(Path::new(".")),
+    }) else {
+        return fail(SET_UP_OTHERWISE, 7);
+    };
     let Some(name) = (match target {
         Some(t) => dbpath::db_name_of(t),
         None => setup::database_name(),
     }) else {
         return fail(SHUT, 7);
     };
-    // Without a database `br` makes one, and holds the locks of a write meanwhile. Their files stay.
     let is_alone = !it.no_db && !store::is_there(name.as_str());
     let wait = it.lock_timeout.unwrap_or(30000);
     let mut locks = None;
@@ -1699,16 +2053,16 @@ where
         && setup::is_link(format!("{main_path}-wal").as_str());
     let mut empty_ws = None;
     if is_alone {
-        if !is_same(name.as_bytes(), b"beads.db")
-            || (store::is_no_file(".beads/issues.jsonl") && !store::is_dead_link(".beads/issues.jsonl"))
+        if (setup::is_link(jpath.as_str()) && !setup::is_jsonl_dead_link(jpath.as_str()))
+            || setup::is_jsonl_unusable(jpath.as_str())
         {
             return fail(SHUT, 7);
         }
         let Some(workspace) = write::workspace_locked(wait) else {
             return fail(LOCKED, 7);
         };
-        locks = write::locked(workspace, wait, false, true, false, false);
-        if locks.is_none() || store::is_folder_shut(".beads") {
+        locks = write::locked_at(workspace, wait, false, true, false, false, jpath.as_str());
+        if locks.is_none() || store::is_folder_shut(setup::beads_dir()) {
             return fail(LOCKED, 7);
         }
     } else if is_link_wal {
@@ -1717,8 +2071,7 @@ where
         }
     } else {
         let is_shut = store::is_shared()
-            || (!it.no_db && (write::is_shut_to_a_read_at(name.as_str(), Path::new(".beads/issues.jsonl")) || store::is_unindexed(name.as_str())));
-        // It mends the modes of loose guards, and goes on.
+            || (!it.no_db && (write::is_shut_to_a_read_at(name.as_str(), Path::new(jpath.as_str())) || store::is_unindexed(name.as_str())));
         let is_mended = is_shut || store::is_loose(name.as_str());
         if !it.no_db && is_mended && is_own {
             write::try_to_mend(name.as_str(), wait);
@@ -1734,12 +2087,14 @@ where
     if setup::is_ruled(false) {
         return fail(RULED, 7);
     }
-    // The prefix stops `br` only where it reads the file.
     if (is_alone || it.no_db || is_link_wal) && setup::is_prefix_unusable() {
         return fail(SET_UP_OTHERWISE, 7);
     }
-    let Ok(file) = file_there() else {
-        return fail("error: cannot read .beads/issues.jsonl\n", 7);
+    if setup::is_link(jpath.as_str()) && !setup::is_jsonl_dead_link(jpath.as_str()) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let Ok(file) = file_there_at(jpath.as_str()) else {
+        return fail(&format!("error: cannot read {jpath}\n"), 7);
     };
     let (known, has_issues, from_existing_db) = match standing_of(name.as_str(), file.as_deref(), it.now, it.no_db || is_link_wal) {
         Ok(found) => found,
@@ -1785,24 +2140,34 @@ where
             Ok(()) => 0,
             Err(_) => 1,
         },
-        Err(line) => fail(&format!("error: line {line} of .beads/issues.jsonl is refused\n"), 7),
+        Err(line) => fail(&format!("error: line {line} of {jpath} is refused\n"), 7),
     }
 }
 
 /// `sync --flush-only` (S15.2, S42.2): exports dirty/database-only rows when needed or writes `beads.base.jsonl`.
 #[unconfined]
 #[partial]
-fn flushing<U>(it: Asked, _flushed: U) -> u8
+fn flushing<U>(mut it: Asked, start: &Path, _flushed: U) -> u8
 where
     U: Fn(bool, bool, &[u8]) -> Result<Vec<u8>, usize> + Drop,
     requires flushes_any { (arguments : _) → U-Fn.pre _flushed arguments }
 {
+    if setup::apply_config_flags(&mut it.no_db, &mut it.no_import, &mut it.no_flush, &mut it.lock_timeout).is_err() {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
     let wait = it.lock_timeout.unwrap_or(30000);
+    let Ok(jpath) = (if it.db.is_some() {
+        Ok(setup::beads_path("issues.jsonl"))
+    } else {
+        setup::jsonl_path(start)
+    }) else {
+        return fail(SET_UP_OTHERWISE, 7);
+    };
     let word = match &it.policy {
         Some(word) => word.as_bytes(),
         None => b"strict".as_slice(),
     };
-    dbwrite::run_flush_only(it.json, it.quiet, it.no_db, false, wait, it.now, word, it.db.is_some(), it.derived_db)
+    dbwrite::run_flush_only(it.json, it.quiet, it.no_db, false, wait, it.now, word, it.db.is_some(), it.derived_db, jpath.as_str())
 }
 
 /// Locks acquired by `query save` / `query delete` before refusing DB-only config writes (S34.10, DISC-064).
@@ -1825,30 +2190,33 @@ pub(crate) fn query_source(it: &Asked) -> Result<(Vec<u8>, Vec<Named>), u8> {
     let Some(target) = dbpath::enter(it.db.as_deref()) else {
         return Err(fail("error: no .beads/ here or in a folder above\n", 7));
     };
-    if setup::is_set_up_otherwise_db(setup::Kind::Read, target.has_cli_db, target.derived_from_cli, Some(&target.jsonl_dir))
+    let mut no_db = it.no_db;
+    let mut no_import = it.no_import;
+    let mut no_flush = it.no_flush;
+    let mut lt = it.lock_timeout;
+    if setup::apply_config_flags(&mut no_db, &mut no_import, &mut no_flush, &mut lt).is_err() {
+        return Err(fail(SET_UP_OTHERWISE, 7));
+    };
+    if !target.jsonl_valid
+        || setup::is_set_up_otherwise_db(setup::Kind::Read, target.has_cli_db, target.derived_from_cli, Some(&target.jsonl_dir))
         || setup::is_prefix_unusable()
-        || store::is_no_file_path(&target.jsonl_path)
     {
         return Err(fail(SET_UP_OTHERWISE, 7));
     }
     if setup::is_ruled(false) {
         return Err(fail(RULED, 7));
     }
-    if it.no_db {
+    if no_db {
         return Err(fail("error: saved queries require SQLite database (--no-db is not supported)\n", 7));
     }
     if store::is_shared() {
         return Err(fail(SHUT, 7));
     }
     if dbpath::is_absent_non_utf8_db(&target) {
-        if store::is_folder_shut(".beads") || store::is_folder_shut_path(&target.jsonl_dir) {
+        if store::is_folder_shut(setup::beads_dir()) || store::is_folder_shut_path(&target.jsonl_dir) {
             return Err(fail(SHUT, 7));
         }
-        let file = match fs::read(&target.jsonl_path) {
-            Ok(text) => Some(text),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(_) => return Err(fail("error: cannot read issues.jsonl\n", 7)),
-        };
+        let file = dbpath::read_jsonl_for(&target, false)?;
         return Ok((file.unwrap_or(Vec::new()), Vec::new()));
     }
     let Some(name) = dbpath::db_name_of(&target) else {
@@ -1857,15 +2225,11 @@ pub(crate) fn query_source(it: &Asked) -> Result<(Vec<u8>, Vec<Named>), u8> {
     if write::is_shut_to_a_read_at(name.as_str(), &target.jsonl_path) {
         return Err(fail(SHUT, 7));
     }
-    let file = match fs::read(&target.jsonl_path) {
-        Ok(text) => Some(text),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(_) => return Err(fail("error: cannot read issues.jsonl\n", 7)),
-    };
+    let file = dbpath::read_jsonl_for(&target, false)?;
     if !store::is_there(name.as_str()) {
         return Ok((file.unwrap_or(Vec::new()), Vec::new()));
     }
-    let is_fixed = it.is_fixed && it.no_flush;
+    let is_fixed = it.is_fixed && no_flush;
     if is_fixed && store::is_unindexed(name.as_str()) {
         return Err(fail(SHUT, 7));
     }
@@ -1880,7 +2244,7 @@ pub(crate) fn query_source(it: &Asked) -> Result<(Vec<u8>, Vec<Named>), u8> {
     if state.olds.is_some() && write::is_unrenewable_at(name.as_str(), &target.jsonl_path) {
         return Err(fail(UNSURE, 7));
     }
-    let no_import = it.no_import || is_loose;
+    let no_import = no_import || is_loose;
     if let Some(bytes) = file.as_deref() {
         store::compare(&mut state, bytes);
         if store::merge::is_importing(&state, no_import) && write::is_shut_to_an_import(name.as_str()) {
@@ -1912,10 +2276,17 @@ fn issues_with_target(it: &Asked, kind: setup::Kind, how: store::Use, is_routed:
     if it.path.is_some() {
         return Err(fail(USAGE, 2));
     }
-    let Some(target) = dbpath::enter(it.db.as_deref()) else {
+    let Some(mut target) = dbpath::enter(it.db.as_deref()) else {
         return Err(fail("error: no .beads/ here or in a folder above\n", 7));
     };
-    let (text, own) = dbpath::read_target_issues(&target, kind, how, is_routed, it.no_db, it.no_import, it.is_fixed && it.no_flush)?;
+    if is_routed {
+        match setup::switch_to_route(&it.ids) {
+            Ok(true) => dbpath::refresh_jsonl(&mut target),
+            Ok(false) => {}
+            Err(()) => return Err(fail(RULED, 7)),
+        }
+    }
+    let (text, own) = dbpath::read_target_issues(&target, kind, how, is_routed, it.no_db, it.no_import, it.is_fixed, it.no_flush)?;
     Ok((text, own, target))
 }
 
@@ -1989,13 +2360,6 @@ where
     let Some(command) = it.command else {
         return fail(USAGE, 2);
     };
-    // `br` takes it, and shows other fields there (DISC-015): a refusal, and no error of use.
-    if command == Command::Show && it.no_db {
-        return fail(
-            "error: br show --no-db prints other fields than br show, which the port prints: leave out --no-db\n",
-            7,
-        );
-    }
     let kind = match command {
         Command::Ready | Command::Blocked => setup::Kind::Plain,
         Command::Show | Command::Standing => setup::Kind::Show,
@@ -2003,15 +2367,28 @@ where
         Command::Link | Command::Unlink | Command::Reopen => setup::Kind::Write,
         _ => setup::Kind::Read,
     };
+    let is_routed_read = command == Command::Show || command == Command::Comments;
     // With `--jsonl`, the port's own, no folder counts.
     let mut start = PathBuf::new();
     let mut target_opt: Option<dbpath::Target> = None;
     if it.path.is_none() {
-        let Some(target) = dbpath::enter(it.db.as_deref()) else {
+        let Some(mut target) = dbpath::enter(it.db.as_deref()) else {
             return fail("error: no .beads/ here or in a folder above\n", 7);
         };
         if (kind == setup::Kind::Write || command == Command::Standing) && !target.is_standard {
             return fail(SET_UP_OTHERWISE, 7);
+        }
+        if is_routed_read {
+            match setup::switch_to_route(&it.ids) {
+                Ok(true) => dbpath::refresh_jsonl(&mut target),
+                Ok(false) => {}
+                Err(()) => return fail(RULED, 7),
+            }
+        }
+        if kind != setup::Kind::Write && command != Command::Standing {
+            if setup::apply_config_flags(&mut it.no_db, &mut it.no_import, &mut it.no_flush, &mut it.lock_timeout).is_err() {
+                return fail(SET_UP_OTHERWISE, 7);
+            }
         }
         start = target.start.clone();
         it.derived_db = target.derived_from_cli;
@@ -2031,7 +2408,7 @@ where
     if it.path.is_none() && is_other {
         return fail(SET_UP_OTHERWISE, 7);
     }
-    if kind == setup::Kind::Write && !it.no_db && store::is_hidden("beads.db") {
+    if kind == setup::Kind::Write && !it.no_db && is_db_hidden() {
         return fail(SHUT, 7);
     }
     let is_said = kind == setup::Kind::Write || command == Command::Standing;
@@ -2047,30 +2424,27 @@ where
         return adding(it, &start, add);
     }
     if command == Command::Flush {
-        return flushing(it, flushed);
+        return flushing(it, &start, flushed);
     }
     if command == Command::Update {
         return updating(it, &start, update);
     }
     if command == Command::Close {
-        return closing(it, close);
+        return closing(it, &start, close);
     }
     if command == Command::Create {
         return creating(it, &start, seeds, create);
     }
     if command == Command::Link || command == Command::Unlink {
-        return linking(it, link, unlink);
+        return linking(it, &start, link, unlink);
     }
     if command == Command::Reopen {
-        return reopening(it, reopen);
+        return reopening(it, &start, reopen);
     }
-    let in_folder = it.path.is_none();
     if command == Command::Standing {
-        if in_folder && store::is_no_file(".beads/issues.jsonl") && !store::is_dead_link(".beads/issues.jsonl") {
-            return fail(SET_UP_OTHERWISE, 7);
-        }
         return standing(it, target_opt.as_ref(), status);
     }
+    let in_folder = it.path.is_none();
     let how = match command {
         Command::Ready | Command::Blocked => store::Use::Ready,
         Command::Show => store::Use::Show,
@@ -2090,10 +2464,10 @@ where
     let allow_passing = matches!(command, Command::Ready | Command::Show | Command::List | Command::Comments);
     let silent = it.silent;
     let (path, text, own, waits, show_fallback, has_passing) = if let Some(ref target) = target_opt {
-        if store::is_no_file_path(&target.jsonl_path) {
+        if !target.jsonl_valid {
             return fail(SET_UP_OTHERWISE, 7);
         }
-        if setup::is_ruled(command == Command::Show || command == Command::Comments) {
+        if setup::is_ruled(is_routed_read) {
             return fail(RULED, 7);
         }
         if store::is_shared() {
@@ -2109,16 +2483,16 @@ where
             }
             Some(name)
         } else {
-            if !it.no_db && absent_non_utf8 && (store::is_folder_shut(".beads") || store::is_folder_shut_path(&target.jsonl_dir)) {
+            if !it.no_db && absent_non_utf8 && (store::is_folder_shut(setup::beads_dir()) || store::is_folder_shut_path(&target.jsonl_dir)) {
                 return fail(SHUT, 7);
             }
             None
         };
         let shown_path = target.jsonl_path.to_string_lossy().into_owned();
-        let file = match fs::read(&target.jsonl_path) {
-            Ok(text) => Some(text),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(_) => return fail(&format!("error: cannot read {shown_path}\n"), 7),
+        let is_plain = command == Command::Ready || command == Command::Blocked;
+        let file = match dbpath::read_jsonl_for(target, is_plain) {
+            Ok(f) => f,
+            Err(code) => return code,
         };
         let info = match db_name {
             Some(name) => match dbpath::source_named_for(
@@ -2149,19 +2523,34 @@ where
         };
         (path, text, Vec::new(), None, false, false)
     };
+    let pol = if in_folder {
+        match setup::load_policy() {
+            Ok(p) => p,
+            Err(()) => return fail(RULED, 7),
+        }
+    } else {
+        setup::Policy::empty()
+    };
     let mut status = 0u8;
     let answer = match command {
         Command::Ready => {
             let Some(now) = write::database_second(write::now(it.now)) else {
                 return fail("error: the clock is before 2014 or after 2106\n", 7);
             };
-            if has_passing {
-                dbread::ready_all_rows(now, it.limit.unwrap_or(0), it.order.unwrap_or(Order::Hybrid), it.deferred_too, &text, waits.as_deref())
-            } else {
-                match &waits {
-                    Some(waits) => dbread::ready_with_waits(now, it.limit.unwrap_or(0), it.order.unwrap_or(Order::Hybrid), it.deferred_too, &text, waits),
-                    None => ready(now, it.limit.unwrap_or(0), it.order.unwrap_or(Order::Hybrid), it.deferred_too, &text),
+            let Some(statuses) = beads_rattle::setup_more::validate_ready_status_group(pol.strict, &pol.statuses, &pol.ready_group) else {
+                return fail("error: invalid workflow.status_groups.ready in .beads/policy.yaml\n", 7);
+            };
+            if statuses.len() == 1 && is_same(&statuses[0], b"open") {
+                if has_passing {
+                    dbread::ready_all_rows(now, it.limit.unwrap_or(0), it.order.unwrap_or(Order::Hybrid), it.deferred_too, &text, waits.as_deref())
+                } else {
+                    match &waits {
+                        Some(waits) => dbread::ready_with_waits(now, it.limit.unwrap_or(0), it.order.unwrap_or(Order::Hybrid), it.deferred_too, &text, waits),
+                        None => ready(now, it.limit.unwrap_or(0), it.order.unwrap_or(Order::Hybrid), it.deferred_too, &text),
+                    }
                 }
+            } else {
+                beads_rattle::setup_more::ready_with_statuses(now, it.limit.unwrap_or(0), it.order.unwrap_or(Order::Hybrid), it.deferred_too, &statuses, &text)
             }
         }
         Command::Blocked => match &waits {
@@ -2169,16 +2558,34 @@ where
             None => blocked(it.limit.unwrap_or(50), &text),
         },
         Command::Show => {
-            if show_fallback {
+            let base = if it.no_db {
+                beads_rattle::setup_more::show_no_db(&it.ids, &text)
+            } else if show_fallback {
                 dbread::show_jsonl_fallback(&it.ids, &text)
             } else if has_passing {
                 dbread::show_all_rows(&own, &text, &it.ids)
             } else {
                 show(&own, &it.ids, &text)
+            };
+            match base {
+                Ok(out) => {
+                    if in_folder && setup::is_inherited_enabled() {
+                        let mut resolved: Vec<Vec<u8>> = Vec::new();
+                        for id in it.ids.iter() {
+                            resolved.push(beads_rattle::edge_misc::resolve_in_text(id, &text).unwrap_or_else(|| id.clone()));
+                        }
+                        Ok(splice_inherited_json(&out, &resolved, &text))
+                    } else {
+                        Ok(out)
+                    }
+                }
+                Err(e) => Err(e),
             }
         }
         Command::List => {
-            if has_passing {
+            if !pol.statuses.is_empty() {
+                beads_rattle::setup_more::list_with_statuses(it.limit.unwrap_or(0), &it.filter, &pol.statuses, &text)
+            } else if has_passing {
                 dbread::list_all_rows(it.limit.unwrap_or(0), &it.filter, &text)
             } else {
                 list(it.limit.unwrap_or(0), &it.filter, &text)

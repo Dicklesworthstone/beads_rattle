@@ -13,7 +13,7 @@ pub mod merge;
 pub mod old;
 pub mod standing;
 
-use crate::setup::{is_creation_key, is_link, is_prefix_key, is_usable_prefix, normal};
+use crate::setup::{beads_path, is_creation_key, is_link, is_prefix_key, is_usable_prefix, normal};
 use beads_rattle::answer::{push_always, push_behind, push_count, push_listed, push_name, push_number, push_plain, push_quoted};
 use beads_rattle::text::lowered;
 use std::collections::HashMap;
@@ -48,12 +48,14 @@ const BESIDE: [&str; 8] =
 const HEADER: usize = 32;
 const INDEX: usize = 32768;
 
-/// The path of a database: either relative inside `.beads/` (bare filename) or an explicit path containing `/`.
+/// The path of a database: either relative inside `<beads_dir>/` or an absolute explicit path starting with `/`.
+#[unconfined]
+#[partial]
 pub fn db_file(name: &str) -> String {
-    if name.contains('/') {
+    if name.starts_with('/') {
         name.to_string()
     } else {
-        format!(".beads/{name}")
+        beads_path(name)
     }
 }
 
@@ -240,6 +242,41 @@ pub enum Opened {
     Settled,
 }
 
+/// Whether `-wal-cert` can be opened to read and write (including through a dangling symlink whose target parent is writable,
+/// since `br` opens `-wal-cert` with O_CREAT).
+#[unconfined]
+#[partial]
+fn is_cert_open(path: &str) -> bool {
+    match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(_) => true,
+        Err(error) => {
+            if error.kind() != ErrorKind::NotFound {
+                return false;
+            }
+            match fs::symlink_metadata(path) {
+                Err(_) => true,
+                Ok(info) => {
+                    if !info.file_type().is_symlink() {
+                        return false;
+                    }
+                    let Ok(target) = fs::read_link(path) else {
+                        return false;
+                    };
+                    let base = match std::path::Path::new(path).parent() {
+                        Some(p) => p,
+                        None => std::path::Path::new("."),
+                    };
+                    let resolved = if target.is_absolute() { target } else { base.join(target) };
+                    let Some(parent) = resolved.parent() else {
+                        return false;
+                    };
+                    parent.is_dir() && !is_folder_shut(parent.to_str().unwrap_or("."))
+                }
+            }
+        }
+    }
+}
+
 /// Whether the engine can go on from the WAL beside the database `name` in a write: its index has to fit, and without
 /// `no_db` its certificate has to end with a whole record. A certificate that can't be opened makes `br` wait without end.
 #[unconfined]
@@ -286,7 +323,7 @@ pub fn opened(name: &str, no_db: bool, is_flush: bool) -> Opened {
         };
         return if is_right { Opened::Changed } else { Opened::Shut };
     }
-    if !is_folder && !is_open(certificate.as_str()) {
+    if !is_folder && !is_cert_open(certificate.as_str()) {
         return Opened::Shut;
     }
     if settled {
@@ -304,13 +341,13 @@ pub fn opened(name: &str, no_db: bool, is_flush: bool) -> Opened {
 }
 
 /// Whether the certificate beside the database `name`, or its head, stops the engine as it writes: `br` finds that holding
-/// all of its locks. The port writes through no link.
+/// all of its locks.
 #[unconfined]
 #[partial]
 pub fn is_uncertified(name: &str) -> bool {
     let main = db_file(name);
     let head = format!("{main}-wal-cert-head");
-    if is_link(head.as_str()) || !is_certified(format!("{main}-wal-cert").as_str()) {
+    if !is_certified(format!("{main}-wal-cert").as_str()) {
         return true;
     }
     match contents(head.as_str()) {
@@ -345,11 +382,11 @@ fn is_legible(path: &str) -> bool {
     }
 }
 
-/// Whether a write can go on with this certificate. The port writes through no link.
+/// Whether a write can go on with this certificate.
 #[unconfined]
 #[partial]
 fn is_certified(path: &str) -> bool {
-    !is_link(path) && is_legible(path)
+    is_legible(path)
 }
 
 /// Whether the engine can write a database of this format: with a WAL, or both without.
@@ -423,7 +460,7 @@ pub fn is_unmakeable(name: &str, has_file: bool) -> bool {
     }
     let rec = match Path::new(main.as_str()).parent() {
         Some(parent) => parent.join(".br_recovery"),
-        None => Path::new(".beads").join(".br_recovery"),
+        None => Path::new(crate::setup::beads_dir()).join(".br_recovery"),
     };
     match fs::symlink_metadata(&rec) {
         Ok(info) => !info.is_dir() || is_folder_shut_path(&rec),
@@ -3675,4 +3712,66 @@ pub fn audit_events(state: &State) -> Option<Vec<beads_rattle::auditing::Event>>
         });
     }
     Some(out)
+}
+
+fn parse_event_timestamp(raw: &[u8]) -> Option<beads_rattle::Date> {
+    if let Some(d) = beads_rattle::dates::date(raw) {
+        return Some(d);
+    }
+    if raw.len() == 19 && raw.get(10) == Some(&32) {
+        let mut with_z = raw.to_vec();
+        with_z.push(90);
+        return beads_rattle::dates::date(&with_z);
+    }
+    None
+}
+
+/// Last actor who transitioned `issue_id` into `in_progress` in the database's `events` table,
+/// ordered by `(created_at DESC, id DESC)`, matching `SqliteStorage::find_last_in_progress_actor`.
+pub fn last_in_progress_actor(state: &State, issue_id: &[u8]) -> Result<Option<Vec<u8>>, ()> {
+    if state.olds.is_some() {
+        return Err(());
+    }
+    let Some(events) = audit_events(state) else {
+        return Err(());
+    };
+    let target = beads_rattle::text::lowered(issue_id);
+    let mut best_date: Option<beads_rattle::Date> = None;
+    let mut best_id: u64 = 0;
+    let mut best_actor: Option<Vec<u8>> = None;
+    for ev in events.iter() {
+        if !beads_rattle::text::is_same(&beads_rattle::text::lowered(&ev.issue_id), &target) {
+            continue;
+        }
+        if !beads_rattle::text::is_same(&ev.kind, b"status_changed") {
+            continue;
+        }
+        let Some(ref nv) = ev.new_val else {
+            continue;
+        };
+        if !beads_rattle::text::is_same(
+            &beads_rattle::text::lowered(&beads_rattle::tasks::trimmed(nv)),
+            b"in_progress",
+        ) {
+            continue;
+        }
+        let Some(d) = parse_event_timestamp(&ev.created_raw) else {
+            return Err(());
+        };
+        let is_newer = match &best_date {
+            None => true,
+            Some(prev) => {
+                prev.at < d.at
+                    || (prev.at == d.at && prev.nanos < d.nanos)
+                    || (prev.at == d.at && prev.nanos == d.nanos && best_id < ev.id)
+            }
+        };
+        if is_newer {
+            best_date = Some(d);
+            best_id = ev.id;
+            let trimmed_actor = beads_rattle::tasks::trimmed(&ev.actor);
+            best_actor = if trimmed_actor.is_empty() { None } else { Some(trimmed_actor) };
+        }
+    }
+    Ok(best_actor)
 }

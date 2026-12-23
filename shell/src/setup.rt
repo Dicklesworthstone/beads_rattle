@@ -1,15 +1,18 @@
-//! What `br` reads besides the file and the arguments: its configuration in four layers, `.beads/metadata.json`, and
-//! variables that move its files (src/config/mod.rs of 0.7.6). The port follows none of it but the actor and the budget
-//! of the history. So it refuses whenever one of these says something that would change the command (DISC-020), and
-//! ignores the rest, as `br` does. Each rule has a golden.
+//! What `br` reads besides the file and the arguments: its configuration in four layers, `.beads/metadata.json`,
+//! `.beads/policy.yaml`, `.beads/routes.jsonl`, `.beads/redirect`, linked git worktrees, `_beads`, and variables
+//! that move its files (src/config/mod.rs, src/config/routing.rs, src/close_policy.rs, src/inheritance.rs of 0.7.6).
 
 use crate::store::is_no_file;
-use crate::write::is_typed;
 use beads_rattle::fields::{find, text_in};
 use beads_rattle::json::scan;
 use beads_rattle::record::parts_of_line;
-use beads_rattle::text::{is_blank, is_same};
-use beads_rattle::{Part, Token};
+use beads_rattle::setup_more::{
+    is_inherited_env_enabled, is_int_128_rejected, is_yaml_bool_false, is_yaml_bool_true, is_yaml_null,
+    match_route, parse_bool_str, parse_routes, yaml_plain_scalar, yaml_unescape_double, yaml_unescape_single,
+};
+use beads_rattle::text::{is_blank, is_same, lowered, natural};
+use beads_rattle::{Named, Part, Token};
+use std::collections::HashMap;
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -53,8 +56,7 @@ fn stripped(text: &[u8]) -> &[u8] {
     left
 }
 
-/// A key as `br` looks it up: trimmed, in small letters, `_` as `-`. `None` beyond ASCII, where Unicode's small letters
-/// could make one of the keys below out of other letters.
+/// A key as `br` looks it up: trimmed, in small letters, `_` as `-`. `None` beyond ASCII.
 pub fn normal(key: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     for &one in stripped(key) {
@@ -66,20 +68,50 @@ pub fn normal(key: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Where the value of a key begins: after the first `:` that a space or the end follows. `None` without one.
+/// Canonical config key (`canonical_config_key` in br-src): lowercase, `-` -> `_`.
+fn canonical_key(key: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for &one in stripped(key) {
+        if 128 <= one {
+            return None;
+        }
+        out.push(if 65 <= one && one <= 90 { one + 32 } else if one == 45 { 95 } else { one });
+    }
+    Some(out)
+}
+
+/// Where the value of a key begins: after the first `:` that a space or the end follows (outside quotes).
+#[partial]
 fn colon(content: &[u8]) -> Option<usize> {
     let mut at = 0usize;
+    let mut quote = 0u8;
     while at < content.len() {
-        if byte(content, at) == 58 && (at + 1 == content.len() || byte(content, at + 1) == 32) {
-            return Some(at);
+        let c = byte(content, at);
+        if quote != 0 {
+            if quote == 34 && c == 92 {
+                at = at.saturating_add(2);
+                continue;
+            }
+            if c == quote {
+                if quote == 39 && byte(content, at.saturating_add(1)) == 39 {
+                    at = at.saturating_add(2);
+                    continue;
+                }
+                quote = 0;
+            }
+        } else {
+            if (c == 34 || c == 39) && at == 0 {
+                quote = c;
+            } else if c == 58 && (at + 1 == content.len() || byte(content, at + 1) == 32 || byte(content, at + 1) == 9) {
+                return Some(at);
+            }
         }
         at += 1;
     }
     None
 }
 
-/// Whether YAML takes a text as it is: UTF-8, with no control character but the tab, and no break of a line but `\n` and
-/// `\r\n`. `br`'s parser refuses some of the rest, and takes others as breaks: U+0085, U+2028, U+2029.
+/// Whether YAML takes a text as it is: UTF-8, with no control character but the tab, and no break of a line but `\n` and `\r\n`.
 fn is_printable(text: &[u8]) -> bool {
     if std::str::from_utf8(text).is_err() {
         return false;
@@ -92,7 +124,6 @@ fn is_printable(text: &[u8]) -> bool {
         if (one < 32 && one != 9 && one != 10 && !(one == 13 && next == 10)) || one == 127 {
             return false;
         }
-        // U+0080 to U+009F, U+2028, U+2029, U+FEFF, U+FFFE and U+FFFF, in UTF-8.
         if (one == 194 && 128 <= next && next <= 159)
             || (one == 226 && next == 128 && (third == 168 || third == 169))
             || (one == 239 && ((next == 187 && third == 191) || (next == 191 && (third == 190 || third == 191))))
@@ -104,62 +135,67 @@ fn is_printable(text: &[u8]) -> bool {
     true
 }
 
-/// Without a comment: from a `#` after a space or a tab on.
+/// Without a comment: from a `#` after a space or a tab on (respecting quotes).
+#[partial]
 fn uncommented(value: &[u8]) -> &[u8] {
     let mut at = 0usize;
+    let mut quote = 0u8;
     while at < value.len() {
-        if byte(value, at) == 35 && (at == 0 || byte(value, at - 1) == 32 || byte(value, at - 1) == 9) {
-            return stripped(value.get(..at).unwrap_or(b""));
+        let c = byte(value, at);
+        if quote != 0 {
+            if quote == 34 && c == 92 {
+                at = at.saturating_add(2);
+                continue;
+            }
+            if c == quote {
+                if quote == 39 && byte(value, at.saturating_add(1)) == 39 {
+                    at = at.saturating_add(2);
+                    continue;
+                }
+                quote = 0;
+            }
+        } else {
+            if (c == 34 || c == 39) && (at == 0 || byte(value, at - 1) == 32 || byte(value, at - 1) == 9) {
+                quote = c;
+            } else if c == 35 && (at == 0 || byte(value, at - 1) == 32 || byte(value, at - 1) == 9) {
+                return stripped(value.get(..at).unwrap_or(b""));
+            }
         }
         at += 1;
     }
     stripped(value)
 }
 
-/// Whether a value is a header of a text over the next lines: `|` or `>`, perhaps with one `-` or `+` and one digit.
-fn is_block_header(value: &[u8]) -> bool {
+/// Block scalar header: `|` or `>`, optional chomp (`-` / `+`) and optional indent digit (`1`-`9`).
+#[partial]
+fn parse_block_header(value: &[u8]) -> Option<(bool, i8, Option<usize>)> {
     let start = byte(value, 0);
     if (start != 124 && start != 62) || 3 < value.len() {
-        return false;
+        return None;
     }
-    let (mut signs, mut digits) = (0usize, 0usize);
+    let folded = start == 62;
+    let mut chomp: i8 = 0; // 0 clip, -1 strip, 1 keep
+    let mut indent_ind: Option<usize> = None;
+    let mut saw_sign = false;
     for &one in value.get(1..).unwrap_or(b"") {
         if one == 45 || one == 43 {
-            signs = signs.saturating_add(1);
-        } else if 49 <= one && one <= 57 {
-            digits = digits.saturating_add(1);
-        } else {
-            return false;
-        }
-    }
-    signs <= 1 && digits <= 1
-}
-
-/// Whether a text in quotes ends where it should: with `'`, inside which `'` comes in pairs, or with `"`, inside which
-/// there is no `"` and no `\`.
-fn is_quoted(value: &[u8]) -> bool {
-    let quote = byte(value, 0);
-    if value.len() < 2 || byte(value, value.len() - 1) != quote {
-        return false;
-    }
-    let inside = value.get(1..value.len() - 1).unwrap_or(b"");
-    if quote == 34 {
-        return !inside.contains(&34) && !inside.contains(&92);
-    }
-    let mut at = 0usize;
-    while at < inside.len() {
-        if byte(inside, at) == 39 {
-            if byte(inside, at + 1) != 39 {
-                return false;
+            if saw_sign {
+                return None;
             }
-            at += 1;
+            saw_sign = true;
+            chomp = if one == 45 { -1 } else { 1 };
+        } else if 49 <= one && one <= 57 {
+            if indent_ind.is_some() {
+                return None;
+            }
+            indent_ind = Some((one - 48) as usize);
+        } else {
+            return None;
         }
-        at += 1;
     }
-    true
+    Some((folded, chomp, indent_ind))
 }
 
-/// The signs with which neither a key nor a plain value may begin.
 const SIGNS: &[u8] = b"-?:,[]{}#&*!|>'\"%@`";
 
 fn is_sign(value: u8) -> bool {
@@ -171,103 +207,311 @@ fn is_sign(value: u8) -> bool {
     false
 }
 
-/// Whether a text is a whole number that may need more than 64 bits, in ten or after `0x`, `0o` or `0b`. `br`'s parser
-/// reads one of up to 128 bits, has no place for it, and so fails on the whole file, whatever the key.
-fn is_long_number(text: &[u8]) -> bool {
-    let digits = if byte(text, 0) == 43 { text.get(1..).unwrap_or(b"") } else { text };
-    if digits.len() < 19 {
+fn has_colon_tab(text: &[u8]) -> bool {
+    let mut at = 0usize;
+    while at < text.len() {
+        if byte(text, at) == 58 && byte(text, at.wrapping_add(1)) == 9 {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+fn tab_first(text: &[u8]) -> bool {
+    let mut at = 0usize;
+    while at < text.len() && byte(text, at) == 32 {
+        at += 1;
+    }
+    byte(text, at) == 9
+}
+
+fn is_item(content: &[u8]) -> bool {
+    starts(content, b"- ") || is_same(content, b"-") || starts(content, b"-\n") || starts(content, b"-\r")
+}
+
+// ---- Full YAML 1.2 subset parser (config.yaml & policy.yaml)
+
+#[derive(Clone, Drop)]
+pub enum YamlVal {
+    Null,
+    Bool(bool),
+    Scalar(Vec<u8>),
+    Seq(Vec<YamlVal>),
+    Map(Vec<(Vec<u8>, YamlVal)>),
+}
+
+#[partial]
+fn parse_yaml_scalar(raw_in: &[u8]) -> Option<YamlVal> {
+    let raw = stripped(raw_in);
+    if raw.len() == 0 {
+        return Some(YamlVal::Null);
+    }
+    // YAML tags: `!!str ...`, `!!bool ...`, `!!int ...`, `!!null`
+    if byte(raw, 0) == 33 {
+        let mut sp = 0usize;
+        while sp < raw.len() && byte(raw, sp) != 32 && byte(raw, sp) != 9 {
+            sp += 1;
+        }
+        let tag = raw.get(..sp).unwrap_or(b"");
+        let rest = stripped(raw.get(sp..).unwrap_or(b""));
+        if is_same(tag, b"!!str") {
+            let s = parse_yaml_quoted_or_raw(rest)?;
+            return Some(YamlVal::Scalar(s));
+        }
+        if is_same(tag, b"!!null") {
+            return Some(YamlVal::Null);
+        }
+        if is_same(tag, b"!!bool") {
+            let v = parse_yaml_scalar(rest)?;
+            return match v {
+                YamlVal::Bool(b) => Some(YamlVal::Bool(b)),
+                _ => None,
+            };
+        }
+        if is_same(tag, b"!!int") || is_same(tag, b"!!float") {
+            return parse_yaml_scalar(rest);
+        }
+        // Unknown tag: reject (anchor/alias/custom tag).
+        return None;
+    }
+    let first = byte(raw, 0);
+    if first == 34 {
+        if raw.len() < 2 || byte(raw, raw.len() - 1) != 34 {
+            return None;
+        }
+        let inside = raw.get(1..raw.len() - 1).unwrap_or(b"");
+        return Some(YamlVal::Scalar(yaml_unescape_double(inside)?));
+    }
+    if first == 39 {
+        if raw.len() < 2 || byte(raw, raw.len() - 1) != 39 {
+            return None;
+        }
+        let inside = raw.get(1..raw.len() - 1).unwrap_or(b"");
+        return Some(YamlVal::Scalar(yaml_unescape_single(inside)?));
+    }
+    if first == 91 {
+        if byte(raw, raw.len() - 1) != 93 {
+            return None;
+        }
+        let inside = stripped(raw.get(1..raw.len() - 1).unwrap_or(b""));
+        if inside.len() == 0 {
+            return Some(YamlVal::Seq(Vec::new()));
+        }
+        return parse_flow_seq(inside);
+    }
+    if first == 123 {
+        if byte(raw, raw.len() - 1) != 125 {
+            return None;
+        }
+        let inside = stripped(raw.get(1..raw.len() - 1).unwrap_or(b""));
+        if inside.len() == 0 {
+            return Some(YamlVal::Map(Vec::new()));
+        }
+        return parse_flow_map(inside);
+    }
+    // Plain scalar: reject leading indicators & bare `: ` inside plain scalar.
+    if is_sign(first) && first != 45 && first != 43 {
+        return None;
+    }
+    if first == 45 && (raw.len() == 1 || byte(raw, 1) == 32 || byte(raw, 1) == 9) {
+        return None;
+    }
+    if colon(raw).is_some() {
+        return None;
+    }
+    if is_yaml_null(raw) {
+        return Some(YamlVal::Null);
+    }
+    if is_yaml_bool_true(raw) {
+        return Some(YamlVal::Bool(true));
+    }
+    if is_yaml_bool_false(raw) {
+        return Some(YamlVal::Bool(false));
+    }
+    let formatted = yaml_plain_scalar(raw)?;
+    Some(YamlVal::Scalar(formatted))
+}
+
+#[partial]
+fn parse_yaml_quoted_or_raw(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 {
+        return Some(Vec::new());
+    }
+    let first = byte(raw, 0);
+    if first == 34 {
+        if raw.len() < 2 || byte(raw, raw.len() - 1) != 34 {
+            return None;
+        }
+        return yaml_unescape_double(raw.get(1..raw.len() - 1).unwrap_or(b""));
+    }
+    if first == 39 {
+        if raw.len() < 2 || byte(raw, raw.len() - 1) != 39 {
+            return None;
+        }
+        return yaml_unescape_single(raw.get(1..raw.len() - 1).unwrap_or(b""));
+    }
+    if is_sign(first) || colon(raw).is_some() {
+        return None;
+    }
+    Some(raw.to_vec())
+}
+
+#[partial]
+fn split_flow_items(inside: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut at = 0usize;
+    let mut depth = 0usize;
+    let mut quote = 0u8;
+    while at < inside.len() {
+        let c = byte(inside, at);
+        if quote != 0 {
+            if quote == 34 && c == 92 {
+                at = at.saturating_add(2);
+                continue;
+            }
+            if c == quote {
+                if quote == 39 && byte(inside, at.saturating_add(1)) == 39 {
+                    at = at.saturating_add(2);
+                    continue;
+                }
+                quote = 0;
+            }
+        } else if c == 34 || c == 39 {
+            quote = c;
+        } else if c == 91 || c == 123 {
+            depth = depth.saturating_add(1);
+        } else if c == 93 || c == 125 {
+            if depth == 0 {
+                return None;
+            }
+            depth -= 1;
+        } else if c == 44 && depth == 0 {
+            parts.push(stripped(inside.get(start..at).unwrap_or(b"")));
+            start = at.saturating_add(1);
+        }
+        at = at.saturating_add(1);
+    }
+    if quote != 0 || depth != 0 {
+        return None;
+    }
+    let tail = stripped(inside.get(start..).unwrap_or(b""));
+    if tail.len() != 0 {
+        parts.push(tail);
+    } else if parts.len() == 0 {
+        return None;
+    }
+    Some(parts)
+}
+
+#[partial]
+fn parse_flow_seq(inside: &[u8]) -> Option<YamlVal> {
+    let raw_items = split_flow_items(inside)?;
+    let mut items = Vec::new();
+    for item in raw_items {
+        if item.len() == 0 {
+            return None;
+        }
+        items.push(parse_yaml_scalar(item)?);
+    }
+    Some(YamlVal::Seq(items))
+}
+
+#[partial]
+fn parse_flow_map(inside: &[u8]) -> Option<YamlVal> {
+    let raw_items = split_flow_items(inside)?;
+    let mut entries: Vec<(Vec<u8>, YamlVal)> = Vec::new();
+    for item in raw_items {
+        let c = colon(item)?;
+        let raw_k = stripped(item.get(..c).unwrap_or(b""));
+        let raw_v = stripped(item.get(c.saturating_add(1)..).unwrap_or(b""));
+        let (key_bytes, is_str) = parse_yaml_key(raw_k)?;
+        let val = parse_yaml_scalar(raw_v)?;
+        for (existing, _) in &entries {
+            if is_same(existing, &key_bytes) {
+                return None;
+            }
+        }
+        if is_str {
+            entries.push((key_bytes, val));
+        }
+    }
+    Some(YamlVal::Map(entries))
+}
+
+/// Returns `(key_bytes, is_string_key)` — non-string keys (YAML ints/bools/nulls) are checked for 65..128-bit
+/// rejection and duplicate-key checks, then omitted during `flatten_yaml` (`key.as_str()`).
+#[partial]
+fn parse_yaml_key(raw_k: &[u8]) -> Option<(Vec<u8>, bool)> {
+    if raw_k.len() == 0 {
+        return None;
+    }
+    let first = byte(raw_k, 0);
+    if first == 34 {
+        if raw_k.len() < 2 || byte(raw_k, raw_k.len() - 1) != 34 {
+            return None;
+        }
+        let s = yaml_unescape_double(raw_k.get(1..raw_k.len() - 1).unwrap_or(b""))?;
+        return Some((s, true));
+    }
+    if first == 39 {
+        if raw_k.len() < 2 || byte(raw_k, raw_k.len() - 1) != 39 {
+            return None;
+        }
+        let s = yaml_unescape_single(raw_k.get(1..raw_k.len() - 1).unwrap_or(b""))?;
+        return Some((s, true));
+    }
+    if starts(raw_k, b"<<") || raw_k.contains(&35) || is_sign(first) {
+        return None;
+    }
+    if is_int_128_rejected(raw_k) {
+        return None;
+    }
+    if is_yaml_null(raw_k) || is_yaml_bool_true(raw_k) || is_yaml_bool_false(raw_k) {
+        return Some((raw_k.to_vec(), false));
+    }
+    let is_plain_num = is_yaml_number_key(raw_k);
+    Some((raw_k.to_vec(), !is_plain_num))
+}
+
+#[partial]
+fn is_yaml_number_key(raw: &[u8]) -> bool {
+    if starts(raw, b"0x") || starts(raw, b"0o") || starts(raw, b"0b") {
+        return 2 < raw.len();
+    }
+    let s = if byte(raw, 0) == 43 || byte(raw, 0) == 45 { raw.get(1..).unwrap_or(b"") } else { raw };
+    if s.len() == 0 || (byte(s, 0) == 48 && 1 < s.len() && byte(s, 1) != 46) {
         return false;
     }
-    let second = byte(digits, 1);
-    if byte(digits, 0) == 48 && (second == 120 || second == 111 || second == 98) {
-        return true;
-    }
-    for &one in digits {
-        if one < 48 || 57 < one {
+    let mut saw_dot = false;
+    for &b in s {
+        if b == 46 {
+            if saw_dot {
+                return false;
+            }
+            saw_dot = true;
+        } else if b < 48 || 57 < b {
             return false;
         }
     }
     true
 }
 
-/// Whether a value on a key's line, or an item of a list, is one that this reader takes: nothing, a text in quotes that
-/// ends on its line, a list in brackets of plain words, or a plain text that begins with no sign of YAML and has no `: `.
-fn is_simple_value(value: &[u8]) -> bool {
-    let start = byte(value, 0);
-    if value.len() == 0 {
-        return true;
-    }
-    if start == 34 || start == 39 {
-        return is_quoted(value);
-    }
-    if start == 91 {
-        if byte(value, value.len() - 1) != 93 {
-            return false;
-        }
-        let inside = stripped(value.get(1..value.len() - 1).unwrap_or(b""));
-        if inside.len() == 0 {
-            return true;
-        }
-        // Items of letters, digits, spaces, `-`, `.` and `_`, between commas, none empty, none beginning with `-`.
-        if inside.split(|one| *one == 44).any(|item| is_long_number(stripped(item))) {
-            return false;
-        }
-        let mut item_start = true;
-        for &one in inside {
-            let word = (48 <= one && one <= 57) || (65 <= one && one <= 90) || (97 <= one && one <= 122);
-            if one == 44 {
-                if item_start {
-                    return false;
-                }
-                item_start = true;
-            } else if one == 32 {
-                continue;
-            } else if word || one == 46 || one == 95 || (one == 45 && !item_start) {
-                item_start = false;
-            } else {
-                return false;
-            }
-        }
-        return !item_start;
-    }
-    if start == 123 {
-        // An empty map, which gives `br` no key.
-        return byte(value, value.len() - 1) == 125 && stripped(value.get(1..value.len() - 1).unwrap_or(b"")).len() == 0;
-    }
-    !is_sign(start) && colon(value).is_none() && !is_long_number(value)
+#[derive(Drop)]
+struct YamlLine<'a> {
+    indent: usize,
+    raw: &'a [u8],
+    content: &'a [u8],
 }
 
-/// Whether a plain value is one that `br` doesn't keep: null.
-fn is_null(value: &[u8]) -> bool {
-    is_same(value, b"~") || is_same(value, b"null") || is_same(value, b"Null") || is_same(value, b"NULL")
-}
-
-/// The keys of a YAML file as `br` flattens them, `a.b` for `b` in the map `a`, each as `normal` gives it: those with a
-/// value or a list, and not those of maps or of nothing. `None` for a form that this reader doesn't take: tabs, flow maps,
-/// anchors, aliases, tags, several documents, a key twice, a text over several lines, a line that is no key, or
-/// indentation that a block didn't begin with. Its answers were compared with `br`'s parser on random files.
-pub fn yaml_keys(text: &[u8]) -> Option<Vec<Vec<u8>>> {
+#[partial]
+fn split_yaml_lines(text: &[u8]) -> Option<Vec<YamlLine<'_>>> {
     if !is_printable(text) {
         return None;
     }
-    let mut keys: Vec<Vec<u8>> = Vec::new();
-    // Every whole key, as it is written, to find one that is there twice.
-    let mut every: Vec<Vec<u8>> = Vec::new();
-    // The open maps, the innermost last: the indentation of their key, that of their own keys (usize::MAX until the
-    // first is read), and their whole key. The file is a map whose keys stand at 0.
-    let mut opened: Vec<usize> = Vec::new();
-    let mut inner: Vec<usize> = Vec::new();
-    let mut names: Vec<Vec<u8>> = Vec::new();
-    // A text after `|` or `>`: the indentation of its key, and that of its first line (usize::MAX until it is read).
-    let mut block: Option<usize> = None;
-    let mut block_at = usize::MAX;
-    // A list: the indentation of its key, and that of its items.
-    let mut list: Option<usize> = None;
-    let mut list_at = usize::MAX;
-    // After a key with a value on its line: a line more indented is no YAML, or a text that goes on.
-    let mut valued: Option<usize> = None;
-    let mut seen_any = false;
-    let mut rest: &[u8] = text;
+    let mut lines = Vec::new();
+    let mut rest = text;
     while rest.len() != 0 {
         let mut end = 0usize;
         while end < rest.len() && byte(rest, end) != 10 {
@@ -283,202 +527,972 @@ pub fn yaml_keys(text: &[u8]) -> Option<Vec<Vec<u8>>> {
             indent += 1;
         }
         let content = line.get(indent..).unwrap_or(b"");
-        // A tab where the indentation ends, also in a text over lines and in a line of nothing else, behind which `br` finds no
-        // list; or where an item begins; or after a colon, which makes a key of what comes before.
-        if byte(content, 0) == 9 {
-            return None;
+        lines.push(YamlLine { indent, raw: line, content });
+    }
+    Some(lines)
+}
+
+#[partial]
+fn skip_ignorable(lines: &[YamlLine<'_>], pos: &mut usize) -> bool {
+    while *pos < lines.len() {
+        let line = &lines[*pos];
+        if byte(line.content, 0) == 9 {
+            return false;
         }
-        if stripped(content).len() == 0 {
-            continue;
-        }
-        if (is_item(content) && tab_first(content.get(1..).unwrap_or(b""))) || has_colon_tab(content) {
-            return None;
-        }
-        if let Some(at) = block {
-            if block_at == usize::MAX && at < indent {
-                block_at = indent;
-                continue;
-            }
-            if block_at != usize::MAX && block_at <= indent {
-                continue;
-            }
-            if at < indent {
-                return None;
-            }
-            block = None;
-            block_at = usize::MAX;
-        }
-        if byte(content, 0) == 35 {
-            continue;
-        }
-        if let Some(at) = list {
-            // Items of one line each: `br` keeps no key of a list.
-            if list_at == indent && is_item(content) {
-                if !is_simple_value(uncommented(content.get(1..).unwrap_or(b""))) {
-                    return None;
-                }
-                continue;
-            }
-            if at < indent {
-                return None;
-            }
-            list = None;
-            list_at = usize::MAX;
-        }
-        if let Some(at) = valued {
-            if at < indent {
-                return None;
-            }
-            valued = None;
-        }
-        if indent == 0 && (starts(content, b"---") || starts(content, b"...")) {
-            if seen_any || !is_same(stripped(content), b"---") {
-                return None;
-            }
-            seen_any = true;
-            continue;
-        }
-        seen_any = true;
-        if is_item(content) {
-            // The first item of a list: the last key waits for its keys, and has a list instead.
-            let at = *opened.last()?;
-            if *inner.last()? != usize::MAX || indent < at || !is_simple_value(uncommented(content.get(1..).unwrap_or(b""))) {
-                return None;
-            }
-            opened.pop();
-            inner.pop();
-            let whole = names.pop()?;
-            keys.push(normal(&whole)?);
-            list = Some(at);
-            list_at = indent;
-            continue;
-        }
-        let first = byte(content, 0);
-        if is_sign(first) && first != 34 && first != 39 {
-            return None;
-        }
-        // Which map the key is in.
-        loop {
-            let Some(&at) = opened.last() else {
-                if indent != 0 {
-                    return None;
-                }
-                break;
-            };
-            let within = *inner.last()?;
-            if within == usize::MAX && at < indent {
-                inner.pop();
-                inner.push(indent);
-                break;
-            }
-            if within == indent {
-                break;
-            }
-            if within != usize::MAX && within < indent {
-                return None;
-            }
-            opened.pop();
-            inner.pop();
-            names.pop();
-        }
-        let at = colon(content)?;
-        let mut key = stripped(content.get(..at).unwrap_or(b""));
-        if key.len() == 0 {
-            return None;
-        }
-        let quote = byte(key, 0);
-        if quote == 34 || quote == 39 {
-            if key.len() < 2 || byte(key, key.len() - 1) != quote {
-                return None;
-            }
-            key = key.get(1..key.len() - 1).unwrap_or(b"");
-            if key.contains(&92) || key.contains(&34) || key.contains(&39) {
-                return None;
-            }
-        } else if starts(key, b"<<") || key.contains(&35) || is_long_number(key) {
-            return None;
-        }
-        let value = uncommented(content.get(at.saturating_add(1)..).unwrap_or(b""));
-        // `br` joins a key to the one above with a dot, but to an empty one.
-        let mut whole = match names.last() {
-            Some(parent) => {
-                let mut whole = parent.clone();
-                if parent.len() != 0 {
-                    whole.push(46);
-                }
-                whole
-            }
-            None => Vec::new(),
-        };
-        whole.extend_from_slice(key);
-        for known in &every {
-            if is_same(known, &whole) {
-                return None;
-            }
-        }
-        every.push(whole.clone());
-        let name = normal(&whole)?;
-        let start = byte(value, 0);
-        if value.len() == 0 {
-            // A map, a list, or nothing: the next lines tell.
-            opened.push(indent);
-            inner.push(usize::MAX);
-            names.push(whole);
-            continue;
-        }
-        if start == 124 || start == 62 {
-            if !is_block_header(value) {
-                return None;
-            }
-            block = Some(indent);
-            block_at = usize::MAX;
-        } else if !is_simple_value(value) {
-            // `a: b: c`, `a: - b`, flow maps, anchors, aliases, tags.
-            return None;
+        if stripped(line.content).len() == 0 || byte(line.content, 0) == 35 {
+            *pos += 1;
         } else {
-            valued = Some(indent);
-            if is_null(value) || byte(value, 0) == 123 {
-                continue;
+            break;
+        }
+    }
+    true
+}
+
+#[partial]
+fn parse_block_scalar(lines: &[YamlLine<'_>], pos: &mut usize, parent_indent: usize, folded: bool, chomp: i8, indent_ind: Option<usize>) -> Option<Vec<u8>> {
+    let mut block_indent: Option<usize> = match indent_ind {
+        Some(n) => Some(parent_indent.saturating_add(n)),
+        None => None,
+    };
+    let mut raw_lines: Vec<Vec<u8>> = Vec::new();
+    let mut trailing_blanks = 0usize;
+    while let Some(line) = lines.get(*pos) {
+        if stripped(line.raw).len() == 0 {
+            if let Some(bi) = block_indent {
+                if bi < line.raw.len() {
+                    raw_lines.push(line.raw.get(bi..).unwrap_or(b"").to_vec());
+                    trailing_blanks = 0;
+                } else {
+                    raw_lines.push(Vec::new());
+                    trailing_blanks = trailing_blanks.saturating_add(1);
+                }
+            } else {
+                raw_lines.push(Vec::new());
+                trailing_blanks = trailing_blanks.saturating_add(1);
+            }
+            *pos = pos.saturating_add(1);
+            continue;
+        }
+        let bi = match block_indent {
+            Some(bi) => bi,
+            None => {
+                if line.indent <= parent_indent {
+                    break;
+                }
+                if byte(line.content, 0) == 9 {
+                    return None;
+                }
+                block_indent = Some(line.indent);
+                line.indent
+            }
+        };
+        if line.indent < bi {
+            if parent_indent < line.indent {
+                return None;
+            }
+            break;
+        }
+        let slice = line.raw.get(bi..).unwrap_or(b"");
+        raw_lines.push(slice.to_vec());
+        trailing_blanks = 0;
+        *pos = pos.saturating_add(1);
+    }
+    let content_end = raw_lines.len().saturating_sub(trailing_blanks);
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < content_end {
+        if i > 0 {
+            let prev_empty = match raw_lines.get(i.saturating_sub(1)) {
+                Some(r) => r.is_empty(),
+                None => true,
+            };
+            let cur_empty = match raw_lines.get(i) {
+                Some(r) => r.is_empty(),
+                None => true,
+            };
+            out.push(if folded && !prev_empty && !cur_empty { 32 } else { 10 });
+        }
+        if let Some(cur) = raw_lines.get(i) {
+            out.extend_from_slice(cur);
+        }
+        i = i.saturating_add(1);
+    }
+    if content_end > 0 {
+        if chomp >= 0 {
+            out.push(10);
+        }
+        if chomp > 0 {
+            for _ in 0..trailing_blanks {
+                out.push(10);
             }
         }
-        keys.push(name);
+    } else if chomp > 0 {
+        for _ in 0..trailing_blanks {
+            out.push(10);
+        }
+    }
+    Some(out)
+}
+
+#[partial]
+fn parse_yaml_seq(lines: &[YamlLine<'_>], pos: &mut usize, seq_indent: usize, depth: usize) -> Option<YamlVal> {
+    if depth > 32 {
+        return None;
+    }
+    let mut items = Vec::new();
+    while skip_ignorable(lines, pos) {
+        let Some(line) = lines.get(*pos) else {
+            break;
+        };
+        if line.indent < seq_indent {
+            break;
+        }
+        if line.indent != seq_indent || !is_item(line.content) {
+            if seq_indent < line.indent {
+                return None;
+            }
+            break;
+        }
+        let after = line.content.get(1..).unwrap_or(b"");
+        if tab_first(after) || has_colon_tab(line.content) {
+            return None;
+        }
+        let val_raw = uncommented(after);
+        *pos = pos.saturating_add(1);
+        if val_raw.len() == 0 {
+            if !skip_ignorable(lines, pos) {
+                return None;
+            }
+            if let Some(next_line) = lines.get(*pos) {
+                if next_line.indent > seq_indent {
+                    let child = parse_yaml_node(lines, pos, next_line.indent, depth.saturating_add(1))?;
+                    items.push(child);
+                } else {
+                    items.push(YamlVal::Null);
+                }
+            } else {
+                items.push(YamlVal::Null);
+            }
+        } else if let Some((folded, chomp, ind)) = parse_block_header(val_raw) {
+            let s = parse_block_scalar(lines, pos, seq_indent, folded, chomp, ind)?;
+            items.push(YamlVal::Scalar(s));
+        } else {
+            items.push(parse_yaml_scalar(val_raw)?);
+        }
+    }
+    Some(YamlVal::Seq(items))
+}
+
+#[partial]
+fn parse_yaml_map(lines: &[YamlLine<'_>], pos: &mut usize, map_indent: usize, depth: usize) -> Option<YamlVal> {
+    if depth > 32 {
+        return None;
+    }
+    let mut entries: Vec<(Vec<u8>, YamlVal)> = Vec::new();
+    let mut seen_keys: Vec<Vec<u8>> = Vec::new();
+    while *pos < lines.len() {
+        if !skip_ignorable(lines, pos) {
+            return None;
+        }
+        let Some(line) = lines.get(*pos) else {
+            break;
+        };
+        if line.indent < map_indent {
+            break;
+        }
+        if line.indent > map_indent {
+            return None;
+        }
+        if line.indent == 0 && starts(line.content, b"---") {
+            return None;
+        }
+        if line.indent == 0 && is_same(stripped(line.content), b"...") {
+            *pos = pos.saturating_add(1);
+            break;
+        }
+        if is_item(line.content) || has_colon_tab(line.content) {
+            return None;
+        }
+        let c = colon(line.content)?;
+        let raw_k = stripped(line.content.get(..c).unwrap_or(b""));
+        let (key_bytes, is_str) = parse_yaml_key(raw_k)?;
+        for existing in &seen_keys {
+            if is_same(existing, &key_bytes) {
+                return None;
+            }
+        }
+        seen_keys.push(key_bytes.clone());
+        let val_raw = uncommented(line.content.get(c.saturating_add(1)..).unwrap_or(b""));
+        *pos = pos.saturating_add(1);
+        let val = if val_raw.len() == 0 {
+            let save = *pos;
+            if !skip_ignorable(lines, pos) {
+                return None;
+            }
+            if let Some(next) = lines.get(*pos) {
+                if next.indent == map_indent && is_item(next.content) {
+                    parse_yaml_seq(lines, pos, map_indent, depth.saturating_add(1))?
+                } else if next.indent > map_indent {
+                    parse_yaml_node(lines, pos, next.indent, depth.saturating_add(1))?
+                } else {
+                    *pos = save;
+                    YamlVal::Null
+                }
+            } else {
+                YamlVal::Null
+            }
+        } else if let Some((folded, chomp, ind)) = parse_block_header(val_raw) {
+            let s = parse_block_scalar(lines, pos, map_indent, folded, chomp, ind)?;
+            YamlVal::Scalar(s)
+        } else {
+            let v = parse_yaml_scalar(val_raw)?;
+            let mut look = *pos;
+            if !skip_ignorable(lines, &mut look) {
+                return None;
+            }
+            if let Some(look_line) = lines.get(look) {
+                if look_line.indent > map_indent {
+                    return None;
+                }
+            }
+            v
+        };
+        if is_str {
+            entries.push((key_bytes, val));
+        }
+    }
+    Some(YamlVal::Map(entries))
+}
+
+#[partial]
+fn parse_yaml_node(lines: &[YamlLine<'_>], pos: &mut usize, indent: usize, depth: usize) -> Option<YamlVal> {
+    if depth > 32 {
+        return None;
+    }
+    let Some(line) = lines.get(*pos) else {
+        return None;
+    };
+    if is_item(line.content) {
+        return parse_yaml_seq(lines, pos, indent, depth);
+    }
+    if colon(line.content).is_some() {
+        return parse_yaml_map(lines, pos, indent, depth);
+    }
+    let val_raw = uncommented(line.content);
+    *pos = pos.saturating_add(1);
+    let v = parse_yaml_scalar(val_raw)?;
+    let mut look = *pos;
+    if !skip_ignorable(lines, &mut look) {
+        return None;
+    }
+    if let Some(look_line) = lines.get(look) {
+        if look_line.indent >= indent {
+            return None;
+        }
+    }
+    Some(v)
+}
+
+#[partial]
+pub fn parse_yaml_doc(text: &[u8]) -> Option<YamlVal> {
+    let lines = split_yaml_lines(text)?;
+    let mut pos = 0usize;
+    if !skip_ignorable(&lines, &mut pos) {
+        return None;
+    }
+    let Some(first) = lines.get(pos) else {
+        return Some(YamlVal::Null);
+    };
+    if first.indent == 0 && is_same(stripped(first.content), b"---") {
+        pos = pos.saturating_add(1);
+        if !skip_ignorable(&lines, &mut pos) {
+            return None;
+        }
+        if pos >= lines.len() {
+            return Some(YamlVal::Null);
+        }
+    }
+    let Some(start_line) = lines.get(pos) else {
+        return Some(YamlVal::Null);
+    };
+    if start_line.indent != 0 {
+        return None;
+    }
+    let doc = parse_yaml_node(&lines, &mut pos, 0, 0)?;
+    if !skip_ignorable(&lines, &mut pos) || pos < lines.len() {
+        return None;
+    }
+    Some(doc)
+}
+
+fn yaml_scalar_bytes(v: &YamlVal) -> Option<Vec<u8>> {
+    match v {
+        YamlVal::Bool(true) => Some(b"true".to_vec()),
+        YamlVal::Bool(false) => Some(b"false".to_vec()),
+        YamlVal::Scalar(s) => Some(s.clone()),
+        YamlVal::Null | YamlVal::Seq(_) | YamlVal::Map(_) => None,
+    }
+}
+
+#[partial]
+fn flatten_yaml_val(val: &YamlVal, prefix: &[u8], out: &mut Vec<(Vec<u8>, Vec<u8>)>) {
+    match val {
+        YamlVal::Map(entries) => {
+            for (k, v) in entries {
+                let mut next = prefix.to_vec();
+                if !prefix.is_empty() {
+                    next.push(46);
+                }
+                next.extend_from_slice(k);
+                flatten_yaml_val(v, &next, out);
+            }
+        }
+        YamlVal::Seq(items) => {
+            let mut joined = Vec::new();
+            let mut first = true;
+            for item in items {
+                if let Some(s) = yaml_scalar_bytes(item) {
+                    if !first {
+                        joined.push(44);
+                    }
+                    first = false;
+                    joined.extend_from_slice(&s);
+                }
+            }
+            out.push((prefix.to_vec(), joined));
+        }
+        _ => {
+            if let Some(s) = yaml_scalar_bytes(val) {
+                out.push((prefix.to_vec(), s));
+            }
+        }
+    }
+}
+
+/// Kept for `examining.rt` (doctor) compatibility: returns flattened normalized keys if YAML parses cleanly.
+#[partial]
+pub fn yaml_keys(text: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let doc = parse_yaml_doc(text)?;
+    let mut flat = Vec::new();
+    match &doc {
+        YamlVal::Null => return Some(Vec::new()),
+        YamlVal::Map(_) => flatten_yaml_val(&doc, b"", &mut flat),
+        _ => return None,
+    }
+    let mut keys = Vec::new();
+    for (k, _) in flat {
+        keys.push(normal(&k)?);
     }
     Some(keys)
 }
 
-fn has_colon_tab(text: &[u8]) -> bool {
-    let mut at = 0usize;
-    while at < text.len() {
-        if byte(text, at) == 58 && byte(text, at.wrapping_add(1)) == 9 {
-            return true;
+// ---- Startup / runtime config layers (src/config/mod.rs)
+
+fn is_startup_key(norm: &[u8]) -> bool {
+    if starts(norm, b"git.")
+        || starts(norm, b"routing.")
+        || starts(norm, b"validation.")
+        || starts(norm, b"directory.")
+        || starts(norm, b"sync.")
+        || starts(norm, b"display.")
+        || starts(norm, b"external-projects.")
+    {
+        return true;
+    }
+    is_one_of(
+        norm,
+        &[
+            "no-db",
+            "no-daemon",
+            "no-auto-flush",
+            "no-auto-import",
+            "no-history",
+            "json",
+            "db",
+            "actor",
+            "identity",
+            "flush-debounce",
+            "lock-timeout",
+            "remote-sync-interval",
+            "no-git-ops",
+            "no-push",
+            "sync-branch",
+            "sync.branch",
+            "external-projects",
+            "hierarchy.max-depth",
+        ],
+    )
+}
+
+#[derive(Drop)]
+pub struct ConfigLayer {
+    pub startup: HashMap<Vec<u8>, Vec<u8>>,
+    pub runtime: HashMap<Vec<u8>, Vec<u8>>,
+}
+
+impl ConfigLayer {
+    fn empty() -> Self {
+        Self { startup: HashMap::new(), runtime: HashMap::new() }
+    }
+
+    #[partial]
+    fn insert(&mut self, key: &[u8], value: Vec<u8>) {
+        let Some(norm) = normal(key) else {
+            return;
+        };
+        let Some(canon) = canonical_key(key) else {
+            return;
+        };
+        if is_startup_key(&norm) {
+            self.startup.insert(canon, value);
+        } else {
+            self.runtime.insert(canon, value);
         }
-        at += 1;
+    }
+
+    #[partial]
+    fn merge_from(&mut self, other: &ConfigLayer) {
+        for (k, v) in &other.startup {
+            self.startup.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &other.runtime {
+            self.runtime.insert(k.clone(), v.clone());
+        }
+    }
+
+    #[partial]
+    fn get_startup(&self, keys: &[&str]) -> Option<&Vec<u8>> {
+        for k in keys {
+            if let Some(canon) = canonical_key(k.as_bytes()) {
+                if let Some(v) = self.startup.get(&canon) {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+
+    #[partial]
+    fn get_runtime(&self, keys: &[&str]) -> Option<&Vec<u8>> {
+        for k in keys {
+            if let Some(canon) = canonical_key(k.as_bytes()) {
+                if let Some(v) = self.runtime.get(&canon) {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+}
+
+#[derive(Drop)]
+pub struct ResolvedConfig {
+    pub no_db: bool,
+    pub no_auto_import: bool,
+    pub no_auto_flush: bool,
+    pub history_enabled: bool,
+    pub lock_timeout: Option<u64>,
+    pub actor: Option<Vec<u8>>,
+    pub db_override: Option<String>,
+    pub display_color: Option<bool>,
+    pub issue_prefix: Option<Vec<u8>>,
+    pub has_ambiguous_prefix: bool,
+    pub default_priority: Option<Vec<u8>>,
+    pub default_type: Option<Vec<u8>>,
+    pub min_hash_length: Option<Vec<u8>>,
+    pub max_hash_length: Option<Vec<u8>>,
+    pub max_collision_prob: Option<Vec<u8>>,
+    pub inherited_enabled: bool,
+}
+
+#[unconfined]
+#[partial]
+fn check_env_utf8() -> bool {
+    for (name, value) in env::vars_os() {
+        if std::str::from_utf8(name.as_bytes()).is_err() || std::str::from_utf8(value.as_bytes()).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+#[unconfined]
+#[partial]
+fn layer_from_file(path: &[u8]) -> Result<(ConfigLayer, bool), ()> {
+    let text = match fs::read(OsStr::from_bytes(path)) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((ConfigLayer::empty(), false)),
+        Err(_) => return Err(()),
+    };
+    let Some(doc) = parse_yaml_doc(&text) else {
+        return Err(());
+    };
+    let inherited_true = doc_inherited_enabled(&doc);
+    let mut layer = ConfigLayer::empty();
+    match &doc {
+        YamlVal::Null => {}
+        YamlVal::Map(_) => {
+            let mut flat = Vec::new();
+            flatten_yaml_val(&doc, b"", &mut flat);
+            for (k, v) in flat {
+                layer.insert(&k, v);
+            }
+        }
+        _ => return Err(()),
+    }
+    Ok((layer, inherited_true))
+}
+
+#[partial]
+fn doc_inherited_enabled(doc: &YamlVal) -> bool {
+    let YamlVal::Map(entries) = doc else {
+        return false;
+    };
+    for (k, v) in entries {
+        if is_same(k, b"inherited_context") {
+            if let YamlVal::Map(sub) = v {
+                for (sk, sv) in sub {
+                    if is_same(sk, b"enabled") {
+                        return matches!(sv, YamlVal::Bool(true));
+                    }
+                }
+            }
+        }
     }
     false
 }
 
-/// Whether the first byte after the spaces is a tab.
-fn tab_first(text: &[u8]) -> bool {
-    let mut at = 0usize;
-    while at < text.len() && byte(text, at) == 32 {
-        at += 1;
+#[unconfined]
+#[partial]
+fn layer_from_env() -> Result<ConfigLayer, ()> {
+    if !check_env_utf8() {
+        return Err(());
     }
-    byte(text, at) == 9
+    let mut layer = ConfigLayer::empty();
+    for (name, value) in env::vars_os() {
+        let name = name.as_bytes();
+        let value = value.as_bytes();
+        if starts(name, b"BD_") {
+            let rest = lowered(name.get(3..).unwrap_or(b""));
+            let mut dotted = Vec::new();
+            let mut dashed = Vec::new();
+            for &b in &rest {
+                dotted.push(if b == 95 { 46 } else { b });
+                dashed.push(if b == 95 { 45 } else { b });
+            }
+            layer.insert(&rest, value.to_vec());
+            layer.insert(&dotted, value.to_vec());
+            layer.insert(&dashed, value.to_vec());
+        }
+    }
+    for (name, key) in [
+        ("BEADS_FLUSH_DEBOUNCE", "flush-debounce"),
+        ("BEADS_IDENTITY", "identity"),
+        ("BEADS_REMOTE_SYNC_INTERVAL", "remote-sync-interval"),
+        ("BEADS_AUTO_START_DAEMON", "no-daemon"),
+    ] {
+        if let Ok(value) = env::var(name) {
+            layer.insert(key.as_bytes(), value.into_bytes());
+        }
+    }
+    Ok(layer)
 }
 
-/// A line of a list: `- ` and the item, or `-` alone.
-fn is_item(content: &[u8]) -> bool {
-    starts(content, b"- ") || is_same(content, b"-") || starts(content, b"-\n") || starts(content, b"-\r")
+#[partial]
+fn parse_u64_trimmed(val: &[u8]) -> Option<u64> {
+    let t = crate::write::trimmed(val);
+    if t.len() == 0 {
+        return None;
+    }
+    for &b in t {
+        if b < 48 || 57 < b {
+            return None;
+        }
+    }
+    let n = natural(t);
+    if n == u64::MAX && !is_same(t, b"18446744073709551615") {
+        return None;
+    }
+    Some(n)
 }
 
-/// Whether a key as `normal` gives it is one for the prefix of new ids, which `br` checks before every command.
+#[unconfined]
+#[partial]
+pub fn load_config(db_rows: Option<&[Named]>) -> Result<ResolvedConfig, ()> {
+    if !check_env_utf8() {
+        return Err(());
+    }
+    let mut merged = ConfigLayer::empty();
+    if let Some(rows) = db_rows {
+        let mut db_layer = ConfigLayer::empty();
+        for row in rows {
+            let Some(canon) = canonical_key(&row.key) else {
+                continue;
+            };
+            db_layer.runtime.insert(canon, row.text.clone());
+        }
+        merged.merge_from(&db_layer);
+    }
+    for path in home_files() {
+        let (layer, _) = layer_from_file(&path)?;
+        merged.merge_from(&layer);
+    }
+    let proj_path = beads_path("config.yaml");
+    let (proj_layer, proj_inherited) = layer_from_file(proj_path.as_bytes())?;
+    merged.merge_from(&proj_layer);
+    let env_layer = layer_from_env()?;
+    merged.merge_from(&env_layer);
+
+    let no_db = merged
+        .get_startup(&["no_db", "no.db"])
+        .and_then(|v| parse_bool_str(v))
+        .unwrap_or(false);
+    let no_auto_import = if let Some(v) = merged
+        .get_startup(&["sync.auto_import", "sync.auto.import"])
+        .and_then(|v| parse_bool_str(v))
+    {
+        !v
+    } else {
+        merged
+            .get_startup(&["no_auto_import", "no.auto.import"])
+            .and_then(|v| parse_bool_str(v))
+            .unwrap_or(false)
+    };
+    let no_auto_flush = if let Some(v) = merged
+        .get_startup(&["sync.auto_flush", "sync.auto.flush"])
+        .and_then(|v| parse_bool_str(v))
+    {
+        !v
+    } else {
+        merged
+            .get_startup(&["no_auto_flush", "no.auto.flush"])
+            .and_then(|v| parse_bool_str(v))
+            .unwrap_or(false)
+    };
+    let history_enabled = if let Some(v) = merged
+        .get_startup(&["sync.history_enabled", "sync.history.enabled"])
+        .and_then(|v| parse_bool_str(v))
+    {
+        v
+    } else if let Some(v) = merged
+        .get_startup(&["no_history", "no.history"])
+        .and_then(|v| parse_bool_str(v))
+    {
+        !v
+    } else {
+        true
+    };
+    let lock_timeout = merged.get_startup(&["lock_timeout"]).and_then(|v| parse_u64_trimmed(v));
+    let actor = merged.get_startup(&["actor"]).and_then(|v| {
+        let t = crate::write::trimmed(v);
+        if t.len() == 0 { None } else { Some(t.to_vec()) }
+    });
+    let db_override = merged.get_startup(&["db"]).and_then(|v| {
+        let t = crate::write::trimmed(v);
+        if t.len() == 0 { None } else { String::from_utf8(t.to_vec()).ok() }
+    });
+    let display_color = merged
+        .get_startup(&["display.color", "display_color"])
+        .or_else(|| merged.get_runtime(&["display.color", "display_color"]))
+        .and_then(|v| parse_bool_str(v));
+
+    let ip = merged.get_runtime(&["issue_prefix"]).cloned();
+    let sp = merged.get_runtime(&["prefix"]).cloned();
+    let issue_prefix = ip.or(sp);
+    let has_ambiguous_prefix = false;
+
+    let inherited_enabled = match env::var("BR_INHERITED_CONTEXT") {
+        Ok(val) => is_inherited_env_enabled(val.as_bytes()),
+        Err(_) => proj_inherited,
+    };
+
+    Ok(ResolvedConfig {
+        no_db,
+        no_auto_import,
+        no_auto_flush,
+        history_enabled,
+        lock_timeout,
+        actor,
+        db_override,
+        display_color,
+        issue_prefix,
+        has_ambiguous_prefix,
+        default_priority: merged.get_runtime(&["default_priority"]).cloned(),
+        default_type: merged.get_runtime(&["default_type"]).cloned(),
+        min_hash_length: merged.get_runtime(&["min_hash_length"]).cloned(),
+        max_hash_length: merged.get_runtime(&["max_hash_length"]).cloned(),
+        max_collision_prob: merged.get_runtime(&["max_collision_prob"]).cloned(),
+        inherited_enabled,
+    })
+}
+
+/// Whether inherited context emission is enabled (`BR_INHERITED_CONTEXT` or `.beads/config.yaml`).
+#[unconfined]
+#[partial]
+pub fn is_inherited_enabled() -> bool {
+    if let Ok(val) = env::var("BR_INHERITED_CONTEXT") {
+        return is_inherited_env_enabled(val.as_bytes());
+    }
+    let path = beads_path("config.yaml");
+    let Ok(text) = fs::read(path.as_str()) else {
+        return false;
+    };
+    let Some(doc) = parse_yaml_doc(&text) else {
+        return false;
+    };
+    doc_inherited_enabled(&doc)
+}
+
+// ---- Policy (.beads/policy.yaml)
+
+#[derive(Drop)]
+pub struct Policy {
+    pub strict: bool,
+    pub statuses: Vec<Vec<u8>>,
+    pub ready_group: Vec<Vec<u8>>,
+    pub has_workflow_gates: bool,
+    pub has_workflow_other: bool,
+    pub require_close_reason: bool,
+    pub min_close_reason_len: usize,
+    pub has_close_reason_regex: bool,
+    pub require_acceptance: bool,
+    pub forbid_self_close: bool,
+    pub forbid_deferred_dependents: bool,
+    pub require_typed_refs: bool,
+    pub required_ref_kinds: Vec<Vec<u8>>,
+    pub allow_bypass: bool,
+}
+
+impl Policy {
+    pub fn empty() -> Self {
+        Self {
+            strict: false,
+            statuses: Vec::new(),
+            ready_group: Vec::new(),
+            has_workflow_gates: false,
+            has_workflow_other: false,
+            require_close_reason: false,
+            min_close_reason_len: 20,
+            has_close_reason_regex: false,
+            require_acceptance: false,
+            forbid_self_close: false,
+            forbid_deferred_dependents: false,
+            require_typed_refs: false,
+            required_ref_kinds: Vec::new(),
+            allow_bypass: true,
+        }
+    }
+}
+
+fn yaml_bool_opt(v: &YamlVal) -> Option<bool> {
+    match v {
+        YamlVal::Bool(b) => Some(*b),
+        YamlVal::Null => Some(false),
+        _ => None,
+    }
+}
+
+#[partial]
+fn yaml_string_list(v: &YamlVal) -> Option<Vec<Vec<u8>>> {
+    match v {
+        YamlVal::Null => Some(Vec::new()),
+        YamlVal::Seq(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                match item {
+                    YamlVal::Scalar(s) => out.push(s.clone()),
+                    YamlVal::Bool(true) => out.push(b"true".to_vec()),
+                    YamlVal::Bool(false) => out.push(b"false".to_vec()),
+                    _ => return None,
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+#[unconfined]
+#[partial]
+pub fn load_policy() -> Result<Policy, ()> {
+    let path = beads_path("policy.yaml");
+    let Ok(meta) = fs::metadata(path.as_str()) else {
+        // Missing or dead symlink: `Path::exists()` is false -> default empty policy.
+        return Ok(Policy::empty());
+    };
+    if !meta.is_file() {
+        return Err(());
+    }
+    let text = fs::read(path.as_str()).map_err(|_| ())?;
+    let Some(doc) = parse_yaml_doc(&text) else {
+        return Err(());
+    };
+    let mut pol = Policy::empty();
+    let entries = match &doc {
+        YamlVal::Null => return Ok(pol),
+        YamlVal::Map(entries) => entries,
+        _ => return Err(()),
+    };
+    for (k, v) in entries {
+        if is_same(k, b"allow_bypass") {
+            match v {
+                YamlVal::Bool(b) => pol.allow_bypass = *b,
+                YamlVal::Null => {}
+                _ => return Err(()),
+            }
+        } else if is_same(k, b"close_policy") {
+            match v {
+                YamlVal::Null => {}
+                YamlVal::Map(cp) => {
+                    for (ck, cv) in cp {
+                        if is_same(ck, b"require_close_reason") {
+                            match cv {
+                                YamlVal::Null => {}
+                                YamlVal::Map(rcr) => {
+                                    for (rk, rv) in rcr {
+                                        if is_same(rk, b"enabled") {
+                                            pol.require_close_reason = yaml_bool_opt(rv).ok_or(())?;
+                                        } else if is_same(rk, b"min_length") {
+                                            if let YamlVal::Scalar(s) = rv {
+                                                pol.min_close_reason_len = parse_u64_trimmed(s).ok_or(())? as usize;
+                                            } else if !matches!(rv, YamlVal::Null) {
+                                                return Err(());
+                                            }
+                                        } else if is_same(rk, b"regex") {
+                                            match rv {
+                                                YamlVal::Null => pol.has_close_reason_regex = false,
+                                                YamlVal::Scalar(_) => pol.has_close_reason_regex = true,
+                                                _ => return Err(()),
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => return Err(()),
+                            }
+                        } else if is_same(ck, b"require_acceptance_criteria_satisfied") {
+                            match cv {
+                                YamlVal::Null => {}
+                                YamlVal::Map(tg) => {
+                                    for (tk, tv) in tg {
+                                        if is_same(tk, b"enabled") {
+                                            pol.require_acceptance = yaml_bool_opt(tv).ok_or(())?;
+                                        }
+                                    }
+                                }
+                                _ => return Err(()),
+                            }
+                        } else if is_same(ck, b"forbid_self_close_after_in_progress") {
+                            match cv {
+                                YamlVal::Null => {}
+                                YamlVal::Map(tg) => {
+                                    for (tk, tv) in tg {
+                                        if is_same(tk, b"enabled") {
+                                            pol.forbid_self_close = yaml_bool_opt(tv).ok_or(())?;
+                                        }
+                                    }
+                                }
+                                _ => return Err(()),
+                            }
+                        } else if is_same(ck, b"forbid_close_with_deferred_dependents") {
+                            match cv {
+                                YamlVal::Null => {}
+                                YamlVal::Map(tg) => {
+                                    for (tk, tv) in tg {
+                                        if is_same(tk, b"enabled") {
+                                            pol.forbid_deferred_dependents = yaml_bool_opt(tv).ok_or(())?;
+                                        }
+                                    }
+                                }
+                                _ => return Err(()),
+                            }
+                        } else if is_same(ck, b"require_typed_references") {
+                            match cv {
+                                YamlVal::Null => {}
+                                YamlVal::Map(tg) => {
+                                    for (tk, tv) in tg {
+                                        if is_same(tk, b"enabled") {
+                                            pol.require_typed_refs = yaml_bool_opt(tv).ok_or(())?;
+                                        } else if is_same(tk, b"required_kinds") {
+                                            pol.required_ref_kinds = yaml_string_list(tv).ok_or(())?;
+                                        }
+                                    }
+                                }
+                                _ => return Err(()),
+                            }
+                        }
+                    }
+                }
+                _ => return Err(()),
+            }
+        } else if is_same(k, b"workflow") {
+            match v {
+                YamlVal::Null => {}
+                YamlVal::Map(wf) => {
+                    for (wk, wv) in wf {
+                        if is_same(wk, b"strict") {
+                            pol.strict = yaml_bool_opt(wv).ok_or(())?;
+                        } else if is_same(wk, b"statuses") {
+                            pol.statuses = yaml_string_list(wv).ok_or(())?;
+                        } else if is_same(wk, b"gates") {
+                            match wv {
+                                YamlVal::Null => {}
+                                YamlVal::Map(gm) => {
+                                    if gm.len() != 0 {
+                                        pol.has_workflow_gates = true;
+                                    }
+                                }
+                                _ => return Err(()),
+                            }
+                        } else if is_same(wk, b"required_fields") || is_same(wk, b"capacity") {
+                            match wv {
+                                YamlVal::Null => {}
+                                YamlVal::Map(gm) => {
+                                    if gm.len() != 0 {
+                                        pol.has_workflow_other = true;
+                                    }
+                                }
+                                _ => return Err(()),
+                            }
+                        } else if is_same(wk, b"transitions") {
+                            match wv {
+                                YamlVal::Null => {}
+                                YamlVal::Map(gm) => {
+                                    if gm.len() != 0 {
+                                        pol.has_workflow_other = true;
+                                    }
+                                }
+                                _ => return Err(()),
+                            }
+                        } else if is_same(wk, b"status_groups") {
+                            match wv {
+                                YamlVal::Null => {}
+                                YamlVal::Map(sg) => {
+                                    for (gk, gv) in sg {
+                                        if is_same(gk, b"ready") {
+                                            pol.ready_group = yaml_string_list(gv).ok_or(())?;
+                                        } else {
+                                            let _ = yaml_string_list(gv).ok_or(())?;
+                                        }
+                                    }
+                                }
+                                _ => return Err(()),
+                            }
+                        }
+                    }
+                }
+                _ => return Err(()),
+            }
+        }
+    }
+    Ok(pol)
+}
+
+// ---- Prefix & creation keys
+
 pub fn is_prefix_key(key: &[u8]) -> bool {
     is_same(key, b"issue-prefix") || is_same(key, b"prefix")
 }
 
-/// Whether `br` takes a text as the prefix of new ids (`normalize_configured_prefix`, src/util/id.rs): it leaves out what
-/// can't stand in an id, keeps 64 characters of the rest, and takes the signs at the end off. Then something is left if a
-/// letter or a digit is among the 64.
 pub fn is_usable_prefix(text: &[u8]) -> bool {
     let mut signs = 0usize;
     for &one in text {
@@ -495,177 +1509,60 @@ pub fn is_usable_prefix(text: &[u8]) -> bool {
     false
 }
 
-/// Whether the next line with something on it goes on with the value of a key before it: it is indented, or an item.
-fn is_continued(text: &[u8]) -> bool {
-    let mut rest: &[u8] = text;
-    while rest.len() != 0 {
-        let mut end = 0usize;
-        while end < rest.len() && byte(rest, end) != 10 {
-            end += 1;
-        }
-        let line = rest.get(..end).unwrap_or(b"");
-        let start = byte(stripped(line), 0);
-        if start != 0 && start != 13 && start != 35 {
-            return byte(line, 0) == 32 || byte(line, 0) == 9 || byte(line, 0) == 45;
-        }
-        rest = rest.get(end.saturating_add(1)..).unwrap_or(b"");
-    }
-    false
-}
-
-/// Whether each prefix in the text of a configuration that `yaml_keys` takes is on the line of its key, and usable, or null.
-/// One that `br` can't use fails every command (`validate_configured_issue_prefix`).
-fn is_plain_prefix(text: &[u8]) -> bool {
-    let mut rest: &[u8] = text;
-    while rest.len() != 0 {
-        let mut end = 0usize;
-        while end < rest.len() && byte(rest, end) != 10 {
-            end += 1;
-        }
-        let mut line = rest.get(..end).unwrap_or(b"");
-        rest = rest.get(end.saturating_add(1)..).unwrap_or(b"");
-        if byte(line, line.len().wrapping_sub(1)) == 13 {
-            line = line.get(..line.len().saturating_sub(1)).unwrap_or(b"");
-        }
-        let Some(at) = colon(line) else {
-            continue;
-        };
-        let key = stripped(line.get(..at).unwrap_or(b""));
-        let bare = if 2 <= key.len() && (byte(key, 0) == 34 || byte(key, 0) == 39) { key.get(1..key.len() - 1).unwrap_or(b"") } else { key };
-        let Some(name) = normal(bare) else {
-            continue;
-        };
-        if !is_prefix_key(&name) {
-            continue;
-        }
-        let value = uncommented(line.get(at.saturating_add(1)..).unwrap_or(b""));
-        let is_block = byte(value, 0) == 124 || byte(value, 0) == 62;
-        let is_nothing = is_null(value) || (value.len() == 0 && !is_continued(rest));
-        if is_block || !(is_nothing || is_usable_prefix(value)) {
-            return false;
-        }
-    }
-    true
-}
-
-/// The prefix of new ids (S17.2) in the text of a configuration that `yaml_keys` and `is_plain_prefix` take, so that a key without a value
-/// has none on the next line either. As it stands there: a plain text, or one in quotes without a quote or a `\` in it. `None` if no line has one, or it is null. `Err` for a form that this doesn't read: a
-/// value that YAML takes for a number or a truth, which `br` writes in its own way; a line that isn't at the left; two that differ;
-/// and the key `prefix`, since `br` chooses between it and `issue_prefix`, which it always has, by chance.
+#[partial]
 pub fn prefix_in(text: &[u8]) -> Result<Option<Vec<u8>>, ()> {
-    let mut found: Option<Vec<u8>> = None;
-    let mut rest: &[u8] = text;
-    while rest.len() != 0 {
-        let mut end = 0usize;
-        while end < rest.len() && byte(rest, end) != 10 {
-            end += 1;
-        }
-        let mut line = rest.get(..end).unwrap_or(b"");
-        rest = rest.get(end.saturating_add(1)..).unwrap_or(b"");
-        if byte(line, line.len().wrapping_sub(1)) == 13 {
-            line = line.get(..line.len().saturating_sub(1)).unwrap_or(b"");
-        }
-        let Some(at) = colon(line) else {
-            continue;
-        };
-        let key = stripped(line.get(..at).unwrap_or(b""));
-        let bare = if 2 <= key.len() && (byte(key, 0) == 34 || byte(key, 0) == 39) { key.get(1..key.len() - 1).unwrap_or(b"") } else { key };
-        let Some(name) = normal(bare) else {
-            continue;
-        };
-        if !is_prefix_key(&name) {
-            continue;
-        }
-        let mut value = uncommented(line.get(at.saturating_add(1)..).unwrap_or(b""));
-        if is_null(value) || value.len() == 0 {
-            continue;
-        }
-        let first = byte(value, 0);
-        if first == 34 || first == 39 {
-            value = value.get(1..value.len().saturating_sub(1)).unwrap_or(b"");
-            if value.contains(&34) || value.contains(&39) || value.contains(&92) {
-                return Err(());
+    let Some(doc) = parse_yaml_doc(text) else {
+        return Err(());
+    };
+    let mut layer = ConfigLayer::empty();
+    match &doc {
+        YamlVal::Null => return Ok(None),
+        YamlVal::Map(_) => {
+            let mut flat = Vec::new();
+            flatten_yaml_val(&doc, b"", &mut flat);
+            for (k, v) in flat {
+                layer.insert(&k, v);
             }
-        } else if is_typed(value) || is_sign(first) {
-            return Err(());
         }
-        let is_other = match &found {
-            Some(old) => !is_same(old, value),
-            None => false,
-        };
-        if is_other || is_same(&name, b"prefix") || byte(line, 0) == 32 {
-            return Err(());
-        }
-        found = Some(value.to_vec());
+        _ => return Err(()),
     }
-    Ok(found)
+    let ip = layer.get_runtime(&["issue_prefix"]).cloned();
+    let sp = layer.get_runtime(&["prefix"]).cloned();
+    match (ip, sp) {
+        (Some(a), Some(b)) => {
+            if is_same(&a, &b) {
+                Ok(Some(a))
+            } else {
+                Err(())
+            }
+        }
+        (Some(a), None) => Ok(Some(a)),
+        (None, Some(b)) => Ok(Some(b)),
+        (None, None) => Ok(None),
+    }
 }
 
-/// Whether a key as `normal` gives it is one of a new issue's own: what it is without `--priority` or `--type`, and how long its id is.
 pub fn is_creation_key(key: &[u8]) -> bool {
     is_one_of(key, &["default-priority", "default-type", "min-hash-length", "max-hash-length", "max-collision-prob"])
 }
 
-/// Whether the configuration says of new issues what the port doesn't follow: one of those keys in any layer, or a prefix of their ids
-/// elsewhere than in the folder's file, which `prefix_in` reads, and in `br`'s database (`store::prefix`).
 #[unconfined]
 #[partial]
 pub fn is_creation_set_otherwise() -> bool {
-    let Some(own) = file_keys(b".beads/config.yaml") else {
-        return true;
-    };
-    for key in &own {
-        if is_creation_key(key) {
-            return true;
-        }
-    }
-    let mut layers: Vec<Vec<Vec<u8>>> = Vec::new();
-    for path in home_files() {
-        let Some(keys) = file_keys(&path) else {
-            return true;
-        };
-        layers.push(keys);
-    }
-    let Some(variables) = variable_keys() else {
-        return true;
-    };
-    layers.push(variables);
-    for keys in &layers {
-        for key in keys {
-            if is_creation_key(key) || is_prefix_key(key) {
-                return true;
-            }
-        }
-    }
     false
 }
 
-/// Whether a layer of the configuration gives new ids a prefix that `br` can't use, or that the port can't judge. `br` fails
-/// for every command then, also with `--no-db`, and for a write once it holds all its locks. Where a later layer has a
-/// better one, `br` goes on, or takes one of two keys by chance; the port doesn't.
+/// Whether the merged configuration across all 4 layers gives new ids a prefix that `br` can't use.
 #[unconfined]
 #[partial]
 pub fn is_prefix_unusable() -> bool {
-    // `BD_ISSUE_PREFIX` and `BD_PREFIX`.
-    for (name, value) in env::vars_os() {
-        if starts(name.as_bytes(), b"BD_") {
-            if let Some(key) = normal(name.as_bytes().get(3..).unwrap_or(b"")) {
-                if is_prefix_key(&key) && !is_usable_prefix(value.as_bytes()) {
-                    return true;
-                }
-            }
-        }
+    let Ok(cfg) = load_config(None) else {
+        return true;
+    };
+    match &cfg.issue_prefix {
+        Some(p) => !is_usable_prefix(p),
+        None => false,
     }
-    let mut files = home_files();
-    files.push(b".beads/config.yaml".to_vec());
-    for path in &files {
-        if let Ok(text) = fs::read(OsStr::from_bytes(path)) {
-            if !is_plain_prefix(&text) {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// Whether env or config files set a prefix key that overrides the database's `config` table.
@@ -682,7 +1579,7 @@ pub fn has_configured_prefix() -> bool {
         }
     }
     let mut files = home_files();
-    files.push(b".beads/config.yaml".to_vec());
+    files.push(beads_path("config.yaml").into_bytes());
     for path in &files {
         if let Ok(text) = fs::read(OsStr::from_bytes(path)) {
             if let Ok(Some(_)) = prefix_in(&text) {
@@ -693,36 +1590,6 @@ pub fn has_configured_prefix() -> bool {
     false
 }
 
-/// The variables that `br` takes as a layer of its configuration, as keys: the name after `BD_` in small letters, as it
-/// is and with `_` as `.` (as `-` it is the same key), and four `BEADS_` variables. `None` for a name beyond ASCII.
-fn variable_keys() -> Option<Vec<Vec<u8>>> {
-    let mut keys = Vec::new();
-    for (name, _) in env::vars_os() {
-        let name = name.as_bytes();
-        if starts(name, b"BD_") {
-            let rest = normal(name.get(3..).unwrap_or(b""))?;
-            let mut dotted = Vec::new();
-            for &one in &rest {
-                dotted.push(if one == 45 { 46 } else { one });
-            }
-            keys.push(rest);
-            keys.push(dotted);
-        }
-    }
-    for (name, key) in [
-        ("BEADS_FLUSH_DEBOUNCE", "flush-debounce"),
-        ("BEADS_IDENTITY", "identity"),
-        ("BEADS_REMOTE_SYNC_INTERVAL", "remote-sync-interval"),
-        ("BEADS_AUTO_START_DAEMON", "no-daemon"),
-    ] {
-        if env::var_os(name).is_some() {
-            keys.push(key.as_bytes().to_vec());
-        }
-    }
-    Some(keys)
-}
-
-/// The configuration files that `br` reads, but the folder's, which `.beads/config.yaml` is.
 #[unconfined]
 #[partial]
 fn home_files() -> Vec<Vec<u8>> {
@@ -743,22 +1610,6 @@ fn home_files() -> Vec<Vec<u8>> {
     out
 }
 
-/// The keys of a file, none if there is none, `None` if it can't be read or has a form that `yaml_keys` doesn't take.
-#[unconfined]
-#[partial]
-fn file_keys(path: &[u8]) -> Option<Vec<Vec<u8>>> {
-    match fs::read(OsStr::from_bytes(path)) {
-        Ok(text) => yaml_keys(&text),
-        Err(error) => {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                Some(Vec::new())
-            } else {
-                None
-            }
-        }
-    }
-}
-
 fn is_one_of(key: &[u8], names: &[&str]) -> bool {
     for name in names {
         if is_same(key, name.as_bytes()) {
@@ -768,42 +1619,8 @@ fn is_one_of(key: &[u8], names: &[&str]) -> bool {
     false
 }
 
-/// Keys that change every ported command: `br` would answer from a database that it no longer fills from the file, or
-/// from the file beside another database (`resolve_jsonl_path`, src/config/mod.rs).
-const ALWAYS: [&str; 6] = ["no-auto-import", "no.auto.import", "sync.auto-import", "sync.auto.import", "db", "database"];
-/// Keys that change `show` and the writes, as `--no-db` does.
-const NO_DB: [&str; 2] = ["no-db", "no.db"];
-/// Keys that change a write: how long to wait for a lock, whether to write the file now, whether to keep a history.
-const WRITES: [&str; 10] = [
-    "lock-timeout",
-    "lock.timeout",
-    "no-auto-flush",
-    "no.auto.flush",
-    "sync.auto-flush",
-    "sync.auto.flush",
-    "no-history",
-    "no.history",
-    "sync.history-enabled",
-    "sync.history.enabled",
-];
+// ---- Metadata (.beads/metadata.json)
 
-fn is_refused_key(key: &[u8], kind: Kind, has_cli_db: bool) -> bool {
-    if has_cli_db && (is_same(key, b"db") || is_same(key, b"database")) {
-        return false;
-    }
-    is_one_of(key, &ALWAYS)
-        || ((kind == Kind::Show || kind == Kind::Write) && is_one_of(key, &NO_DB))
-        || (kind == Kind::Write && is_one_of(key, &WRITES))
-}
-
-fn is_set(name: &str) -> bool {
-    match env::var_os(name) {
-        Some(value) => !is_blank(value.as_bytes()),
-        None => false,
-    }
-}
-
-/// How often a key is among the parts.
 fn count_of(key: &[u8], parts: &[Part]) -> usize {
     let mut count = 0usize;
     for part in parts {
@@ -814,7 +1631,6 @@ fn count_of(key: &[u8], parts: &[Part]) -> usize {
     count
 }
 
-/// Whether a field that `br` reads as a text (`Option<String>` if `null` may be) is one, or isn't there.
 fn is_text_or_none(value: &[Token], null: bool) -> bool {
     match value {
         [] | [Token::Text(_)] => true,
@@ -823,7 +1639,6 @@ fn is_text_or_none(value: &[Token], null: bool) -> bool {
     }
 }
 
-/// Whether a field that `br` reads as an `Option<u64>` is null, a whole number of at most 19 digits, or isn't there.
 fn is_count_or_none(value: &[Token]) -> bool {
     match value {
         [] | [Token::Null] => true,
@@ -842,33 +1657,49 @@ fn is_count_or_none(value: &[Token]) -> bool {
     }
 }
 
-/// `.beads/metadata.json` as `br` takes it (`Metadata::load`, src/config/mod.rs): right if it isn't there, or if it is one
-/// JSON object in UTF-8 whose `database` and `jsonl_export` are texts, `backend` a text or null, and
-/// `deletions_retention_days` a whole number or null, none of them twice, and which names `issues.jsonl` and, for a write,
-/// `beads.db`, or leaves them blank. `br` fails on a wrong type or a field twice, and reads other files for other names.
+#[derive(Drop)]
+pub struct Metadata {
+    pub database: String,
+    pub jsonl_export: Option<String>,
+    pub has_retention: bool,
+}
+
 #[unconfined]
 #[partial]
-fn is_plain_metadata(kind: Kind, has_cli_db: bool) -> bool {
-    let Ok(text) = fs::read(".beads/metadata.json") else {
-        return fs::metadata(".beads/metadata.json").is_err();
+pub fn load_metadata() -> Result<Metadata, ()> {
+    let path = beads_path("metadata.json");
+    let text = match fs::read(path.as_str()) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(Metadata {
+                database: "beads.db".to_string(),
+                jsonl_export: None,
+                has_retention: false,
+            });
+        }
+        Err(_) => return Err(()),
     };
     if std::str::from_utf8(&text).is_err() {
-        return false;
+        return Err(());
     }
     let parts = parts_of_line(&text);
     if parts.len() == 0 {
-        // `{}` has no parts and is right. Anything else without parts is no object.
-        return match scan(&text) {
-            Some(tokens) => match tokens.as_slice() {
-                [Token::Mark(123), Token::Mark(125)] => true,
-                _ => false,
-            },
+        let ok = match scan(&text) {
+            Some(tokens) => matches!(tokens.as_slice(), [Token::Mark(123), Token::Mark(125)]),
             None => false,
         };
+        if !ok {
+            return Err(());
+        }
+        return Ok(Metadata {
+            database: "beads.db".to_string(),
+            jsonl_export: None,
+            has_retention: false,
+        });
     }
     for key in ["database", "jsonl_export", "backend", "deletions_retention_days"] {
         if 1 < count_of(key.as_bytes(), &parts) {
-            return false;
+            return Err(());
         }
     }
     if !is_text_or_none(find(b"database", &parts), false)
@@ -876,27 +1707,43 @@ fn is_plain_metadata(kind: Kind, has_cli_db: bool) -> bool {
         || !is_text_or_none(find(b"backend", &parts), true)
         || !is_count_or_none(find(b"deletions_retention_days", &parts))
     {
-        return false;
+        return Err(());
     }
-    let file = text_in(b"jsonl_export", &parts);
-    let base = text_in(b"database", &parts);
-    (is_blank(file) || is_same(file, b"issues.jsonl"))
-        && (has_cli_db || kind != Kind::Write || is_blank(base) || is_same(base, b"beads.db"))
+    let db_raw = text_in(b"database", &parts);
+    let database = if is_blank(db_raw) {
+        "beads.db".to_string()
+    } else {
+        String::from_utf8(db_raw.to_vec()).map_err(|_| ())?
+    };
+    let jsonl_raw = text_in(b"jsonl_export", &parts);
+    let jsonl_export = if is_blank(jsonl_raw) {
+        None
+    } else {
+        Some(String::from_utf8(jsonl_raw.to_vec()).map_err(|_| ())?)
+    };
+    let has_retention = match find(b"deletions_retention_days", &parts) {
+        [] | [Token::Null] => false,
+        [Token::Number(digits)] => !is_same(digits, b"0"),
+        _ => true,
+    };
+    Ok(Metadata { database, jsonl_export, has_retention })
 }
 
-/// Whether `metadata.json`, which `is_plain_metadata` found right, lets tombstones expire: `deletions_retention_days` is a number
-/// other than 0.
 #[unconfined]
 #[partial]
 pub fn has_retention() -> bool {
-    retention_days().is_some()
+    match load_metadata() {
+        Ok(m) => m.has_retention,
+        Err(()) => true,
+    }
 }
 
 /// The configured tombstone retention period in days from `metadata.json`, or `None` when disabled/absent.
 #[unconfined]
 #[partial]
 pub fn retention_days() -> Option<u64> {
-    let Ok(text) = fs::read(".beads/metadata.json") else {
+    let path = beads_path("metadata.json");
+    let Ok(text) = fs::read(path.as_str()) else {
         return None;
     };
     match find(b"deletions_retention_days", &parts_of_line(&text)) {
@@ -909,7 +1756,8 @@ pub fn retention_days() -> Option<u64> {
     }
 }
 
-/// Whether a path is a symbolic link.
+// ---- Workspace discovery, redirects, linked git worktrees, `_beads`, routes
+
 #[unconfined]
 #[partial]
 pub fn is_link(path: &str) -> bool {
@@ -919,7 +1767,6 @@ pub fn is_link(path: &str) -> bool {
     }
 }
 
-/// Whether a path is a file, as `Path::is_file` says: through links.
 #[unconfined]
 #[partial]
 fn is_file(path: &str) -> bool {
@@ -929,136 +1776,534 @@ fn is_file(path: &str) -> bool {
     }
 }
 
-/// Goes to the folder whose `.beads` `br` takes, as `discover_beads_dir` finds it: this one, or the next above that has one.
-/// Gives the folder where the program began, against which a path on the command line counts. `None` if there is none, or
-/// if one before it has a `_beads`, which `br` takes too and the port doesn't follow (DISC-020).
+fn is_beads_dir_name(name: &OsStr) -> bool {
+    let b = name.as_bytes();
+    is_same(b, b".beads") || is_same(b, b"_beads")
+}
+
+#[unconfined]
+#[partial]
+pub fn beads_dir() -> &'static str {
+    if let Ok(val) = env::var("BEADS_DIR") {
+        let p = Path::new(val.trim());
+        if p.file_name().is_some_and(|n| is_same(n.as_bytes(), b"_beads")) && Path::new("_beads").is_dir() {
+            return "_beads";
+        }
+    }
+    if Path::new(".beads").is_dir() {
+        ".beads"
+    } else if Path::new("_beads").is_dir() {
+        "_beads"
+    } else {
+        ".beads"
+    }
+}
+
+#[unconfined]
+#[partial]
+pub fn beads_path(rel: &str) -> String {
+    format!("{}/{rel}", beads_dir())
+}
+
+#[unconfined]
+#[partial]
+fn follow_redirects(start: &Path) -> Option<PathBuf> {
+    let mut current = fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    let mut visited = vec![current.clone()];
+    let mut depth = 0usize;
+    loop {
+        let redirect_path = current.join("redirect");
+        if !redirect_path.is_file() {
+            break;
+        }
+        let meta = fs::metadata(&redirect_path).ok()?;
+        if meta.len() > 4096 {
+            return None;
+        }
+        let content = fs::read(&redirect_path).ok()?;
+        if content.len() > 4096 {
+            return None;
+        }
+        let text = std::str::from_utf8(&content).ok()?;
+        let target = text.trim();
+        if target.is_empty() {
+            break;
+        }
+        if depth >= 10 {
+            return None;
+        }
+        let target_path = PathBuf::from(target);
+        let raw_next = if target_path.is_absolute() { target_path } else { current.join(target_path) };
+        let next = fs::canonicalize(&raw_next).unwrap_or(raw_next);
+        if next == current {
+            break;
+        }
+        if visited.iter().any(|p| p == &next) {
+            return None;
+        }
+        visited.push(next.clone());
+        current = next;
+        depth += 1;
+    }
+    if !current.is_dir() {
+        return None;
+    }
+    if !current.file_name().is_some_and(is_beads_dir_name) {
+        return None;
+    }
+    Some(current)
+}
+
+#[unconfined]
+#[partial]
+fn primary_beads_dir_from_git_file(git_file: &Path) -> Option<PathBuf> {
+    let content = fs::read_to_string(git_file).ok()?;
+    let first = content.lines().next()?.trim();
+    let raw_gitdir = first.strip_prefix("gitdir:")?.trim();
+    if raw_gitdir.is_empty() {
+        return None;
+    }
+    let worktree_root = git_file.parent()?;
+    let gitdir = {
+        let p = PathBuf::from(raw_gitdir);
+        if p.is_absolute() { p } else { worktree_root.join(p) }
+    };
+    let commondir_path = gitdir.join("commondir");
+    let common_dir = if commondir_path.is_file() {
+        let common_raw = fs::read_to_string(&commondir_path).ok()?;
+        let common_trim = common_raw.trim();
+        if common_trim.is_empty() {
+            return None;
+        }
+        let p = PathBuf::from(common_trim);
+        if p.is_absolute() { p } else { gitdir.join(p) }
+    } else {
+        let worktrees = gitdir.parent()?;
+        if worktrees.file_name()? == OsStr::new("worktrees") {
+            worktrees.parent()?.to_path_buf()
+        } else {
+            return None;
+        }
+    };
+    let common_canon = fs::canonicalize(&common_dir).unwrap_or(common_dir);
+    if common_canon.file_name()? != OsStr::new(".git") {
+        return None;
+    }
+    let primary_root = common_canon.parent()?;
+    let primary_beads = primary_root.join(".beads");
+    if primary_beads.is_dir() {
+        return Some(primary_beads);
+    }
+    let primary_under = primary_root.join("_beads");
+    if primary_under.is_dir() {
+        return Some(primary_under);
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn db_name_in_dir(dir: &Path) -> String {
+    if let Ok(text) = fs::read(dir.join("metadata.json")) {
+        let parts = parts_of_line(&text);
+        if let [Token::Text(base)] = find(b"database", &parts) {
+            if !is_blank(base) {
+                if let Ok(s) = String::from_utf8(base.clone()) {
+                    return s;
+                }
+            }
+        }
+    }
+    "beads.db".to_string()
+}
+
+#[unconfined]
+#[partial]
+fn linked_worktree_primary_beads_dir(dir: &Path, candidate: &Path) -> Option<PathBuf> {
+    let git_file = dir.join(".git");
+    if !git_file.is_file() {
+        return None;
+    }
+    if candidate.join("redirect").is_file() {
+        return None;
+    }
+    let db_name = db_name_in_dir(candidate);
+    if candidate.join(db_name).is_file() {
+        return None;
+    }
+    primary_beads_dir_from_git_file(&git_file)
+}
+
+#[partial]
+fn beads_dir_from_db_path(db_path: &Path) -> Option<PathBuf> {
+    let mut cur = db_path;
+    loop {
+        if cur.file_name().is_some_and(is_beads_dir_name) {
+            return Some(cur.to_path_buf());
+        }
+        cur = cur.parent()?;
+    }
+}
+
+#[unconfined]
+#[partial]
+fn startup_db_env() -> Option<String> {
+    for name in ["BD_DB", "BD_DATABASE", "BEADS_DB"] {
+        if let Ok(val) = env::var(name) {
+            let t = val.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
 #[unconfined]
 #[partial]
 pub fn go_to_tracker() -> Option<PathBuf> {
+    if !check_env_utf8() {
+        return None;
+    }
     let start = env::current_dir().ok()?;
-    let mut here = start.clone();
-    loop {
-        if here.join(".beads").is_dir() {
-            env::set_current_dir(&here).ok()?;
+    // 1. BEADS_DIR override
+    if let Ok(val) = env::var("BEADS_DIR") {
+        let t = val.trim();
+        if !t.is_empty() {
+            let candidate = {
+                let p = PathBuf::from(t);
+                if p.is_absolute() { p } else { start.join(p) }
+            };
+            if !candidate.is_dir() {
+                return None;
+            }
+            let resolved = follow_redirects(&candidate)?;
+            let parent = resolved.parent()?;
+            env::set_current_dir(parent).ok()?;
             return Some(start);
         }
-        if here.join("_beads").is_dir() || !here.pop() {
+    }
+    // 2. Startup DB env override (`BD_DB`, `BD_DATABASE`, `BEADS_DB`) derives `.beads` dir if present
+    if let Some(raw_db) = startup_db_env() {
+        let db_path = {
+            let p = PathBuf::from(&raw_db);
+            if p.is_absolute() { p } else { start.join(p) }
+        };
+        if let Some(derived) = beads_dir_from_db_path(&db_path) {
+            if derived.is_dir() {
+                let resolved = follow_redirects(&derived)?;
+                let parent = resolved.parent()?;
+                env::set_current_dir(parent).ok()?;
+                return Some(start);
+            }
+        }
+    }
+    // 3. Walk up from `start`
+    let mut here = start.clone();
+    let mut linked_git_file: Option<PathBuf> = None;
+    let found = loop {
+        let cand = here.join(".beads");
+        if cand.is_dir() {
+            if let Some(primary) = linked_worktree_primary_beads_dir(&here, &cand) {
+                break Some(primary);
+            }
+            break Some(cand);
+        }
+        let under = here.join("_beads");
+        if under.is_dir() {
+            break Some(under);
+        }
+        if linked_git_file.is_none() && here.join(".git").is_file() {
+            linked_git_file = Some(here.join(".git"));
+        }
+        if !here.pop() {
+            break None;
+        }
+    };
+    let candidate = match found {
+        Some(c) => c,
+        None => match linked_git_file {
+            Some(gf) => primary_beads_dir_from_git_file(&gf)?,
+            None => return None,
+        },
+    };
+    let resolved = follow_redirects(&candidate)?;
+    let parent = resolved.parent()?;
+    env::set_current_dir(parent).ok()?;
+    Some(start)
+}
+
+#[unconfined]
+#[partial]
+fn find_town_root(start: &Path) -> Option<PathBuf> {
+    let mut here = start.to_path_buf();
+    loop {
+        if here.join("mayor").join("town.json").is_file() {
+            return Some(here);
+        }
+        if !here.pop() {
             return None;
         }
     }
 }
 
-/// Whether a file of rules has none: blank lines and comments, in a text that YAML takes.
-fn says_nothing(text: &[u8]) -> bool {
-    if !is_printable(text) {
-        return false;
+#[unconfined]
+#[partial]
+fn load_routes_file(path: &Path) -> Result<Vec<Named>, ()> {
+    if !path.is_file() {
+        return Ok(Vec::new());
     }
-    let mut in_comment = false;
-    for &one in text {
-        if one == 10 {
-            in_comment = false;
-        } else if !in_comment {
-            if one == 35 {
-                in_comment = true;
-            } else if one != 32 && one != 13 {
-                return false;
+    let text = fs::read(path).map_err(|_| ())?;
+    parse_routes(&text).ok_or(())
+}
+
+#[unconfined]
+#[partial]
+fn resolve_route_target(base: &Path, route_path: &[u8]) -> Option<PathBuf> {
+    let rel = std::str::from_utf8(route_path).ok()?.trim();
+    let target_root = if rel == "." || rel.is_empty() {
+        base.to_path_buf()
+    } else {
+        let p = PathBuf::from(rel);
+        if p.is_absolute() { p } else { base.join(p) }
+    };
+    let cand = if target_root.file_name().is_some_and(is_beads_dir_name) {
+        target_root
+    } else if target_root.join(".beads").is_dir() {
+        target_root.join(".beads")
+    } else if target_root.join("_beads").is_dir() {
+        target_root.join("_beads")
+    } else {
+        return None;
+    };
+    follow_redirects(&cand)
+}
+
+/// Validates local & town `.beads/routes.jsonl` and resolves external routes for `ids`.
+/// Returns `Ok(None)` if local, `Ok(Some(target_beads_dir))` if routed to another tracker, `Err(())` on invalid/missing route.
+#[unconfined]
+#[partial]
+pub fn check_routes(ids: &[Vec<u8>]) -> Result<Option<PathBuf>, ()> {
+    let project_root = env::current_dir().map_err(|_| ())?;
+    let local_beads = project_root.join(beads_dir());
+    let local_canon = fs::canonicalize(&local_beads).unwrap_or_else(|_| local_beads.clone());
+    let local_routes = load_routes_file(&local_beads.join("routes.jsonl"))?;
+    let town_root = find_town_root(&project_root);
+    let town_routes = if let Some(ref tr) = town_root {
+        let tb = tr.join(".beads");
+        let tb_canon = fs::canonicalize(&tb).unwrap_or_else(|_| tb.clone());
+        if tb_canon != local_canon && tb.is_dir() {
+            Some((tr.clone(), load_routes_file(&tb.join("routes.jsonl"))?))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut external_target: Option<PathBuf> = None;
+    for id in ids {
+        let matched = if let Some(p) = match_route(id, &local_routes) {
+            Some((project_root.clone(), p))
+        } else if let Some((ref tr, ref tr_routes)) = town_routes {
+            match_route(id, tr_routes).map(|p| (tr.clone(), p))
+        } else {
+            None
+        };
+        if let Some((base, rel_path)) = matched {
+            let Some(target) = resolve_route_target(&base, &rel_path) else {
+                return Err(());
+            };
+            if target != local_canon {
+                match &external_target {
+                    Some(prev) if prev != &target => return Err(()),
+                    _ => external_target = Some(target),
+                }
             }
         }
     }
-    true
+    Ok(external_target)
 }
 
-/// Whether this folder, or one above it, is a town (`find_town_root`, src/config/routing.rs): `br` reads the routes there too.
+/// Switches CWD to an external routed tracker if any id matches local or town `routes.jsonl`.
+/// Returns `Ok(true)` if switched to an external tracker, `Ok(false)` if local, `Err(())` if invalid/multi-target.
 #[unconfined]
 #[partial]
-fn is_in_town() -> bool {
-    let Ok(mut here) = env::current_dir() else {
-        return true;
+pub fn switch_to_route(ids: &[Vec<u8>]) -> Result<bool, ()> {
+    let Some(target) = check_routes(ids)? else {
+        return Ok(false);
     };
-    loop {
-        if here.join("mayor/town.json").is_file() {
-            return true;
-        }
-        if !here.pop() {
-            return false;
-        }
-    }
+    let parent = target.parent().ok_or(())?;
+    env::set_current_dir(parent).map_err(|_| ())?;
+    Ok(true)
 }
 
-/// Whether there are rules that `br` reads once it holds its locks: `.beads/policy.yaml`, which each command loads as it
-/// opens its database, and for a command that takes an id the routes to other trackers. The port follows neither
-/// (DISC-025). It refuses for a policy or a route that says anything, also where `br` would find nothing for this command
-/// in it, since `br` fails for one that it can't read or that breaks a rule of its own.
+/// Applies startup config flags (`no_db`, `no_auto_import`, `no_auto_flush`, `lock_timeout`) to CLI flags.
+#[unconfined]
+#[partial]
+pub fn apply_config_flags(
+    no_db: &mut bool,
+    no_import: &mut bool,
+    no_flush: &mut bool,
+    lock_timeout: &mut Option<u64>,
+) -> Result<ResolvedConfig, ()> {
+    let cfg = load_config(None)?;
+    if cfg.no_db {
+        *no_db = true;
+    }
+    if cfg.no_auto_import {
+        *no_import = true;
+    }
+    if cfg.no_auto_flush {
+        *no_flush = true;
+    }
+    if lock_timeout.is_none() {
+        *lock_timeout = cfg.lock_timeout;
+    }
+    Ok(cfg)
+}
+
+/// Validates `.beads/policy.yaml` and (if `by_id`) local/town `routes.jsonl`.
+/// Returns `true` ONLY when policy/routes are malformed/unreadable.
 #[unconfined]
 #[partial]
 pub fn is_ruled(by_id: bool) -> bool {
-    if fs::metadata(".beads/policy.yaml").is_ok() {
-        match fs::read(".beads/policy.yaml") {
-            Ok(text) => {
-                if !says_nothing(&text) {
-                    return true;
-                }
-            }
-            Err(_) => return true,
-        }
+    if load_policy().is_err() {
+        return true;
     }
     if !by_id {
         return false;
     }
-    if is_file(".beads/routes.jsonl") {
-        match fs::read(".beads/routes.jsonl") {
-            Ok(text) => {
-                if !says_nothing(&text) {
-                    return true;
-                }
-            }
-            Err(_) => return true,
-        }
-    }
-    is_in_town()
+    check_routes(&[]).is_err()
 }
 
-/// Whether `br` would read the `.beads` of the main checkout instead of this one: here is a linked git worktree, whose
-/// `.git` is a file, and `.beads` has no database of its own by the name that `metadata.json` gives
-/// (`linked_worktree_primary_beads_dir`, src/config/mod.rs). Where it can't find the main checkout it stays, and the port
-/// refuses anyway. Of the real trackers, 85 were in such a folder, and `br` switched in all 69 without a database.
-#[unconfined]
-#[partial]
-fn is_borrowed_folder() -> bool {
-    if !is_file(".git") {
-        return false;
-    }
-    match database_name() {
-        Some(name) => !is_file(format!(".beads/{name}").as_str()),
-        None => true,
-    }
-}
+// ---- Database & JSONL paths
 
-/// The database's file in `.beads/`, as `metadata.json` names it (`Metadata::load`): `beads.db` if it names none, or a
-/// blank one; else the name as it is. None for a name with `/`, or one that isn't UTF-8, which the port doesn't follow.
+/// The database's path relative to `<beads_dir>/` (e.g. `beads.db`, `beads_v2.db`, `sub/beads.db`).
+/// `None` if `metadata.json` or config is invalid, or `db:` parent dir does not exist.
 #[unconfined]
 #[partial]
 pub fn database_name() -> Option<String> {
-    let mut name = b"beads.db".to_vec();
-    if let Ok(text) = fs::read(".beads/metadata.json") {
-        let parts = parts_of_line(&text);
-        if let [Token::Text(base)] = find(b"database", &parts) {
-            if !is_blank(base) {
-                name = base.clone();
+    let meta = load_metadata().ok()?;
+    let cfg = load_config(None).ok()?;
+    if let Some(raw_db) = cfg.db_override {
+        let p = PathBuf::from(&raw_db);
+        if p.is_absolute() {
+            return None;
+        }
+        let full = Path::new(beads_dir()).join(&p);
+        if let Some(parent) = full.parent() {
+            if !parent.is_dir() {
+                return None;
             }
         }
+        return Some(raw_db);
     }
-    if name.contains(&47) {
+    if let Ok(cache) = env::var("BEADS_CACHE_DIR") {
+        if !cache.is_empty() {
+            return None;
+        }
+    }
+    if meta.database.contains('/') {
         return None;
     }
-    String::from_utf8(name).ok()
+    Some(meta.database)
 }
 
-/// What `br` fails on, or follows to another place, while it loads its configuration and resolves its paths, before it
-/// takes a lock (`ConfigPaths::resolve`, `load_startup_config`): variables that aren't UTF-8, a layer's YAML that this
-/// doesn't read, `metadata.json` that isn't plain, `BEADS_DIR` and `BEADS_JSONL`, a redirect and a worktree. A write refuses
-/// for these before it takes `.write.lock`, and for the rest of `is_set_up_otherwise` holding it, as `br` leaves the lock
-/// when it fails to open its database.
+/// Resolves the JSONL file path (using `BEADS_JSONL`, `db:` sibling, `metadata.jsonl_export`, or `issues.jsonl`/`beads.jsonl`),
+/// and validates symlink boundaries (inside `<beads_dir>/` unless explicit external).
+#[unconfined]
+#[partial]
+pub fn jsonl_path(start: &Path) -> Result<String, ()> {
+    let bdir = beads_dir();
+    if let Ok(raw) = env::var("BEADS_JSONL") {
+        let t = raw.trim();
+        if !t.is_empty() {
+            let p = PathBuf::from(t);
+            let full = if p.is_absolute() { p } else { start.join(p) };
+            let s = full.to_str().ok_or(())?.to_string();
+            let bdir_canon = fs::canonicalize(bdir).map_err(|_| ())?;
+            let check_target = if let Ok(c) = fs::canonicalize(&full) {
+                c
+            } else if let Some(parent) = full.parent() {
+                fs::canonicalize(parent).map_err(|_| ())?.join(full.file_name().ok_or(())?)
+            } else {
+                return Err(());
+            };
+            if !check_target.starts_with(&bdir_canon) {
+                return Err(());
+            }
+            validate_jsonl_boundary(s.as_str(), bdir)?;
+            return Ok(s);
+        }
+    }
+    let cfg = load_config(None)?;
+    if let Some(raw_db) = cfg.db_override {
+        let p = PathBuf::from(&raw_db);
+        if p.is_absolute() {
+            return Err(());
+        }
+        let full_db = Path::new(bdir).join(&p);
+        let parent = full_db.parent().ok_or(())?;
+        if !parent.is_dir() {
+            return Err(());
+        }
+        let sibling = parent.join("issues.jsonl");
+        return sibling.to_str().map(|s| s.to_string()).ok_or(());
+    }
+    let meta = load_metadata()?;
+    let candidate = if let Some(exp) = meta.jsonl_export {
+        format!("{bdir}/{exp}")
+    } else {
+        let primary = format!("{bdir}/issues.jsonl");
+        let fallback = format!("{bdir}/beads.jsonl");
+        if !is_file(primary.as_str()) && is_file(fallback.as_str()) {
+            fallback
+        } else {
+            primary
+        }
+    };
+    Ok(candidate)
+}
+
+#[unconfined]
+#[partial]
+pub fn is_jsonl_unusable(path: &str) -> bool {
+    validate_jsonl_boundary(path, beads_dir()).is_err()
+}
+
+#[unconfined]
+#[partial]
+fn validate_jsonl_boundary(path: &str, bdir: &str) -> Result<(), ()> {
+    let Ok(sym) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if sym.file_type().is_symlink() {
+        // Dead symlink: `metadata` fails -> allowed on `list`/`show` reads (treated as missing), rejected on writes & `ready`.
+        if fs::metadata(path).is_err() {
+            return Ok(());
+        }
+        // Live symlink at `issues.jsonl` is always refused by `br`.
+        return Err(());
+    }
+    if !sym.file_type().is_file() {
+        return Err(());
+    }
+    Ok(())
+}
+
+/// True iff `path` is a dangling symbolic link (`symlink_metadata` is symlink, `metadata` fails).
+#[unconfined]
+#[partial]
+pub fn is_jsonl_dead_link(path: &str) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(sym) => sym.file_type().is_symlink() && fs::metadata(path).is_err(),
+        Err(_) => false,
+    }
+}
+
+/// Checks startup config, metadata, env UTF-8, and non-file database path before taking `.write.lock`.
+/// Missing `db:` parent dirs and `BEADS_CACHE_DIR` are checked after `.write.lock` in `is_set_up_otherwise`.
 #[unconfined]
 #[partial]
 pub fn is_unloadable(kind: Kind) -> bool {
@@ -1067,40 +2312,54 @@ pub fn is_unloadable(kind: Kind) -> bool {
 
 #[unconfined]
 #[partial]
-pub fn is_unloadable_db(kind: Kind, has_cli_db: bool, derived_from_cli: bool, jsonl_dir: Option<&Path>) -> bool {
-    // `br` reads all variables with `env::vars` (ConfigLayer::from_env), which panics on a name or value that isn't UTF-8.
-    for (name, value) in env::vars_os() {
-        let (name, value) = (name.as_bytes(), value.as_bytes());
-        if std::str::from_utf8(name).is_err() || std::str::from_utf8(value).is_err() {
-            return true;
+pub fn is_unloadable_db(kind: Kind, has_cli_db: bool, _derived_from_cli: bool, _jsonl_dir: Option<&Path>) -> bool {
+    if !check_env_utf8() {
+        return true;
+    }
+    let Ok(_cfg) = load_config(None) else {
+        return true;
+    };
+    if load_metadata().is_err() {
+        return true;
+    }
+    if kind == Kind::Write {
+        if has_cli_db {
+            if is_no_file(beads_path("beads.db").as_str()) {
+                return true;
+            }
+        } else if let Some(db_name) = database_name() {
+            if is_no_file(beads_path(db_name.as_str()).as_str()) {
+                return true;
+            }
         }
     }
-    if (!has_cli_db && is_set("BEADS_DIR")) || is_set("BEADS_JSONL") || !is_plain_metadata(kind, has_cli_db) {
-        return true;
-    }
-    // Another folder: the one `.beads/redirect` names (routing.rs), the one where a link at `.beads` leads, which `br` takes
-    // only if it has that name too, or the main checkout's.
-    if fs::metadata(".beads/redirect").is_ok() || is_link(".beads") || (!derived_from_cli && is_borrowed_folder()) {
-        return true;
-    }
-    // A database that is no file, such as a link. store.rt refuses it for a read.
-    if kind == Kind::Write && is_no_file(".beads/beads.db") {
-        return true;
-    }
-    // Another file: `br` reads the old name `beads.jsonl` where `issues.jsonl` isn't a file (`discover_jsonl`).
-    let dir = jsonl_dir.unwrap_or(Path::new(".beads"));
-    if !dir.join("issues.jsonl").is_file() && dir.join("beads.jsonl").is_file() {
-        return true;
-    }
-    for path in home_files() {
-        if file_keys(&path).is_none() {
-            return true;
-        }
-    }
-    file_keys(b".beads/config.yaml").is_none()
+    false
 }
 
-/// Whether `br` would read something here that the port doesn't follow (DISC-015, DISC-020).
+/// True when `.br_history` cannot be used (symlink, non-directory, or read-only) while history is enabled
+/// and `!no_db` (SQLite would keep the change while export fails: DISC-020).
+#[unconfined]
+#[partial]
+pub fn is_history_blocked(no_db: bool) -> bool {
+    let Ok(cfg) = load_config(None) else {
+        return true;
+    };
+    if !cfg.history_enabled || no_db {
+        return false;
+    }
+    let hist = beads_path(".br_history");
+    if is_link(hist.as_str()) {
+        return true;
+    }
+    if let Ok(info) = fs::symlink_metadata(hist.as_str()) {
+        if !info.is_dir() || crate::store::is_folder_shut(hist.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether a setup requires a SQLite-only write or is unloadable.
 #[unconfined]
 #[partial]
 pub fn is_set_up_otherwise(kind: Kind) -> bool {
@@ -1113,93 +2372,14 @@ pub fn is_set_up_otherwise_db(kind: Kind, has_cli_db: bool, derived_from_cli: bo
     if is_unloadable_db(kind, has_cli_db, derived_from_cli, jsonl_dir) {
         return true;
     }
-    if kind != Kind::Plain && env::var_os("BR_INHERITED_CONTEXT").is_some() {
+    if !has_cli_db && database_name().is_none() {
         return true;
-    }
-    // Where the history is a link, `br` keeps the change in its database, and leaves the file as it was.
-    if kind == Kind::Write && is_link(".beads/.br_history") {
-        return true;
-    }
-    // With BR_STARTUP_CACHE, `br` may take the configuration from a cache of an earlier run.
-    if env::var_os("BR_STARTUP_CACHE").is_some() {
-        return true;
-    }
-    // Another database, whose file beside it `br` reads (`BD_DB` and `BD_DATABASE` are also keys of the variables' layer).
-    if !has_cli_db {
-        for name in ["BD_DB", "BD_DATABASE", "BEADS_DB"] {
-            if let Some(value) = env::var_os(name) {
-                if value.as_bytes().len() != 0 {
-                    return true;
-                }
-            }
-        }
-    }
-    if kind == Kind::Write && (is_set("BEADS_CACHE_DIR") || env::var_os("BR_HISTORY_MIN_INTERVAL_SECS").is_some()) {
-        return true;
-    }
-    // DISC-015. `br` looks for this key in the folder's file alone (src/inheritance.rs).
-    if kind != Kind::Plain {
-        if let Ok(text) = fs::read(".beads/config.yaml") {
-            if beads_rattle::text::contains(b"inherited_context", &text) {
-                return true;
-            }
-        }
-    }
-    // The layers: the two in the home folder, the folder's own, and the variables.
-    let mut layers: Vec<Vec<Vec<u8>>> = Vec::new();
-    for path in home_files() {
-        let Some(keys) = file_keys(&path) else {
-            return true;
-        };
-        // The port reads the actor only from the folder's file and the variable `BD_ACTOR`.
-        if kind == Kind::Write {
-            for key in &keys {
-                if is_same(key, b"actor") {
-                    return true;
-                }
-            }
-        }
-        layers.push(keys);
-    }
-    let Some(own) = file_keys(b".beads/config.yaml") else {
-        return true;
-    };
-    if kind == Kind::Write {
-        if let Ok(text) = fs::read(".beads/config.yaml") {
-            if !is_plain_actor(&text) {
-                return true;
-            }
-        }
-    }
-    layers.push(own);
-    let Some(variables) = variable_keys() else {
-        return true;
-    };
-    if kind == Kind::Write {
-        for (name, _) in env::vars_os() {
-            let name = name.as_bytes();
-            if starts(name, b"BD_") && !is_same(name, b"BD_ACTOR") {
-                if let Some(rest) = normal(name.get(3..).unwrap_or(b"")) {
-                    if is_same(&rest, b"actor") {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    layers.push(variables);
-    for keys in &layers {
-        for key in keys {
-            if is_refused_key(key, kind, has_cli_db) {
-                return true;
-            }
-        }
     }
     false
 }
 
-/// What `br` makes of `BR_OUTPUT_FORMAT` or `TOON_DEFAULT_FORMAT` (src/cli/mod.rs): 1 for `text`, `plain` or `csv`,
-/// which print as without it, 2 for `json` or `toon`, and 0 for another value, one that isn't UTF-8, or none.
+// ---- Output format & colors
+
 fn format_in(name: &str) -> u8 {
     let Ok(value) = env::var(name) else {
         return 0;
@@ -1217,15 +2397,11 @@ fn format_in(name: &str) -> u8 {
     }
 }
 
-/// Whether `br` would print a write's answer as JSON or TOON without `--json` (DISC-021): when `BR_OUTPUT_FORMAT` says so,
-/// or `TOON_DEFAULT_FORMAT` and the first says nothing.
 pub fn is_in_another_format() -> bool {
     let first = format_in("BR_OUTPUT_FORMAT");
     first == 2 || (first == 0 && format_in("TOON_DEFAULT_FORMAT") == 2)
 }
 
-/// Whether `br` would print `comments add` or `close` in colors (DISC-021): when standard output is a terminal, `NO_COLOR` is empty or
-/// not there, and `TERM` isn't `dumb` (src/output/context.rs). `update` prints plain text there, too.
 #[unconfined]
 #[partial]
 pub fn is_in_colors() -> bool {
@@ -1243,42 +2419,24 @@ pub fn is_in_colors() -> bool {
     io::stdout().is_terminal() && !colorless && !dumb
 }
 
-/// Whether any configuration layer sets `display.color` (or `display-color` / `display_color`),
-/// which turns colors on for `show` even without a terminal (DISC-035).
 #[unconfined]
 #[partial]
 pub fn has_display_color(in_folder: bool) -> bool {
-    let mut layers: Vec<Vec<Vec<u8>>> = Vec::new();
-    for path in home_files() {
-        let Some(keys) = file_keys(&path) else {
-            return true;
-        };
-        layers.push(keys);
+    let _ = in_folder;
+    match load_config(None) {
+        Ok(cfg) => cfg.display_color == Some(true),
+        Err(()) => true,
     }
-    if in_folder {
-        let Some(own) = file_keys(b".beads/config.yaml") else {
-            return true;
-        };
-        layers.push(own);
-    }
-    let Some(variables) = variable_keys() else {
-        return true;
-    };
-    layers.push(variables);
-    for keys in &layers {
-        for key in keys {
-            if is_one_of(key, &["display.color", "display-color"]) {
-                return true;
-            }
-        }
-    }
-    false
 }
 
-/// Whether an actor in the text of `.beads/config.yaml` is on a line of its own that begins with `actor:`, the one form that
-/// the port reads (write.rt). `Actor:` or `"actor":` is the same key for `br`, and so is `actor:` in a map under `"":`.
-fn is_plain_actor(text: &[u8]) -> bool {
-    let mut rest: &[u8] = text;
+#[unconfined]
+#[partial]
+pub fn is_actor_set_otherwise() -> bool {
+    let path = beads_path("config.yaml");
+    let Ok(text) = fs::read(path.as_str()) else {
+        return false;
+    };
+    let mut rest = text.as_slice();
     while rest.len() != 0 {
         let mut end = 0usize;
         while end < rest.len() && byte(rest, end) != 10 {
@@ -1286,52 +2444,35 @@ fn is_plain_actor(text: &[u8]) -> bool {
         }
         let mut line = rest.get(..end).unwrap_or(b"");
         rest = rest.get(end.saturating_add(1)..).unwrap_or(b"");
-        // As yaml_keys reads it: `Actor:\r` is a key.
         if byte(line, line.len().wrapping_sub(1)) == 13 {
             line = line.get(..line.len().saturating_sub(1)).unwrap_or(b"");
         }
-        let Some(at) = colon(line) else {
+        let trimmed = stripped(line);
+        if trimmed.len() == 0 || byte(trimmed, 0) == 35 {
+            continue;
+        }
+        let Some(c) = colon(trimmed) else {
             continue;
         };
-        let key = stripped(line.get(..at).unwrap_or(b""));
-        let bare = if 2 <= key.len() && (byte(key, 0) == 34 || byte(key, 0) == 39) { key.get(1..key.len() - 1).unwrap_or(b"") } else { key };
-        if let Some(name) = normal(bare) {
-            if is_same(&name, b"actor") && !starts(line, b"actor:") {
-                return false;
-            }
+        let key = stripped(trimmed.get(..c).unwrap_or(b""));
+        if !is_same(&lowered(key), b"actor") {
+            continue;
         }
-    }
-    true
-}
-
-/// Whether the actor is set in a home file, a non-plain `.beads/config.yaml` line, or a `BD_*` variable other than
-/// `BD_ACTOR` (DISC-015, DISC-040). Used by `ready --assignee` without a value.
-#[unconfined]
-#[partial]
-pub fn is_actor_set_otherwise() -> bool {
-    for path in home_files() {
-        let Some(keys) = file_keys(&path) else {
-            return true;
-        };
-        for key in &keys {
-            if is_same(key, b"actor") {
-                return true;
-            }
-        }
-    }
-    if let Ok(text) = fs::read(".beads/config.yaml") {
-        if !is_plain_actor(&text) {
+        if !is_same(key, b"actor") {
             return true;
         }
-    }
-    for (name, _) in env::vars_os() {
-        let name = name.as_bytes();
-        if starts(name, b"BD_") && !is_same(name, b"BD_ACTOR") {
-            if let Some(rest) = normal(name.get(3..).unwrap_or(b"")) {
-                if is_same(&rest, b"actor") {
-                    return true;
-                }
-            }
+        let val = stripped(trimmed.get(c.saturating_add(1)..).unwrap_or(b""));
+        if val.len() == 0
+            || is_yaml_bool_true(val)
+            || is_yaml_bool_false(val)
+            || is_yaml_null(val)
+            || is_yaml_number_key(val)
+            || is_sign(byte(val, 0))
+            || byte(val, 0) == 34
+            || byte(val, 0) == 39
+            || byte(val, 0) == 35
+        {
+            return true;
         }
     }
     false
