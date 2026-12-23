@@ -5,6 +5,23 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Ids as `br` resolves them, external dependencies, partial close, and more of YAML: slice 28 (2026-12-23)
+
+Joined with the slices below, and checked again as one port: the spec admitted (110 modules, 13,044 declarations, 0 refused; 8,296
+equations from goldens, 15 facts about DISC-068, and 9 facts about functions of the spec), `bazel build //...` exit 0, and all 19,179
+cases with both programs: 17,819 equal to `br`, 1,360 refused as agreed, 0 different.
+
+- Partial, padded and case-folded ids wherever `br` takes an id (DISC-012); lowercase `external:` dependencies in the file and in `dep add`,
+  `dep remove`, `dep list` and `dep tree` (DISC-007); `close` of several ids where some are closed already or have open children
+  (DISC-028); anchors, aliases and kept sequences in `config.yaml` (DISC-104); a second parent (DISC-031); the fields of wisps (DISC-009);
+  ids beyond ASCII inside a file of `create --file` (DISC-058). No case of those numbers is refused now, and 18 of the 19 of DISC-029
+- 84 older equations stated the refusals that slice 28 answers now: their cases are left to the running program, where they pass, and the
+  slice's own 26 equations from goldens take their place
+- Joined by hand: slice 28 had answered the loop goal of slice 25 in its own tree too; the join keeps the answer that the builds before
+  proved, once
+
+**Not planted** (the owner's order).
+
 ### `init`, `history` and `agents` in TOON and in a terminal: slice 31 (2026-12-23)
 
 Joined with the slices below, and checked again as one port: the spec admitted (108 modules, 12,928 declarations, 0 refused; 8,354
