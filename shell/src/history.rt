@@ -1,0 +1,411 @@
+//! S33.4..S33.8: `br history` (`list`, `diff`, `restore`, `prune`).
+
+use crate::line::{Key, Level, Line, More};
+use crate::starting::{
+    Mode, acquire_startup_locks, common_flags, discover_beads_dir, output_mode, write_atomic,
+};
+use crate::{amount, fail, write};
+use beads_rattle::history::{
+    Backup, MetaInfo, diff_fallback_text, diff_json, diff_text_answer, join_path, list_answer,
+    meta_for_list, parse_backup_name, parse_meta_json, prune_plan, restore_answer,
+    restore_next_step,
+};
+use beads_rattle::text::is_same;
+use std::env;
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{self, Write as _};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+const MAX_DIFF_BYTES: usize = 8 * 1024 * 1024;
+
+#[unconfined]
+#[partial]
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(OsStr::from_bytes(bytes))
+}
+
+#[unconfined]
+#[partial]
+fn emit(mode: Mode, out: &[u8]) -> u8 {
+    if mode == Mode::Quiet {
+        return 0;
+    }
+    match io::stdout().write_all(out) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn check_history_dir(hist_dir: &Path) -> Result<bool, u8> {
+    match fs::symlink_metadata(hist_dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(fail("error: cannot inspect .br_history\n", 7)),
+        Ok(m) => {
+            if m.file_type().is_symlink() || !m.is_dir() {
+                return Err(fail("error: .br_history is not a regular directory\n", 7));
+            }
+            Ok(true)
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn scan_backups(beads_dir: &Path, hist_dir: &Path) -> Result<Vec<Backup>, u8> {
+    if !check_history_dir(hist_dir)? {
+        return Ok(Vec::new());
+    }
+    let Ok(entries) = fs::read_dir(hist_dir) else {
+        return Err(fail("error: cannot read .br_history directory\n", 7));
+    };
+    let beads_bytes = beads_dir.as_os_str().as_bytes();
+    let hist_bytes = hist_dir.as_os_str().as_bytes();
+    let mut out = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let full = hist_dir.join(&name);
+        let Ok(meta) = fs::symlink_metadata(&full) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Some(parsed) = parse_backup_name(name.as_bytes()) else {
+            continue;
+        };
+        let meta_path = hist_dir.join(format!("{name}.meta.json"));
+        let (meta_text, meta_size) = match fs::symlink_metadata(&meta_path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (None, 0u64),
+            Ok(mm) if mm.file_type().is_file() => match fs::read(&meta_path) {
+                Ok(data) => (Some(data), mm.len()),
+                Err(_) => (Some(Vec::new()), 0u64),
+            },
+            _ => (Some(Vec::new()), 0u64),
+        };
+        let info = meta_for_list(beads_bytes, name.as_bytes(), &parsed.stem, &meta_text);
+        out.push(Backup {
+            name: name.as_bytes().to_vec(),
+            full_path: join_path(hist_bytes, name.as_bytes()),
+            target_path: info.target_path,
+            target_key: info.target_key,
+            size: meta.len(),
+            meta_size,
+            at: parsed.at,
+            nanos: parsed.nanos,
+            date_rfc: parsed.date_rfc,
+            date_txt: parsed.date_txt,
+            protected: info.protected,
+            verified: info.verified,
+        });
+    }
+    Ok(out)
+}
+
+#[unconfined]
+#[partial]
+fn is_single_component(name: &str) -> bool {
+    let b = name.as_bytes();
+    if b.len() == 0 || name == "." || name == ".." {
+        return false;
+    }
+    for &byte in b {
+        if byte == 47 || byte == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[unconfined]
+#[partial]
+fn load_verified_backup(beads_dir: &Path, hist_dir: &Path, file_name: &str) -> Result<(PathBuf, MetaInfo), u8> {
+    if !check_history_dir(hist_dir)? {
+        return Err(fail("error: history directory does not exist\n", 7));
+    }
+    if !is_single_component(file_name) || parse_backup_name(file_name.as_bytes()).is_none() {
+        return Err(fail("error: invalid backup filename\n", 7));
+    }
+    let bak_path = hist_dir.join(file_name);
+    match fs::symlink_metadata(&bak_path) {
+        Ok(m) if m.file_type().is_file() => {}
+        _ => return Err(fail("error: backup file not found or is not a regular file\n", 7)),
+    }
+    let meta_path = hist_dir.join(format!("{file_name}.meta.json"));
+    let meta_bytes = match fs::symlink_metadata(&meta_path) {
+        Ok(m) if m.file_type().is_file() => match fs::read(&meta_path) {
+            Ok(b) => b,
+            Err(_) => return Err(fail("error: cannot read backup metadata sidecar\n", 7)),
+        },
+        _ => return Err(fail("error: backup has no valid metadata sidecar\n", 7)),
+    };
+    let Some(info) = parse_meta_json(beads_dir.as_os_str().as_bytes(), &meta_bytes) else {
+        return Err(fail("error: backup metadata sidecar is invalid\n", 7));
+    };
+    if !info.is_relative {
+        let allowed = match env::var_os("BEADS_JSONL") {
+            Some(v) => is_same(v.as_bytes(), &info.target_path),
+            None => false,
+        };
+        if !allowed {
+            return Err(fail("error: external backup target does not match active JSONL path\n", 7));
+        }
+    }
+    Ok((bak_path, info))
+}
+
+#[unconfined]
+#[partial]
+fn has_symlink_component(base: &Path, rel: &[u8]) -> bool {
+    if rel.len() == 0 || rel[0] == 47 {
+        return true;
+    }
+    let mut cur = base.to_path_buf();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i <= rel.len() {
+        if i == rel.len() || rel[i] == 47 {
+            if start < i {
+                let seg = &rel[start..i];
+                if seg == b".." {
+                    return true;
+                }
+                if seg != b"." {
+                    cur.push(OsStr::from_bytes(seg));
+                    if let Ok(m) = fs::symlink_metadata(&cur) {
+                        if m.file_type().is_symlink() {
+                            return true;
+                        }
+                    }
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `None` if the line asks for another command.
+#[unconfined]
+#[partial]
+pub fn run(found: &Line) -> Option<u8> {
+    let is_hist = match found.level {
+        Level::More(More::History)
+        | Level::More(More::HistoryList)
+        | Level::More(More::HistoryDiff)
+        | Level::More(More::HistoryRestore)
+        | Level::More(More::HistoryPrune) => true,
+        _ => false,
+    };
+    if !is_hist {
+        return None;
+    }
+    let common = match common_flags(found) {
+        Ok(c) => c,
+        Err(status) => return Some(status),
+    };
+    if common.has_jsonl {
+        return Some(fail("error: --jsonl is not supported for history\n", 2));
+    }
+    let mode = output_mode(common);
+    if mode == Mode::Refused {
+        return Some(fail(
+            "error: br would print history output as TOON or styled terminal text, and the port doesn't: add --json or -q\n",
+            7,
+        ));
+    }
+    let is_json = mode == Mode::Json;
+    let Ok(cwd) = env::current_dir() else {
+        return Some(fail("error: cannot determine current directory\n", 7));
+    };
+    let Some(beads_dir) = discover_beads_dir(&cwd) else {
+        return Some(fail("error: no .beads/ directory found\n", 7));
+    };
+    let hist_dir = beads_dir.join(".br_history");
+
+    match found.level {
+        Level::More(More::History) | Level::More(More::HistoryList) => {
+            let backups = match scan_backups(&beads_dir, &hist_dir) {
+                Ok(b) => b,
+                Err(status) => return Some(status),
+            };
+            let out = list_answer(is_json, hist_dir.as_os_str().as_bytes(), &backups);
+            Some(emit(mode, &out))
+        }
+        Level::More(More::HistoryDiff) => {
+            let Some(file_name) = found.words.first() else {
+                return Some(fail("error: missing backup filename\n", 2));
+            };
+            let (bak_path, info) = match load_verified_backup(&beads_dir, &hist_dir, file_name.as_str()) {
+                Ok(v) => v,
+                Err(status) => return Some(status),
+            };
+            let cur_path = path_from_bytes(&info.target_path);
+            let Ok(cur_bytes) = fs::read(&cur_path) else {
+                return Some(fail("error: cannot read current target file\n", 7));
+            };
+            let Ok(bak_bytes) = fs::read(&bak_path) else {
+                return Some(fail("error: cannot read backup file\n", 7));
+            };
+            let identical = is_same(&cur_bytes, &bak_bytes);
+            let too_large = MAX_DIFF_BYTES < cur_bytes.len() || MAX_DIFF_BYTES < bak_bytes.len();
+            let is_utf8 = std::str::from_utf8(&cur_bytes).is_ok() && std::str::from_utf8(&bak_bytes).is_ok();
+            let diff_avail = !too_large && is_utf8;
+            let cur_name = cur_path
+                .file_name()
+                .map(|n| n.as_bytes().to_vec())
+                .unwrap_or_else(|| info.target_path.clone());
+            let out = if is_json {
+                diff_json(
+                    file_name.as_bytes(),
+                    &info.target_path,
+                    identical,
+                    diff_avail,
+                    cur_bytes.len() as u64,
+                    bak_bytes.len() as u64,
+                )
+            } else if !diff_avail {
+                diff_fallback_text(
+                    &cur_name,
+                    file_name.as_bytes(),
+                    identical,
+                    too_large,
+                    cur_bytes.len() as u64,
+                    bak_bytes.len() as u64,
+                )
+            } else {
+                diff_text_answer(
+                    &cur_name,
+                    file_name.as_bytes(),
+                    &info.target_path,
+                    bak_path.as_os_str().as_bytes(),
+                    &cur_bytes,
+                    &bak_bytes,
+                )
+            };
+            Some(emit(mode, &out))
+        }
+        Level::More(More::HistoryRestore) => {
+            let Some(file_name) = found.words.first() else {
+                return Some(fail("error: missing backup filename\n", 2));
+            };
+            let mut force = false;
+            let mut at = 0usize;
+            while let Some(one) = found.given.get(at) {
+                at += 1;
+                if one.opt.key == Key::Own && one.opt.name == "--force" {
+                    force = true;
+                }
+            }
+            let Some(_locks) = acquire_startup_locks(&beads_dir, common.lock_timeout) else {
+                return Some(fail("error: failed to acquire workspace write locks\n", 7));
+            };
+            let (bak_path, info) = match load_verified_backup(&beads_dir, &hist_dir, file_name.as_str()) {
+                Ok(v) => v,
+                Err(status) => return Some(status),
+            };
+            if info.is_relative && has_symlink_component(&beads_dir, &info.raw_path) {
+                return Some(fail("error: restore target contains a symbolic link\n", 7));
+            }
+            let target_path = path_from_bytes(&info.target_path);
+            if let Ok(m) = fs::symlink_metadata(&target_path) {
+                if !m.file_type().is_file() {
+                    return Some(fail("error: restore target exists and is not a regular file\n", 7));
+                }
+                if !force {
+                    return Some(fail("error: restore target already exists (use --force to overwrite)\n", 7));
+                }
+            }
+            if let Some(parent) = target_path.parent() {
+                if fs::create_dir_all(parent).is_err() {
+                    return Some(fail("error: failed to create parent directory for restore target\n", 7));
+                }
+            }
+            let Ok(bak_bytes) = fs::read(&bak_path) else {
+                return Some(fail("error: cannot read backup file\n", 7));
+            };
+            if !write_atomic(&target_path, &bak_bytes, None) {
+                return Some(fail("error: failed to write restore target\n", 7));
+            }
+            let is_default = info.is_relative && is_same(&info.raw_path, b"issues.jsonl");
+            let is_external = !info.is_relative;
+            let next_step = restore_next_step(is_default, is_external, &info.target_path);
+            let target_name = target_path
+                .file_name()
+                .map(|n| n.as_bytes().to_vec())
+                .unwrap_or_else(|| info.target_path.clone());
+            let out = restore_answer(
+                is_json,
+                file_name.as_bytes(),
+                &info.target_path,
+                &target_name,
+                &next_step,
+            );
+            Some(emit(mode, &out))
+        }
+        Level::More(More::HistoryPrune) => {
+            let mut keep = 100u64;
+            let mut older_than: Option<u64> = None;
+            let mut max_bytes: Option<u64> = None;
+            let mut at = 0usize;
+            while let Some(one) = found.given.get(at) {
+                at += 1;
+                if one.opt.key == Key::Own {
+                    if one.opt.name == "--keep" {
+                        keep = amount(one.value.as_str());
+                    } else if one.opt.name == "--older-than" {
+                        older_than = Some(amount(one.value.as_str()));
+                    } else if one.opt.name == "--max-bytes" {
+                        max_bytes = Some(amount(one.value.as_str()));
+                    }
+                }
+            }
+            let Some(_locks) = acquire_startup_locks(&beads_dir, common.lock_timeout) else {
+                return Some(fail("error: failed to acquire workspace write locks\n", 7));
+            };
+            let backups = match scan_backups(&beads_dir, &hist_dir) {
+                Ok(b) => b,
+                Err(status) => return Some(status),
+            };
+            let Some(clock) = write::clock_of(write::now(common.now)) else {
+                return Some(fail("error: clock out of range\n", 7));
+            };
+            let plan = prune_plan(
+                is_json,
+                clock.at,
+                clock.nanos as u64,
+                keep,
+                older_than,
+                max_bytes,
+                &backups,
+            );
+            for fname in &plan.to_delete {
+                let bak = hist_dir.join(OsStr::from_bytes(fname));
+                if let Err(e) = fs::remove_file(&bak) {
+                    if e.kind() != io::ErrorKind::NotFound {
+                        return Some(fail("error: failed to remove backup file\n", 7));
+                    }
+                }
+                let mut meta_name = fname.clone();
+                meta_name.extend_from_slice(b".meta.json");
+                let meta = hist_dir.join(OsStr::from_bytes(&meta_name));
+                if let Err(e) = fs::remove_file(&meta) {
+                    if e.kind() != io::ErrorKind::NotFound {
+                        return Some(fail("error: failed to remove backup metadata sidecar\n", 7));
+                    }
+                }
+            }
+            Some(emit(mode, &plan.out))
+        }
+        _ => None,
+    }
+}

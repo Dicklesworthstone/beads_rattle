@@ -1,0 +1,313 @@
+//! S33.9..S33.12: `br agents`.
+
+use crate::fail;
+use crate::line::{Key, Level, Line, More};
+use crate::starting::{
+    Mode, acquire_startup_locks, agents_output_mode, common_flags, discover_beads_dir, write_atomic,
+};
+use beads_rattle::agents::{
+    Found, add_current_answer, add_done_answer, add_dry_answer, append_blurb, check_json, check_text,
+    confirm_add_prompt, confirm_remove_prompt, confirm_update_prompt, dry_inferred_text,
+    from_version_label, make_found, remove_all_blurbs, remove_done_answer, remove_dry_answer,
+    remove_none_answer, update_blurb, update_done_answer, update_dry_answer, update_uptodate_answer,
+};
+use std::env;
+use std::fs;
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+const CANDIDATES: [&str; 4] = ["AGENTS.md", "CLAUDE.md", "agents.md", "claude.md"];
+
+#[unconfined]
+#[partial]
+fn find_project_root(work_dir: &Path) -> PathBuf {
+    let mut here = work_dir.to_path_buf();
+    loop {
+        if here.join(".git").exists() || here.join(".beads").is_dir() || here.join("_beads").is_dir() {
+            return here;
+        }
+        if !here.pop() {
+            return work_dir.to_path_buf();
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn detect_agent_file(work_dir: &Path, search_root: &Path) -> (Found, Vec<u8>) {
+    let mut here = work_dir.to_path_buf();
+    loop {
+        for name in CANDIDATES {
+            let candidate = here.join(name);
+            let Ok(meta) = fs::symlink_metadata(&candidate) else {
+                continue;
+            };
+            if meta.file_type().is_dir() {
+                continue;
+            }
+            let path_bytes = candidate.as_os_str().as_bytes().to_vec();
+            let type_bytes = name.as_bytes().to_vec();
+            if meta.file_type().is_symlink() {
+                let err = Some(b"symbolic links are not supported for agent instruction files".to_vec());
+                return (make_found(true, &path_bytes, &type_bytes, &err, b""), Vec::new());
+            }
+            match fs::read(&candidate) {
+                Ok(data) => {
+                    if std::str::from_utf8(&data).is_err() {
+                        let err = Some(b"stream did not contain valid UTF-8".to_vec());
+                        return (make_found(true, &path_bytes, &type_bytes, &err, b""), Vec::new());
+                    }
+                    let found = make_found(true, &path_bytes, &type_bytes, &None, &data);
+                    return (found, data);
+                }
+                Err(e) => {
+                    let err = Some(e.to_string().into_bytes());
+                    return (make_found(true, &path_bytes, &type_bytes, &err, b""), Vec::new());
+                }
+            }
+        }
+        if here == search_root || !here.pop() {
+            break;
+        }
+    }
+    (make_found(false, b"", b"", &None, b""), Vec::new())
+}
+
+#[unconfined]
+#[partial]
+fn confirm(prompt: &[u8]) -> Result<bool, u8> {
+    if io::stdout().write_all(prompt).is_err() || io::stdout().flush().is_err() {
+        return Err(1);
+    }
+    let mut bytes = Vec::new();
+    let mut one = [0u8; 1];
+    loop {
+        match io::stdin().read(&mut one) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                bytes.push(one[0]);
+                if one[0] == 10 {
+                    break;
+                }
+            }
+        }
+    }
+    let trimmed = crate::write::trimmed(&bytes);
+    Ok(trimmed.len() == 1 && (trimmed[0] == 121 || trimmed[0] == 89))
+}
+
+#[unconfined]
+#[partial]
+fn backup_path_of(file_path: &[u8]) -> Vec<u8> {
+    let mut out = file_path.to_vec();
+    out.extend_from_slice(b".bak");
+    out
+}
+
+#[unconfined]
+#[partial]
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    use std::ffi::OsStr;
+    PathBuf::from(OsStr::from_bytes(bytes))
+}
+
+#[unconfined]
+#[partial]
+fn emit(out: &[u8]) -> u8 {
+    match io::stdout().write_all(out) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+/// `None` if the line asks for another command.
+#[unconfined]
+#[partial]
+pub fn run(found: &Line) -> Option<u8> {
+    if found.level != Level::More(More::Agents) {
+        return None;
+    }
+    let common = match common_flags(found) {
+        Ok(c) => c,
+        Err(status) => return Some(status),
+    };
+    if common.has_jsonl {
+        return Some(fail("error: --jsonl is not supported for agents\n", 2));
+    }
+    let mode = agents_output_mode(common);
+    if mode == Mode::Refused {
+        return Some(fail(
+            "error: br would print styled terminal output here, and the port doesn't: add --json, -q, or --no-color\n",
+            7,
+        ));
+    }
+    let is_json = mode == Mode::Json;
+    let mut add = false;
+    let mut remove = false;
+    let mut update = false;
+    let mut check = false;
+    let mut dry_run = false;
+    let mut force = false;
+    let mut at = 0usize;
+    while let Some(one) = found.given.get(at) {
+        at += 1;
+        if one.opt.key == Key::Own {
+            match one.opt.name {
+                "--add" => add = true,
+                "--remove" => remove = true,
+                "--update" => update = true,
+                "--check" => check = true,
+                "--dry-run" => dry_run = true,
+                "--force" => force = true,
+                _ => {}
+            }
+        }
+    }
+    let Ok(work_dir) = env::current_dir() else {
+        return Some(fail("error: cannot determine current directory\n", 7));
+    };
+    let search_root = find_project_root(&work_dir);
+    let preferred = work_dir.join("AGENTS.md");
+    let pref_bytes = preferred.as_os_str().as_bytes().to_vec();
+    let (d, content) = detect_agent_file(&work_dir, &search_root);
+
+    // Check / bare / dry-run-without-action
+    if check || (!add && !remove && !update) {
+        let out = if is_json {
+            check_json(dry_run, &pref_bytes, &d)
+        } else if dry_run {
+            dry_inferred_text(&pref_bytes, &d)
+        } else {
+            check_text(work_dir.as_os_str().as_bytes(), search_root.as_os_str().as_bytes(), &d)
+        };
+        return Some(emit(&out));
+    }
+
+    // Mutating actions acquire startup locks in discovered .beads before prompting/mutating (S33.12).
+    let _locks = if !dry_run {
+        match discover_beads_dir(&work_dir) {
+            Some(beads_dir) => acquire_startup_locks(&beads_dir, common.lock_timeout),
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    // `--add` on outdated/legacy delegates to `--update`.
+    if add {
+        if d.read_error.is_some() {
+            return Some(fail("error: agent instruction file is unreadable\n", 7));
+        }
+        if d.needs_upgrade {
+            update = true;
+            add = false;
+        }
+    }
+
+    if add {
+        if d.has_blurb {
+            return Some(emit(&add_current_answer(is_json, &d)));
+        }
+        let target_bytes = if d.found { d.file_path.clone() } else { pref_bytes.clone() };
+        let created_file = !d.found;
+        if dry_run {
+            return Some(emit(&add_dry_answer(is_json, created_file, &target_bytes)));
+        }
+        if !force {
+            if is_json {
+                return Some(fail("error: --force is required for mutating agents commands in JSON mode\n", 7));
+            }
+            match confirm(&confirm_add_prompt(d.found, &target_bytes)) {
+                Ok(true) => {}
+                Ok(false) => return Some(emit(b"Aborted.\n")),
+                Err(status) => return Some(status),
+            }
+        }
+        let backup = if d.found {
+            let bak = backup_path_of(&target_bytes);
+            if !write_atomic(&path_from_bytes(&bak), &content, None) {
+                return Some(fail("error: failed to create backup file\n", 7));
+            }
+            Some(bak)
+        } else {
+            None
+        };
+        let new_content = append_blurb(&content);
+        if !write_atomic(&path_from_bytes(&target_bytes), &new_content, None) {
+            return Some(fail("error: failed to write agent instruction file\n", 7));
+        }
+        return Some(emit(&add_done_answer(is_json, created_file, &target_bytes, &backup, new_content.len())));
+    }
+
+    if remove {
+        if !d.found {
+            return Some(fail("error: no AGENTS.md or CLAUDE.md found to remove from\n", 7));
+        }
+        if d.read_error.is_some() {
+            return Some(fail("error: agent instruction file is unreadable\n", 7));
+        }
+        if !d.has_blurb {
+            return Some(emit(&remove_none_answer(is_json, &d)));
+        }
+        if dry_run {
+            return Some(emit(&remove_dry_answer(is_json, &d.file_path)));
+        }
+        if !force {
+            if is_json {
+                return Some(fail("error: --force is required for mutating agents commands in JSON mode\n", 7));
+            }
+            match confirm(&confirm_remove_prompt(&d.file_path)) {
+                Ok(true) => {}
+                Ok(false) => return Some(emit(b"Aborted.\n")),
+                Err(status) => return Some(status),
+            }
+        }
+        let bak = backup_path_of(&d.file_path);
+        if !write_atomic(&path_from_bytes(&bak), &content, None) {
+            return Some(fail("error: failed to create backup file\n", 7));
+        }
+        let new_content = remove_all_blurbs(&content);
+        if !write_atomic(&path_from_bytes(&d.file_path), &new_content, None) {
+            return Some(fail("error: failed to write agent instruction file\n", 7));
+        }
+        return Some(emit(&remove_done_answer(is_json, &d.file_path, &Some(bak), new_content.len())));
+    }
+
+    if update {
+        if !d.found {
+            return Some(fail("error: no AGENTS.md or CLAUDE.md found to update\n", 7));
+        }
+        if d.read_error.is_some() {
+            return Some(fail("error: agent instruction file is unreadable\n", 7));
+        }
+        if !d.needs_upgrade {
+            return Some(emit(&update_uptodate_answer(is_json, &d)));
+        }
+        let from_ver = from_version_label(&d);
+        if dry_run {
+            return Some(emit(&update_dry_answer(is_json, &d.file_path, &from_ver)));
+        }
+        if !force {
+            if is_json {
+                return Some(fail("error: --force is required for mutating agents commands in JSON mode\n", 7));
+            }
+            match confirm(&confirm_update_prompt(&d.file_path, &from_ver)) {
+                Ok(true) => {}
+                Ok(false) => return Some(emit(b"Aborted.\n")),
+                Err(status) => return Some(status),
+            }
+        }
+        let bak = backup_path_of(&d.file_path);
+        if !write_atomic(&path_from_bytes(&bak), &content, None) {
+            return Some(fail("error: failed to create backup file\n", 7));
+        }
+        let new_content = update_blurb(&content);
+        if !write_atomic(&path_from_bytes(&d.file_path), &new_content, None) {
+            return Some(fail("error: failed to write agent instruction file\n", 7));
+        }
+        return Some(emit(&update_done_answer(is_json, &d.file_path, &Some(bak), &from_ver, new_content.len())));
+    }
+
+    Some(0)
+}

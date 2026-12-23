@@ -5,6 +5,27 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### `init`, `history`, `agents`, `upgrade --help`, `completions`: slice 13 (2026-12-22)
+
+Joined with the sixteen slices below, and checked again as one port: the spec admitted (90 modules, 11,604 declarations, 0 refused; 7,691
+equations from goldens), `bazel build //...` exit 0, and all 18,011 cases with both programs: 16,147 equal to `br`, 1,864 refused as agreed,
+0 different. All seventeen slices of the fleet are in.
+
+- `init` (`--prefix`, `--force`, `--backend`): the folder and its files as `br` makes them. It doesn't make `beads.db`, and refuses
+  `BEADS_DIR`, `BEADS_CACHE_DIR` and a linked `.beads`: DISC-061
+- `history list`, `history diff`, `history restore`, `history prune`, with the folder of backups that `br` keeps
+- `agents` (`--add`, `--remove`, `--update`, `--check`, `--dry-run`, `--force`): the search for `AGENTS.md` or `CLAUDE.md` upwards to the
+  project's root, and the block that `br` writes into it
+- `completions` for each shell that `br` knows
+- `upgrade` asks GitHub over HTTPS in every mode, which Rattle's library can't: DISC-062. TOON and a terminal for `init`, `history` and
+  `agents`: DISC-063
+- Found at the join: the first capture of slice 13 ran under a folder with a `.git` above it, and `br agents` took that folder as the
+  project's root. All 266 cases were captured again under one with no project above it (golden-capture `--gone`, with the reason). And the
+  equations of 05 and 06 now leave to the running program the cases where `BR_OUTPUT_FORMAT` chooses the format, as the other slices do:
+  since slice 16 those are answered, and their `vectors.py` took the format from the arguments alone
+
+**Not planted** (the owner's order).
+
 ### TOON for every read, `capabilities`, `schema`, `robot-docs`, `query`, and `doctor` without writing: slices 14, 15 and 16 (2026-12-22)
 
 Joined with the thirteen slices below, and checked again as one port: the spec admitted (85 modules, 11,209 declarations, 0 refused; 7,509

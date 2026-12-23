@@ -1,0 +1,506 @@
+//! S33.1..S33.3 & S33.13: `br init` and `br upgrade`, plus shared slice 13 shell helpers.
+
+use crate::line::{Key, Level, Line, More};
+use crate::{amount, fail, line, setup, write};
+use beads_rattle::fields::{find, text_in};
+use beads_rattle::json::scan;
+use beads_rattle::record::parts_of_line;
+use beads_rattle::starting::{InitFiles, config_yaml, gitignore, init_answer, metadata_json, prefix_of};
+use beads_rattle::text::{is_blank, is_same};
+use beads_rattle::Token;
+use std::env;
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{self, IsTerminal, Write as _};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Mode {
+    Json,
+    Quiet,
+    Plain,
+    Refused,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Common {
+    pub json: bool,
+    pub quiet: bool,
+    pub no_color: bool,
+    pub lock_timeout: u64,
+    pub now: Option<write::Moment>,
+    pub has_jsonl: bool,
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn common_flags(found: &Line) -> Result<Common, u8> {
+    let mut c = Common {
+        json: false,
+        quiet: false,
+        no_color: false,
+        lock_timeout: 30000,
+        now: None,
+        has_jsonl: false,
+    };
+    let mut format: Option<String> = None;
+    let mut robot = false;
+    let mut at = 0usize;
+    while let Some(one) = found.given.get(at) {
+        at += 1;
+        match one.opt.key {
+            Key::Json => c.json = true,
+            Key::Robot => robot = true,
+            Key::Format => format = Some(one.value.clone()),
+            Key::Quiet => c.quiet = true,
+            Key::NoColor => c.no_color = true,
+            Key::LockTimeout => c.lock_timeout = amount(one.value.as_str()),
+            Key::Now => {
+                if let Some((seconds, nanos)) = line::moment_in(one.value.as_str()) {
+                    c.now = Some(write::Moment { seconds, nanos });
+                }
+            }
+            Key::Jsonl => c.has_jsonl = true,
+            Key::Refused => {
+                let name = one.opt.name;
+                return Err(fail(&format!("error: the port doesn't take {name} here\n"), 7));
+            }
+            _ => {}
+        }
+    }
+    let is_fmt_json = match &format {
+        Some(v) => v.as_str() == "json",
+        None => false,
+    };
+    c.json = c.json || robot || is_fmt_json;
+    Ok(c)
+}
+
+#[unconfined]
+#[partial]
+fn env_format_kind(name: &str) -> u8 {
+    let Ok(val) = env::var(name) else {
+        return 0;
+    };
+    let mut lower = Vec::new();
+    for &b in write::trimmed(val.as_bytes()) {
+        lower.push(if 65 <= b && b <= 90 { b + 32 } else { b });
+    }
+    if is_same(&lower, b"json") {
+        1
+    } else if is_same(&lower, b"toon") {
+        2
+    } else if is_same(&lower, b"text") || is_same(&lower, b"plain") || is_same(&lower, b"csv") {
+        3
+    } else {
+        0
+    }
+}
+
+#[unconfined]
+#[partial]
+fn effective_env_format() -> u8 {
+    let first = env_format_kind("BR_OUTPUT_FORMAT");
+    if first != 0 {
+        return first;
+    }
+    env_format_kind("TOON_DEFAULT_FORMAT")
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn is_tty_styled(no_color: bool) -> bool {
+    if no_color || !io::stdout().is_terminal() {
+        return false;
+    }
+    if let Some(val) = env::var_os("NO_COLOR") {
+        if val.as_bytes().len() != 0 {
+            return false;
+        }
+    }
+    if let Ok(term) = env::var("TERM") {
+        let b = term.as_bytes();
+        if b.len() == 4
+            && (b[0] | 32) == 100
+            && (b[1] | 32) == 117
+            && (b[2] | 32) == 109
+            && (b[3] | 32) == 98
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Output mode for `init` and `history` (S33.3, S33.5..S33.8, DISC-063).
+#[unconfined]
+#[partial]
+pub(crate) fn output_mode(c: Common) -> Mode {
+    if c.json {
+        return Mode::Json;
+    }
+    if c.quiet {
+        return Mode::Quiet;
+    }
+    let env_fmt = effective_env_format();
+    if env_fmt == 1 {
+        return Mode::Json;
+    }
+    if env_fmt == 2 || is_tty_styled(c.no_color) {
+        return Mode::Refused;
+    }
+    Mode::Plain
+}
+
+/// Output mode for `agents` (S33.10, DISC-063): `-q` and `toon` print plain text; Rich tty is refused.
+#[unconfined]
+#[partial]
+pub(crate) fn agents_output_mode(c: Common) -> Mode {
+    if c.json {
+        return Mode::Json;
+    }
+    let env_fmt = effective_env_format();
+    if !c.quiet && env_fmt == 1 {
+        return Mode::Json;
+    }
+    if !c.quiet && env_fmt != 2 && is_tty_styled(c.no_color) {
+        return Mode::Refused;
+    }
+    Mode::Plain
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn discover_beads_dir(start: &Path) -> Option<PathBuf> {
+    let mut here = start.to_path_buf();
+    loop {
+        let dot = here.join(".beads");
+        if dot.is_dir() {
+            return Some(dot);
+        }
+        let under = here.join("_beads");
+        if under.is_dir() {
+            return Some(under);
+        }
+        if !here.pop() {
+            return None;
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn lock_file_at(path: &Path, wait_ms: u64) -> Option<File> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.file_type().is_file() {
+            return None;
+        }
+    }
+    let file = OpenOptions::new().read(true).write(true).create(true).open(path).ok()?;
+    let mut waited = 0u64;
+    loop {
+        if file.try_lock().is_ok() {
+            return Some(file);
+        }
+        if wait_ms <= waited {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(10));
+        waited = waited.saturating_add(10);
+    }
+}
+
+#[unconfined]
+#[partial]
+fn metadata_db_name(beads_dir: &Path) -> String {
+    if let Ok(text) = fs::read(beads_dir.join("metadata.json")) {
+        let parts = parts_of_line(&text);
+        if let [Token::Text(base)] = find(b"database", &parts) {
+            if !is_blank(base) {
+                if let Ok(s) = String::from_utf8(base.clone()) {
+                    return s;
+                }
+            }
+        }
+    }
+    String::from("beads.db")
+}
+
+/// Acquires `.write.lock` and `.br-db-write-<sha256_24>.lock` inside `beads_dir`.
+#[unconfined]
+#[partial]
+pub(crate) fn acquire_startup_locks(beads_dir: &Path, wait_ms: u64) -> Option<(File, File)> {
+    let canonical = fs::canonicalize(beads_dir).ok()?;
+    let wlock = lock_file_at(&beads_dir.join(".write.lock"), wait_ms)?;
+    let db_name = metadata_db_name(beads_dir);
+    let mut key = b"beads-rust-database-write-authority-v1\0".to_vec();
+    key.extend_from_slice(canonical.as_os_str().as_bytes());
+    key.push(47);
+    key.extend_from_slice(db_name.as_bytes());
+    let digest = String::from_utf8(write::sha256(&key).get(..24)?.to_vec()).ok()?;
+    let dlock = lock_file_at(&beads_dir.join(format!(".br-db-write-{digest}.lock")), wait_ms)?;
+    Some((wlock, dlock))
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8], preserve_mode: Option<u32>) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let tmp_name = format!(".{}.beads_rattle_tmp", name.to_string_lossy());
+    let tmp_path = parent.join(tmp_name);
+    let Ok(mut file) = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp_path) else {
+        return false;
+    };
+    if let Some(mode) = preserve_mode {
+        if file.set_permissions(Permissions::from_mode(mode)).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            return false;
+        }
+    }
+    let ok = file.write_all(bytes).is_ok() && file.sync_all().is_ok();
+    drop(file);
+    if !ok {
+        let _ = fs::remove_file(&tmp_path);
+        return false;
+    }
+    if fs::rename(&tmp_path, path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return false;
+    }
+    true
+}
+
+#[unconfined]
+#[partial]
+fn env_is_set(name: &str) -> bool {
+    match env::var_os(name) {
+        Some(v) => !is_blank(v.as_bytes()),
+        None => false,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn is_readable_beads_setup(beads_dir: &Path) -> bool {
+    match fs::read(beads_dir.join("config.yaml")) {
+        Ok(text) => {
+            if setup::yaml_keys(&text).is_none() {
+                return false;
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    match fs::read(beads_dir.join("metadata.json")) {
+        Ok(text) => {
+            if std::str::from_utf8(&text).is_err() {
+                return false;
+            }
+            let parts = parts_of_line(&text);
+            if parts.len() == 0 {
+                match scan(&text) {
+                    Some(toks) => match toks.as_slice() {
+                        [Token::Mark(123), Token::Mark(125)] => {}
+                        _ => return false,
+                    },
+                    None => return false,
+                }
+            } else {
+                let db = find(b"database", &parts);
+                let jl = find(b"jsonl_export", &parts);
+                let ok_db = match db {
+                    [] | [Token::Text(_)] => true,
+                    _ => false,
+                };
+                let ok_jl = match jl {
+                    [] | [Token::Text(_)] => true,
+                    _ => false,
+                };
+                if !ok_db || !ok_jl {
+                    return false;
+                }
+                let _ = text_in(b"database", &parts);
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    true
+}
+
+/// `None` if the line asks for another command.
+#[unconfined]
+#[partial]
+pub fn run(found: &Line) -> Option<u8> {
+    if found.level == Level::More(More::Upgrade) {
+        return Some(fail(
+            "error: br upgrade contacts GitHub Releases over HTTPS, which is unavailable in the port\n",
+            7,
+        ));
+    }
+    if found.level != Level::More(More::Init) {
+        return None;
+    }
+    let common = match common_flags(found) {
+        Ok(c) => c,
+        Err(status) => return Some(status),
+    };
+    if common.has_jsonl {
+        return Some(fail("error: --jsonl is not supported for init\n", 2));
+    }
+    if env_is_set("BEADS_DIR") || env_is_set("BEADS_CACHE_DIR") {
+        return Some(fail(
+            "error: BEADS_DIR and BEADS_CACHE_DIR are not supported by the port for init\n",
+            7,
+        ));
+    }
+    let mode = output_mode(common);
+    if mode == Mode::Refused {
+        return Some(fail(
+            "error: br would print init output as TOON or styled terminal text, and the port doesn't: add --json or -q\n",
+            7,
+        ));
+    }
+    let mut asked_prefix: Option<Vec<u8>> = None;
+    let mut force = false;
+    let mut at = 0usize;
+    while let Some(one) = found.given.get(at) {
+        at += 1;
+        if one.opt.key == Key::Own {
+            if one.opt.name == "--prefix" {
+                asked_prefix = Some(one.value.as_bytes().to_vec());
+            } else if one.opt.name == "--force" {
+                force = true;
+            }
+        }
+    }
+    let Ok(cwd) = env::current_dir() else {
+        return Some(fail("error: cannot determine current directory\n", 7));
+    };
+    let target_beads = cwd.join(".beads");
+    let mut dir_existed = false;
+    if let Ok(meta) = fs::symlink_metadata(&target_beads) {
+        if meta.file_type().is_symlink() {
+            return Some(fail("error: symbolic link .beads is not supported by the port for init\n", 7));
+        }
+        if !meta.is_dir() {
+            return Some(fail("error: .beads exists and is not a directory\n", 7));
+        }
+        dir_existed = true;
+    }
+    // Acquire startup locks in discovered .beads if setup is readable (S33.1).
+    let _locks = match discover_beads_dir(&cwd) {
+        Some(existing) if is_readable_beads_setup(&existing) => acquire_startup_locks(&existing, common.lock_timeout),
+        _ => None,
+    };
+    let db_path = target_beads.join("beads.db");
+    let db_existed = fs::symlink_metadata(&db_path).is_ok();
+    if db_existed && !force {
+        return Some(fail("error: beads workspace already initialized (use --force to reinitialize)\n", 7));
+    }
+    if !dir_existed {
+        if fs::create_dir(&target_beads).is_err() {
+            return Some(fail("error: failed to create .beads directory\n", 7));
+        }
+    }
+    let canon_cwd = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
+    let dir_name = canon_cwd
+        .file_name()
+        .map(|n| n.as_bytes().to_vec())
+        .unwrap_or_else(Vec::new);
+    let prefix = prefix_of(&asked_prefix, &dir_name);
+
+    let meta_path = target_beads.join("metadata.json");
+    let meta_status = match fs::symlink_metadata(&meta_path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if !write_atomic(&meta_path, &metadata_json(), None) {
+                return Some(fail("error: failed to write .beads/metadata.json\n", 7));
+            }
+            1u8
+        }
+        Ok(m) => {
+            if force {
+                let keep_mode = if m.file_type().is_file() {
+                    Some(m.permissions().mode() & 0o7777)
+                } else {
+                    None
+                };
+                if !write_atomic(&meta_path, &metadata_json(), keep_mode) {
+                    return Some(fail("error: failed to update .beads/metadata.json\n", 7));
+                }
+                2u8
+            } else {
+                0u8
+            }
+        }
+        Err(_) => return Some(fail("error: cannot inspect .beads/metadata.json\n", 7)),
+    };
+
+    let cfg_path = target_beads.join("config.yaml");
+    let cfg_created = match fs::symlink_metadata(&cfg_path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if !write_atomic(&cfg_path, &config_yaml(&prefix), None) {
+                return Some(fail("error: failed to write .beads/config.yaml\n", 7));
+            }
+            true
+        }
+        Ok(_) => false,
+        Err(_) => return Some(fail("error: cannot inspect .beads/config.yaml\n", 7)),
+    };
+
+    let git_path = target_beads.join(".gitignore");
+    let git_created = match fs::symlink_metadata(&git_path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if !write_atomic(&git_path, &gitignore(), None) {
+                return Some(fail("error: failed to write .beads/.gitignore\n", 7));
+            }
+            true
+        }
+        Ok(_) => false,
+        Err(_) => return Some(fail("error: cannot inspect .beads/.gitignore\n", 7)),
+    };
+
+    let jsonl_path = target_beads.join("issues.jsonl");
+    let jsonl_created = match fs::symlink_metadata(&jsonl_path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if !write_atomic(&jsonl_path, b"", None) {
+                return Some(fail("error: failed to write .beads/issues.jsonl\n", 7));
+            }
+            true
+        }
+        Ok(_) => false,
+        Err(_) => return Some(fail("error: cannot inspect .beads/issues.jsonl\n", 7)),
+    };
+
+    let files = InitFiles {
+        dir_created: !dir_existed,
+        db_created: !db_existed,
+        meta_status,
+        cfg_created,
+        git_created,
+        jsonl_created,
+    };
+    let is_json = mode == Mode::Json;
+    let out = init_answer(
+        is_json,
+        target_beads.as_os_str().as_bytes(),
+        db_path.as_os_str().as_bytes(),
+        &prefix,
+        files,
+    );
+    if mode == Mode::Quiet {
+        return Some(0);
+    }
+    Some(match io::stdout().write_all(&out) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    })
+}

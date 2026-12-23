@@ -1,17 +1,18 @@
 # State of the port of beads_rattle
 
-Phase: the join of sixteen slices of a fleet (`slices/01` to `12`, `14` to `17`: text output, the options of the reads, settings, gates,
-links, figures, lint, labels, the swarm's commands, the options of `update` and `create`, the modes of `sync`, `capabilities`, `schema`,
-`query`, `doctor` without writing, TOON, help), at phase 4: all cases pass. Their planted wrong versions were stopped on the owner's order and
-only partly run (CHANGELOG). Slice 13 (`init`, `history`, `agents`, `upgrade`, `completions`) doesn't build yet.
+Phase: the join of all seventeen slices of a fleet (`slices/01` to `17`: text output, the options of the reads, settings, gates, links,
+figures, lint, labels, the swarm's commands, the options of `update` and `create`, the modes of `sync`, `init`, `history`, `agents`,
+`completions`, `capabilities`, `schema`, `query`, `doctor` without writing, TOON, help), at phase 4: all cases pass. Their planted wrong
+versions were stopped on the owner's order and only partly run (CHANGELOG). A second round of eleven slices (18 to 28) works on what is still
+refused, by number.
 
 Gates of the join, on the build host, on the code of the commit that wrote these lines:
 
 ```
-cases:               17745, of which the slices' new ones captured again in the joined tree, each 3 times with equal results
-check-spec:          ADMITTED, 85 modules, 11209 declarations, 0 refused; 7509 equations from goldens, and 12 facts about DISC-068
-build:               bazel build //...  exit 0
-conform (beads):     {"verdict": "PASS", "passed": 15894, "refused_as_agreed": 1851, "failed": 0, "unclear": 0, "pending": 0, "cases": 17745}
+cases:               18011, of which the slices' new ones captured again in the joined tree, each 3 times with equal results
+check-spec:          ADMITTED, 90 modules, 11604 declarations, 0 refused; 7691 equations from goldens, and 12 facts about DISC-068
+build:               bazel build //...  exit 0 (422 s)
+conform (beads):     {"verdict": "PASS", "passed": 16147, "refused_as_agreed": 1864, "failed": 0, "unclear": 0, "pending": 0, "cases": 18011}
 conform (beads.o3):  the same
 plant-bugs:          wrong specs of each slice, all caught, but 07 and 09 have none run; wrong cores and shells of 01, 02, 04, 05 and
                      17 in part, all caught; the rest not run, and the older lists not run again on the joined code

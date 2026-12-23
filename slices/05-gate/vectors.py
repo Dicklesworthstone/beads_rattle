@@ -156,6 +156,9 @@ def equation(name, arguments, text, case, is_agreed_refusal):
     # Plain-text -q drops stdout; @tty turns \n into \r\n (shell alone).
     if ("@tty" in arguments) or (is_quiet and not is_json):
         return None
+    # The format that a variable chooses is the shell's (slice 16): tested on the running program (join-7)
+    if any(w.startswith(("@BR_OUTPUT_FORMAT=", "@TOON_DEFAULT_FORMAT=")) for w in arguments):
+        return None
     no_db = "--no-db" in words
 
     if words[:2] == ["gate", "list"]:

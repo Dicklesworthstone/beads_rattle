@@ -1,0 +1,2103 @@
+//! S33.4..S33.8: `br history` (`list`, `diff`, `restore`, `prune`).
+
+use crate::answer::{hex_digit, push_always, push_count, push_name, push_number, push_plain, push_quoted};
+use crate::fields::find;
+use crate::json::{scan, split};
+use crate::rollup::one_more;
+use crate::starting::{copy_bytes, push_bytes};
+use crate::text::{at, behind, characters, front, is_digit, is_less, is_same, starts, within};
+use crate::{Count, Part, Token};
+
+ghost { use Rattle.beads_rattle.specs.History as twin };
+ghost { use Rattle.beads_rattle.specs.Dates as dates };
+ghost { use Rattle.beads_rattle.specs.Fields as fields_spec };
+ghost { use Rattle.beads_rattle.specs.Text as text_spec };
+ghost { use Rattle.beads_rattle.specs.Answer as answer };
+ghost { from Rattle.beads_rattle.types use history-DiffOp as DiffOpSpec };
+ghost { from native.Bool use eqb, leb, ltb };
+ghost { from native.List use get_elem?, get_or };
+ghost { from std.Logic use ◌⊎◌ };
+ghost { from text.TextBytes use bytes };
+
+#[derive(Clone, Drop)]
+pub struct ParsedName {
+    pub stem: Vec<u8>,
+    pub at: u64,
+    pub nanos: u64,
+    pub date_rfc: Vec<u8>,
+    pub date_txt: Vec<u8>,
+}
+
+#[derive(Clone, Drop)]
+pub struct MetaInfo {
+    pub target_path: Vec<u8>,
+    pub target_key: Vec<u8>,
+    pub protected: bool,
+    pub verified: bool,
+    pub is_relative: bool,
+    pub raw_path: Vec<u8>,
+}
+
+#[derive(Clone, Drop)]
+pub struct Backup {
+    pub name: Vec<u8>,
+    pub full_path: Vec<u8>,
+    pub target_path: Vec<u8>,
+    pub target_key: Vec<u8>,
+    pub size: u64,
+    pub meta_size: u64,
+    pub at: u64,
+    pub nanos: u64,
+    pub date_rfc: Vec<u8>,
+    pub date_txt: Vec<u8>,
+    pub protected: bool,
+    pub verified: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct DiffOp {
+    pub tag: u8,
+    pub old_start: u128,
+    pub old_len: u128,
+    pub new_start: u128,
+    pub new_len: u128,
+}
+
+#[derive(Drop)]
+pub struct PruneOut {
+    pub to_delete: Vec<Vec<u8>>,
+    pub deleted: usize,
+    pub out: Vec<u8>,
+}
+
+fn push_ops(out: &mut Vec<DiffOp>, more: &[DiffOp])
+    ensures { out.new ≡ out.old ++ more.now }
+{
+    out.extend_from_slice(more);
+}
+
+fn push_words(out: &mut Vec<Vec<u8>>, more: &[Vec<u8>])
+    ensures { out.new ≡ out.old ++ more.now }
+{
+    for w in more {
+        out.push(copy_bytes(w));
+    }
+}
+
+// ---- Terminal sanitization
+
+fn push_hex_minimal(out: &mut Vec<u8>, n: u8)
+    ensures { out.new ≡ out.old ++ twin.hex_minimal n }
+{
+    if n < 16 {
+        out.push(hex_digit(n));
+    } else {
+        out.push(hex_digit(n / 16));
+        out.push(hex_digit(n % 16));
+    }
+}
+
+fn push_escape_ctrl(out: &mut Vec<u8>, byte: u8)
+    ensures { out.new ≡ out.old ++ twin.escape_ctrl byte }
+{
+    if byte == 9 {
+        out.push(92);
+        out.push(116);
+    } else if byte == 10 {
+        out.push(92);
+        out.push(110);
+    } else if byte == 13 {
+        out.push(92);
+        out.push(114);
+    } else {
+        push_bytes(out, b"\\u{");
+        push_hex_minimal(out, byte);
+        out.push(125);
+    }
+}
+
+fn is_clean_ascii(preserve_layout: bool, byte: u8) -> bool
+    ensures { result ≡ twin.is_clean_ascii preserve_layout byte }
+{
+    (preserve_layout && (byte == 9 || byte == 10)) || (32 <= byte && byte != 127)
+}
+
+pub fn sanitize_terminal(preserve_layout: bool, text: &[u8]) -> Vec<u8>
+    ensures { result ≡ twin.sanitize_terminal preserve_layout text.now }
+{
+    let mut out = Vec::new();
+    let mut left = text;
+    'scan: while let [a, more @ ..] = left {
+        match more {
+            [b, rest @ ..] => {
+                if *a == 194 && within(128, 159, *b) {
+                    push_escape_ctrl(&mut out, *b);
+                    left = rest;
+                } else {
+                    if is_clean_ascii(preserve_layout, *a) {
+                        out.push(*a);
+                    } else {
+                        push_escape_ctrl(&mut out, *a);
+                    }
+                    left = more;
+                }
+            }
+            [] => {
+                if is_clean_ascii(preserve_layout, *a) {
+                    out.push(*a);
+                } else {
+                    push_escape_ctrl(&mut out, *a);
+                }
+                left = more;
+            }
+        }
+    }
+    out
+}
+
+// ---- S33.5: human-readable size formatting
+
+fn round_tenths(size: u64, denom: u64) -> u64
+    requires { (1024 ≤ denom) × (denom ≤ 1048576) }
+    ensures { result ≡ twin.round_tenths size denom }
+{
+    let whole = (size / denom) * 10 + (size % denom) * 10 / denom;
+    let rem2 = ((size % denom) * 10 % denom) * 2;
+    if denom < rem2 || (rem2 == denom && whole % 2 == 1) {
+        whole + 1
+    } else {
+        whole
+    }
+}
+
+fn push_format_tenths(out: &mut Vec<u8>, tenths: u64, unit: &[u8])
+    ensures { out.new ≡ out.old ++ twin.format_tenths tenths unit.now }
+{
+    push_number(out, tenths / 10);
+    out.push(46);
+    push_number(out, tenths % 10);
+    push_bytes(out, unit);
+}
+
+pub fn format_size(size: u64) -> Vec<u8>
+    ensures { result ≡ twin.format_size size }
+{
+    let mut out = Vec::new();
+    if size < 1024 {
+        push_number(&mut out, size);
+        push_bytes(&mut out, b" B");
+        return out;
+    }
+    if size < 1048576 {
+        push_format_tenths(&mut out, round_tenths(size, 1024), b" KB");
+        return out;
+    }
+    push_format_tenths(&mut out, round_tenths(size, 1048576), b" MB");
+    out
+}
+
+// ---- S33.4: backup filename parsing
+
+fn digits_count(text: &[u8]) -> usize
+    ensures { result ≡ twin.digits_count text.now }
+{
+    let mut count = 0usize;
+    for &byte in text {
+        if !is_digit(byte) {
+            return count;
+        }
+        count += 1;
+    }
+    count
+}
+
+fn push_two(out: &mut Vec<u8>, n: u32)
+    ensures { out.new ≡ out.old ++ dates.two n }
+{
+    out.push(48 + (n / 10 % 10) as u8);
+    out.push(48 + (n % 10) as u8);
+}
+
+fn push_three(out: &mut Vec<u8>, n: u64)
+    ensures { out.new ≡ out.old ++ twin.three_digits n }
+{
+    out.push(48 + (n / 100 % 10) as u8);
+    out.push(48 + (n / 10 % 10) as u8);
+    out.push(48 + (n % 10) as u8);
+}
+
+fn push_four(out: &mut Vec<u8>, n: u32)
+    ensures { out.new ≡ out.old ++ twin.four_digits n }
+{
+    out.push(48 + (n / 1000 % 10) as u8);
+    out.push(48 + (n / 100 % 10) as u8);
+    out.push(48 + (n / 10 % 10) as u8);
+    out.push(48 + (n % 10) as u8);
+}
+
+fn push_frac_rfc(out: &mut Vec<u8>, nanos: u64)
+    ensures { out.new ≡ out.old ++ twin.frac_rfc nanos }
+{
+    if nanos == 0 {
+        return;
+    }
+    out.push(46);
+    push_three(out, nanos / 1000000);
+    if nanos % 1000000 == 0 {
+        return;
+    }
+    push_three(out, nanos / 1000 % 1000);
+    if nanos % 1000 == 0 {
+        return;
+    }
+    push_three(out, nanos % 1000);
+}
+
+fn digit_u32(byte: u8) -> u32
+    ensures { result ≡ byte - 48 }
+    ensures small { result < 208 }
+{
+    byte.saturating_sub(48) as u32
+}
+
+fn pair_u32(text: &[u8], i: usize) -> u32
+    requires { i < 64 }
+    ensures { result ≡ dates.pair text.now i }
+    ensures small { result < 2288 }
+{
+    digit_u32(at(text, i)) * 10 + digit_u32(at(text, i + 1))
+}
+
+fn days_in_month(year: u32, month: u32) -> u32
+    ensures { result ≡ dates.days_in year month }
+{
+    if month == 2 {
+        if year % 4 == 0 && (0 < year % 100 || year % 400 == 0) { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+fn days_to_date(year: u32, month: u32, day: u32) -> u64
+    requires { (year ≤ 300000) × (month < 2 ^ 12) × (day < 2 ^ 12) }
+    ensures { result ≡ dates.days_to year month day }
+    ensures small { result < 2 ^ 32 }
+{
+    let y = if month < 3 { year + 399 } else { year + 400 } as u64;
+    let days = y * 365 + y / 4 - y / 100 + y / 400;
+    days + (153 * ((month as u64 + 9) % 12) + 2) / 5 + day.saturating_sub(1) as u64
+}
+
+fn number_on_u64(text: &[u8]) -> u64
+    ensures { result ≡ text_spec.number_on 0 text.now }
+{
+    let mut n = 0u64;
+    for &byte in text {
+        if !is_digit(byte) {
+            return u64::MAX;
+        }
+        n = n.saturating_mul(10).saturating_add(byte.saturating_sub(48) as u64);
+    }
+    n
+}
+
+fn is_collision_tail(tail: &[u8]) -> bool
+    ensures { result ≡ twin.is_collision_tail tail.now }
+{
+    match tail {
+        [] => true,
+        [byte, rest @ ..] => {
+            let d = digits_count(rest);
+            *byte == 46 && 0 < d && d == rest.len()
+        }
+    }
+}
+
+fn has_when_tail(tail: &[u8]) -> bool
+    ensures { result ≡ twin.has_when_tail tail.now }
+{
+    match tail {
+        [] => true,
+        [byte, rest @ ..] => {
+            if *byte == 95 {
+                let d = digits_count(rest);
+                1 <= d && d <= 9 && is_collision_tail(behind(rest, d))
+            } else {
+                is_collision_tail(tail)
+            }
+        }
+    }
+}
+
+fn nanos_from_tail(tail: &[u8]) -> u64
+    ensures { result ≡ twin.nanos_from_tail tail.now }
+{
+    match tail {
+        [byte, rest @ ..] if *byte == 95 => number_on_u64(front(rest, digits_count(rest))),
+        _ => 0,
+    }
+}
+
+fn format_date_rfc(year: u32, month: u32, day: u32, hour: u32, minute: u32, second: u32, nanos: u64) -> Vec<u8>
+    ensures {
+        result ≡ twin.four_digits year ++ 45 ∷ dates.two month ++ 45 ∷ dates.two day ++ 84 ∷ dates.two hour
+            ++ 58 ∷ dates.two minute ++ 58 ∷ dates.two second ++ twin.frac_rfc nanos ++ bytes "+00:00"
+    }
+{
+    let mut out = Vec::new();
+    push_four(&mut out, year);
+    out.push(45);
+    push_two(&mut out, month);
+    out.push(45);
+    push_two(&mut out, day);
+    out.push(84);
+    push_two(&mut out, hour);
+    out.push(58);
+    push_two(&mut out, minute);
+    out.push(58);
+    push_two(&mut out, second);
+    push_frac_rfc(&mut out, nanos);
+    push_bytes(&mut out, b"+00:00");
+    out
+}
+
+fn format_date_txt(year: u32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> Vec<u8>
+    ensures {
+        result ≡ twin.four_digits year ++ 45 ∷ dates.two month ++ 45 ∷ dates.two day ++ 32 ∷ dates.two hour
+            ++ 58 ∷ dates.two minute ++ 58 ∷ dates.two second ++ bytes " UTC"
+    }
+{
+    let mut out = Vec::new();
+    push_four(&mut out, year);
+    out.push(45);
+    push_two(&mut out, month);
+    out.push(45);
+    push_two(&mut out, day);
+    out.push(32);
+    push_two(&mut out, hour);
+    out.push(58);
+    push_two(&mut out, minute);
+    out.push(58);
+    push_two(&mut out, second);
+    push_bytes(&mut out, b" UTC");
+    out
+}
+
+fn is_valid_when_prefix(rest: &[u8]) -> bool
+    ensures {
+        result ≡ (leb 15 (length rest.now)
+            && eqb (twin.digits_count (take 8 rest.now)) 8
+            && eqb (get_or rest.now 8 0) 95
+            && eqb (twin.digits_count (take 6 (drop 9 rest.now))) 6
+            && twin.has_when_tail (drop 15 rest.now))
+    }
+{
+    15 <= rest.len()
+        && digits_count(front(rest, 8)) == 8
+        && at(rest, 8) == 95
+        && digits_count(front(behind(rest, 9), 6)) == 6
+        && has_when_tail(behind(rest, 15))
+}
+
+fn is_valid_when_clock(year: u32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> bool
+    ensures {
+        result ≡ (text_spec.within 1 12 month
+            && text_spec.within 1 (dates.days_in year month) day
+            && leb hour 23
+            && leb minute 59
+            && leb second 59)
+    }
+{
+    1 <= month
+        && month <= 12
+        && 1 <= day
+        && day <= days_in_month(year, month)
+        && hour <= 23
+        && minute <= 59
+        && second <= 59
+}
+
+fn make_parsed_when(stem: &[u8], rest: &[u8]) -> Option<ParsedName>
+    ensures { result ≡ twin.make_parsed_when stem.now rest.now }
+{
+    let year = pair_u32(rest, 0) * 100 + pair_u32(rest, 2);
+    let month = pair_u32(rest, 4);
+    let day = pair_u32(rest, 6);
+    let hour = pair_u32(rest, 9);
+    let minute = pair_u32(rest, 11);
+    let second = pair_u32(rest, 13);
+    if !is_valid_when_prefix(rest) || !is_valid_when_clock(year, month, day, hour, minute, second) {
+        return None;
+    }
+    let nanos = nanos_from_tail(behind(rest, 15));
+    let at_sec = days_to_date(year, month, day) * 86400 + hour as u64 * 3600 + minute as u64 * 60 + second as u64;
+    Some(ParsedName {
+        stem: copy_bytes(stem),
+        at: at_sec,
+        nanos,
+        date_rfc: format_date_rfc(year, month, day, hour, minute, second, nanos),
+        date_txt: format_date_txt(year, month, day, hour, minute, second),
+    })
+}
+
+fn find_stem_dot(base: &[u8]) -> Option<ParsedName>
+    requires { 1 ≤ length base.now }
+    ensures { result ≡ twin.find_stem_dot base.now 1 (drop 1 base.now) }
+{
+    let (mut left, mut dot) = (behind(base, 1), 1usize);
+    'scan: while let [byte, rest @ ..] = left {
+        if *byte == 46 {
+            if let Some(p) = make_parsed_when(front(base, dot), rest) {
+                return Some(p);
+            }
+        }
+        dot += 1;
+        left = rest;
+    }
+    None
+}
+
+pub fn parse_backup_name(name: &[u8]) -> Option<ParsedName>
+    ensures { result ≡ twin.parse_backup_name name.now }
+{
+    if 7 <= name.len() && is_same(behind(name, name.len() - 6), b".jsonl") {
+        find_stem_dot(front(name, name.len() - 6))
+    } else {
+        None
+    }
+}
+
+// ---- Sidecar metadata parsing
+
+fn has_dotdot_comp(path: &[u8]) -> bool
+    ensures { result ≡ twin.has_dotdot_comp true path.now }
+{
+    let (mut left, mut at_start) = (path, true);
+    'scan: while let [a, rest @ ..] = left {
+        if at_start && *a == 46 && starts(b".", rest) && (behind(rest, 1).len() == 0 || at(rest, 1) == 47) {
+            return true;
+        }
+        at_start = *a == 47;
+        left = rest;
+    }
+    false
+}
+
+fn is_safe_rel_path(path: &[u8]) -> bool
+    ensures { result ≡ twin.is_safe_rel_path path.now }
+{
+    at(path, 0) != 47 && !has_dotdot_comp(path)
+}
+
+pub fn join_path(dir: &[u8], rel: &[u8]) -> Vec<u8>
+    ensures { result ≡ twin.join_path dir.now rel.now }
+{
+    if rel.len() == 0 {
+        return dir.to_vec();
+    }
+    if dir.len() == 0 {
+        return rel.to_vec();
+    }
+    let mut out = dir.to_vec();
+    out.push(47);
+    push_bytes(&mut out, rel);
+    out
+}
+
+fn is_valid_protected(tokens: &[Token]) -> bool
+    ensures { result ≡ twin.is_valid_protected tokens.now }
+{
+    match tokens {
+        [] | [Token::Yes] | [Token::No] => true,
+        _ => false,
+    }
+}
+
+fn is_valid_sha(tokens: &[Token]) -> bool
+    ensures { result ≡ twin.is_valid_sha tokens.now }
+{
+    match tokens {
+        [] | [Token::Null] | [Token::Text(_)] => true,
+        _ => false,
+    }
+}
+
+fn bool_of_tokens(tokens: &[Token]) -> bool
+    ensures { result ≡ twin.bool_of_tokens tokens.now }
+{
+    match tokens {
+        [Token::Yes] => true,
+        _ => false,
+    }
+}
+
+fn clone_token(tok: &Token) -> Token
+    ensures { result ≡ tok.now }
+{
+    match tok {
+        Token::Mark(b) => Token::Mark(*b),
+        Token::Text(t) => Token::Text(copy_bytes(t)),
+        Token::Number(n) => Token::Number(copy_bytes(n)),
+        Token::Yes => Token::Yes,
+        Token::No => Token::No,
+        Token::Null => Token::Null,
+    }
+}
+
+fn copy_tokens(tokens: &[Token]) -> Vec<Token>
+    ensures { result ≡ tokens.now }
+{
+    let mut out = Vec::new();
+    for tok in tokens {
+        out.push(clone_token(tok));
+    }
+    out
+}
+
+fn only_token(tokens: &[Token]) -> Token
+    ensures { result ≡ fields_spec.only tokens.now }
+{
+    match tokens {
+        [] => Token::Mark(0),
+        [tok, rest @ ..] => match rest {
+            [] => clone_token(tok),
+            [_, ..] => Token::Mark(0),
+        },
+    }
+}
+
+fn meta_from_target(beads_dir: &[u8], protected: bool, kind_tok: Token, path_tok: Token) -> Option<MetaInfo>
+    ensures { result ≡ twin.meta_from_target beads_dir.now protected kind_tok path_tok }
+{
+    match (kind_tok, path_tok) {
+        (Token::Text(kind), Token::Text(path)) => {
+            if is_same(&kind, b"relative") {
+                if is_safe_rel_path(&path) {
+                    let mut key = b"relative:".to_vec();
+                    push_bytes(&mut key, &path);
+                    Some(MetaInfo {
+                        target_path: join_path(beads_dir, &path),
+                        target_key: key,
+                        protected,
+                        verified: true,
+                        is_relative: true,
+                        raw_path: path,
+                    })
+                } else {
+                    None
+                }
+            } else if is_same(&kind, b"absolute") {
+                let mut key = b"absolute:".to_vec();
+                push_bytes(&mut key, &path);
+                Some(MetaInfo {
+                    target_path: path.clone(),
+                    target_key: key,
+                    protected,
+                    verified: true,
+                    is_relative: false,
+                    raw_path: path,
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn meta_from_target_parts(beads_dir: &[u8], protected: bool, tparts: Option<Vec<Part>>) -> Option<MetaInfo>
+    ensures { result ≡ twin.meta_from_target_parts beads_dir.now protected tparts }
+{
+    match tparts {
+        None => None,
+        Some(parts) => meta_from_target(
+            beads_dir,
+            protected,
+            only_token(find(b"kind", &parts)),
+            only_token(find(b"path", &parts)),
+        ),
+    }
+}
+
+fn meta_from_parts(beads_dir: &[u8], parts: Option<Vec<Part>>) -> Option<MetaInfo>
+    ensures { result ≡ twin.meta_from_parts beads_dir.now parts }
+{
+    match parts {
+        None => None,
+        Some(ps) => {
+            let prot_toks = find(b"protected", &ps);
+            let sha_toks = find(b"raw_sha256", &ps);
+            if is_valid_protected(prot_toks) && is_valid_sha(sha_toks) {
+                meta_from_target_parts(beads_dir, bool_of_tokens(prot_toks), split(copy_tokens(find(b"target", &ps))))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+pub fn parse_meta_json(beads_dir: &[u8], text: &[u8]) -> Option<MetaInfo>
+    ensures { result ≡ twin.parse_meta_json beads_dir.now text.now }
+{
+    match scan(text) {
+        None => None,
+        Some(tokens) => meta_from_parts(beads_dir, split(tokens)),
+    }
+}
+
+pub fn meta_for_list(beads_dir: &[u8], backup_name: &[u8], stem: &[u8], meta_text: &Option<Vec<u8>>) -> MetaInfo
+    ensures { result ≡ twin.meta_for_list beads_dir.now backup_name.now stem.now meta_text.now }
+{
+    match meta_text {
+        None => {
+            let mut raw = stem.to_vec();
+            push_bytes(&mut raw, b".jsonl");
+            let mut key = b"relative:".to_vec();
+            push_bytes(&mut key, stem);
+            push_bytes(&mut key, b".jsonl");
+            MetaInfo {
+                target_path: join_path(beads_dir, &raw),
+                target_key: key,
+                protected: false,
+                verified: false,
+                is_relative: true,
+                raw_path: raw,
+            }
+        }
+        Some(text) => match parse_meta_json(beads_dir, text) {
+            Some(info) => info,
+            None => {
+                let mut tpath = b"<invalid metadata: ".to_vec();
+                push_bytes(&mut tpath, backup_name);
+                tpath.push(62);
+                let mut key = b"invalid-metadata:".to_vec();
+                push_bytes(&mut key, backup_name);
+                MetaInfo {
+                    target_path: tpath,
+                    target_key: key,
+                    protected: false,
+                    verified: false,
+                    is_relative: false,
+                    raw_path: Vec::new(),
+                }
+            }
+        },
+    }
+}
+
+// ---- S33.4..S33.5: history list sorting and rendering
+
+fn is_newer_by_name(a: &Backup, b: &Backup) -> bool
+    ensures { result ≡ twin.is_newer_by_name a.now b.now }
+{
+    b.at < a.at || (a.at == b.at && (b.nanos < a.nanos || (a.nanos == b.nanos && is_less(&b.name, &a.name))))
+}
+
+fn insert_by_name(item: Backup, list: &mut Vec<Backup>)
+    ensures { list.new ≡ twin.insert_by_name item list.old }
+{
+    let mut i = 0usize;
+    'pos: while i < list.len() {
+        if is_newer_by_name(&item, &list[i]) {
+            break;
+        }
+        i += 1;
+    }
+    list.insert(i, item);
+}
+
+fn sort_by_name(backups: &[Backup]) -> Vec<Backup>
+    ensures { result ≡ twin.sort_by_name backups.now }
+{
+    let mut out = Vec::new();
+    let mut i = backups.len();
+    'back: while 0 < i {
+        i -= 1;
+        insert_by_name(backups[i].clone(), &mut out);
+    }
+    out
+}
+
+fn push_list_json_row(out: &mut Vec<u8>, one: &Backup)
+    ensures {
+        out.new ≡ out.old ++ bytes "{\"filename\":" ++ answer.quoted one.now.name
+            ++ answer.always (bytes "target") one.now.target_path
+            ++ answer.plain (bytes "size_bytes") (answer.of_natural one.now.size)
+            ++ answer.always (bytes "size") (twin.format_size one.now.size)
+            ++ answer.always (bytes "timestamp") one.now.date_rfc ++ [ 125 ]
+    }
+{
+    push_bytes(out, b"{\"filename\":");
+    push_quoted(out, &one.name);
+    push_always(out, b"target", &one.target_path);
+    push_count(out, b"size_bytes", one.size);
+    push_always(out, b"size", &format_size(one.size));
+    push_always(out, b"timestamp", &one.date_rfc);
+    out.push(125);
+}
+
+fn push_list_json_rows(out: &mut Vec<u8>, backups: &[Backup])
+    ensures { out.new ≡ out.old ++ twin.list_json_rows true backups.now }
+{
+    let mut is_first = true;
+    for one in backups {
+        if !is_first {
+            out.push(44);
+        }
+        is_first = false;
+        push_list_json_row(out, one);
+    }
+}
+
+fn list_json(history_dir: &[u8], sorted: &[Backup]) -> Vec<u8>
+    ensures { result ≡ twin.list_json history_dir.now sorted.now }
+{
+    let mut out = Vec::new();
+    push_bytes(&mut out, b"{\"directory\":");
+    push_quoted(&mut out, history_dir);
+    push_count(&mut out, b"count", sorted.len() as u64);
+    push_bytes(&mut out, b",\"backups\":[");
+    push_list_json_rows(&mut out, sorted);
+    push_bytes(&mut out, b"]}\n");
+    out
+}
+
+fn push_repeat_byte(out: &mut Vec<u8>, mut count: usize, byte: u8)
+    ensures { out.new ≡ out.old ++ twin.repeat_byte count byte }
+{
+    'rep: while 0 < count {
+        out.push(byte);
+        count -= 1;
+    }
+}
+
+fn push_pad_right(out: &mut Vec<u8>, width: usize, text: &[u8])
+    ensures { out.new ≡ out.old ++ twin.pad_right width text.now }
+{
+    push_bytes(out, text);
+    push_repeat_byte(out, width.saturating_sub(characters(text)), 32);
+}
+
+fn push_list_text_rows(out: &mut Vec<u8>, backups: &[Backup])
+    ensures { out.new ≡ out.old ++ twin.list_text_rows backups.now }
+{
+    for one in backups {
+        push_pad_right(out, 30, &sanitize_terminal(false, &one.name));
+        out.push(32);
+        push_pad_right(out, 36, &sanitize_terminal(false, &one.target_path));
+        out.push(32);
+        push_pad_right(out, 10, &format_size(one.size));
+        out.push(32);
+        push_pad_right(out, 20, &one.date_txt);
+        out.push(10);
+    }
+}
+
+fn list_text(history_dir: &[u8], sorted: &[Backup]) -> Vec<u8>
+    ensures { result ≡ twin.list_text history_dir.now sorted.now }
+{
+    let mut out = Vec::new();
+    if sorted.len() == 0 {
+        push_bytes(&mut out, b"No backups found in ");
+        push_bytes(&mut out, &sanitize_terminal(false, history_dir));
+        out.push(10);
+        return out;
+    }
+    push_bytes(&mut out, b"Backups in ");
+    push_bytes(&mut out, &sanitize_terminal(false, history_dir));
+    push_bytes(&mut out, b":\n");
+    push_pad_right(&mut out, 30, b"FILENAME");
+    out.push(32);
+    push_pad_right(&mut out, 36, b"TARGET");
+    out.push(32);
+    push_pad_right(&mut out, 10, b"SIZE");
+    out.push(32);
+    push_pad_right(&mut out, 20, b"TIMESTAMP");
+    out.push(10);
+    push_repeat_byte(&mut out, 100, 45);
+    out.push(10);
+    push_list_text_rows(&mut out, sorted);
+    out
+}
+
+pub fn list_answer(is_json: bool, history_dir: &[u8], backups: &[Backup]) -> Vec<u8>
+    ensures { result ≡ twin.list_answer is_json history_dir.now backups.now }
+{
+    let sorted = sort_by_name(backups);
+    if is_json {
+        list_json(history_dir, &sorted)
+    } else {
+        list_text(history_dir, &sorted)
+    }
+}
+
+// ---- S33.6: history diff
+
+pub fn diff_json(
+    backup: &[u8],
+    current: &[u8],
+    identical: bool,
+    diff_avail: bool,
+    cur_size: u64,
+    bak_size: u64,
+) -> Vec<u8>
+    ensures { result ≡ twin.diff_json backup.now current.now identical diff_avail cur_size bak_size }
+{
+    let mut out = Vec::new();
+    push_bytes(&mut out, b"{\"action\":\"diff\"");
+    push_always(&mut out, b"backup", backup);
+    push_always(&mut out, b"current", current);
+    push_always(&mut out, b"status", if identical { b"identical" } else { b"different" });
+    push_plain(&mut out, b"diff_available", if diff_avail { b"true" } else { b"false" });
+    if diff_avail {
+        push_plain(&mut out, b"current_size_bytes", b"null");
+        push_plain(&mut out, b"backup_size_bytes", b"null");
+    } else {
+        push_count(&mut out, b"current_size_bytes", cur_size);
+        push_count(&mut out, b"backup_size_bytes", bak_size);
+    }
+    push_bytes(&mut out, &[125, 10]);
+    out
+}
+
+fn push_diff_header(out: &mut Vec<u8>, cur_name: &[u8], bak_name: &[u8])
+    ensures { out.new ≡ out.old ++ twin.diff_header_line cur_name.now bak_name.now }
+{
+    push_bytes(out, b"Diffing current ");
+    push_bytes(out, &sanitize_terminal(false, cur_name));
+    push_bytes(out, b" vs ");
+    push_bytes(out, &sanitize_terminal(false, bak_name));
+    push_bytes(out, b"...\n");
+}
+
+pub fn diff_fallback_text(
+    cur_name: &[u8],
+    bak_name: &[u8],
+    identical: bool,
+    too_large: bool,
+    cur_size: u64,
+    bak_size: u64,
+) -> Vec<u8>
+    ensures { result ≡ twin.diff_fallback_text cur_name.now bak_name.now identical too_large cur_size bak_size }
+{
+    let mut out = Vec::new();
+    push_diff_header(&mut out, cur_name, bak_name);
+    push_bytes(&mut out, if identical { b"Files are byte-identical." } else { b"Files differ." });
+    push_bytes(&mut out, b" Text diff unavailable: ");
+    if too_large {
+        push_bytes(&mut out, b"one or both files exceed the text diff size limit");
+    } else {
+        push_bytes(&mut out, b"one or both files are not valid UTF-8");
+    }
+    push_bytes(&mut out, b". Current size: ");
+    push_bytes(&mut out, &format_size(cur_size));
+    push_bytes(&mut out, b"; backup size: ");
+    push_bytes(&mut out, &format_size(bak_size));
+    push_bytes(&mut out, b".\n");
+    out
+}
+
+// ---- Myers + compact + unified diff
+
+fn split_lines(text: &[u8]) -> Vec<Vec<u8>>
+    ensures { result ≡ twin.split_lines text.now }
+{
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    let mut left = text;
+    'scan: while let [a, more @ ..] = left {
+        match more {
+            [] => {
+                cur.push(*a);
+                out.push(cur);
+                cur = Vec::new();
+                left = more;
+            }
+            [b, rest @ ..] => {
+                if *a == 10 {
+                    cur.push(10);
+                    out.push(cur);
+                    cur = Vec::new();
+                    left = more;
+                } else if *a == 13 {
+                    if *b == 10 {
+                        cur.push(13);
+                        cur.push(10);
+                        out.push(cur);
+                        cur = Vec::new();
+                        left = rest;
+                    } else {
+                        cur.push(13);
+                        out.push(cur);
+                        cur = Vec::new();
+                        left = more;
+                    }
+                } else {
+                    cur.push(*a);
+                    left = more;
+                }
+            }
+        }
+    }
+    if cur.len() != 0 {
+        out.push(cur);
+    }
+    out
+}
+
+fn line_at<'a>(lines: &'a [Vec<u8>], idx: u128) -> &'a [u8]
+    ensures { result.now ≡ get_or lines.now idx [] }
+{
+    if idx < lines.len() as u128 {
+        &lines[idx as usize]
+    } else {
+        &[]
+    }
+}
+
+fn line_eq_at(old: &[Vec<u8>], new: &[Vec<u8>], i: u128, j: u128) -> bool
+    ensures { result ≡ twin.line_eq_at old.now new.now i j }
+{
+    is_same(line_at(old, i), line_at(new, j))
+}
+
+fn v_get(v: &[u128], idx: u128) -> u128
+    ensures { result ≡ get_or v.now idx 0 }
+{
+    if idx < v.len() as u128 {
+        v[idx as usize]
+    } else {
+        0
+    }
+}
+
+fn v_set(v: &mut Vec<u128>, idx: u128, val: u128)
+    ensures { v.new ≡ twin.set_nat idx val v.old }
+{
+    if idx < v.len() as u128 {
+        v[idx as usize] = val;
+    }
+}
+
+fn prefix_len_at(mut fuel: usize, old: &[Vec<u8>], new: &[Vec<u8>], mut o0: usize, o1: usize, mut n0: usize, n1: usize) -> usize
+    ensures { result ≡ twin.prefix_len_at fuel old.now new.now o0 o1 n0 n1 }
+    ensures fits { ((o0 + result ≤ o1) ⊎ (result ≡ 0)) × ((n0 + result ≤ n1) ⊎ (result ≡ 0)) × (result ≤ fuel) }
+{
+    let mut acc = 0usize;
+    'steps: while 0 < fuel {
+        if o0 < o1 && n0 < n1 && line_eq_at(old, new, o0 as u128, n0 as u128) {
+            o0 += 1;
+            n0 += 1;
+            acc += 1;
+            fuel -= 1;
+        } else {
+            return acc;
+        }
+    }
+    acc
+}
+
+fn suffix_len_at(mut fuel: usize, old: &[Vec<u8>], new: &[Vec<u8>], o0: usize, mut o1: usize, n0: usize, mut n1: usize) -> usize
+    ensures { result ≡ twin.suffix_len_at fuel old.now new.now o0 o1 n0 n1 }
+    ensures fits { ((o0 + result ≤ o1) ⊎ (result ≡ 0)) × ((n0 + result ≤ n1) ⊎ (result ≡ 0)) × (result ≤ fuel) }
+{
+    let mut acc = 0usize;
+    'steps: while 0 < fuel {
+        if o0 < o1 && n0 < n1 && line_eq_at(old, new, (o1 - 1) as u128, (n1 - 1) as u128) {
+            o1 -= 1;
+            n1 -= 1;
+            acc += 1;
+            fuel -= 1;
+        } else {
+            return acc;
+        }
+    }
+    acc
+}
+
+fn snake_fwd(
+    mut fuel: usize,
+    old: &[Vec<u8>],
+    new: &[Vec<u8>],
+    o0: usize,
+    o1: usize,
+    n0: usize,
+    n1: usize,
+    mut x: u128,
+    mut y: u128,
+) -> u128
+    ensures { result ≡ twin.snake_fwd fuel old.now new.now o0 o1 n0 n1 x y }
+    ensures bound { (result ≤ x) ⊎ (result ≤ o1 - o0) }
+{
+    'steps: while 0 < fuel {
+        if x < o1.saturating_sub(o0) as u128
+            && y < n1.saturating_sub(n0) as u128
+            && line_eq_at(old, new, o0 as u128 + x, n0 as u128 + y)
+        {
+            x += 1;
+            y += 1;
+            fuel -= 1;
+        } else {
+            return x;
+        }
+    }
+    x
+}
+
+fn snake_bwd(
+    mut fuel: usize,
+    old: &[Vec<u8>],
+    new: &[Vec<u8>],
+    o0: usize,
+    o1: usize,
+    n0: usize,
+    n1: usize,
+    mut x: u128,
+    mut y: u128,
+) -> u128
+    ensures { result ≡ twin.snake_bwd fuel old.now new.now o0 o1 n0 n1 x y }
+    ensures bound { (result ≤ x) ⊎ (result ≤ o1 - o0) }
+{
+    'steps: while 0 < fuel {
+        if x < o1.saturating_sub(o0) as u128
+            && y < n1.saturating_sub(n0) as u128
+            && line_eq_at(
+                old,
+                new,
+                (o1 as u128).saturating_sub(1).saturating_sub(x),
+                (n1 as u128).saturating_sub(1).saturating_sub(y),
+            )
+        {
+            x += 1;
+            y += 1;
+            fuel -= 1;
+        } else {
+            return x;
+        }
+    }
+    x
+}
+
+fn myers_pick_x(steps: usize, d: usize, off: usize, idx: u128, v: &[u128]) -> u128
+    requires { (idx < 2 ^ 120) × ((i : ℕ) → get_or v.now i 0 < 2 ^ 120) }
+    ensures { result ≡ twin.myers_pick_x steps d off idx v.now }
+    ensures bound { (c : ℕ) → ((i : ℕ) → get_or v.now i 0 ≤ c) → result ≤ c + 1 }
+{
+    let prev = v_get(v, idx.saturating_sub(1));
+    let next = v_get(v, idx + 1);
+    if steps == 0 || (idx != off as u128 + d as u128 && prev < next) {
+        next
+    } else {
+        prev + 1
+    }
+}
+
+fn myers_fwd(
+    mut steps: usize,
+    d: usize,
+    off: usize,
+    odd: bool,
+    old: &[Vec<u8>],
+    new: &[Vec<u8>],
+    o0: usize,
+    o1: usize,
+    n0: usize,
+    n1: usize,
+    mut idx: u128,
+    mut vf: Vec<u128>,
+    vb: &[u128],
+) -> Result<Vec<u128>, DiffOp>
+    requires {
+        (idx < 2 ^ 100)
+            × (o1 - o0 < 2 ^ 59)
+            × (steps < 2 ^ 60)
+            × ((i : ℕ) → get_or vf i 0 + steps < 2 ^ 120)
+            × ((i : ℕ) → get_or vb.now i 0 < 2 ^ 120)
+    }
+    ensures { result ≡ twin.myers_fwd steps d off odd old.now new.now o0 o1 n0 n1 idx vf vb.now }
+    ensures bound { (v : _) (c : ℕ) → result ≡ Ok v → (o1 - o0 ≤ c) → ((i : ℕ) → get_or vf i 0 ≤ c) → (i : ℕ) → get_or v i 0 ≤ c + steps }
+{
+    let o_len = o1.saturating_sub(o0);
+    let n_len = n1.saturating_sub(n0);
+    'steps: while 0 < steps {
+        steps -= 1;
+        let x0 = myers_pick_x(steps, d, off, idx, &vf);
+        let y0 = (x0 + off as u128).saturating_sub(idx);
+        let x1 = snake_fwd(o_len, old, new, o0, o1, n0, n1, x0, y0);
+        let rk = (2 * off as u128 + o_len as u128).saturating_sub(n_len as u128 + idx);
+        let lim = (o_len as u128 + off as u128 + d as u128).saturating_sub(1);
+        let bv = v_get(vb, rk);
+        if odd
+            && 0 < d
+            && o_len as u128 + off as u128 + 1 <= n_len as u128 + idx + d as u128
+            && n_len as u128 + idx <= lim
+            && o_len as u128 <= bv + x1
+        {
+            return Err(DiffOp {
+                tag: 0,
+                old_start: x1,
+                old_len: 0,
+                new_start: (x1 + off as u128).saturating_sub(idx),
+                new_len: 0,
+            });
+        }
+        v_set(&mut vf, idx, x1);
+        idx = idx.saturating_sub(2);
+    }
+    Ok(vf)
+}
+
+fn myers_bwd(
+    mut steps: usize,
+    d: usize,
+    off: usize,
+    odd: bool,
+    old: &[Vec<u8>],
+    new: &[Vec<u8>],
+    o0: usize,
+    o1: usize,
+    n0: usize,
+    n1: usize,
+    mut idx: u128,
+    vf: &[u128],
+    mut vb: Vec<u128>,
+) -> Result<Vec<u128>, DiffOp>
+    requires {
+        (idx < 2 ^ 100)
+            × (o1 - o0 < 2 ^ 59)
+            × (steps < 2 ^ 60)
+            × ((i : ℕ) → get_or vf.now i 0 < 2 ^ 120)
+            × ((i : ℕ) → get_or vb i 0 + steps < 2 ^ 120)
+    }
+    ensures { result ≡ twin.myers_bwd steps d off odd old.now new.now o0 o1 n0 n1 idx vf.now vb }
+    ensures bound { (v : _) (c : ℕ) → result ≡ Ok v → (o1 - o0 ≤ c) → ((i : ℕ) → get_or vb i 0 ≤ c) → (i : ℕ) → get_or v i 0 ≤ c + steps }
+{
+    let o_len = o1.saturating_sub(o0);
+    let n_len = n1.saturating_sub(n0);
+    'steps: while 0 < steps {
+        steps -= 1;
+        let x0 = myers_pick_x(steps, d, off, idx, &vb);
+        let y0 = (x0 + off as u128).saturating_sub(idx);
+        let x1 = snake_bwd(o_len, old, new, o0, o1, n0, n1, x0, y0);
+        let rk = (2 * off as u128 + o_len as u128).saturating_sub(n_len as u128 + idx);
+        let vx = v_get(vf, rk);
+        if !odd
+            && o_len as u128 + off as u128 <= n_len as u128 + idx + d as u128
+            && n_len as u128 + idx <= o_len as u128 + off as u128 + d as u128
+            && o_len as u128 <= vx + x1
+        {
+            return Err(DiffOp {
+                tag: 0,
+                old_start: vx,
+                old_len: 0,
+                new_start: (vx + off as u128).saturating_sub(rk),
+                new_len: 0,
+            });
+        }
+        v_set(&mut vb, idx, x1);
+        idx = idx.saturating_sub(2);
+    }
+    Ok(vb)
+}
+
+fn zero_vec(mut count: usize) -> Vec<u128>
+    ensures { result ≡ twin.repeat_byte count 0 }
+{
+    let mut out = Vec::new();
+    'rep: while 0 < count {
+        out.push(0);
+        count -= 1;
+    }
+    out
+}
+
+fn find_middle_snake(old: &[Vec<u8>], new: &[Vec<u8>], o0: usize, o1: usize, n0: usize, n1: usize) -> Option<DiffOp>
+    requires { (o1 ≤ length old.now) × (n1 ≤ length new.now) × (length old.now < 2 ^ 59) × (length new.now < 2 ^ 59) }
+    ensures { result ≡ twin.find_middle_snake old.now new.now o0 o1 n0 n1 }
+{
+    let o_len = o1.saturating_sub(o0);
+    let n_len = n1.saturating_sub(n0);
+    let off = (o_len + n_len + 1) / 2 + 1;
+    let odd = (o_len + n_len) % 2 == 1;
+    let mut vf = zero_vec(2 * off + 1);
+    let mut vb = zero_vec(2 * off + 1);
+    let mut left = off;
+    let mut d = 0usize;
+    'rounds: while 0 < left {
+        match myers_fwd(d + 1, d, off, odd, old, new, o0, o1, n0, n1, off as u128 + d as u128, vf, &vb) {
+            Err(op) => return Some(op),
+            Ok(vf2) => {
+                match myers_bwd(d + 1, d, off, odd, old, new, o0, o1, n0, n1, off as u128 + d as u128, &vf2, vb) {
+                    Err(op) => return Some(op),
+                    Ok(vb2) => {
+                        vf = vf2;
+                        vb = vb2;
+                        d += 1;
+                        left -= 1;
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn conquer_mid(fuel: usize, old: &[Vec<u8>], new: &[Vec<u8>], po0: usize, so1: usize, pn0: usize, sn1: usize) -> Vec<DiffOp>
+    requires { (po0 ≤ so1) × (so1 ≤ length old.now) × (pn0 ≤ sn1) × (sn1 ≤ length new.now) × (length old.now < 2 ^ 59) × (length new.now < 2 ^ 59) }
+    ensures {
+        result ≡ cond (eqb po0 so1 && ltb pn0 sn1)
+            [ record { tag = 2; old_start = po0; old_len = 0; new_start = pn0; new_len = sn1 - pn0 } ]
+            (cond (eqb pn0 sn1 && ltb po0 so1)
+                [ record { tag = 1; old_start = po0; old_len = so1 - po0; new_start = pn0; new_len = 0 } ]
+                (cond (ltb po0 so1 && ltb pn0 sn1)
+                    (let found = twin.find_middle_snake old.now new.now po0 so1 pn0 sn1 in
+                     cond (twin.is_some_op found)
+                        (let m = twin.unwrap_op found in
+                         let sx = po0 + text_spec.least m.old_start (so1 - po0) in
+                         let sy = pn0 + text_spec.least m.new_start (sn1 - pn0) in
+                         twin.conquer fuel old.now new.now po0 sx pn0 sy ++ twin.conquer fuel old.now new.now sx so1 sy sn1)
+                        [ record { tag = 1; old_start = po0; old_len = so1 - po0; new_start = pn0; new_len = 0 },
+                          record { tag = 2; old_start = so1; old_len = 0; new_start = pn0; new_len = sn1 - pn0 } ])
+                    []))
+    }
+{
+    let mut out = Vec::new();
+    if po0 == so1 && pn0 < sn1 {
+        out.push(DiffOp { tag: 2, old_start: po0 as u128, old_len: 0, new_start: pn0 as u128, new_len: (sn1 - pn0) as u128 });
+        return out;
+    }
+    if pn0 == sn1 && po0 < so1 {
+        out.push(DiffOp { tag: 1, old_start: po0 as u128, old_len: (so1 - po0) as u128, new_start: pn0 as u128, new_len: 0 });
+        return out;
+    }
+    if po0 < so1 && pn0 < sn1 {
+        match find_middle_snake(old, new, po0, so1, pn0, sn1) {
+            Some(m) => {
+                let dx = if m.old_start < (so1 - po0) as u128 { m.old_start as usize } else { so1 - po0 };
+                let dy = if m.new_start < (sn1 - pn0) as u128 { m.new_start as usize } else { sn1 - pn0 };
+                let sx = po0 + dx;
+                let sy = pn0 + dy;
+                push_ops(&mut out, &conquer(fuel, old, new, po0, sx, pn0, sy));
+                push_ops(&mut out, &conquer(fuel, old, new, sx, so1, sy, sn1));
+                return out;
+            }
+            None => {
+                out.push(DiffOp { tag: 1, old_start: po0 as u128, old_len: (so1 - po0) as u128, new_start: pn0 as u128, new_len: 0 });
+                out.push(DiffOp { tag: 2, old_start: so1 as u128, old_len: 0, new_start: pn0 as u128, new_len: (sn1 - pn0) as u128 });
+                return out;
+            }
+        }
+    }
+    out
+}
+
+fn conquer(fuel: usize, old: &[Vec<u8>], new: &[Vec<u8>], o0: usize, o1: usize, n0: usize, n1: usize) -> Vec<DiffOp>
+    requires { (o0 ≤ o1) × (o1 ≤ length old.now) × (n0 ≤ n1) × (n1 ≤ length new.now) × (length old.now < 2 ^ 59) × (length new.now < 2 ^ 59) }
+    ensures { result ≡ twin.conquer fuel old.now new.now o0 o1 n0 n1 }
+{
+    if fuel == 0 {
+        let mut out = Vec::new();
+        if o0 < o1 {
+            out.push(DiffOp { tag: 1, old_start: o0 as u128, old_len: (o1 - o0) as u128, new_start: n0 as u128, new_len: 0 });
+        }
+        if n0 < n1 {
+            out.push(DiffOp { tag: 2, old_start: o1 as u128, old_len: 0, new_start: n0 as u128, new_len: (n1 - n0) as u128 });
+        }
+        return out;
+    }
+    let pref = prefix_len_at(o1 - o0, old, new, o0, o1, n0, n1);
+    let po0 = o0 + pref;
+    let pn0 = n0 + pref;
+    let suff = suffix_len_at(o1 - po0, old, new, po0, o1, pn0, n1);
+    let so1 = o1 - suff;
+    let sn1 = n1 - suff;
+    let mut out = Vec::new();
+    if 0 < pref {
+        out.push(DiffOp { tag: 0, old_start: o0 as u128, old_len: pref as u128, new_start: n0 as u128, new_len: pref as u128 });
+    }
+    push_ops(&mut out, &conquer_mid(fuel - 1, old, new, po0, so1, pn0, sn1));
+    if 0 < suff {
+        out.push(DiffOp { tag: 0, old_start: so1 as u128, old_len: suff as u128, new_start: sn1 as u128, new_len: suff as u128 });
+    }
+    out
+}
+
+fn push_flush_replace(out: &mut Vec<DiffOp>, os: u128, ol: u128, ns: u128, nl: u128)
+    requires { (os < 2 ^ 100) × (ol < 2 ^ 100) }
+    ensures { out.new ≡ out.old ++ twin.flush_replace os ol ns nl }
+{
+    if 0 < ol {
+        out.push(DiffOp { tag: 1, old_start: os, old_len: ol, new_start: ns, new_len: 0 });
+    }
+    if 0 < nl {
+        out.push(DiffOp { tag: 2, old_start: os + ol, old_len: 0, new_start: ns, new_len: nl });
+    }
+}
+
+fn coalesce_ops(ops: &[DiffOp]) -> Vec<DiffOp>
+    requires { twin.InBounds (2 ^ 59) (2 ^ 59) ops.now }
+    ensures { result ≡ twin.coalesce_ops true 0 0 0 0 ops.now }
+    ensures contig { twin.InBounds (2 ^ 59) (2 ^ 59) result }
+{
+    let mut out = Vec::new();
+    let (mut in_eq, mut os, mut ol, mut ns, mut nl) = (true, 0u128, 0u128, 0u128, 0u128);
+    let mut left = ops;
+    'scan: while let [op, rest @ ..] = left {
+        if op.tag == 0 {
+            if in_eq {
+                if ol == 0 {
+                    os = op.old_start;
+                }
+                ol += op.old_len;
+                if nl == 0 {
+                    ns = op.new_start;
+                }
+                nl += op.new_len;
+            } else {
+                push_flush_replace(&mut out, os, ol, ns, nl);
+                in_eq = true;
+                os = op.old_start;
+                ol = op.old_len;
+                ns = op.new_start;
+                nl = op.new_len;
+            }
+        } else if in_eq {
+            if 0 < ol {
+                out.push(DiffOp { tag: 0, old_start: os, old_len: ol, new_start: ns, new_len: nl });
+            }
+            in_eq = false;
+            os = op.old_start;
+            ol = op.old_len;
+            ns = op.new_start;
+            nl = op.new_len;
+        } else {
+            ol += op.old_len;
+            nl += op.new_len;
+        }
+        left = rest;
+    }
+    if in_eq {
+        if 0 < ol {
+            out.push(DiffOp { tag: 0, old_start: os, old_len: ol, new_start: ns, new_len: nl });
+        }
+    } else {
+        push_flush_replace(&mut out, os, ol, ns, nl);
+    }
+    out
+}
+
+fn shift_up_eq(mut fuel: u128, lines: &[Vec<u8>], mut eq_end: u128, mut op_end: u128) -> u128
+    requires { fuel < 2 ^ 100 }
+    ensures { result ≡ twin.shift_up_eq fuel lines.now eq_end op_end }
+{
+    let mut acc = 0u128;
+    'steps: while 0 < fuel {
+        if 0 < eq_end && 0 < op_end && is_same(line_at(lines, eq_end - 1), line_at(lines, op_end - 1)) {
+            eq_end -= 1;
+            op_end -= 1;
+            acc += 1;
+            fuel -= 1;
+        } else {
+            return acc;
+        }
+    }
+    acc
+}
+
+fn shift_down_ins(mut fuel: u128, new: &[Vec<u8>], mut ns: u128, nl: u128, mut eq_len: u128) -> u128
+    requires { (fuel < 2 ^ 100) × (ns < 2 ^ 100) × (nl < 2 ^ 100) }
+    ensures { result ≡ twin.shift_down_ins fuel new.now ns nl eq_len }
+    ensures fits { result ≤ fuel }
+{
+    let mut acc = 0u128;
+    'steps: while 0 < fuel {
+        if 0 < eq_len && is_same(line_at(new, ns), line_at(new, ns + nl)) {
+            ns += 1;
+            eq_len -= 1;
+            acc += 1;
+            fuel -= 1;
+        } else {
+            return acc;
+        }
+    }
+    acc
+}
+
+fn compact_up(fuel: usize, old: &[Vec<u8>], new: &[Vec<u8>], ops: &[DiffOp]) -> Vec<DiffOp>
+    requires { twin.InBounds (2 ^ 59) (2 ^ 59) ops.now }
+    ensures { result ≡ twin.compact_up fuel old.now new.now ops.now }
+    ensures contig { twin.InBounds (2 ^ 59) (2 ^ 59) result }
+{
+    if fuel == 0 {
+        return ops.to_vec();
+    }
+    match ops {
+        [] => Vec::new(),
+        [a] => {
+            let mut out = Vec::new();
+            out.push(*a);
+            out
+        }
+        [a, b] => {
+            let mut out = Vec::new();
+            out.push(*a);
+            out.push(*b);
+            out
+        }
+        [a, b, c] => {
+            let mut out = Vec::new();
+            if a.tag == 1 && b.tag == 0 && c.tag == 1
+                && shift_up_eq(b.old_len, old, b.old_start + b.old_len, c.old_start + c.old_len) == b.old_len
+            {
+                out.push(DiffOp { tag: 1, old_start: a.old_start, old_len: a.old_len + c.old_len, new_start: a.new_start, new_len: 0 });
+                out.push(DiffOp { tag: 0, old_start: a.old_start + a.old_len + c.old_len, old_len: b.old_len, new_start: b.new_start, new_len: b.new_len });
+            } else if a.tag == 2 && b.tag == 0 && c.tag == 2
+                && shift_up_eq(b.new_len, new, b.new_start + b.new_len, c.new_start + c.new_len) == b.new_len
+            {
+                out.push(DiffOp { tag: 2, old_start: a.old_start, old_len: 0, new_start: a.new_start, new_len: a.new_len + c.new_len });
+                out.push(DiffOp { tag: 0, old_start: b.old_start, old_len: b.old_len, new_start: a.new_start + a.new_len + c.new_len, new_len: b.new_len });
+            } else {
+                out.push(*a);
+                out.push(*b);
+                out.push(*c);
+            }
+            out
+        }
+        [a, b, c, d, rest @ ..] => {
+            if a.tag == 1 && b.tag == 0 && c.tag == 1
+                && shift_up_eq(b.old_len, old, b.old_start + b.old_len, c.old_start + c.old_len) == b.old_len
+            {
+                let mut next = Vec::new();
+                next.push(DiffOp { tag: 1, old_start: a.old_start, old_len: a.old_len + c.old_len, new_start: a.new_start, new_len: 0 });
+                next.push(DiffOp { tag: 0, old_start: a.old_start + a.old_len + c.old_len, old_len: b.old_len, new_start: b.new_start, new_len: b.new_len });
+                next.push(*d);
+                push_ops(&mut next, rest);
+                return compact_up(fuel - 1, old, new, &next);
+            } else if a.tag == 1 && b.tag == 2 && c.tag == 0 && d.tag == 1
+                && shift_up_eq(c.old_len, old, c.old_start + c.old_len, d.old_start + d.old_len) == c.old_len
+            {
+                let mut next = Vec::new();
+                next.push(DiffOp { tag: 1, old_start: a.old_start, old_len: a.old_len + d.old_len, new_start: a.new_start, new_len: 0 });
+                next.push(DiffOp { tag: 2, old_start: a.old_start + a.old_len + d.old_len, old_len: 0, new_start: b.new_start, new_len: b.new_len });
+                next.push(DiffOp { tag: 0, old_start: a.old_start + a.old_len + d.old_len, old_len: c.old_len, new_start: c.new_start, new_len: c.new_len });
+                push_ops(&mut next, rest);
+                return compact_up(fuel - 1, old, new, &next);
+            } else if a.tag == 2 && b.tag == 0 && c.tag == 2
+                && shift_up_eq(b.new_len, new, b.new_start + b.new_len, c.new_start + c.new_len) == b.new_len
+            {
+                let mut next = Vec::new();
+                next.push(DiffOp { tag: 2, old_start: a.old_start, old_len: 0, new_start: a.new_start, new_len: a.new_len + c.new_len });
+                next.push(DiffOp { tag: 0, old_start: b.old_start, old_len: b.old_len, new_start: a.new_start + a.new_len + c.new_len, new_len: b.new_len });
+                next.push(*d);
+                push_ops(&mut next, rest);
+                return compact_up(fuel - 1, old, new, &next);
+            } else if a.tag == 2 && b.tag == 0 && c.tag == 1 && d.tag == 2
+                && shift_up_eq(b.new_len, new, b.new_start + b.new_len, d.new_start + d.new_len) == b.new_len
+            {
+                let mut next = Vec::new();
+                next.push(DiffOp { tag: 2, old_start: a.old_start, old_len: 0, new_start: a.new_start, new_len: a.new_len + d.new_len });
+                next.push(DiffOp { tag: 0, old_start: b.old_start, old_len: b.old_len, new_start: a.new_start + a.new_len + d.new_len, new_len: b.new_len });
+                next.push(DiffOp { tag: 1, old_start: c.old_start, old_len: c.old_len, new_start: a.new_start + a.new_len + d.new_len + b.new_len, new_len: 0 });
+                push_ops(&mut next, rest);
+                return compact_up(fuel - 1, old, new, &next);
+            } else {
+                let tail = &ops[1..];
+                let rec = compact_up(fuel - 1, old, new, tail);
+                let mut out = Vec::new();
+                out.push(*a);
+                push_ops(&mut out, &rec);
+                return out;
+            }
+        }
+    }
+}
+
+fn compact_pass(fuel: usize, old: &[Vec<u8>], new: &[Vec<u8>], ops: &[DiffOp]) -> Vec<DiffOp>
+    requires { twin.InBounds (2 ^ 59) (2 ^ 59) ops.now }
+    ensures { result ≡ twin.compact_pass fuel old.now new.now ops.now }
+    ensures contig { twin.InBounds (2 ^ 59) (2 ^ 59) result }
+{
+    if fuel == 0 {
+        return ops.to_vec();
+    }
+    match ops {
+        [] => Vec::new(),
+        [a] => {
+            let mut out = Vec::new();
+            out.push(*a);
+            out
+        }
+        [a, b, rest @ ..] => {
+            let s = if a.tag == 2 && b.tag == 0 {
+                shift_down_ins(b.new_len, new, a.new_start, a.new_len, b.new_len)
+            } else {
+                0
+            };
+            if s == 0 {
+                let mut out = Vec::new();
+                out.push(*a);
+                push_ops(&mut out, &compact_pass(fuel - 1, old, new, &ops[1..]));
+                out
+            } else {
+                let mut next = Vec::new();
+                next.push(DiffOp { tag: 2, old_start: a.old_start + s, old_len: 0, new_start: a.new_start + s, new_len: a.new_len });
+                if s < b.old_len {
+                    next.push(DiffOp {
+                        tag: 0,
+                        old_start: b.old_start + s,
+                        old_len: b.old_len - s,
+                        new_start: b.new_start + s,
+                        new_len: b.new_len.saturating_sub(s),
+                    });
+                }
+                push_ops(&mut next, rest);
+                let mut out = Vec::new();
+                out.push(DiffOp { tag: 0, old_start: a.old_start, old_len: s, new_start: a.new_start, new_len: s });
+                push_ops(&mut out, &compact_pass(fuel - 1, old, new, &next));
+                out
+            }
+        }
+    }
+}
+
+fn diff_ops(old: &[Vec<u8>], new: &[Vec<u8>]) -> Vec<DiffOp>
+    requires { (length old.now < 2 ^ 59) × (length new.now < 2 ^ 59) }
+    ensures { result ≡ twin.diff_ops old.now new.now }
+    ensures contig { twin.InBounds (2 ^ 59) (2 ^ 59) result }
+{
+    let raw = conquer(old.len() + new.len() + 1, old, new, 0, old.len(), 0, new.len());
+    let coal = coalesce_ops(&raw);
+    let up_raw = compact_up(2 * coal.len() + 1, old, new, &coal);
+    let up = coalesce_ops(&up_raw);
+    let down_raw = compact_pass(2 * up.len() + 1, old, new, &up);
+    coalesce_ops(&down_raw)
+}
+
+fn has_changes(ops: &[DiffOp]) -> bool
+    ensures { result ≡ twin.has_changes ops.now }
+{
+    for op in ops {
+        if op.tag != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn trim_lead(ops: &[DiffOp]) -> Vec<DiffOp>
+    requires { twin.InBounds (2 ^ 59) (2 ^ 59) ops.now }
+    ensures { result ≡ twin.trim_lead ops.now }
+    ensures contig { twin.InBounds (2 ^ 59) (2 ^ 59) result }
+{
+    match ops {
+        [] => Vec::new(),
+        [op, rest @ ..] => {
+            if op.tag == 0 {
+                if rest.len() == 0 {
+                    Vec::new()
+                } else if 3 < op.old_len {
+                    let mut out = Vec::new();
+                    out.push(DiffOp {
+                        tag: 0,
+                        old_start: op.old_start + (op.old_len - 3),
+                        old_len: 3,
+                        new_start: op.new_start + op.new_len.saturating_sub(3),
+                        new_len: 3,
+                    });
+                    push_ops(&mut out, rest);
+                    out
+                } else {
+                    ops.to_vec()
+                }
+            } else {
+                ops.to_vec()
+            }
+        }
+    }
+}
+
+fn hunks_of(ops: &[DiffOp]) -> Vec<Vec<DiffOp>>
+    requires { twin.InBounds (2 ^ 59) (2 ^ 59) ops.now }
+    ensures { result ≡ twin.hunks_of ops.now }
+    ensures contig { twin.HunksInBounds (2 ^ 59) (2 ^ 59) result }
+{
+    let trimmed = trim_lead(ops);
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    let mut left = trimmed.as_slice();
+    'scan: while let [op, rest @ ..] = left {
+        match rest {
+            [] => {
+                if op.tag == 0 {
+                    if cur.len() != 0 {
+                        cur.push(DiffOp {
+                            tag: 0,
+                            old_start: op.old_start,
+                            old_len: if op.old_len < 3 { op.old_len } else { 3 },
+                            new_start: op.new_start,
+                            new_len: if op.new_len < 3 { op.new_len } else { 3 },
+                        });
+                        out.push(cur);
+                        cur = Vec::new();
+                    }
+                } else {
+                    cur.push(*op);
+                    out.push(cur);
+                    cur = Vec::new();
+                }
+                left = rest;
+            }
+            [_, ..] => {
+                if op.tag == 0 && 6 < op.old_len {
+                    cur.push(DiffOp {
+                        tag: 0,
+                        old_start: op.old_start,
+                        old_len: 3,
+                        new_start: op.new_start,
+                        new_len: 3,
+                    });
+                    out.push(cur);
+                    cur = Vec::new();
+                    cur.push(DiffOp {
+                        tag: 0,
+                        old_start: op.old_start + (op.old_len - 3),
+                        old_len: 3,
+                        new_start: op.new_start + op.new_len.saturating_sub(3),
+                        new_len: 3,
+                    });
+                } else {
+                    cur.push(*op);
+                }
+                left = rest;
+            }
+        }
+    }
+    if cur.len() != 0 {
+        out.push(cur);
+    }
+    out
+}
+
+fn push_plus_one(out: &mut Vec<u8>, start: u64)
+    ensures { out.new ≡ out.old ++ answer.of_natural (start + 1) }
+{
+    if start == 18446744073709551615 {
+        push_bytes(out, b"18446744073709551616");
+    } else {
+        push_number(out, start + 1);
+    }
+}
+
+fn push_range_text(out: &mut Vec<u8>, start: u64, len: u64)
+    ensures { out.new ≡ out.old ++ twin.range_text start len }
+{
+    if len == 0 {
+        push_number(out, start);
+        push_bytes(out, b",0");
+    } else if len == 1 {
+        push_plus_one(out, start);
+    } else {
+        push_plus_one(out, start);
+        out.push(44);
+        push_number(out, len);
+    }
+}
+
+fn hunk_old_len(hunk: &[DiffOp]) -> u64
+    requires { twin.hunk_old_len hunk.now < 2 ^ 60 }
+    ensures { result ≡ twin.hunk_old_len hunk.now }
+{
+    let mut sum = 0u64;
+    for op in hunk {
+        sum += op.old_len as u64;
+    }
+    sum
+}
+
+fn hunk_new_len(hunk: &[DiffOp]) -> u64
+    requires { twin.hunk_new_len hunk.now < 2 ^ 60 }
+    ensures { result ≡ twin.hunk_new_len hunk.now }
+{
+    let mut sum = 0u64;
+    for op in hunk {
+        sum += op.new_len as u64;
+    }
+    sum
+}
+
+fn ends_with_eol(line: &[u8]) -> bool
+    ensures { result ≡ twin.ends_with_eol 0 line.now }
+{
+    let mut last = 0u8;
+    for &byte in line {
+        last = byte;
+    }
+    last == 10 || last == 13
+}
+
+fn push_line_item(out: &mut Vec<u8>, prefix: u8, line: &[u8])
+    ensures { out.new ≡ out.old ++ twin.format_line_item prefix line.now }
+{
+    out.push(prefix);
+    push_bytes(out, line);
+    if !ends_with_eol(line) {
+        push_bytes(out, b"\n\\ No newline at end of file\n");
+    }
+}
+
+fn push_line_slice(out: &mut Vec<u8>, prefix: u8, lines: &[Vec<u8>], mut start: u128, mut count: u128)
+    requires { (start < 2 ^ 100) × (count < 2 ^ 100) }
+    ensures { out.new ≡ out.old ++ twin.format_line_slice prefix lines.now start count }
+{
+    'lines: while 0 < count {
+        push_line_item(out, prefix, line_at(lines, start));
+        start += 1;
+        count -= 1;
+    }
+}
+
+fn push_format_op(out: &mut Vec<u8>, old: &[Vec<u8>], new: &[Vec<u8>], op: DiffOp)
+    requires { (op.old_start < 2 ^ 100) × (op.old_len < 2 ^ 100) × (op.new_start < 2 ^ 100) × (op.new_len < 2 ^ 100) }
+    ensures { out.new ≡ out.old ++ twin.format_op old.now new.now op }
+{
+    if op.tag == 0 {
+        push_line_slice(out, 32, old, op.old_start, op.old_len);
+    } else if op.tag == 1 {
+        push_line_slice(out, 45, old, op.old_start, op.old_len);
+    } else {
+        push_line_slice(out, 43, new, op.new_start, op.new_len);
+    }
+}
+
+fn push_format_ops(out: &mut Vec<u8>, old: &[Vec<u8>], new: &[Vec<u8>], ops: &[DiffOp])
+    requires { twin.InBounds (2 ^ 59) (2 ^ 59) ops.now }
+    ensures { out.new ≡ out.old ++ twin.format_ops old.now new.now ops.now }
+{
+    let mut left = ops;
+    'scan: while let [op, rest @ ..] = left {
+        push_format_op(out, old, new, *op);
+        left = rest;
+    }
+}
+
+fn push_hunk(out: &mut Vec<u8>, old: &[Vec<u8>], new: &[Vec<u8>], hunk: &[DiffOp])
+    requires { twin.InBounds (2 ^ 59) (2 ^ 59) hunk.now }
+    ensures {
+        out.new ≡ out.old ++ bytes "@@ -" ++ twin.range_text (twin.hunk_old_start hunk.now) (twin.hunk_old_len hunk.now)
+            ++ bytes " +" ++ twin.range_text (twin.hunk_new_start hunk.now) (twin.hunk_new_len hunk.now)
+            ++ bytes " @@\n" ++ twin.format_ops old.now new.now hunk.now
+    }
+{
+    let [first, ..] = hunk else {
+        push_bytes(out, b"@@ -0,0 +0,0 @@\n");
+        return;
+    };
+    push_bytes(out, b"@@ -");
+    push_range_text(out, first.old_start as u64, hunk_old_len(hunk));
+    push_bytes(out, b" +");
+    push_range_text(out, first.new_start as u64, hunk_new_len(hunk));
+    push_bytes(out, b" @@\n");
+    push_format_ops(out, old, new, hunk);
+}
+
+fn push_format_hunks(out: &mut Vec<u8>, old: &[Vec<u8>], new: &[Vec<u8>], hunks: &[Vec<DiffOp>])
+    requires { twin.HunksInBounds (2 ^ 59) (2 ^ 59) hunks.now }
+    ensures { out.new ≡ out.old ++ twin.format_hunks old.now new.now hunks.now }
+{
+    let mut left = hunks;
+    'scan: while let [hunk, rest @ ..] = left {
+        push_hunk(out, old, new, hunk);
+        left = rest;
+    }
+}
+
+pub fn unified_diff(cur_path: &[u8], bak_path: &[u8], cur_text: &[u8], bak_text: &[u8]) -> Vec<u8>
+    requires { (length cur_text.now < 2 ^ 59) × (length bak_text.now < 2 ^ 59) }
+    ensures { result ≡ twin.unified_diff cur_path.now bak_path.now cur_text.now bak_text.now }
+{
+    let old = split_lines(cur_text);
+    let new = split_lines(bak_text);
+    let ops = diff_ops(&old, &new);
+    if !has_changes(&ops) {
+        return Vec::new();
+    }
+    let mut raw = Vec::new();
+    push_bytes(&mut raw, b"--- ");
+    push_bytes(&mut raw, &sanitize_terminal(false, cur_path));
+    raw.push(10);
+    push_bytes(&mut raw, b"+++ ");
+    push_bytes(&mut raw, &sanitize_terminal(false, bak_path));
+    raw.push(10);
+    push_format_hunks(&mut raw, &old, &new, &hunks_of(&ops));
+    sanitize_terminal(true, &raw)
+}
+
+pub fn diff_text_answer(
+    cur_name: &[u8],
+    bak_name: &[u8],
+    cur_path: &[u8],
+    bak_path: &[u8],
+    cur_text: &[u8],
+    bak_text: &[u8],
+) -> Vec<u8>
+    requires { (length cur_text.now < 2 ^ 59) × (length bak_text.now < 2 ^ 59) }
+    ensures { result ≡ twin.diff_text_answer cur_name.now bak_name.now cur_path.now bak_path.now cur_text.now bak_text.now }
+{
+    let body = unified_diff(cur_path, bak_path, cur_text, bak_text);
+    let mut out = Vec::new();
+    push_diff_header(&mut out, cur_name, bak_name);
+    if body.len() == 0 {
+        push_bytes(&mut out, b"Files are identical.\n");
+    } else {
+        push_bytes(&mut out, &body);
+    }
+    out
+}
+
+// ---- S33.7: history restore
+
+fn push_shell_quote(out: &mut Vec<u8>, text: &[u8])
+    ensures { out.new ≡ out.old ++ twin.shell_quote text.now }
+{
+    out.push(39);
+    for &byte in text {
+        if byte == 39 {
+            push_bytes(out, b"'\"'\"'");
+        } else {
+            out.push(byte);
+        }
+    }
+    out.push(39);
+}
+
+pub fn restore_next_step(is_default: bool, is_external: bool, target_path: &[u8]) -> Vec<u8>
+    ensures { result ≡ twin.restore_next_step is_default is_external target_path.now }
+{
+    let mut out = Vec::new();
+    if !is_default {
+        push_bytes(&mut out, b"BEADS_JSONL=");
+        push_shell_quote(&mut out, target_path);
+        out.push(32);
+    }
+    push_bytes(&mut out, b"br sync --import-only --force");
+    if is_external {
+        push_bytes(&mut out, b" --allow-external-jsonl");
+    }
+    out
+}
+
+const RESTORE_NOTE_DB: &[u8] = b"SQLite is unchanged until you run the import step.";
+const RESTORE_NOTE_TOMB: &[u8] = b"Tombstone protection remains active; deleted issues are not resurrected by import.";
+
+pub fn restore_answer(
+    is_json: bool,
+    backup_name: &[u8],
+    target_path: &[u8],
+    target_name: &[u8],
+    next_step: &[u8],
+) -> Vec<u8>
+    ensures { result ≡ twin.restore_answer is_json backup_name.now target_path.now target_name.now next_step.now }
+{
+    let mut out = Vec::new();
+    if is_json {
+        push_bytes(&mut out, b"{\"action\":\"restore\"");
+        push_always(&mut out, b"backup", backup_name);
+        push_always(&mut out, b"target", target_path);
+        push_plain(&mut out, b"restored", b"true");
+        push_always(&mut out, b"next_step", next_step);
+        push_bytes(&mut out, b",\"notes\":[");
+        push_quoted(&mut out, RESTORE_NOTE_DB);
+        out.push(44);
+        push_quoted(&mut out, RESTORE_NOTE_TOMB);
+        push_bytes(&mut out, b"]}\n");
+        return out;
+    }
+    push_bytes(&mut out, b"Restored ");
+    push_bytes(&mut out, &sanitize_terminal(false, backup_name));
+    push_bytes(&mut out, b" to ");
+    push_bytes(&mut out, &sanitize_terminal(false, target_name));
+    push_bytes(&mut out, b"\nNext: ");
+    push_bytes(&mut out, &sanitize_terminal(false, next_step));
+    push_bytes(&mut out, b"\nNote: ");
+    push_bytes(&mut out, RESTORE_NOTE_DB);
+    push_bytes(&mut out, b"\nNote: ");
+    push_bytes(&mut out, RESTORE_NOTE_TOMB);
+    out.push(10);
+    out
+}
+
+// ---- S33.8: history prune
+
+fn count_of_key(key: &[u8], counts: &[Count]) -> u64
+    ensures { result ≡ twin.count_of_key key.now counts.now }
+{
+    for one in counts {
+        if is_same(key, &one.word) {
+            return one.count;
+        }
+    }
+    0
+}
+
+fn is_older_than(entry: &Backup, now_at: u64, now_nanos: u64, older_than: Option<u64>) -> bool
+    ensures { result ≡ twin.is_older_than entry.now now_at now_nanos older_than }
+{
+    match older_than {
+        None => false,
+        Some(days) => {
+            let capped = if days < 365000 { days } else { 365000 };
+            let cut = now_at.saturating_sub(capped * 86400);
+            entry.at < cut || (entry.at == cut && entry.nanos < now_nanos)
+        }
+    }
+}
+
+fn prune_phase1(
+    now_at: u64,
+    now_nanos: u64,
+    keep: u64,
+    older_than: Option<u64>,
+    sorted: &[Backup],
+) -> (Vec<Vec<u8>>, Vec<Backup>)
+    ensures {
+        (result.0 ≡ twin.prune_phase1_del now_at now_nanos keep older_than [] sorted.now)
+            × (result.1 ≡ twin.prune_phase1_keep now_at now_nanos keep older_than [] sorted.now)
+    }
+{
+    let mut del = Vec::new();
+    let mut kept = Vec::new();
+    let mut counts: Vec<Count> = Vec::new();
+    for one in sorted {
+        let should_del = keep <= count_of_key(&one.target_key, &counts) || is_older_than(one, now_at, now_nanos, older_than);
+        one_more(&one.target_key, &mut counts);
+        if should_del {
+            del.push(one.name.clone());
+        } else {
+            kept.push(one.clone());
+        }
+    }
+    (del, kept)
+}
+
+fn is_older_by_path(a: &Backup, b: &Backup) -> bool
+    ensures { result ≡ twin.is_older_by_path a.now b.now }
+{
+    a.at < b.at || (a.at == b.at && (a.nanos < b.nanos || (a.nanos == b.nanos && is_less(&a.full_path, &b.full_path))))
+}
+
+fn insert_oldest(item: Backup, list: &mut Vec<Backup>)
+    ensures { list.new ≡ twin.insert_oldest item list.old }
+{
+    let mut i = 0usize;
+    'pos: while i < list.len() {
+        if is_older_by_path(&item, &list[i]) {
+            break;
+        }
+        i += 1;
+    }
+    list.insert(i, item);
+}
+
+fn verified_oldest(backups: &[Backup]) -> Vec<Backup>
+    ensures { result ≡ twin.verified_oldest backups.now }
+{
+    let mut out = Vec::new();
+    let mut i = backups.len();
+    'back: while 0 < i {
+        i -= 1;
+        if backups[i].verified {
+            insert_oldest(backups[i].clone(), &mut out);
+        }
+    }
+    out
+}
+
+fn pair_bytes(one: &Backup) -> u64
+    ensures { result ≡ twin.pair_bytes one.now }
+{
+    one.size.saturating_add(one.meta_size)
+}
+
+fn total_pair_bytes(backups: &[Backup]) -> u64
+    ensures { result ≡ twin.total_pair_bytes backups.now }
+{
+    let mut total = 0u64;
+    let mut i = backups.len();
+    'back: while 0 < i {
+        i -= 1;
+        total = pair_bytes(&backups[i]).saturating_add(total);
+    }
+    total
+}
+
+fn budget_drop(limit: u64, mut total: u64, oldest: &[Backup]) -> Vec<Vec<u8>>
+    ensures { result ≡ twin.budget_drop limit total oldest.now }
+{
+    let mut out = Vec::new();
+    let mut left = oldest;
+    'scan: while let [one, _, ..] = left {
+        if limit < total {
+            out.push(one.name.clone());
+            total = total.saturating_sub(pair_bytes(one));
+            left = &left[1..];
+        } else {
+            return out;
+        }
+    }
+    out
+}
+
+fn push_opt_nat(out: &mut Vec<u8>, name: &[u8], val: Option<u64>)
+    ensures { out.new ≡ out.old ++ answer.plain name.now (twin.opt_nat_json val) }
+{
+    out.push(44);
+    push_name(out, name);
+    match val {
+        None => push_bytes(out, b"null"),
+        Some(n) => push_number(out, n),
+    }
+}
+
+pub fn prune_answer(is_json: bool, deleted: usize, keep: u64, older_than: Option<u64>, max_bytes: Option<u64>) -> Vec<u8>
+    ensures { result ≡ twin.prune_answer is_json deleted keep older_than max_bytes }
+{
+    let mut out = Vec::new();
+    if is_json {
+        push_bytes(&mut out, b"{\"action\":\"prune\"");
+        push_count(&mut out, b"deleted", deleted as u64);
+        push_count(&mut out, b"keep", keep);
+        push_opt_nat(&mut out, b"older_than_days", older_than);
+        push_opt_nat(&mut out, b"max_bytes", max_bytes);
+        push_bytes(&mut out, &[125, 10]);
+        return out;
+    }
+    push_bytes(&mut out, b"Pruned ");
+    push_number(&mut out, deleted as u64);
+    push_bytes(&mut out, b" backup(s).\n");
+    out
+}
+
+pub fn prune_plan(
+    is_json: bool,
+    now_at: u64,
+    now_nanos: u64,
+    keep: u64,
+    older_than: Option<u64>,
+    max_bytes: Option<u64>,
+    backups: &[Backup],
+) -> PruneOut
+    ensures { result ≡ twin.prune_plan is_json now_at now_nanos keep older_than max_bytes backups.now }
+{
+    let sorted = sort_by_name(backups);
+    let (mut del, surviving) = prune_phase1(now_at, now_nanos, keep, older_than, &sorted);
+    if let Some(limit) = max_bytes {
+        let oldest = verified_oldest(&surviving);
+        let more = budget_drop(limit, total_pair_bytes(&oldest), &oldest);
+        push_words(&mut del, &more);
+    }
+    let deleted = del.len();
+    let out = prune_answer(is_json, deleted, keep, older_than, max_bytes);
+    PruneOut { to_delete: del, deleted, out }
+}

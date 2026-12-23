@@ -132,6 +132,8 @@ def _parse_graph(name, arguments, text, case):
 def _parse_dep_import(name, arguments, text, case):
     if "_db_" in name:
         return None  # stored DB bundle; tested on the running program
+    if any(w.startswith(("@BR_OUTPUT_FORMAT=", "@TOON_DEFAULT_FORMAT=")) for w in arguments):
+        return None  # the format that a variable chooses is the shell's (slice 16): tested on the running program (join-7)
     is_tty = "@tty" in arguments
     files = {path: bundled(value) for path, value in json.loads(text).items() if isinstance(value, str)}
     words = [w for w in arguments if not w.startswith("@")][2:]

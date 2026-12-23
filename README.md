@@ -44,8 +44,8 @@ br 0.7.6  ==  the spec in AnTT  ==  the code in Rattle
        tested on goldens          proved by the compiler
 ```
 
-- **The spec equals `br`**: a script captures what `br` printed for each of 17,745 cases. Each answer that the core decides
-  becomes an equation about the spec, 7,509 of them, which AnTT checks. The others, about the command line, the folder and
+- **The spec equals `br`**: a script captures what `br` printed for each of 18,011 cases. Each answer that the core decides
+  becomes an equation about the spec, 7,691 of them, which AnTT checks. The others, about the command line, the folder and
   `br`'s database, test the program itself.
 - **The code equals the spec**: every function carries `ensures { result ≡ spec … }`, but for one helper whose result is only a
   hint, and `bazel build //...` exits with 0 only if every proof goes through. The core is `#![total]`, so it is also proved to
@@ -232,7 +232,8 @@ that the port refuses. Two groups of these are known: 80,080 calls, 15.7% of all
 5.2%, ask for `--help` or `--version`. Both are answered since the join of the fleet's first eleven slices (CHANGELOG), which also brought `where`, `config`, `info`, `gate`,
 `epic status`, `dep list`, `dep tree`, `graph`, `stats`, `count`, `status`, `stale`, `lint`, `label`, `delete`, `q`, `defer`, the modes of
 `sync`, since slices 10 and 11 `coordination`, `scheduler`, `capacity`, `audit` and the other options of `update` and `create`, and since slices 14 to
-16 `capabilities`, `schema`, `robot-docs`, `query`, `doctor` without writing, and TOON. `docs/SURFACE.tsv` is not yet written again for them. 142 of the 521 options are here, 28 of them in part.
+16 `capabilities`, `schema`, `robot-docs`, `query`, `doctor` without writing, and TOON, and since slice 13 `init`, `history`,
+`agents` and `completions`. `docs/SURFACE.tsv` is not yet written again for them. 142 of the 521 options are here, 28 of them in part.
 
 ---
 
@@ -243,10 +244,10 @@ rattle-mega-skill. All sixteen commands:
 
 | Gate | Shows | Last |
 |---|---|---|
-| `check-spec.sh` | The spec type-checks with `antt` alone, and each golden that the core decides holds as an equation | ADMITTED, 7,509 equations |
+| `check-spec.sh` | The spec type-checks with `antt` alone, and each golden that the core decides holds as an equation | ADMITTED, 7,691 equations |
 | `bazel build //...` | Every function meets its contract, ends, and doesn't panic | exit 0 |
 | `plant-bugs.sh` | Each wrong spec, wrong program and wrong shell is caught | 690 of 690 specs, 367 of 367 programs, 987 of 987 shells, on the code before the join. On the join's slices: their wrong specs, and some of their wrong programs and shells, all caught; the rest not run (CHANGELOG) |
-| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 15,894 equal, 1,851 refused as agreed, 0 different, with both programs. What a refusal leaves is compared, too |
+| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 16,147 equal, 1,864 refused as agreed, 0 different, with both programs. What a refusal leaves is compared, too |
 | `compare_random.py` | Both programs on random files, and on each field with each kind of value | 2,500 random reads: 0 differ. 13,500 writes: 1 differs, where both refuse and `br` has made a copy of the file by then (DISC-009). 69 are refused. 21,000 of the table for reads and as many for writes: 0 differ |
 | Real trackers | Both programs on the files of private trackers, `br` with a database that has just read the file | 462 real trackers, 20,952 questions: no wrong answer, and no refusal without a number (on the code before the join; not run again on it yet) |
 | `store_check.py` | The reader of `br`'s database, on copies of real ones, against SQLite and `br` | copies of 151 databases: no wrong answer; how many get one is below |
