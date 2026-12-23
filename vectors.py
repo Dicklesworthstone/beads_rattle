@@ -646,6 +646,19 @@ def main():
     text_of, lines, left, pending, stale = inputs(), [head], [], 0, []
     asked, same = {}, 0
     more = slices()
+    # An older refusal that ANOTHER slice answers (its answered.txt), where TOON or a variable chooses the format: the shell decides that
+    # format, and the owner's generator, which never saw the case answered, takes the format from the plain arguments. 29 such equations
+    # were refused (12-23, rounds 1 and 2). They are left to the running program, where conform compares them with br.
+    answered_by = {}
+    for path in sorted((HERE / "slices").glob("*/answered.txt")):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                answered_by[line.strip()] = path.parent.name
+
+    def by_format(arguments):
+        words = [w.lower() for w in arguments]
+        return any(w.startswith(("@br_output_format=", "@toon_default_format=", "--format=toon")) for w in words) or any(
+            a == "--format" and b == "toon" for a, b in zip(words, words[1:]))
     for name, case in json.loads(goldens)["cases"].items():
         if name not in text_of:
             stale.append(name)
@@ -655,6 +668,9 @@ def main():
             stale.append(name)  # the case changed after its capture: conform.sh calls it UNCLEAR
             continue
         own = next((one for one in more if name.startswith(tuple(one["PREFIXES"]))), None)
+        if own and name in answered_by and answered_by[name] != own["__name__"] and by_format(arguments):
+            left.append(name)
+            continue
         if own:
             made = own["equation"](name, arguments, text, case, name in differences)
             if made is None:

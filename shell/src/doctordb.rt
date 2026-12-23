@@ -1,0 +1,3287 @@
+//! S43: DB-backed `doctor`, `doctor --robot-triage`, `doctor --git-runtime-files`,
+//! `doctor migrate-schema plan`, and workspace `doctor explain` shell logic.
+
+use crate::store;
+use crate::store::doctor::{
+    DoctorDb, RawVal, all_metadata_rows_for_key, check_projection_parity, col_int, col_str,
+    compute_logical_witness, find_table, latest_metadata, read_doctor_db, table_has_column,
+};
+use crate::{fail, write};
+use beads_rattle::answer::push_quoted;
+use beads_rattle::doctordb::{
+    ExplainObs, PlanInput, RawComp, doctor_explain_observed, is_historical_cycle_label,
+    is_runtime_git_path, plan_report, suspect_close_pattern,
+};
+use beads_rattle::examining::{AnomalyItem, CheckItem};
+use beads_rattle::fields::find;
+use beads_rattle::json::{is_json, parts_of, scan};
+use beads_rattle::text::{is_same, lowered};
+use beads_rattle::told::{DocDetector, DocFinding, DocFixer, doctor_explain_lookup};
+use beads_rattle::Token;
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs::{self, File};
+use std::io::{self, Read, Write as _};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+const DISC_069: &str = "error: the port cannot honestly run this br doctor check without SQLite/git/parser support (DISC-069)\n";
+const READ_ONLY_OPEN_PROBE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const DB_BLOAT_RATIO_THRESHOLD: u64 = 10;
+const DB_BLOAT_MIN_JSONL_BYTES: u64 = 1024 * 1024;
+const BLOCKED_CACHE_STALE_FINDING: &str = "blocked_issues_cache is marked stale and needs rebuild";
+const BLOCKED_CACHE_CONTENT_MISMATCH_FINDING: &str =
+    "blocked_issues_cache content differs from direct dependency graph and needs rebuild";
+const READY_PROJECTION_CONTENT_MISMATCH_FINDING: &str =
+    "ready projection content differs from direct dependency graph and needs rebuild";
+
+// ---- Small panic-free, closure-free helpers
+
+#[unconfined]
+#[partial]
+fn byte_at(s: &[u8], i: usize) -> u8 {
+    match s.get(i) {
+        Some(&b) => b,
+        None => 0,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn u64_be(s: &[u8], at: usize) -> u64 {
+    let mut val = 0u64;
+    let mut i = 0usize;
+    while i < 8 {
+        val = val.wrapping_mul(256).wrapping_add(u64::from(byte_at(s, at.saturating_add(i))));
+        i = i.saturating_add(1);
+    }
+    val
+}
+
+#[unconfined]
+#[partial]
+fn u32_be(s: &[u8], at: usize) -> u32 {
+    let mut val = 0u32;
+    let mut i = 0usize;
+    while i < 4 {
+        val = val.wrapping_mul(256).wrapping_add(u32::from(byte_at(s, at.saturating_add(i))));
+        i = i.saturating_add(1);
+    }
+    val
+}
+
+#[unconfined]
+#[partial]
+fn u32_le(s: &[u8], at: usize) -> u32 {
+    let mut val = 0u32;
+    let mut i = 4usize;
+    while i > 0 {
+        i = i.saturating_sub(1);
+        val = val.wrapping_mul(256).wrapping_add(u32::from(byte_at(s, at.saturating_add(i))));
+    }
+    val
+}
+
+#[unconfined]
+#[partial]
+fn u16_be(s: &[u8], at: usize) -> u16 {
+    (u16::from(byte_at(s, at)) << 8) | u16::from(byte_at(s, at.saturating_add(1)))
+}
+
+#[unconfined]
+#[partial]
+fn u16_le(s: &[u8], at: usize) -> u16 {
+    u16::from(byte_at(s, at)) | (u16::from(byte_at(s, at.saturating_add(1))) << 8)
+}
+
+#[unconfined]
+#[partial]
+fn path_str(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+#[unconfined]
+#[partial]
+fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path_str(db_path);
+    s.push_str(suffix);
+    PathBuf::from(s)
+}
+
+#[unconfined]
+#[partial]
+fn json_str(text: &str) -> String {
+    let mut buf = Vec::new();
+    push_quoted(&mut buf, text.as_bytes());
+    match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(_) => "\"\"".to_string(),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn json_str_array(items: &[String]) -> String {
+    let mut out = String::from("[");
+    let mut first = true;
+    for item in items {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(&json_str(item));
+    }
+    out.push(']');
+    out
+}
+
+#[unconfined]
+#[partial]
+fn json_str_slice_array(items: &[&str]) -> String {
+    let mut out = String::from("[");
+    let mut first = true;
+    for item in items {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(&json_str(item));
+    }
+    out.push(']');
+    out
+}
+
+#[unconfined]
+#[partial]
+fn json_raw_array(items: &[String]) -> String {
+    let mut out = String::from("[");
+    let mut first = true;
+    for item in items {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(item);
+    }
+    out.push(']');
+    out
+}
+
+#[unconfined]
+#[partial]
+fn join_strings(items: &[String], sep: &str) -> String {
+    let mut out = String::new();
+    let mut first = true;
+    for item in items {
+        if !first {
+            out.push_str(sep);
+        }
+        first = false;
+        out.push_str(item);
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn join_strs(items: &[&str], sep: &str) -> String {
+    let mut out = String::new();
+    let mut first = true;
+    for item in items {
+        if !first {
+            out.push_str(sep);
+        }
+        first = false;
+        out.push_str(item);
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn sort_strings(items: &mut Vec<String>) {
+    let mut i = 1usize;
+    while i < items.len() {
+        let mut j = i;
+        while j > 0 && j < items.len() {
+            let prev = j.saturating_sub(1);
+            let swap = match (items.get(prev), items.get(j)) {
+                (Some(a), Some(b)) => b < a,
+                _ => false,
+            };
+            if !swap {
+                break;
+            }
+            items.swap(prev, j);
+            j = prev;
+        }
+        i = i.saturating_add(1);
+    }
+}
+
+#[unconfined]
+#[partial]
+fn dedup_sorted_strings(items: &mut Vec<String>) {
+    let mut out: Vec<String> = Vec::new();
+    for s in items.iter() {
+        let dup = match out.last() {
+            Some(prev) => prev == s,
+            None => false,
+        };
+        if !dup {
+            out.push(s.clone());
+        }
+    }
+    *items = out;
+}
+
+#[unconfined]
+#[partial]
+fn str_lower(s: &str) -> String {
+    match String::from_utf8(lowered(s.as_bytes())) {
+        Ok(v) => v,
+        Err(_) => String::new(),
+    }
+}
+
+#[unconfined]
+#[partial]
+pub fn finding_id_for_name(name: &str) -> Option<&'static str> {
+    match name {
+        "jsonl.parse" => Some("fm-state_files-jsonl-malformed-utf8"),
+        "sync.merge_pending" => Some("fm-state_files-sync-merge-pending"),
+        "jsonl.merge_artifacts" => Some("fm-state_files-merge-artifact-stuck"),
+        "base_jsonl" | "base_jsonl.missing_post_flush" => {
+            Some("fm-state_files-base-jsonl-missing-or-stale")
+        }
+        "dirty_bitmap" => Some("fm-caches_indexes-dirty-bitmap-divergence"),
+        "doctor.runs_dir" => Some("fm-observability-doctor-runs-dir-grows-unbounded"),
+        "doctor.runs_creatable" => Some("fm-permissions-doctor-runs-not-creatable"),
+        "permissions.recovery_dir" => Some("fm-permissions-recovery-dir-not-writable"),
+        "permissions.write_lock" => Some("fm-state_files-orphaned-write-lock"),
+        "permissions.root_gitignore" => {
+            Some("fm-permissions-gitignore-not-writable-blocks-repair")
+        }
+        "permissions.db_sidecars" => Some("fm-permissions-db-sidecar-mode-too-open"),
+        "jsonl.duplicate_ids" => Some("fm-state_files-jsonl-duplicate-ids"),
+        "comments.orphans" => Some("fm-caches_indexes-comments-orphans"),
+        "labels.orphans" => Some("fm-caches_indexes-labels-orphans"),
+        "dependencies.orphans" => Some("fm-caches_indexes-dependencies-orphans"),
+        "permissions.config_yaml_secrets" => {
+            Some("fm-permissions-config-yaml-mode-leaks-secrets")
+        }
+        "br_path_dupes" => Some("fm-external_artifacts-multiple-br-in-path"),
+        "gitignore.beads_inner_present" | "gitignore.beads_inner" | "gitignore.root" => {
+            Some("fm-configs-gitignore-leaking-beads")
+        }
+        "permissions.jsonl_world_writable" => Some("fm-permissions-jsonl-world-writable"),
+        "tmp_files_orphan" => Some("fm-state_files-orphan-tmp-files"),
+        "jsonl_size" => Some("fm-state_files-jsonl-oversized"),
+        "br_history.size" => Some("fm-state_files-br-history-grows-unbounded"),
+        "jsonl_eof_newline" => Some("fm-state_files-jsonl-missing-trailing-newline"),
+        "jsonl_crlf" => Some("fm-state_files-jsonl-crlf-line-endings"),
+        "jsonl_bom" => Some("fm-state_files-jsonl-utf8-bom-prefix"),
+        "db_bloat" => Some("fm-caches_indexes-db-bloat-vs-jsonl"),
+        "wal_size" => Some("fm-state_files-wal-oversized"),
+        "startup_cache.health" => Some("fm-configs-startup-cache-poisoned"),
+        "sync_jsonl_path" | "counts.db_vs_jsonl" => {
+            Some("fm-state_files-jsonl-row-count-mismatch")
+        }
+        "sync_conflict_markers" => Some("fm-state_files-jsonl-conflict-markers"),
+        "db.exists" => Some("fm-state_files-empty-or-truncated-database"),
+        "db.open"
+        | "sqlite.integrity_check"
+        | "sqlite3.integrity_check"
+        | "db.write_probe" => Some("fm-state_files-sqlite-page-malformed"),
+        "db.sidecars" => Some("fm-state_files-wal-shm-sidecar-orphan"),
+        "db.read_only_open_observational" => {
+            Some("fm-state_files-read-only-open-not-observational")
+        }
+        "db.recovery_artifacts"
+        | "db.recovery_artifacts.aged"
+        | "db.foreign_recovery_debris" => Some("fm-state_files-recovery-artifacts-orphaned"),
+        "db.export_hash_cache" => Some("fm-caches_indexes-export-hash-cache-divergence"),
+        "db.recoverable_anomalies" => Some("fm-caches_indexes-blocked-cache-stale"),
+        "sync.metadata" => Some("fm-state_files-dirty-flag-divergence"),
+        "db.null_defaults" | "schema.columns" => Some("fm-schemas-missing-required-column"),
+        "schema.tables" => Some("fm-schemas-missing-required-table"),
+        "schema.inspect" => Some("fm-schemas-issue-column-order-divergence"),
+        "beads_dir" | "metadata" | "metadata.json" => Some("fm-configs-metadata-json-stale"),
+        "config.yaml" => Some("fm-configs-yaml-malformed"),
+        "config.unknown_keys" => Some("fm-configs-unknown-keys"),
+        "policy.unknown_keys" => Some("fm-configs-policy-unknown-keys"),
+        "git.tracked_runtime_files" => Some("fm-configs-vcs-tracked-runtime-files"),
+        "audit.suspect_close_reasons" => Some("fm-agent_coordination-suspect-close-reason"),
+        "policy.workflow_statuses" => Some("fm-agent_coordination-workflow-status-out-of-set"),
+        "routes_jsonl" => Some("fm-routes_external-routes-jsonl-corrupt"),
+        "routes.targets" => Some("fm-routes_external-route-target-missing"),
+        "rust_log" => Some("fm-observability-rust-log-noisy-breaks-json"),
+        "permissions.beads_dir" => Some("fm-permissions-beads-dir-readonly"),
+        "binary_version" => Some("fm-external_artifacts-binary-version-mismatch"),
+        "write_lock" => Some("fm-concurrency_primitives-orphaned-write-lock"),
+        "db.no_db_mode" => Some("fm-state_files-no-db-mode-db-checks-skipped"),
+        "dep.dead_closed_blocking_edges" => {
+            Some("fm-dependencies-dead-closed-blocking-edges")
+        }
+        "dep.fully_unblocked_open" => Some("fm-dependencies-fully-unblocked-open-issues"),
+        _ => None,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn push_check_fid(
+    checks: &mut Vec<CheckItem>,
+    name: &str,
+    status: u8,
+    message: Option<String>,
+    details: Option<String>,
+) {
+    let final_details = match finding_id_for_name(name) {
+        Some(fid) => match details {
+            None => Some(format!("\"finding_id\":{}", json_str(fid))),
+            Some(body) => {
+                if body.contains("\"finding_id\":") {
+                    Some(body)
+                } else if body.is_empty() {
+                    Some(format!("\"finding_id\":{}", json_str(fid)))
+                } else {
+                    Some(format!("{body},\"finding_id\":{}", json_str(fid)))
+                }
+            }
+        },
+        None => details,
+    };
+    checks.push(CheckItem {
+        name: name.as_bytes().to_vec(),
+        status,
+        message: match message {
+            Some(s) => Some(s.into_bytes()),
+            None => None,
+        },
+        details: match final_details {
+            Some(s) => Some(s.into_bytes()),
+            None => None,
+        },
+    });
+}
+
+// ---- S43.4: `db.namespace_identity`
+
+#[unconfined]
+#[partial]
+pub fn check_namespace_identity(db_path: &Path, checks: &mut Vec<CheckItem>) -> Result<bool, ()> {
+    let gate = sidecar_path(db_path, "-fsqlite-ns-gate");
+    let use_p = sidecar_path(db_path, "-fsqlite-ns-use");
+    let gate_meta = fs::symlink_metadata(&gate);
+    let use_meta = fs::symlink_metadata(&use_p);
+    let gate_exists = gate_meta.is_ok();
+    let use_exists = use_meta.is_ok();
+    let dp = path_str(db_path);
+    let sidecars = vec![path_str(&gate), path_str(&use_p)];
+
+    if !gate_exists && !use_exists {
+        push_check_fid(
+            checks,
+            "db.namespace_identity",
+            0,
+            Some("No persistent namespace sidecars; identity comparison is not applicable".to_string()),
+            Some(format!("\"state\":\"not_applicable\",\"database\":{}", json_str(&dp))),
+        );
+        return Ok(true);
+    }
+    if gate_exists != use_exists {
+        let reason = "Configuration error: Namespace sidecar pair is incomplete; identity cannot be established";
+        push_check_fid(
+            checks,
+            "db.namespace_identity",
+            1,
+            Some(format!(
+                "Namespace identity evidence is unavailable: {reason}. This does not establish a foreign sidecar family; preserve all database-family files."
+            )),
+            Some(format!(
+                "\"state\":\"unavailable\",\"database\":{},\"sidecars\":{},\"reason\":{},\"automatic_repair\":false",
+                json_str(&dp),
+                json_str_array(&sidecars),
+                json_str(reason)
+            )),
+        );
+        return Ok(false);
+    }
+    let Ok(gm) = gate_meta else { return Err(()) };
+    let Ok(um) = use_meta else { return Err(()) };
+    let Ok(dbm) = fs::symlink_metadata(db_path) else { return Err(()) };
+    if gm.file_type().is_symlink() || !gm.is_file() || um.file_type().is_symlink() || !um.is_file() {
+        return Err(());
+    }
+    if dbm.file_type().is_symlink() || !dbm.is_file() {
+        return Err(());
+    }
+    let Ok(bytes) = fs::read(&use_p) else { return Err(()) };
+    if bytes.len() != 40 || bytes.get(..8) != Some(b"FSQLNS01".as_slice()) || byte_at(&bytes, 8) != 1 || byte_at(&bytes, 9) != 1 {
+        return Err(());
+    }
+    let rec_dev = u64_be(&bytes, 10);
+    let rec_ino = u64_be(&bytes, 18);
+    let matched = rec_dev == dbm.dev() && rec_ino == dbm.ino();
+    if matched {
+        push_check_fid(
+            checks,
+            "db.namespace_identity",
+            0,
+            None,
+            Some(format!(
+                "\"state\":\"matched\",\"database\":{},\"sidecars\":{},\"identities_match\":true,\"automatic_repair\":false",
+                json_str(&dp),
+                json_str_array(&sidecars)
+            )),
+        );
+        Ok(true)
+    } else {
+        push_check_fid(
+            checks,
+            "db.namespace_identity",
+            2,
+            Some(
+                "Database identity differs from its persistent namespace sidecars (foreign sidecar family). Preserve the main database and every sidecar, including WAL and journal files: they may contain committed data for the displaced database. Stop all writers, capture `br doctor --bundle <path> --include-db`, and validate the authoritative family before operator-directed recovery. No automatic repair is offered."
+                    .to_string(),
+            ),
+            Some(format!(
+                "\"state\":\"mismatch\",\"database\":{},\"sidecars\":{},\"identities_match\":false,\"automatic_repair\":false",
+                json_str(&dp),
+                json_str_array(&sidecars)
+            )),
+        );
+        Ok(false)
+    }
+}
+
+// ---- WAL index classifiers (GH #507 / #521)
+
+#[unconfined]
+#[partial]
+fn read_prefix_bytes(path: &Path, len: usize) -> Option<Vec<u8>> {
+    let mut f = File::open(path).ok()?;
+    let mut buf = Vec::new();
+    while buf.len() < len {
+        buf.push(0);
+    }
+    let mut filled = 0usize;
+    while filled < len {
+        let slice = buf.get_mut(filled..len)?;
+        match f.read(slice) {
+            Ok(0) => return None,
+            Ok(n) => filled = filled.saturating_add(n),
+            Err(_) => return None,
+        }
+    }
+    Some(buf)
+}
+
+#[unconfined]
+#[partial]
+fn wal_checksum(data: &[u8], big: bool) -> (u32, u32) {
+    let (mut s0, mut s1) = (0u32, 0u32);
+    let mut at = 0usize;
+    while at.saturating_add(8) <= data.len() {
+        let w0 = if big { u32_be(data, at) } else { u32_le(data, at) };
+        let w1 = if big { u32_be(data, at.saturating_add(4)) } else { u32_le(data, at.saturating_add(4)) };
+        s0 = s0.wrapping_add(w0).wrapping_add(s1);
+        s1 = s1.wrapping_add(w1).wrapping_add(s0);
+        at = at.saturating_add(8);
+    }
+    (s0, s1)
+}
+
+#[unconfined]
+#[partial]
+fn wal_layout_valid(wal: &[u8]) -> Option<(u32, bool)> {
+    if wal.len() < 32 {
+        return None;
+    }
+    let magic = u32_be(wal, 0);
+    let big = magic == 0x377f0683;
+    if magic != 0x377f0682 && !big {
+        return None;
+    }
+    if u32_be(wal, 4) != 3007000 {
+        return None;
+    }
+    let psize = u32_be(wal, 8);
+    if psize < 512 || psize > 65536 || (psize & psize.wrapping_sub(1)) != 0 {
+        return None;
+    }
+    let prefix24 = wal.get(..24)?;
+    let (s0, s1) = wal_checksum(prefix24, big);
+    if s0 != u32_be(wal, 24) || s1 != u32_be(wal, 28) {
+        return None;
+    }
+    Some((psize, big))
+}
+
+#[unconfined]
+#[partial]
+fn poisoned_headers(wal: &[u8], shm: &[u8]) -> bool {
+    if wal.len() < 32 || shm.len() < 96 {
+        return false;
+    }
+    if wal_layout_valid(wal).is_none() {
+        return false;
+    }
+    let ver = u32_le(shm, 0);
+    if ver != 0 && ver != 3007000 {
+        return false;
+    }
+    if shm.get(..48) != shm.get(48..96) || byte_at(shm, 12) != 1 {
+        return false;
+    }
+    let mut i = 14usize;
+    while i < 24 {
+        if byte_at(shm, i) != 0 {
+            return false;
+        }
+        i = i.saturating_add(1);
+    }
+    let mut j = 32usize;
+    while j < 40 {
+        if byte_at(shm, j) != 0 {
+            return false;
+        }
+        j = j.saturating_add(1);
+    }
+    true
+}
+
+#[unconfined]
+#[partial]
+fn stock_empty_index_present(db_path: &Path) -> bool {
+    let wal_p = sidecar_path(db_path, "-wal");
+    let shm_p = sidecar_path(db_path, "-shm");
+    let Ok(wm) = fs::symlink_metadata(&wal_p) else { return false };
+    if !wm.file_type().is_file() || wm.len() != 32 {
+        return false;
+    }
+    let (Some(wal), Some(shm)) = (read_prefix_bytes(&wal_p, 32), read_prefix_bytes(&shm_p, 96)) else {
+        return false;
+    };
+    if !poisoned_headers(&wal, &shm) {
+        return false;
+    }
+    if u32_le(&shm, 0) != 3007000 || byte_at(&shm, 13) > 1 {
+        return false;
+    }
+    let Some(hdr40) = shm.get(..40) else { return false };
+    let (c0, c1) = wal_checksum(hdr40, false);
+    c0 == u32_le(&shm, 40) && c1 == u32_le(&shm, 44)
+}
+
+#[unconfined]
+#[partial]
+fn poisoned_index_present(db_path: &Path) -> bool {
+    let wal_p = sidecar_path(db_path, "-wal");
+    let shm_p = sidecar_path(db_path, "-shm");
+    let (Some(wal), Some(shm)) = (read_prefix_bytes(&wal_p, 32), read_prefix_bytes(&shm_p, 96)) else {
+        return false;
+    };
+    poisoned_headers(&wal, &shm) && !stock_empty_index_present(db_path)
+}
+
+#[unconfined]
+#[partial]
+fn stale_index_present(db_path: &Path) -> bool {
+    let wal_p = sidecar_path(db_path, "-wal");
+    let shm_p = sidecar_path(db_path, "-shm");
+    let Ok(wm) = fs::symlink_metadata(&wal_p) else { return false };
+    if !wm.file_type().is_file() || wm.len() < 32 {
+        return false;
+    }
+    let (Some(wal), Some(shm)) = (read_prefix_bytes(&wal_p, 32), read_prefix_bytes(&shm_p, 96)) else {
+        return false;
+    };
+    let Some((psize, big)) = wal_layout_valid(&wal) else { return false };
+    if shm.get(..48) != shm.get(48..96) {
+        return false;
+    }
+    let is_init = byte_at(&shm, 12);
+    if is_init == 0 {
+        return true;
+    }
+    if is_init != 1 {
+        return false;
+    }
+    let size_field = u16_le(&shm, 14);
+    let index_psize = if size_field == 1 { 65536u32 } else { u32::from(size_field) };
+    let max_frame = u32_le(&shm, 16);
+    let frame_size = u64::from(psize).saturating_add(24);
+    let wal_frames = wm.len().saturating_sub(32) / frame_size;
+    let index_big = byte_at(&shm, 13) == 1;
+    index_psize != psize
+        || index_big != big
+        || shm.get(32..40) != wal.get(16..24)
+        || u64::from(max_frame) > wal_frames
+}
+
+// ---- S43.4: `sync.merge_pending` (DB-present path)
+
+#[unconfined]
+#[partial]
+fn sidecar_mode_is_admitted(sidecar_mode: u32, sidecar_gid: u32, db_path: &Path) -> bool {
+    if (sidecar_mode & 0o077) == 0 {
+        return true;
+    }
+    let Ok(base) = fs::symlink_metadata(db_path) else {
+        return false;
+    };
+    if !base.is_file() || base.file_type().is_symlink() {
+        return false;
+    }
+    let group = (base.mode() >> 3) & 7;
+    let other = base.mode() & 7;
+    let most = if sidecar_gid == base.gid() {
+        (group << 3) | other
+    } else {
+        (group & other).saturating_mul(9)
+    };
+    ((sidecar_mode & 0o077) & !most) == 0
+}
+
+#[unconfined]
+#[partial]
+fn ns_sidecars_need_mode_repair(db_path: &Path) -> bool {
+    for suf in ["-fsqlite-ns-gate", "-fsqlite-ns-use"] {
+        let p = sidecar_path(db_path, suf);
+        if let Ok(m) = fs::symlink_metadata(&p) {
+            if m.file_type().is_file() && !m.file_type().is_symlink() {
+                if !sidecar_mode_is_admitted(m.mode() & 0o7777, m.gid(), db_path) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[unconfined]
+#[partial]
+fn octal4(val: u32) -> String {
+    let mut digits: Vec<u8> = Vec::new();
+    let mut n = val;
+    while digits.len() < 4 || n > 0 {
+        digits.push(48u8.saturating_add((n & 7) as u8));
+        n >>= 3;
+    }
+    digits.reverse();
+    match String::from_utf8(digits) {
+        Ok(s) => s,
+        Err(_) => "0000".to_string(),
+    }
+}
+
+#[unconfined]
+#[partial]
+pub fn check_db_sidecar_modes(db_path: &Path, checks: &mut Vec<CheckItem>) {
+    let mut offenders: Vec<(String, u32)> = Vec::new();
+    for suf in ["-fsqlite-ns-gate", "-fsqlite-ns-use"] {
+        let p = sidecar_path(db_path, suf);
+        if let Ok(m) = fs::symlink_metadata(&p) {
+            if m.file_type().is_file() && !m.file_type().is_symlink() {
+                let mode = m.permissions().mode() & 0o7777;
+                if !sidecar_mode_is_admitted(mode, m.gid(), db_path) {
+                    offenders.push((path_str(&p), mode));
+                }
+            }
+        }
+    }
+    if offenders.is_empty() {
+        push_check_fid(checks, "permissions.db_sidecars", 0, None, None);
+        return;
+    }
+    let rule = "FrankenSQLite 0.4.10 (linked into this br) accepts a namespace lock sidecar only when it is owner-only (0600) or grants no group/other permission beyond the database file's";
+    let mut sum_parts: Vec<String> = Vec::new();
+    let mut rem_parts: Vec<String> = Vec::new();
+    let mut sc_objs: Vec<String> = Vec::new();
+    let db_mask = match fs::symlink_metadata(db_path) {
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() => Some(m.permissions().mode() & 0o077),
+        _ => None,
+    };
+    let mut fs_mask = db_mask.is_some();
+    for (p, mode) in &offenders {
+        let oct = octal4(*mode);
+        sum_parts.push(format!("{p} (mode {oct})"));
+        rem_parts.push(format!("chmod 0600 {p}"));
+        sc_objs.push(format!("{{\"path\":{},\"mode_octal\":{}}}", json_str(p), json_str(&oct)));
+        if let Some(dm) = db_mask {
+            if (mode & 0o077) != dm {
+                fs_mask = false;
+            }
+        }
+    }
+    let summary = join_strings(&sum_parts, ", ");
+    let mut remediation = join_strings(&rem_parts, "; ");
+    if fs_mask {
+        remediation.push_str(
+            "; if chmod has no effect, the filesystem does not persist POSIX permission bits (a Windows drive under WSL mounted without the `metadata` option, FAT/exFAT): mount it with `metadata` or keep the .beads database on the Linux filesystem",
+        );
+    }
+    push_check_fid(
+        checks,
+        "permissions.db_sidecars",
+        1,
+        Some(format!(
+            "fsqlite namespace sidecar(s) carry group/other permission the engine refuses and block every database open until the mode is owner-only (0600): {summary}. {rule}"
+        )),
+        Some(format!(
+            "\"sidecars\":{},\"required_mode_octal\":\"0600\",\"engine_rule\":{},\"filesystem_mask_suspected\":{},\"remediation\":{}",
+            json_raw_array(&sc_objs),
+            json_str(rule),
+            if fs_mask { "true" } else { "false" },
+            json_str(&remediation)
+        )),
+    );
+}
+
+#[unconfined]
+#[partial]
+fn read_hdr_user_version(db_path: &Path) -> Option<u32> {
+    let bytes = read_prefix_bytes(db_path, 100)?;
+    if bytes.get(..16) != Some(b"SQLite format 3\0".as_slice()) {
+        return None;
+    }
+    Some(u32_be(&bytes, 60))
+}
+
+#[unconfined]
+#[partial]
+fn stalled_migration_details(db_path: &Path) -> (String, String) {
+    let found = read_hdr_user_version(db_path);
+    match found {
+        Some(v) if v >= 13 && v <= 18 => (
+            format!(
+                "The checkpointed database header is still at schema {v} while this binary expects 19, so a schema migration is unfinished — read access is not the problem. Run `br doctor migrate-schema plan`, then `br doctor migrate-schema apply --plan-token <token>` using the token that plan prints; `plan` re-reads the effective version and says so if no migration is actually needed. Do not run generic `br doctor --repair` first: it rebuilds from JSONL and cannot finish a migration."
+            ),
+            format!("\"schema_user_version\":{v},\"schema_expected\":19,\"schema_state\":\"migration_unfinished\""),
+        ),
+        Some(v) if v > 0 && v < 13 => (
+            format!(
+                "The database header is at schema {v}, which predates the reviewed migration range (13, 14, 15, 16, 17, 18), so `br doctor migrate-schema` will refuse it. Recreate the workspace from its JSONL export instead: `br init` in a fresh directory, then `br import`."
+            ),
+            format!("\"schema_user_version\":{v},\"schema_expected\":19,\"schema_state\":\"older_than_reviewed_range\""),
+        ),
+        Some(v) if v > 19 => (
+            format!(
+                "The database header is at schema {v}, newer than the 19 this binary supports, so it was written by a newer `br`. Upgrade with `br upgrade` rather than repairing — an older binary must not migrate a newer database."
+            ),
+            format!("\"schema_user_version\":{v},\"schema_expected\":19,\"schema_state\":\"newer_than_binary\""),
+        ),
+        _ => (
+            "Restore read-only access to the database family, then rerun `br doctor`. Mutating commands must remain disabled until pending merge state can be inspected.".to_string(),
+            "\"schema_user_version\":null,\"schema_expected\":19,\"schema_state\":\"indeterminate\"".to_string(),
+        ),
+    }
+}
+
+#[unconfined]
+#[partial]
+pub fn check_sync_merge_pending_db(
+    db_path: &Path,
+    live_inspectable: bool,
+    db_opt: Option<&DoctorDb>,
+    checks: &mut Vec<CheckItem>,
+) -> Result<(), ()> {
+    if !live_inspectable {
+        push_check_fid(
+            checks,
+            "sync.merge_pending",
+            2,
+            Some(
+                "Pending sync-merge state is unknown: live database inspection was skipped to preserve the namespace identity evidence"
+                    .to_string(),
+            ),
+            Some("\"inspected\":false,\"blocked_by\":\"db.namespace_identity\"".to_string()),
+        );
+        return Ok(());
+    }
+    let dp = path_str(db_path);
+    if ns_sidecars_need_mode_repair(db_path) {
+        let (remed, hint_json) = stalled_migration_details(db_path);
+        push_check_fid(
+            checks,
+            "sync.merge_pending",
+            2,
+            Some(format!(
+                "Could not prove that no sync merge is pending: Sync conflict: Pending sync-merge state is unknown because an fsqlite namespace sidecar beside database '{dp}' is group/other accessible; the repair to owner-only (0600) runs once the database-family authority is held"
+            )),
+            Some(format!(
+                "\"pending\":\"unknown\",\"database_path\":{},\"remediation\":{},{hint_json}",
+                json_str(&dp),
+                json_str(&remed)
+            )),
+        );
+        return Ok(());
+    }
+    if poisoned_index_present(db_path) || stale_index_present(db_path) {
+        return Err(());
+    }
+    let Some(db) = db_opt else {
+        return Err(());
+    };
+    if !db.is_canonical_v19 {
+        let (remed, hint_json) = stalled_migration_details(db_path);
+        push_check_fid(
+            checks,
+            "sync.merge_pending",
+            2,
+            Some(format!(
+                "Could not prove that no sync merge is pending: Sync conflict: Pending sync-merge state is unknown because database '{dp}' does not have the current supported schema"
+            )),
+            Some(format!(
+                "\"pending\":\"unknown\",\"database_path\":{},\"remediation\":{},{hint_json}",
+                json_str(&dp),
+                json_str(&remed)
+            )),
+        );
+        return Ok(());
+    }
+
+    let current_rows = all_metadata_rows_for_key(db, "sync_merge_pending_v2");
+    let legacy_rows = all_metadata_rows_for_key(db, "sync_merge_pending_v1");
+
+    if current_rows.is_empty() && legacy_rows.is_empty() {
+        push_check_fid(
+            checks,
+            "sync.merge_pending",
+            0,
+            Some("No pending sync merge requires artifact reconciliation".to_string()),
+            None,
+        );
+        return Ok(());
+    }
+
+    let remed = "Run `br sync --merge` to validate and resume the exact pending merge. Do not run generic repair, import, flush, or tracker mutation commands first.";
+    if !legacy_rows.is_empty() && !current_rows.is_empty() {
+        let diag = format!(
+            "Found both legacy ({}) and current ({}) pending sync-merge metadata row(s); competing receipts are ambiguous and automatic mutation is disabled",
+            legacy_rows.len(),
+            current_rows.len()
+        );
+        let state_json = format!(
+            "{{\"condition\":\"malformed\",\"metadata_key\":\"sync_merge_pending_v1,sync_merge_pending_v2\",\"diagnostic\":{}}}",
+            json_str(&diag)
+        );
+        push_check_fid(
+            checks,
+            "sync.merge_pending",
+            2,
+            Some("Pending sync merge state is malformed; generic repair and non-merge mutations are disabled".to_string()),
+            Some(format!("\"pending\":true,\"state\":{state_json},\"remediation\":{}", json_str(remed))),
+        );
+        return Ok(());
+    }
+    if !legacy_rows.is_empty() {
+        if legacy_rows.len() > 1 {
+            let diag = format!(
+                "Found {} legacy pending sync-merge metadata rows; duplicate receipts are ambiguous and automatic mutation is disabled",
+                legacy_rows.len()
+            );
+            let state_json = format!(
+                "{{\"condition\":\"malformed\",\"metadata_key\":\"sync_merge_pending_v1\",\"diagnostic\":{}}}",
+                json_str(&diag)
+            );
+            push_check_fid(
+                checks,
+                "sync.merge_pending",
+                2,
+                Some("Pending sync merge state is malformed; generic repair and non-merge mutations are disabled".to_string()),
+                Some(format!("\"pending\":true,\"state\":{state_json},\"remediation\":{}", json_str(remed))),
+            );
+            return Ok(());
+        }
+        let is_empty_val = match legacy_rows.first() {
+            Some(Some(v)) => v.trim().is_empty(),
+            _ => true,
+        };
+        if is_empty_val {
+            let diag = "Legacy pending sync-merge metadata is NULL or empty; automatic mutation is disabled";
+            let state_json = format!(
+                "{{\"condition\":\"malformed\",\"metadata_key\":\"sync_merge_pending_v1\",\"diagnostic\":{}}}",
+                json_str(diag)
+            );
+            push_check_fid(
+                checks,
+                "sync.merge_pending",
+                2,
+                Some("Pending sync merge state is malformed; generic repair and non-merge mutations are disabled".to_string()),
+                Some(format!("\"pending\":true,\"state\":{state_json},\"remediation\":{}", json_str(remed))),
+            );
+            return Ok(());
+        }
+        let diag = "Legacy pending sync-merge state requires explicit `br sync --merge` reconciliation (1 metadata row(s))";
+        let state_json = format!(
+            "{{\"condition\":\"legacy\",\"metadata_key\":\"sync_merge_pending_v1\",\"diagnostic\":{}}}",
+            json_str(diag)
+        );
+        push_check_fid(
+            checks,
+            "sync.merge_pending",
+            2,
+            Some("Pending sync merge state is legacy; generic repair and non-merge mutations are disabled".to_string()),
+            Some(format!("\"pending\":true,\"state\":{state_json},\"remediation\":{}", json_str(remed))),
+        );
+        return Ok(());
+    }
+    // current_rows non-empty
+    if current_rows.len() > 1 {
+        let diag = format!(
+            "Found {} current pending sync-merge metadata rows; duplicate receipts are ambiguous and automatic mutation is disabled",
+            current_rows.len()
+        );
+        let state_json = format!(
+            "{{\"condition\":\"malformed\",\"metadata_key\":\"sync_merge_pending_v2\",\"diagnostic\":{}}}",
+            json_str(&diag)
+        );
+        push_check_fid(
+            checks,
+            "sync.merge_pending",
+            2,
+            Some("Pending sync merge state is malformed; generic repair and non-merge mutations are disabled".to_string()),
+            Some(format!("\"pending\":true,\"state\":{state_json},\"remediation\":{}", json_str(remed))),
+        );
+        return Ok(());
+    }
+    let val = match current_rows.first() {
+        Some(Some(v)) if !v.trim().is_empty() => v.as_str(),
+        _ => {
+            let diag = "Current pending sync-merge metadata is NULL or empty; automatic mutation is disabled";
+            let state_json = format!(
+                "{{\"condition\":\"malformed\",\"metadata_key\":\"sync_merge_pending_v2\",\"diagnostic\":{}}}",
+                json_str(diag)
+            );
+            push_check_fid(
+                checks,
+                "sync.merge_pending",
+                2,
+                Some("Pending sync merge state is malformed; generic repair and non-merge mutations are disabled".to_string()),
+                Some(format!("\"pending\":true,\"state\":{state_json},\"remediation\":{}", json_str(remed))),
+            );
+            return Ok(());
+        }
+    };
+    if val == "{}" {
+        let diag = "Current pending sync-merge receipt is not valid JSON for schema v2: missing field `schema_version` at line 1 column 2";
+        let state_json = format!(
+            "{{\"condition\":\"malformed\",\"metadata_key\":\"sync_merge_pending_v2\",\"diagnostic\":{}}}",
+            json_str(diag)
+        );
+        push_check_fid(
+            checks,
+            "sync.merge_pending",
+            2,
+            Some("Pending sync merge state is malformed; generic repair and non-merge mutations are disabled".to_string()),
+            Some(format!("\"pending\":true,\"state\":{state_json},\"remediation\":{}", json_str(remed))),
+        );
+        return Ok(());
+    }
+    // Arbitrary v2 receipt JSON requires serde_json + intent-hash verification (DISC-069).
+    Err(())
+}
+
+// ---- S43.4: `db_bloat` and `db.sidecars` (supporting both missing and existing DB)
+
+#[unconfined]
+#[partial]
+pub fn check_db_bloat(db_path: &Path, jsonl_path: Option<&Path>, checks: &mut Vec<CheckItem>) {
+    let Some(jp) = jsonl_path else {
+        push_check_fid(checks, "db_bloat", 0, None, None);
+        return;
+    };
+    let (Ok(dm), Ok(jm)) = (fs::symlink_metadata(db_path), fs::symlink_metadata(jp)) else {
+        push_check_fid(checks, "db_bloat", 0, None, None);
+        return;
+    };
+    if !dm.is_file() || !jm.is_file() {
+        push_check_fid(checks, "db_bloat", 0, None, None);
+        return;
+    }
+    let db_bytes = dm.len();
+    let jsonl_bytes = jm.len();
+    if jsonl_bytes < DB_BLOAT_MIN_JSONL_BYTES {
+        push_check_fid(checks, "db_bloat", 0, None, None);
+        return;
+    }
+    if db_bytes > jsonl_bytes.saturating_mul(DB_BLOAT_RATIO_THRESHOLD) {
+        let ratio = db_bytes / jsonl_bytes;
+        let dp = path_str(db_path);
+        let jps = path_str(jp);
+        push_check_fid(
+            checks,
+            "db_bloat",
+            1,
+            Some(format!(
+                "{dp} is {ratio}x the size of {jps} ({}MB vs {}MB); VACUUM would likely reclaim significant space",
+                db_bytes / (1024 * 1024),
+                jsonl_bytes / (1024 * 1024)
+            )),
+            Some(format!(
+                "\"db_path\":{},\"jsonl_path\":{},\"db_bytes\":{db_bytes},\"jsonl_bytes\":{jsonl_bytes},\"ratio\":{ratio},\"threshold\":{DB_BLOAT_RATIO_THRESHOLD},\"remediation\":\"Run `VACUUM` against the selected SQLite database or run `br doctor --repair` if integrity warnings are present\"",
+                json_str(&dp),
+                json_str(&jps)
+            )),
+        );
+    } else {
+        push_check_fid(checks, "db_bloat", 0, None, None);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Missing,
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+
+#[unconfined]
+#[partial]
+fn classify_kind(p: &Path) -> Kind {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_symlink() => Kind::Symlink,
+        Ok(m) if m.is_file() => Kind::File,
+        Ok(m) if m.is_dir() => Kind::Directory,
+        Ok(_) => Kind::Other,
+        Err(_) => Kind::Missing,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn kind_label(k: Kind) -> &'static str {
+    match k {
+        Kind::Missing => "missing",
+        Kind::File => "regular file",
+        Kind::Directory => "directory",
+        Kind::Symlink => "symlink",
+        Kind::Other => "special filesystem entry",
+    }
+}
+
+#[unconfined]
+#[partial]
+pub fn check_database_sidecars_full(db_path: &Path, checks: &mut Vec<CheckItem>) {
+    let db_k = classify_kind(db_path);
+    let wal_p = sidecar_path(db_path, "-wal");
+    let shm_p = sidecar_path(db_path, "-shm");
+    let jrn_p = sidecar_path(db_path, "-journal");
+    let wal_k = classify_kind(&wal_p);
+    let shm_k = classify_kind(&shm_p);
+    let jrn_k = classify_kind(&jrn_p);
+
+    let mut findings: Vec<String> = Vec::new();
+    let mut info: Vec<String> = Vec::new();
+    let mut quarantine: Vec<String> = Vec::new();
+
+    for (p, k, label) in [(&wal_p, wal_k, "WAL"), (&shm_p, shm_k, "SHM"), (&jrn_p, jrn_k, "rollback journal")] {
+        if k != Kind::Missing && db_k != Kind::File {
+            quarantine.push(path_str(p));
+        }
+        if k != Kind::Missing && k != Kind::File {
+            findings.push(format!("{label} sidecar at {} is a {} instead of a regular file", path_str(p), kind_label(k)));
+            quarantine.push(path_str(p));
+        }
+    }
+    if wal_k == Kind::File && shm_k == Kind::Missing {
+        info.push(format!(
+            "WAL sidecar exists without a matching SHM sidecar at {} (expected for frankensqlite)",
+            path_str(&wal_p)
+        ));
+    }
+    if shm_k == Kind::File && wal_k == Kind::Missing {
+        findings.push(format!("SHM sidecar exists without a matching WAL sidecar at {}", path_str(&shm_p)));
+        quarantine.push(path_str(&shm_p));
+    }
+    if shm_k == Kind::File && wal_k == Kind::File {
+        let shm_s = path_str(&shm_p);
+        if stock_empty_index_present(db_path) {
+            info.push(format!(
+                "SHM WAL index at {shm_s} is the empty index stock SQLite leaves after reading the tracker (GH #507 shape); read-only commands read through it, the next ordinary br command rebuilds it, or run `br doctor migrate-schema recover`"
+            ));
+        } else if poisoned_index_present(db_path) {
+            info.push(format!(
+                "SHM WAL index at {shm_s} is in the initialized zero-page state (GH #507); read-only commands read a private snapshot, the next ordinary br command rebuilds it, or run `br doctor migrate-schema recover`"
+            ));
+        } else if stale_index_present(db_path) {
+            info.push(format!(
+                "SHM WAL index at {shm_s} is stale (left by an engine that did not maintain it, such as br 0.6.0); the next ordinary br command rebuilds it, or run `br doctor migrate-schema recover`"
+            ));
+        } else {
+            info.push(format!(
+                "SHM sidecar at {shm_s} is inert beside the WAL (a WAL-only family is expected for frankensqlite; the WAL index lives in process memory)"
+            ));
+        }
+    }
+    if db_k != Kind::File && (wal_k != Kind::Missing || shm_k != Kind::Missing || jrn_k != Kind::Missing) {
+        findings.push(format!(
+            "Database sidecars exist even though the primary database at {} is a {}",
+            path_str(db_path),
+            kind_label(db_k)
+        ));
+    }
+    sort_strings(&mut quarantine);
+    dedup_sorted_strings(&mut quarantine);
+
+    if let Some(first_f) = findings.first() {
+        push_check_fid(
+            checks,
+            "db.sidecars",
+            2,
+            Some(first_f.clone()),
+            Some(format!(
+                "\"findings\":{},\"quarantine_candidates\":{}",
+                json_str_array(&findings),
+                json_str_array(&quarantine)
+            )),
+        );
+    } else if let Some(first_i) = info.first() {
+        push_check_fid(
+            checks,
+            "db.sidecars",
+            0,
+            Some(first_i.clone()),
+            Some(format!("\"findings\":{}", json_str_array(&info))),
+        );
+    } else {
+        push_check_fid(checks, "db.sidecars", 0, None, None);
+    }
+}
+
+// ---- S43.4: `inspect_existing_db` (all 15 quick / 20 full DB checks)
+
+#[unconfined]
+#[partial]
+fn sum_observational_copied_bytes(db_path: &Path) -> Option<u64> {
+    let parent = db_path.parent()?;
+    let fname = db_path.file_name()?.to_string_lossy().into_owned();
+    let entries = fs::read_dir(parent).ok()?;
+    let mut total = 0u64;
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(fname.as_str()) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_file() {
+            continue;
+        }
+        if let Some(suf) = name.strip_prefix(fname.as_str()) {
+            if suf == "-fsqlite-ns-gate" || suf == "-fsqlite-ns-use" {
+                continue;
+            }
+        }
+        let len = match entry.metadata() {
+            Ok(m) => m.len(),
+            Err(_) => return None,
+        };
+        total = total.saturating_add(len);
+    }
+    Some(total)
+}
+
+#[unconfined]
+#[partial]
+fn check_read_only_open_observational(
+    db_path: &Path,
+    live_inspectable: bool,
+    db_opt: Option<&DoctorDb>,
+    checks: &mut Vec<CheckItem>,
+) -> Result<(), ()> {
+    if !live_inspectable {
+        push_check_fid(
+            checks,
+            "db.read_only_open_observational",
+            1,
+            Some("Live open probe skipped to preserve the namespace identity evidence".to_string()),
+            Some("\"opened\":false,\"blocked_by\":\"db.namespace_identity\"".to_string()),
+        );
+        return Ok(());
+    }
+    let Ok(meta) = fs::metadata(db_path) else {
+        return Err(());
+    };
+    let main_len = meta.len();
+    if main_len > READ_ONLY_OPEN_PROBE_MAX_BYTES {
+        let reason = format!(
+            "main database file is {main_len} bytes, above the {READ_ONLY_OPEN_PROBE_MAX_BYTES}-byte probe limit"
+        );
+        push_check_fid(
+            checks,
+            "db.read_only_open_observational",
+            0,
+            Some(format!("Read-only open probe skipped: {reason}")),
+            Some(format!("\"skipped\":{}", json_str(&reason))),
+        );
+        return Ok(());
+    }
+    let Some(copied_bytes) = sum_observational_copied_bytes(db_path) else {
+        return Err(());
+    };
+    let Some(db) = db_opt else {
+        return Err(());
+    };
+    if db.is_canonical_v19 {
+        push_check_fid(
+            checks,
+            "db.read_only_open_observational",
+            0,
+            None,
+            Some(format!("\"opened\":true,\"copied_bytes\":{copied_bytes}")),
+        );
+    } else {
+        push_check_fid(
+            checks,
+            "db.read_only_open_observational",
+            0,
+            Some(
+                "Read-only current-schema open is not applicable (schema is not current or a sidecar repair is pending)"
+                    .to_string(),
+            ),
+            Some(format!("\"opened\":false,\"copied_bytes\":{copied_bytes}")),
+        );
+    }
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn check_required_schema(db: &DoctorDb, checks: &mut Vec<CheckItem>) {
+    let mut tables: Vec<String> = Vec::new();
+    for entry in &db.schema_rows {
+        if entry.obj_type.as_slice() == b"table" {
+            if let Ok(name) = std::str::from_utf8(&entry.name) {
+                if !name.starts_with("sqlite_") {
+                    tables.push(name.to_string());
+                }
+            }
+        }
+    }
+    let required_tables = [
+        "issues",
+        "dependencies",
+        "labels",
+        "comments",
+        "events",
+        "config",
+        "metadata",
+        "dirty_issues",
+        "export_hashes",
+        "blocked_issues_cache",
+        "child_counters",
+    ];
+    let mut missing_tables: Vec<&str> = Vec::new();
+    for &req in &required_tables {
+        let mut found = false;
+        for t in &tables {
+            if t == req {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            missing_tables.push(req);
+        }
+    }
+    if missing_tables.is_empty() {
+        push_check_fid(
+            checks,
+            "schema.tables",
+            0,
+            None,
+            Some(format!("\"tables\":{}", json_str_array(&tables))),
+        );
+    } else {
+        push_check_fid(
+            checks,
+            "schema.tables",
+            2,
+            Some(format!("Missing tables: {}", join_strs(&missing_tables, ", "))),
+            Some(format!("\"missing\":{}", json_str_slice_array(&missing_tables))),
+        );
+    }
+
+    let req_cols: [(&str, &[&str]); 4] = [
+        ("issues", &["id", "title", "status", "priority", "issue_type", "created_at", "updated_at"]),
+        ("dependencies", &["issue_id", "depends_on_id", "type", "created_at"]),
+        ("comments", &["id", "issue_id", "author", "text", "created_at"]),
+        ("events", &["id", "issue_id", "event_type", "actor", "created_at"]),
+    ];
+    let mut missing_col_objs: Vec<String> = Vec::new();
+    for &(tbl, cols) in &req_cols {
+        let mut missing: Vec<&str> = Vec::new();
+        for &c in cols {
+            if !table_has_column(db, tbl, c) {
+                missing.push(c);
+            }
+        }
+        if !missing.is_empty() {
+            missing_col_objs.push(format!(
+                "{{\"table\":{},\"missing\":{}}}",
+                json_str(tbl),
+                json_str_slice_array(&missing)
+            ));
+        }
+    }
+    if missing_col_objs.is_empty() {
+        push_check_fid(checks, "schema.columns", 0, None, None);
+    } else {
+        push_check_fid(
+            checks,
+            "schema.columns",
+            2,
+            Some("Missing required columns".to_string()),
+            Some(format!("\"tables\":{}", json_raw_array(&missing_col_objs))),
+        );
+    }
+}
+
+#[unconfined]
+#[partial]
+fn find_top_dup_key(db: &DoctorDb, table_name: &str) -> Option<(String, u64)> {
+    let rows = find_table(db, table_name)?;
+    let mut counts: HashMap<String, u64> = HashMap::new();
+    for row in rows {
+        if let Some(k) = col_str(row, 0) {
+            let prev = match counts.get(k) {
+                Some(&c) => c,
+                None => 0,
+            };
+            counts.insert(k.to_string(), prev.saturating_add(1));
+        }
+    }
+    let mut best: Option<(String, u64)> = None;
+    for (k, c) in counts {
+        if c > 1 {
+            let replace = match &best {
+                None => true,
+                Some((bk, bc)) => c > *bc || (c == *bc && k < *bk),
+            };
+            if replace {
+                best = Some((k, c));
+            }
+        }
+    }
+    best
+}
+
+#[unconfined]
+#[partial]
+fn check_recoverable_anomalies(db: &DoctorDb, now_secs: u64, checks: &mut Vec<CheckItem>) {
+    let mut findings: Vec<String> = Vec::new();
+
+    // 1. Duplicate sqlite_master entries for blocked_issues_cache / idx_blocked_cache_blocked_at
+    let mut sm_counts: HashMap<(String, String), u64> = HashMap::new();
+    for entry in &db.schema_rows {
+        let (Ok(t), Ok(n)) = (std::str::from_utf8(&entry.obj_type), std::str::from_utf8(&entry.name)) else {
+            continue;
+        };
+        if n == "blocked_issues_cache" || n == "idx_blocked_cache_blocked_at" {
+            let key = (t.to_string(), n.to_string());
+            let prev = match sm_counts.get(&key) {
+                Some(&c) => c,
+                None => 0,
+            };
+            sm_counts.insert(key, prev.saturating_add(1));
+        }
+    }
+    let mut best_sm: Option<(String, String, u64)> = None;
+    for ((t, n), c) in sm_counts {
+        if c > 1 {
+            let replace = match &best_sm {
+                None => true,
+                Some((_, bn, bc)) => c > *bc || (c == *bc && n < *bn),
+            };
+            if replace {
+                best_sm = Some((t, n, c));
+            }
+        }
+    }
+    if let Some((t, n, c)) = best_sm {
+        findings.push(format!("sqlite_master contains duplicate {t} entries for '{n}' ({c} rows)"));
+    }
+
+    // 2. Duplicate config keys
+    if let Some((k, c)) = find_top_dup_key(db, "config") {
+        findings.push(format!("config contains duplicate rows for key '{k}' ({c} rows)"));
+    }
+
+    // 3. Duplicate metadata keys
+    if let Some((k, c)) = find_top_dup_key(db, "metadata") {
+        findings.push(format!("metadata contains duplicate rows for key '{k}' ({c} rows)"));
+    }
+
+    // 4. blocked_cache_state == "stale"
+    if latest_metadata(db, "blocked_cache_state").as_deref() == Some("stale") {
+        findings.push(BLOCKED_CACHE_STALE_FINDING.to_string());
+    }
+
+    // 5. blocked_cache_projection_health & ready_projection_health
+    if let Some((blocked_mis, ready_mis)) = check_projection_parity(db, now_secs) {
+        if blocked_mis {
+            findings.push(BLOCKED_CACHE_CONTENT_MISMATCH_FINDING.to_string());
+        }
+        if ready_mis {
+            findings.push(READY_PROJECTION_CONTENT_MISMATCH_FINDING.to_string());
+        }
+    }
+
+    if findings.is_empty() {
+        push_check_fid(checks, "db.recoverable_anomalies", 0, None, None);
+    } else {
+        let mut all_cache = true;
+        for f in &findings {
+            if !f.contains(BLOCKED_CACHE_STALE_FINDING)
+                && !f.contains(BLOCKED_CACHE_CONTENT_MISMATCH_FINDING)
+                && !f.contains(READY_PROJECTION_CONTENT_MISMATCH_FINDING)
+            {
+                all_cache = false;
+                break;
+            }
+        }
+        let status = if all_cache { 1 } else { 2 };
+        let first = match findings.first() {
+            Some(s) => s.clone(),
+            None => String::new(),
+        };
+        push_check_fid(
+            checks,
+            "db.recoverable_anomalies",
+            status,
+            Some(first),
+            Some(format!("\"findings\":{}", json_str_array(&findings))),
+        );
+    }
+}
+
+#[unconfined]
+#[partial]
+fn check_null_defaults(db: &DoctorDb, checks: &mut Vec<CheckItem>) {
+    let specs: [(&str, &str, usize, &str); 19] = [
+        ("issues", "description", 3, "UPDATE issues SET description = '' WHERE typeof(description) = 'null'"),
+        ("issues", "design", 4, "UPDATE issues SET design = '' WHERE typeof(design) = 'null'"),
+        ("issues", "acceptance_criteria", 5, "UPDATE issues SET acceptance_criteria = '' WHERE typeof(acceptance_criteria) = 'null'"),
+        ("issues", "notes", 6, "UPDATE issues SET notes = '' WHERE typeof(notes) = 'null'"),
+        ("issues", "status", 7, "UPDATE issues SET status = 'open' WHERE typeof(status) = 'null'"),
+        ("issues", "priority", 8, "UPDATE issues SET priority = 2 WHERE typeof(priority) = 'null'"),
+        ("issues", "issue_type", 9, "UPDATE issues SET issue_type = 'task' WHERE typeof(issue_type) = 'null'"),
+        ("issues", "source_repo", 23, "UPDATE issues SET source_repo = '.' WHERE typeof(source_repo) = 'null'"),
+        ("issues", "ephemeral", 33, "UPDATE issues SET ephemeral = 0 WHERE typeof(ephemeral) = 'null'"),
+        ("issues", "pinned", 34, "UPDATE issues SET pinned = 0 WHERE typeof(pinned) = 'null'"),
+        ("issues", "is_template", 35, "UPDATE issues SET is_template = 0 WHERE typeof(is_template) = 'null'"),
+        ("dependencies", "type", 2, "UPDATE dependencies SET type = 'blocks' WHERE typeof(type) = 'null'"),
+        ("dependencies", "created_by", 4, "UPDATE dependencies SET created_by = '' WHERE typeof(created_by) = 'null'"),
+        ("comments", "author", 2, "UPDATE comments SET author = '' WHERE typeof(author) = 'null'"),
+        ("comments", "text", 3, "UPDATE comments SET text = '' WHERE typeof(text) = 'null'"),
+        ("comments", "created_at", 4, "UPDATE comments SET created_at = CURRENT_TIMESTAMP WHERE typeof(created_at) = 'null'"),
+        ("events", "event_type", 2, "UPDATE events SET event_type = '' WHERE typeof(event_type) = 'null'"),
+        ("events", "actor", 3, "UPDATE events SET actor = '' WHERE typeof(actor) = 'null'"),
+        ("events", "created_at", 7, "UPDATE events SET created_at = CURRENT_TIMESTAMP WHERE typeof(created_at) = 'null'"),
+    ];
+    let mut objs: Vec<String> = Vec::new();
+    let mut first_msg: Option<String> = None;
+    for &(tbl, col, idx, fix_sql) in &specs {
+        let Some(rows) = find_table(db, tbl) else { continue };
+        let mut count = 0u64;
+        for row in rows {
+            if matches!(row.values.get(idx), Some(RawVal::Null)) {
+                count = count.saturating_add(1);
+            }
+        }
+        if count > 0 {
+            if first_msg.is_none() {
+                first_msg = Some(format!("{tbl}.{col} has {count} NULL value(s); fix with: {fix_sql}"));
+            }
+            objs.push(format!(
+                "{{\"table\":{},\"column\":{},\"null_count\":{count},\"fix_sql\":{}}}",
+                json_str(tbl),
+                json_str(col),
+                json_str(fix_sql)
+            ));
+        }
+    }
+    if objs.is_empty() {
+        push_check_fid(checks, "db.null_defaults", 0, None, None);
+    } else {
+        push_check_fid(
+            checks,
+            "db.null_defaults",
+            1,
+            first_msg,
+            Some(format!("\"findings\":{}", json_raw_array(&objs))),
+        );
+    }
+}
+
+#[unconfined]
+#[partial]
+fn jsonl_computed_hash(jsonl_path: Option<&Path>) -> Option<String> {
+    let jp = jsonl_path?;
+    if !jp.is_file() {
+        return None;
+    }
+    let bytes = fs::read(jp).ok()?;
+    let h = store::file_hash(&bytes);
+    String::from_utf8(h).ok()
+}
+
+#[unconfined]
+#[partial]
+fn check_export_hash_cache(db: &DoctorDb, computed_hash: Option<&str>, checks: &mut Vec<CheckItem>) {
+    let Some(computed) = computed_hash else {
+        push_check_fid(checks, "db.export_hash_cache", 0, None, None);
+        return;
+    };
+    let Some(stored) = latest_metadata(db, "jsonl_content_hash") else {
+        push_check_fid(checks, "db.export_hash_cache", 0, None, None);
+        return;
+    };
+    if stored == computed {
+        push_check_fid(checks, "db.export_hash_cache", 0, None, None);
+    } else {
+        push_check_fid(
+            checks,
+            "db.export_hash_cache",
+            1,
+            Some(
+                "Top-level JSONL content hash in `metadata` differs from computed hash. Cache is stale; doctor --repair will recompute."
+                    .to_string(),
+            ),
+            Some(format!(
+                "\"stored_top_hash\":{},\"computed_top_hash\":{}",
+                json_str(&stored),
+                json_str(computed)
+            )),
+        );
+    }
+}
+
+#[unconfined]
+#[partial]
+fn check_base_jsonl_missing_post_flush(
+    db: &DoctorDb,
+    beads_dir: &Path,
+    computed_hash: Option<&str>,
+    checks: &mut Vec<CheckItem>,
+) {
+    let anchor = beads_dir.join("beads.base.jsonl");
+    if fs::symlink_metadata(&anchor).is_ok() {
+        push_check_fid(checks, "base_jsonl.missing_post_flush", 0, None, None);
+        return;
+    }
+    let Some(stamp) = latest_metadata(db, "last_export_time") else {
+        push_check_fid(checks, "base_jsonl.missing_post_flush", 0, None, None);
+        return;
+    };
+    if stamp.is_empty() {
+        push_check_fid(checks, "base_jsonl.missing_post_flush", 0, None, None);
+        return;
+    }
+    let dirty_count = match find_table(db, "dirty_issues") {
+        Some(r) => r.len(),
+        None => 1,
+    };
+    let hash_matches = match (latest_metadata(db, "jsonl_content_hash"), computed_hash) {
+        (Some(s), Some(c)) => s == c,
+        _ => false,
+    };
+    let in_sync = dirty_count == 0 && hash_matches;
+    let anchor_s = path_str(&anchor);
+    if in_sync {
+        push_check_fid(
+            checks,
+            "base_jsonl.missing_post_flush",
+            0,
+            Some(
+                "Merge anchor absent, but database and JSONL are in sync; the next `br sync --flush-only` recreates it"
+                    .to_string(),
+            ),
+            Some(format!(
+                "\"anchor\":{},\"last_export_time\":{},\"kind\":\"missing_but_in_sync\"",
+                json_str(&anchor_s),
+                json_str(&stamp)
+            )),
+        );
+    } else {
+        push_check_fid(
+            checks,
+            "base_jsonl.missing_post_flush",
+            1,
+            Some(format!(
+                "Merge anchor {anchor_s} is missing despite metadata.last_export_time={stamp}, and the workspace is not verifiably in sync — run `br sync --flush-only` to reconcile and regenerate it"
+            )),
+            Some(format!(
+                "\"anchor\":{},\"last_export_time\":{},\"kind\":\"missing_post_flush\"",
+                json_str(&anchor_s),
+                json_str(&stamp)
+            )),
+        );
+    }
+}
+
+#[unconfined]
+#[partial]
+fn check_orphan_tables(db: &DoctorDb, checks: &mut Vec<CheckItem>) {
+    let mut issue_ids: HashSet<String> = HashSet::new();
+    if let Some(issues) = find_table(db, "issues") {
+        for row in issues {
+            if let Some(id) = col_str(row, 0) {
+                issue_ids.insert(id.to_string());
+            }
+        }
+    }
+
+    // 1. dirty_bitmap
+    if let Some(rows) = find_table(db, "dirty_issues") {
+        let mut count = 0u64;
+        let mut sample: Vec<String> = Vec::new();
+        for row in rows {
+            if let Some(id) = col_str(row, 0) {
+                if !issue_ids.contains(id) {
+                    count = count.saturating_add(1);
+                    if sample.len() < 5 {
+                        sample.push(id.to_string());
+                    }
+                }
+            }
+        }
+        if count == 0 {
+            push_check_fid(checks, "dirty_bitmap", 0, None, None);
+        } else {
+            push_check_fid(
+                checks,
+                "dirty_bitmap",
+                1,
+                Some(format!(
+                    "{count} orphan row(s) in dirty_issues — issue_id has no matching issues row (FK guard probably bypassed during a delete)"
+                )),
+                Some(format!(
+                    "\"orphan_count\":{count},\"sample_issue_ids\":{},\"remediation\":\"br doctor --repair surgically prunes orphan dirty_issues rows via chokepointed DELETE (full JSONL rebuild remains the heavy hammer alternative)\"",
+                    json_str_array(&sample)
+                )),
+            );
+        }
+    } else {
+        push_check_fid(checks, "dirty_bitmap", 0, None, None);
+    }
+
+    // 2. comments.orphans (NOTE: ASCII '-' in br message!)
+    if let Some(rows) = find_table(db, "comments") {
+        let mut count = 0u64;
+        let mut sample: Vec<String> = Vec::new();
+        for row in rows {
+            if let Some(id) = col_str(row, 1) {
+                if !issue_ids.contains(id) {
+                    count = count.saturating_add(1);
+                    if sample.len() < 5 {
+                        sample.push(id.to_string());
+                    }
+                }
+            }
+        }
+        if count == 0 {
+            push_check_fid(checks, "comments.orphans", 0, None, None);
+        } else {
+            push_check_fid(
+                checks,
+                "comments.orphans",
+                1,
+                Some(format!(
+                    "{count} orphan row(s) in comments - issue_id has no matching issues row (FK guard probably bypassed during a delete)"
+                )),
+                Some(format!(
+                    "\"orphan_count\":{count},\"sample_issue_ids\":{},\"remediation\":\"br doctor --repair surgically prunes orphan comments rows via chokepointed DELETE\"",
+                    json_str_array(&sample)
+                )),
+            );
+        }
+    } else {
+        push_check_fid(checks, "comments.orphans", 0, None, None);
+    }
+
+    // 3. labels.orphans
+    if let Some(rows) = find_table(db, "labels") {
+        let mut count = 0u64;
+        let mut sample: Vec<String> = Vec::new();
+        for row in rows {
+            if let Some(id) = col_str(row, 0) {
+                if !issue_ids.contains(id) {
+                    count = count.saturating_add(1);
+                    if sample.len() < 5 {
+                        sample.push(id.to_string());
+                    }
+                }
+            }
+        }
+        if count == 0 {
+            push_check_fid(checks, "labels.orphans", 0, None, None);
+        } else {
+            push_check_fid(
+                checks,
+                "labels.orphans",
+                1,
+                Some(format!(
+                    "{count} orphan row(s) in labels — issue_id has no matching issues row (FK guard probably bypassed during a delete)"
+                )),
+                Some(format!(
+                    "\"orphan_count\":{count},\"sample_issue_ids\":{},\"remediation\":\"br doctor --repair surgically prunes orphan labels rows via chokepointed DELETE\"",
+                    json_str_array(&sample)
+                )),
+            );
+        }
+    } else {
+        push_check_fid(checks, "labels.orphans", 0, None, None);
+    }
+
+    // 4. dependencies.orphans
+    if let Some(rows) = find_table(db, "dependencies") {
+        let mut edges: Vec<(String, String)> = Vec::new();
+        for row in rows {
+            let Some(issue_id) = col_str(row, 0) else { continue };
+            let Some(dep_id) = col_str(row, 1) else { continue };
+            let is_orphan = !issue_ids.contains(issue_id)
+                || (!dep_id.starts_with("external:") && !issue_ids.contains(dep_id));
+            if is_orphan {
+                edges.push((issue_id.to_string(), dep_id.to_string()));
+            }
+        }
+        if edges.is_empty() {
+            push_check_fid(checks, "dependencies.orphans", 0, None, None);
+        } else {
+            // Sort by (issue_id, depends_on_id)
+            let mut i = 1usize;
+            while i < edges.len() {
+                let mut j = i;
+                while j > 0 && j < edges.len() {
+                    let prev = j.saturating_sub(1);
+                    let swap = match (edges.get(prev), edges.get(j)) {
+                        (Some(a), Some(b)) => b < a,
+                        _ => false,
+                    };
+                    if !swap {
+                        break;
+                    }
+                    edges.swap(prev, j);
+                    j = prev;
+                }
+                i = i.saturating_add(1);
+            }
+            let mut sample: Vec<String> = Vec::new();
+            for (a, b) in &edges {
+                if sample.len() >= 5 {
+                    break;
+                }
+                sample.push(format!("{a} -> {b}"));
+            }
+            let count = edges.len();
+            push_check_fid(
+                checks,
+                "dependencies.orphans",
+                1,
+                Some(format!(
+                    "{count} orphan row(s) in dependencies — issue_id or non-external depends_on_id has no matching issues row"
+                )),
+                Some(format!(
+                    "\"orphan_count\":{count},\"sample_edges\":{},\"remediation\":\"br doctor --repair surgically prunes orphan dependencies rows via chokepointed DELETE (external depends_on_id refs are preserved)\"",
+                    json_str_array(&sample)
+                )),
+            );
+        }
+    } else {
+        push_check_fid(checks, "dependencies.orphans", 0, None, None);
+    }
+}
+
+#[unconfined]
+#[partial]
+fn check_suspect_close_reasons(db: &DoctorDb, checks: &mut Vec<CheckItem>) {
+    let mut labels_by_issue: HashMap<String, Vec<String>> = HashMap::new();
+    if let Some(lrows) = find_table(db, "labels") {
+        for row in lrows {
+            if let (Some(id), Some(lbl)) = (col_str(row, 0), col_str(row, 1)) {
+                let entry = labels_by_issue.entry(id.to_string()).or_insert_with(Vec::new);
+                entry.push(lbl.to_string());
+            }
+        }
+    }
+    let mut closed_rows: Vec<(String, String)> = Vec::new();
+    if let Some(irows) = find_table(db, "issues") {
+        for row in irows {
+            if col_str(row, 7) != Some("closed") {
+                continue;
+            }
+            let Some(id) = col_str(row, 0) else { continue };
+            let Some(reason) = col_str(row, 17) else { continue };
+            if !id.is_empty() && !reason.is_empty() {
+                closed_rows.push((id.to_string(), reason.to_string()));
+            }
+        }
+    }
+    // Sort by id ASC
+    let mut i = 1usize;
+    while i < closed_rows.len() {
+        let mut j = i;
+        while j > 0 && j < closed_rows.len() {
+            let prev = j.saturating_sub(1);
+            let swap = match (closed_rows.get(prev), closed_rows.get(j)) {
+                (Some((a, _)), Some((b, _))) => b < a,
+                _ => false,
+            };
+            if !swap {
+                break;
+            }
+            closed_rows.swap(prev, j);
+            j = prev;
+        }
+        i = i.saturating_add(1);
+    }
+
+    let mut matches: Vec<String> = Vec::new();
+    for (id, reason) in closed_rows {
+        let mut has_hist = false;
+        if let Some(lbls) = labels_by_issue.get(&id) {
+            for lbl in lbls {
+                if is_historical_cycle_label(lbl.as_bytes()) {
+                    has_hist = true;
+                    break;
+                }
+            }
+        }
+        if has_hist {
+            continue;
+        }
+        if let Some(pat_bytes) = suspect_close_pattern(reason.as_bytes()) {
+            let pat = String::from_utf8_lossy(&pat_bytes).into_owned();
+            matches.push(format!(
+                "{{\"bead_id\":{},\"matched_pattern\":{},\"close_reason\":{},\"has_historical_label\":false}}",
+                json_str(&id),
+                json_str(&pat),
+                json_str(&reason)
+            ));
+        }
+    }
+
+    if matches.is_empty() {
+        push_check_fid(checks, "audit.suspect_close_reasons", 0, None, None);
+    } else {
+        let patterns = [
+            "forced close due to cycle",
+            "due to dep cycle",
+            "due to dependency cycle",
+            "temporarily closed",
+            "wip close",
+        ];
+        let allowlist = [
+            "auto-closed by doctor",
+            "closed by epic close-eligible",
+            "merged into",
+            "superseded by",
+        ];
+        push_check_fid(
+            checks,
+            "audit.suspect_close_reasons",
+            1,
+            Some(format!(
+                "{} closed bead(s) have audit-suspect close_reason text without an audit-historical-cycle-close-<YYYY-MM-DD> escape-hatch label",
+                matches.len()
+            )),
+            Some(format!(
+                "\"patterns_used\":{},\"allowlist_used\":{},\"matches\":{}",
+                json_str_slice_array(&patterns),
+                json_str_slice_array(&allowlist),
+                json_raw_array(&matches)
+            )),
+        );
+    }
+}
+
+#[unconfined]
+#[partial]
+fn strip_yaml_quotes(s: &str) -> &str {
+    if let Some(r) = s.strip_prefix('"') {
+        if let Some(inner) = r.strip_suffix('"') {
+            return inner;
+        }
+    }
+    if let Some(r) = s.strip_prefix('\'') {
+        if let Some(inner) = r.strip_suffix('\'') {
+            return inner;
+        }
+    }
+    s
+}
+
+#[unconfined]
+#[partial]
+fn strip_yaml_inline_comment(s: &str) -> &str {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if byte_at(b, i) == 35
+            && (i == 0 || byte_at(b, i.saturating_sub(1)) == 32 || byte_at(b, i.saturating_sub(1)) == 9)
+        {
+            return match s.get(..i) {
+                Some(front) => front.trim(),
+                None => s.trim(),
+            };
+        }
+        i = i.saturating_add(1);
+    }
+    s.trim()
+}
+
+/// Parses `workflow.strict` and `workflow.statuses` from `.beads/policy.yaml`.
+/// Returns `Ok(Some(statuses))` if strict workflow is enforced with non-empty statuses,
+/// `Ok(None)` if not enforced or no policy file, `Err(())` if unreadable/unparseable.
+#[unconfined]
+#[partial]
+fn load_strict_workflow_statuses(beads_dir: &Path) -> Result<Option<Vec<String>>, ()> {
+    let policy_path = beads_dir.join("policy.yaml");
+    if !policy_path.is_file() {
+        return Ok(None);
+    }
+    let Ok(bytes) = fs::read(&policy_path) else {
+        return Err(());
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Err(());
+    };
+    let mut in_workflow = false;
+    let mut wf_indent = 0usize;
+    let mut in_statuses = false;
+    let mut st_indent = 0usize;
+    let mut strict = false;
+    let mut statuses: Vec<String> = Vec::new();
+
+    for raw in text.lines() {
+        let line = match raw.strip_suffix('\r') {
+            Some(l) => l,
+            None => raw,
+        };
+        let mut indent = 0usize;
+        for &c in line.as_bytes() {
+            if c == 32 {
+                indent = indent.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        let Some(rest) = line.get(indent..) else { continue };
+        let trimmed = rest.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || (indent == 0 && trimmed == "---") {
+            continue;
+        }
+        if in_statuses {
+            if indent > st_indent || (indent == st_indent && trimmed.starts_with("- ")) {
+                if let Some(item_raw) = trimmed.strip_prefix("- ") {
+                    let v = strip_yaml_quotes(strip_yaml_inline_comment(item_raw).trim());
+                    if !v.is_empty() {
+                        statuses.push(v.to_string());
+                    }
+                    continue;
+                }
+            }
+            in_statuses = false;
+        }
+        if in_workflow && indent <= wf_indent {
+            in_workflow = false;
+        }
+        if !in_workflow {
+            if trimmed == "workflow:" || trimmed.starts_with("workflow: #") {
+                in_workflow = true;
+                wf_indent = indent;
+            }
+            continue;
+        }
+        if let Some(after) = trimmed.strip_prefix("strict:") {
+            let v = str_lower(strip_yaml_quotes(strip_yaml_inline_comment(after).trim()));
+            strict = v == "true" || v == "yes" || v == "1";
+        } else if let Some(after) = trimmed.strip_prefix("statuses:") {
+            let val = strip_yaml_inline_comment(after).trim();
+            if val.is_empty() {
+                in_statuses = true;
+                st_indent = indent;
+            } else if let Some(rest_br) = val.strip_prefix('[') {
+                if let Some(inner) = rest_br.strip_suffix(']') {
+                    for part in inner.split(',') {
+                        let item = strip_yaml_quotes(part.trim());
+                        if !item.is_empty() {
+                            statuses.push(item.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if strict && !statuses.is_empty() {
+        Ok(Some(statuses))
+    } else {
+        Ok(None)
+    }
+}
+
+#[unconfined]
+#[partial]
+fn check_workflow_statuses(db: &DoctorDb, beads_dir: &Path, checks: &mut Vec<CheckItem>) -> Result<(), ()> {
+    let Some(allowed) = load_strict_workflow_statuses(beads_dir)? else {
+        return Ok(());
+    };
+    let mut allowed_low: Vec<String> = Vec::new();
+    for s in &allowed {
+        allowed_low.push(str_lower(s));
+    }
+    let mut rows_sorted: Vec<(String, String)> = Vec::new();
+    if let Some(irows) = find_table(db, "issues") {
+        for row in irows {
+            let Some(id) = col_str(row, 0) else { continue };
+            let Some(st) = col_str(row, 7) else { continue };
+            if !id.is_empty() && !st.is_empty() {
+                rows_sorted.push((id.to_string(), st.to_string()));
+            }
+        }
+    }
+    let mut i = 1usize;
+    while i < rows_sorted.len() {
+        let mut j = i;
+        while j > 0 && j < rows_sorted.len() {
+            let prev = j.saturating_sub(1);
+            let swap = match (rows_sorted.get(prev), rows_sorted.get(j)) {
+                (Some((a, _)), Some((b, _))) => b < a,
+                _ => false,
+            };
+            if !swap {
+                break;
+            }
+            rows_sorted.swap(prev, j);
+            j = prev;
+        }
+        i = i.saturating_add(1);
+    }
+    let mut offenders: Vec<String> = Vec::new();
+    for (id, st) in rows_sorted {
+        let low = str_lower(&st);
+        let mut ok = false;
+        for a in &allowed_low {
+            if a == &low {
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            offenders.push(format!("{{\"bead_id\":{},\"status\":{}}}", json_str(&id), json_str(&st)));
+        }
+    }
+    if offenders.is_empty() {
+        push_check_fid(checks, "policy.workflow_statuses", 0, None, None);
+    } else {
+        push_check_fid(
+            checks,
+            "policy.workflow_statuses",
+            1,
+            Some(format!(
+                "{} issue(s) have a status outside the strict workflow set ({}). Update each with `br update <id> --status <allowed>`.",
+                offenders.len(),
+                join_strings(&allowed, ", ")
+            )),
+            Some(format!(
+                "\"allowed_statuses\":{},\"offenders\":{}",
+                json_str_array(&allowed),
+                json_raw_array(&offenders)
+            )),
+        );
+    }
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn read_jsonl_non_wisp_ids(jsonl_path: &Path) -> Option<HashSet<String>> {
+    let bytes = fs::read(jsonl_path).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let mut ids: HashSet<String> = HashSet::new();
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(tokens) = scan(trimmed.as_bytes()) {
+            if is_json(&tokens) {
+                let parts = parts_of(&tokens);
+                if let [Token::Text(id_bytes)] = find(b"id", &parts) {
+                    if let Ok(id) = std::str::from_utf8(id_bytes) {
+                        if !id.contains("-wisp-") {
+                            ids.insert(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(ids)
+}
+
+#[unconfined]
+#[partial]
+fn id_delta_json(db_ids: &HashSet<String>, jsonl_ids: &HashSet<String>) -> (usize, usize, String) {
+    let mut only_db: Vec<String> = Vec::new();
+    let mut both_count = 0usize;
+    for id in db_ids {
+        if jsonl_ids.contains(id) {
+            both_count = both_count.saturating_add(1);
+        } else {
+            only_db.push(id.clone());
+        }
+    }
+    let mut only_jsonl: Vec<String> = Vec::new();
+    for id in jsonl_ids {
+        if !db_ids.contains(id) {
+            only_jsonl.push(id.clone());
+        }
+    }
+    sort_strings(&mut only_db);
+    sort_strings(&mut only_jsonl);
+    let only_db_count = only_db.len();
+    let only_jsonl_count = only_jsonl.len();
+    let mut only_db_prev: Vec<String> = Vec::new();
+    for s in &only_db {
+        if only_db_prev.len() >= 50 {
+            break;
+        }
+        only_db_prev.push(s.clone());
+    }
+    let mut only_jsonl_prev: Vec<String> = Vec::new();
+    for s in &only_jsonl {
+        if only_jsonl_prev.len() >= 50 {
+            break;
+        }
+        only_jsonl_prev.push(s.clone());
+    }
+    let json = format!(
+        "{{\"only_db_count\":{only_db_count},\"only_jsonl_count\":{only_jsonl_count},\"both_count\":{both_count},\"only_db\":{},\"only_jsonl\":{},\"preview_limit\":50}}",
+        json_str_array(&only_db_prev),
+        json_str_array(&only_jsonl_prev)
+    );
+    (only_db_count, only_jsonl_count, json)
+}
+
+#[unconfined]
+#[partial]
+fn check_counts_db_vs_jsonl(
+    db: &DoctorDb,
+    jsonl_path: Option<&Path>,
+    jsonl_count_state: u8,
+    jsonl_count: usize,
+    checks: &mut Vec<CheckItem>,
+) {
+    let mut db_ids: HashSet<String> = HashSet::new();
+    let mut db_count = 0usize;
+    if let Some(rows) = find_table(db, "issues") {
+        for row in rows {
+            let eph = col_int(row, 33).unwrap_or(0);
+            if eph != 0 {
+                continue;
+            }
+            if let Some(id) = col_str(row, 0) {
+                if !id.contains("-wisp-") {
+                    db_count = db_count.saturating_add(1);
+                    db_ids.insert(id.to_string());
+                }
+            }
+        }
+    }
+    if jsonl_count_state == 1 {
+        push_check_fid(
+            checks,
+            "counts.db_vs_jsonl",
+            1,
+            Some("JSONL is invalid; cannot compare counts".to_string()),
+            Some(format!("\"db\":{db_count}")),
+        );
+        return;
+    }
+    if jsonl_count_state == 2 {
+        push_check_fid(
+            checks,
+            "counts.db_vs_jsonl",
+            1,
+            Some("JSONL not found; cannot compare counts".to_string()),
+            Some(format!("\"db\":{db_count}")),
+        );
+        return;
+    }
+    if jsonl_count_state == 3 {
+        push_check_fid(
+            checks,
+            "counts.db_vs_jsonl",
+            1,
+            Some("JSONL unreadable; cannot compare counts".to_string()),
+            Some(format!("\"db\":{db_count}")),
+        );
+        return;
+    }
+    if db_count == jsonl_count {
+        if let Some(jp) = jsonl_path {
+            if let Some(jsonl_ids) = read_jsonl_non_wisp_ids(jp) {
+                let (odb, ojl, delta_json) = id_delta_json(&db_ids, &jsonl_ids);
+                if odb > 0 || ojl > 0 {
+                    push_check_fid(
+                        checks,
+                        "counts.db_vs_jsonl",
+                        1,
+                        Some(format!(
+                            "DB and JSONL counts match ({db_count}) but id sets diverge: {odb} only in DB, {ojl} only in JSONL"
+                        )),
+                        Some(format!("\"db\":{db_count},\"jsonl\":{jsonl_count},\"id_delta\":{delta_json}")),
+                    );
+                    return;
+                }
+            }
+        }
+        push_check_fid(
+            checks,
+            "counts.db_vs_jsonl",
+            0,
+            Some(format!("Both have {db_count} records")),
+            None,
+        );
+        return;
+    }
+    let mut det = format!("\"db\":{db_count},\"jsonl\":{jsonl_count}");
+    if let Some(jp) = jsonl_path {
+        if let Some(jsonl_ids) = read_jsonl_non_wisp_ids(jp) {
+            let (_, _, delta_json) = id_delta_json(&db_ids, &jsonl_ids);
+            det.push_str(",\"id_delta\":");
+            det.push_str(&delta_json);
+        }
+    }
+    push_check_fid(
+        checks,
+        "counts.db_vs_jsonl",
+        1,
+        Some("DB and JSONL counts differ".to_string()),
+        Some(det),
+    );
+}
+
+#[unconfined]
+#[partial]
+fn check_sync_metadata(
+    db: &DoctorDb,
+    jsonl_path: Option<&Path>,
+    computed_hash: Option<&str>,
+    checks: &mut Vec<CheckItem>,
+) {
+    let last_import = latest_metadata(db, "last_import_time");
+    let last_export = latest_metadata(db, "last_export_time");
+    let jsonl_hash = latest_metadata(db, "jsonl_content_hash");
+    let dirty_count = match find_table(db, "dirty_issues") {
+        Some(rows) => rows.len(),
+        None => 0,
+    };
+
+    let mut det = format!("\"dirty_issues\":{dirty_count}");
+    if let Some(ts) = &last_import {
+        det.push_str(",\"last_import\":");
+        det.push_str(&json_str(ts));
+    }
+    if let Some(ts) = &last_export {
+        det.push_str(",\"last_export\":");
+        det.push_str(&json_str(ts));
+    }
+    if let Some(h) = &jsonl_hash {
+        let end = 16usize.min(h.len());
+        let short = match h.get(..end) {
+            Some(s) => s,
+            None => h.as_str(),
+        };
+        det.push_str(",\"jsonl_hash\":");
+        det.push_str(&json_str(short));
+    }
+
+    let jsonl_exists = match jsonl_path {
+        Some(p) => p.exists(),
+        None => false,
+    };
+    let (jsonl_newer, db_newer) = if jsonl_path.is_none() {
+        (false, dirty_count > 0)
+    } else if db.effective_user_version > 19 {
+        // `SqliteStorage::open(snapshot_db_path)` rejects future schemas (> 19); br falls back to dirty_count > 0.
+        (false, dirty_count > 0)
+    } else {
+        let needs_flush = latest_metadata(db, "needs_flush").as_deref() == Some("true");
+        let total_issues = match find_table(db, "issues") {
+            Some(rows) => rows.len(),
+            None => 0,
+        };
+        // `SqliteStorage::open(snapshot_db_path)` runs v7/v14 content-hash rebuild when
+        // user_version < 14, which inserts every issue row into `dirty_issues` on the snapshot.
+        let eff_dirty = if db.effective_user_version < 14 && total_issues > 0 {
+            total_issues
+        } else {
+            dirty_count
+        };
+        let db_n = eff_dirty > 0 || needs_flush || (!jsonl_exists && total_issues > 0);
+        let pending_src = latest_metadata(db, "jsonl_unimported_source").as_deref() == Some("true");
+        let jl_n = if !jsonl_exists {
+            false
+        } else if pending_src {
+            true
+        } else {
+            match (&jsonl_hash, computed_hash) {
+                (Some(stored), Some(comp)) => stored.as_str() != comp,
+                (None, _) => true,
+                _ => false,
+            }
+        };
+        (jl_n, db_n)
+    };
+
+    det.push_str(&format!(
+        ",\"jsonl_exists\":{},\"jsonl_newer\":{},\"db_newer\":{},\"pending_import\":{},\"pending_export\":{}",
+        if jsonl_exists { "true" } else { "false" },
+        if jsonl_newer { "true" } else { "false" },
+        if db_newer { "true" } else { "false" },
+        if jsonl_newer { "true" } else { "false" },
+        if db_newer { "true" } else { "false" },
+    ));
+
+    if !jsonl_newer && !db_newer {
+        push_check_fid(
+            checks,
+            "sync.metadata",
+            0,
+            Some("Database and JSONL are in sync".to_string()),
+            Some(det),
+        );
+    } else if jsonl_newer && !db_newer {
+        let has_content = match jsonl_path {
+            Some(p) => match fs::metadata(p) {
+                Ok(m) => m.len() > 0,
+                Err(_) => false,
+            },
+            None => false,
+        };
+        if has_content {
+            push_check_fid(
+                checks,
+                "sync.metadata",
+                1,
+                Some("External changes pending import".to_string()),
+                Some(det),
+            );
+        } else {
+            push_check_fid(
+                checks,
+                "sync.metadata",
+                0,
+                Some("External changes pending import (empty JSONL, nothing to import)".to_string()),
+                Some(det),
+            );
+        }
+    } else if !jsonl_newer && db_newer {
+        let msg = if last_export.is_none() && dirty_count > 0 {
+            "Local changes exist but no export is recorded; consider running sync --flush-only"
+        } else {
+            "Local changes pending export"
+        };
+        push_check_fid(checks, "sync.metadata", 1, Some(msg.to_string()), Some(det));
+    } else {
+        push_check_fid(
+            checks,
+            "sync.metadata",
+            1,
+            Some("Database and JSONL have diverged (merge required)".to_string()),
+            Some(det),
+        );
+    }
+}
+
+#[unconfined]
+#[partial]
+fn check_db_write_probe(db: &DoctorDb, checks: &mut Vec<CheckItem>) {
+    let mut lowest: Option<String> = None;
+    if let Some(rows) = find_table(db, "issues") {
+        for row in rows {
+            if let Some(id) = col_str(row, 0) {
+                let replace = match &lowest {
+                    None => true,
+                    Some(cur) => id < cur.as_str(),
+                };
+                if replace {
+                    lowest = Some(id.to_string());
+                }
+            }
+        }
+    }
+    match lowest {
+        None => {
+            push_check_fid(
+                checks,
+                "db.write_probe",
+                0,
+                Some("No issues available for rollback-only write probe".to_string()),
+                None,
+            );
+        }
+        Some(id) => {
+            checks.push(CheckItem {
+                name: b"db.write_probe".to_vec(),
+                status: 0,
+                message: Some(format!("Rollback-only issue write succeeded for {id}").into_bytes()),
+                details: None,
+            });
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn has_sqlite3_on_path() -> bool {
+    let Some(path_var) = env::var_os("PATH") else {
+        return false;
+    };
+    for dir in env::split_paths(&path_var) {
+        let cand = dir.join("sqlite3");
+        if let Ok(meta) = fs::metadata(&cand) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[unconfined]
+#[partial]
+pub fn inspect_existing_db(
+    db_path: &Path,
+    beads_dir: &Path,
+    jsonl_path: Option<&Path>,
+    jsonl_count_state: u8,
+    jsonl_count: usize,
+    is_quick: bool,
+    live_inspectable: bool,
+    now_secs: u64,
+    db_opt: Option<&DoctorDb>,
+    checks: &mut Vec<CheckItem>,
+) -> Result<(), ()> {
+    check_read_only_open_observational(db_path, live_inspectable, db_opt, checks)?;
+    let Some(db) = db_opt else {
+        return Err(());
+    };
+    if !db.integrity_clean {
+        // Refuse rather than fabricating SQLite integrity_check diagnostic text (DISC-069).
+        return Err(());
+    }
+    check_required_schema(db, checks);
+    if !is_quick {
+        check_recoverable_anomalies(db, now_secs, checks);
+    }
+    check_null_defaults(db, checks);
+    push_check_fid(checks, "sqlite.integrity_check", 0, None, None);
+
+    let computed_hash = jsonl_computed_hash(jsonl_path);
+    check_export_hash_cache(db, computed_hash.as_deref(), checks);
+    check_base_jsonl_missing_post_flush(db, beads_dir, computed_hash.as_deref(), checks);
+    check_orphan_tables(db, checks);
+    check_suspect_close_reasons(db, checks);
+    check_workflow_statuses(db, beads_dir, checks)?;
+
+    if !is_quick {
+        check_counts_db_vs_jsonl(db, jsonl_path, jsonl_count_state, jsonl_count, checks);
+        check_sync_metadata(db, jsonl_path, computed_hash.as_deref(), checks);
+        check_db_write_probe(db, checks);
+        if has_sqlite3_on_path() {
+            push_check_fid(checks, "sqlite3.integrity_check", 0, None, None);
+        } else {
+            push_check_fid(
+                checks,
+                "sqlite3.integrity_check",
+                0,
+                Some("sqlite3 not available; skipping orthogonal integrity validation".to_string()),
+                None,
+            );
+        }
+    }
+    Ok(())
+}
+
+// ---- DB check -> AnomalyItem conversion (exact `br` order and wording)
+
+#[unconfined]
+#[partial]
+fn push_unique_anomaly(out: &mut Vec<AnomalyItem>, code: &str, severity: u8, message: String) {
+    let cb = code.as_bytes();
+    let mb = message.as_bytes();
+    for existing in out.iter() {
+        if existing.code.as_slice() == cb && existing.severity == severity && existing.message.as_slice() == mb {
+            return;
+        }
+    }
+    out.push(AnomalyItem {
+        code: cb.to_vec(),
+        severity,
+        message: message.into_bytes(),
+    });
+}
+
+#[unconfined]
+#[partial]
+fn parse_json_obj_parts(details_inner: &[u8]) -> Option<Vec<beads_rattle::Part>> {
+    let mut wrapped = Vec::new();
+    wrapped.push(123);
+    wrapped.extend_from_slice(details_inner);
+    wrapped.push(125);
+    let tokens = scan(&wrapped)?;
+    if !is_json(&tokens) {
+        return None;
+    }
+    Some(parts_of(&tokens))
+}
+
+#[unconfined]
+#[partial]
+fn token_strings(tokens: &[Token]) -> Vec<String> {
+    let mut out = Vec::new();
+    for tok in tokens {
+        if let Token::Text(b) = tok {
+            if let Ok(s) = std::str::from_utf8(b) {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn token_u64(tokens: &[Token]) -> Option<u64> {
+    if let [Token::Number(digits)] = tokens {
+        let s = std::str::from_utf8(digits).ok()?;
+        let mut val = 0u64;
+        for &c in s.as_bytes() {
+            if c < 48 || 57 < c {
+                return None;
+            }
+            val = val.checked_mul(10)?;
+            val = val.checked_add(u64::from(c.saturating_sub(48)))?;
+        }
+        return Some(val);
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn token_bool(tokens: &[Token]) -> Option<bool> {
+    match tokens {
+        [Token::Yes] => Some(true),
+        [Token::No] => Some(false),
+        _ => None,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn preview_anomaly_ids(ids: &[String]) -> String {
+    if ids.len() <= 3 {
+        join_strings(ids, ", ")
+    } else {
+        let mut head: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while i < 3 {
+            if let Some(s) = ids.get(i) {
+                head.push(s.clone());
+            }
+            i = i.saturating_add(1);
+        }
+        format!("{}, \u{2026} (+{} more)", join_strings(&head, ", "), ids.len().saturating_sub(3))
+    }
+}
+
+#[unconfined]
+#[partial]
+fn parse_dup_ident_and_count(finding: &str, marker: &str) -> (String, String) {
+    if let Some((_, tail)) = finding.split_once(marker) {
+        if let Some((ident, rest)) = tail.split_once("' (") {
+            let count = match rest.strip_suffix(" rows)") {
+                Some(c) => c,
+                None => match rest.strip_suffix(" row)") {
+                    Some(c) => c,
+                    None => "2",
+                },
+            };
+            return (ident.to_string(), count.to_string());
+        }
+    }
+    ("unknown".to_string(), "2".to_string())
+}
+
+#[unconfined]
+#[partial]
+pub fn append_all_check_anomalies(out: &mut Vec<AnomalyItem>, checks: &[CheckItem]) {
+    for chk in checks {
+        let Ok(name) = std::str::from_utf8(&chk.name) else { continue };
+        let msg = match &chk.message {
+            Some(m) => String::from_utf8_lossy(m).into_owned(),
+            None => name.to_string(),
+        };
+        if name == "db.exists" && chk.status == 2 {
+            push_unique_anomaly(out, "database_missing", 2, "database file missing".to_string());
+        } else if (name == "db.open"
+            || name == "schema.tables"
+            || name == "schema.columns"
+            || name == "sqlite.integrity_check"
+            || name == "sqlite3.integrity_check")
+            && chk.status == 2
+        {
+            push_unique_anomaly(out, "database_corrupt", 2, format!("database corrupt: {msg}"));
+        } else if name == "jsonl.parse" && chk.status == 2 {
+            push_unique_anomaly(out, "jsonl_parse_error", 3, format!("JSONL parse error: {msg}"));
+        } else if name == "sync_conflict_markers" && chk.status == 2 {
+            push_unique_anomaly(out, "jsonl_conflict_markers", 3, "JSONL contains merge conflict markers".to_string());
+        } else if name == "db.recovery_artifacts.aged" && chk.status == 1 {
+            push_unique_anomaly(out, "stale_recovery_artifacts", 1, "stale recovery artifacts present".to_string());
+        } else if name == "db.recovery_preservation" && chk.status == 2 {
+            push_unique_anomaly(out, "preservation_unverified", 3, format!("local-state preservation unverified: {msg}"));
+        } else if name == "db.sidecars" && chk.status == 2 {
+            if msg.contains("rollback journal") {
+                push_unique_anomaly(out, "journal_sidecar_present", 1, "journal sidecar present (incomplete transaction)".to_string());
+            } else {
+                let det_s = match &chk.details {
+                    Some(d) => String::from_utf8_lossy(d).into_owned(),
+                    None => String::new(),
+                };
+                let wal_f = det_s.contains("\"WAL sidecar");
+                let shm_f = det_s.contains("\"SHM sidecar");
+                let has_wal = if wal_f || shm_f { wal_f } else { msg.trim_start().starts_with("WAL sidecar") };
+                let has_shm = if wal_f || shm_f { shm_f } else { msg.trim_start().starts_with("SHM sidecar") };
+                push_unique_anomaly(
+                    out,
+                    "sidecar_mismatch",
+                    1,
+                    format!(
+                        "sidecar mismatch (WAL={}, SHM={})",
+                        if has_wal { "true" } else { "false" },
+                        if has_shm { "true" } else { "false" }
+                    ),
+                );
+            }
+        } else if name == "db.recoverable_anomalies" && (chk.status == 1 || chk.status == 2) {
+            let mut findings: Vec<String> = Vec::new();
+            if let Some(det) = &chk.details {
+                if let Some(parts) = parse_json_obj_parts(det) {
+                    findings = token_strings(find(b"findings", &parts));
+                }
+            }
+            if findings.is_empty() && chk.message.is_some() {
+                findings.push(msg);
+            }
+            for f in findings {
+                if f.contains("sqlite_master contains duplicate") {
+                    let (n, c) = parse_dup_ident_and_count(&f, " entries for '");
+                    push_unique_anomaly(out, "duplicate_schema_rows", 2, format!("duplicate sqlite_master entries for '{n}' ({c} rows)"));
+                } else if f.contains("config contains duplicate rows") {
+                    let (k, c) = parse_dup_ident_and_count(&f, " rows for key '");
+                    push_unique_anomaly(out, "duplicate_config_keys", 2, format!("duplicate config rows for key '{k}' ({c} rows)"));
+                } else if f.contains("metadata contains duplicate rows") {
+                    let (k, c) = parse_dup_ident_and_count(&f, " rows for key '");
+                    push_unique_anomaly(out, "duplicate_metadata_keys", 2, format!("duplicate metadata rows for key '{k}' ({c} rows)"));
+                } else if f.contains(BLOCKED_CACHE_STALE_FINDING) {
+                    push_unique_anomaly(out, "blocked_cache_stale", 1, "blocked_issues_cache marked stale".to_string());
+                } else if f.contains(BLOCKED_CACHE_CONTENT_MISMATCH_FINDING) {
+                    push_unique_anomaly(out, "blocked_cache_content_mismatch", 1, "blocked_issues_cache content differs from dependency graph".to_string());
+                } else if f.contains(READY_PROJECTION_CONTENT_MISMATCH_FINDING) {
+                    push_unique_anomaly(out, "ready_projection_content_mismatch", 1, "ready projection content differs from direct dependency graph".to_string());
+                }
+            }
+        } else if name == "db.null_defaults" && chk.status == 1 {
+            if let Some(det) = &chk.details {
+                if let Some(parts) = parse_json_obj_parts(det) {
+                    let arr = find(b"findings", &parts);
+                    let items = parts_of(arr);
+                    for item in &items {
+                        let fparts = parts_of(&item.value);
+                        let tbl = match find(b"table", &fparts) {
+                            [Token::Text(b)] => String::from_utf8_lossy(b).into_owned(),
+                            _ => "unknown".to_string(),
+                        };
+                        let col = match find(b"column", &fparts) {
+                            [Token::Text(b)] => String::from_utf8_lossy(b).into_owned(),
+                            _ => "unknown".to_string(),
+                        };
+                        push_unique_anomaly(out, "null_in_not_null_column", 1, format!("NULL in NOT NULL column {tbl}.{col}"));
+                    }
+                }
+            }
+        } else if name == "counts.db_vs_jsonl" && chk.status == 1 {
+            if let Some(det) = &chk.details {
+                if let Some(parts) = parse_json_obj_parts(det) {
+                    if let (Some(db_c), Some(jl_c)) = (token_u64(find(b"db", &parts)), token_u64(find(b"jsonl", &parts))) {
+                        if db_c != jl_c {
+                            push_unique_anomaly(
+                                out,
+                                "db_jsonl_count_mismatch",
+                                1,
+                                format!("DB/JSONL count mismatch (db={db_c}, jsonl={jl_c})"),
+                            );
+                        }
+                        let id_delta_toks = find(b"id_delta", &parts);
+                        if !id_delta_toks.is_empty() {
+                            let dparts = parts_of(id_delta_toks);
+                            let only_db = token_strings(find(b"only_db", &dparts));
+                            let only_jsonl = token_strings(find(b"only_jsonl", &dparts));
+                            let odb_c = token_u64(find(b"only_db_count", &dparts)).unwrap_or(only_db.len() as u64);
+                            let ojl_c = token_u64(find(b"only_jsonl_count", &dparts)).unwrap_or(only_jsonl.len() as u64);
+                            let both_c = token_u64(find(b"both_count", &dparts)).unwrap_or(0);
+                            if odb_c > 0 || ojl_c > 0 {
+                                push_unique_anomaly(
+                                    out,
+                                    "db_jsonl_id_set_mismatch",
+                                    1,
+                                    format!(
+                                        "DB/JSONL id-set mismatch (only_db={odb_c}: [{}]; only_jsonl={ojl_c}: [{}]; both={both_c})",
+                                        preview_anomaly_ids(&only_db),
+                                        preview_anomaly_ids(&only_jsonl)
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        } else if name == "sync.metadata" {
+            let mut pending_import = false;
+            let mut pending_export = false;
+            if let Some(det) = &chk.details {
+                if let Some(parts) = parse_json_obj_parts(det) {
+                    pending_import = token_bool(find(b"pending_import", &parts)).unwrap_or(false);
+                    pending_export = token_bool(find(b"pending_export", &parts)).unwrap_or(false);
+                }
+            }
+            if pending_import {
+                push_unique_anomaly(out, "jsonl_newer", 1, "JSONL has newer data than database".to_string());
+            }
+            if pending_export {
+                push_unique_anomaly(out, "db_newer", 1, "database has newer data than JSONL".to_string());
+            }
+        } else if name == "db.write_probe" && chk.status == 2 {
+            push_unique_anomaly(out, "write_probe_failed", 2, format!("write probe failed: {msg}"));
+        }
+    }
+}
+
+// ---- S43.2: `doctor --git-runtime-files` (pure read-only `.git/index` parser)
+
+#[unconfined]
+#[partial]
+fn find_git_root_and_dir(start: &Path) -> Option<(PathBuf, PathBuf)> {
+    let mut cur = fs::canonicalize(start).ok()?;
+    loop {
+        let dot_git = cur.join(".git");
+        if dot_git.is_dir() {
+            return Some((cur, dot_git));
+        }
+        if dot_git.is_file() {
+            let text = fs::read_to_string(&dot_git).ok()?;
+            let trimmed = text.trim();
+            if let Some(rel) = trimmed.strip_prefix("gitdir:") {
+                let gd = PathBuf::from(rel.trim());
+                let resolved = if gd.is_absolute() { gd } else { cur.join(gd) };
+                if resolved.is_dir() {
+                    return Some((cur, resolved));
+                }
+            }
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+/// Parses Git binary index (`DIRC` v2 or v3) and returns all tracked paths.
+#[unconfined]
+#[partial]
+fn parse_git_index(bytes: &[u8]) -> Option<Vec<String>> {
+    if bytes.len() < 12 || bytes.get(..4) != Some(b"DIRC".as_slice()) {
+        return None;
+    }
+    let version = u32_be(bytes, 4);
+    if version != 2 && version != 3 {
+        return None;
+    }
+    let count = u32_be(bytes, 8) as usize;
+    let mut paths: Vec<String> = Vec::new();
+    let mut pos = 12usize;
+    let mut idx = 0usize;
+    while idx < count {
+        idx = idx.saturating_add(1);
+        let entry_start = pos;
+        if pos.saturating_add(62) > bytes.len() {
+            return None;
+        }
+        let flags = u16_be(bytes, pos.saturating_add(60));
+        pos = pos.saturating_add(62);
+        if version >= 3 && (flags & 0x4000) != 0 {
+            if pos.saturating_add(2) > bytes.len() {
+                return None;
+            }
+            pos = pos.saturating_add(2);
+        }
+        let name_start = pos;
+        while pos < bytes.len() && byte_at(bytes, pos) != 0 {
+            pos = pos.saturating_add(1);
+        }
+        if pos >= bytes.len() {
+            return None;
+        }
+        let name_slice = bytes.get(name_start..pos)?;
+        if let Ok(s) = std::str::from_utf8(name_slice) {
+            paths.push(s.to_string());
+        }
+        // Advance past at least one NUL byte, padded to an 8-byte boundary from `entry_start`.
+        let raw_len = pos.saturating_sub(entry_start).saturating_add(1);
+        let rem = raw_len % 8;
+        let padded = if rem == 0 { raw_len } else { raw_len.saturating_add(8usize.saturating_sub(rem)) };
+        pos = entry_start.saturating_add(padded);
+    }
+    Some(paths)
+}
+
+#[unconfined]
+#[partial]
+pub fn check_git_tracked_runtime_files(
+    beads_dir: &Path,
+    db_path: &Path,
+    checks: &mut Vec<CheckItem>,
+) -> Result<(), ()> {
+    let start = match beads_dir.parent() {
+        Some(p) => p,
+        None => beads_dir,
+    };
+    let Some((git_root, git_dir)) = find_git_root_and_dir(start) else {
+        push_check_fid(
+            checks,
+            "git.tracked_runtime_files",
+            0,
+            Some(
+                "Git runtime-file inventory is unavailable; run `br vcs-status --runtime-files --json` for details"
+                    .to_string(),
+            ),
+            Some("\"inspected\":false".to_string()),
+        );
+        return Ok(());
+    };
+    let Ok(canon_beads) = fs::canonicalize(beads_dir) else {
+        return Err(());
+    };
+    let Ok(beads_rel) = canon_beads.strip_prefix(&git_root) else {
+        push_check_fid(
+            checks,
+            "git.tracked_runtime_files",
+            0,
+            Some(
+                "Git runtime-file inventory is unavailable; run `br vcs-status --runtime-files --json` for details"
+                    .to_string(),
+            ),
+            Some("\"inspected\":false".to_string()),
+        );
+        return Ok(());
+    };
+    let beads_prefix_str = {
+        let s = path_str(beads_rel);
+        if s.is_empty() {
+            String::new()
+        } else if s.ends_with('/') {
+            s
+        } else {
+            format!("{s}/")
+        }
+    };
+    let db_rel_str: Option<String> = {
+        let via_canon = match (db_path.parent(), db_path.file_name()) {
+            (Some(par), Some(fname)) => match fs::canonicalize(par) {
+                Ok(cpar) => match cpar.strip_prefix(&canon_beads) {
+                    Ok(rel_par) => {
+                        let joined = rel_par.join(fname);
+                        Some(path_str(&joined))
+                    }
+                    Err(_) => None,
+                },
+                Err(_) => None,
+            },
+            _ => None,
+        };
+        match via_canon {
+            Some(s) => Some(s),
+            None => match db_path.strip_prefix(beads_dir) {
+                Ok(rel) => Some(path_str(rel)),
+                Err(_) => None,
+            },
+        }
+    };
+    let db_rel: Option<Vec<u8>> = db_rel_str.as_ref().map(|s| s.as_bytes().to_vec());
+
+    let index_path = git_dir.join("index");
+    let tracked_all: Vec<String> = if index_path.is_file() {
+        let Ok(bytes) = fs::read(&index_path) else {
+            return Err(());
+        };
+        let Some(parsed) = parse_git_index(&bytes) else {
+            return Err(());
+        };
+        parsed
+    } else {
+        Vec::new()
+    };
+
+    let metadata_path = match beads_prefix_str.strip_suffix('/') {
+        Some(s) => s,
+        None => beads_prefix_str.as_str(),
+    };
+    let mut tracked_runtime: Vec<String> = Vec::new();
+    for p in tracked_all {
+        if !metadata_path.is_empty()
+            && (p.as_str() == metadata_path
+                || match metadata_path.strip_prefix(p.as_str()) {
+                    Some(suf) => suf.starts_with('/'),
+                    None => false,
+                })
+        {
+            push_check_fid(
+                checks,
+                "git.tracked_runtime_files",
+                0,
+                Some(
+                    "Git runtime-file inventory is unavailable; run `br vcs-status --runtime-files --json` for details"
+                        .to_string(),
+                ),
+                Some("\"inspected\":false".to_string()),
+            );
+            return Ok(());
+        }
+        let rel_inside = if beads_prefix_str.is_empty() {
+            Some(p.as_str())
+        } else {
+            p.strip_prefix(beads_prefix_str.as_str())
+        };
+        if let Some(rel) = rel_inside {
+            if let Some(ref d) = db_rel_str {
+                if let Some(suf) = d.strip_prefix(rel) {
+                    if suf.starts_with('/') {
+                        push_check_fid(
+                            checks,
+                            "git.tracked_runtime_files",
+                            0,
+                            Some(
+                                "Git runtime-file inventory is unavailable; run `br vcs-status --runtime-files --json` for details"
+                                    .to_string(),
+                            ),
+                            Some("\"inspected\":false".to_string()),
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+            if is_runtime_git_path(rel.as_bytes(), &db_rel) {
+                tracked_runtime.push(rel.to_string());
+            }
+        }
+    }
+    sort_strings(&mut tracked_runtime);
+    dedup_sorted_strings(&mut tracked_runtime);
+
+    if tracked_runtime.is_empty() {
+        push_check_fid(
+            checks,
+            "git.tracked_runtime_files",
+            0,
+            None,
+            Some("\"inspected\":true,\"tracked_count\":0".to_string()),
+        );
+    } else {
+        let count = tracked_runtime.len();
+        push_check_fid(
+            checks,
+            "git.tracked_runtime_files",
+            0,
+            Some(format!(
+                "Git tracks {count} beads DB runtime file(s) under .beads/ (run `br vcs-status --runtime-files` for details)"
+            )),
+            Some(format!(
+                "\"inspected\":true,\"tracked_count\":{count},\"tracked_files\":{},\"remediation\":\"Do not naively run `git rm --cached`. Follow docs/reliability/TRACKED_RUNTIME_AUDIT.md to snapshot local state and coordinate untracking across clones.\"",
+                json_str_array(&tracked_runtime)
+            )),
+        );
+    }
+    Ok(())
+}
+
+// ---- S43.5: `doctor migrate-schema plan`
+
+#[unconfined]
+#[partial]
+fn raw_component_witness(db_path: &Path, suffix: &str) -> Result<RawComp, ()> {
+    let p = sidecar_path(db_path, suffix);
+    match fs::symlink_metadata(&p) {
+        Err(_) => Ok(RawComp {
+            suffix: suffix.as_bytes().to_vec(),
+            present: false,
+            length: None,
+            sha256: None,
+            unix_mode: None,
+        }),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(());
+            }
+            let Ok(bytes) = fs::read(&p) else { return Err(()) };
+            let digest = write::sha256(&bytes);
+            Ok(RawComp {
+                suffix: suffix.as_bytes().to_vec(),
+                present: true,
+                length: Some(meta.len()),
+                sha256: Some(digest),
+                unix_mode: Some(u64::from(meta.permissions().mode())),
+            })
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+pub fn run_migrate_plan(is_json: bool, asked_now: Option<write::Moment>) -> u8 {
+    let Some((beads_dir, db_name, db_path, _ws_lock, _db_lock)) =
+        crate::examining::prepare_for_migrate_plan(asked_now)
+    else {
+        return fail(DISC_069, 7);
+    };
+    let _ = (beads_dir, db_name);
+    if !db_path.is_file() {
+        return fail(DISC_069, 7);
+    }
+    let Some(db) = read_doctor_db(&db_path) else {
+        return fail(DISC_069, 7);
+    };
+    let Some(lw) = compute_logical_witness(&db) else {
+        return fail(DISC_069, 7);
+    };
+    let mut comps: Vec<RawComp> = Vec::new();
+    for suf in ["", "-wal", "-shm", "-journal"] {
+        match raw_component_witness(&db_path, suf) {
+            Ok(c) => comps.push(c),
+            Err(()) => return fail(DISC_069, 7),
+        }
+    }
+    let input = PlanInput {
+        database_path: path_str(&db_path).into_bytes(),
+        from_version: u64::from(lw.user_version),
+        to_version: 19,
+        components: comps,
+        integrity_check: lw.integrity_check,
+        schema_sha256: lw.schema_sha256,
+        contents_sha256: lw.contents_sha256,
+        tables: lw.tables,
+        note: b"database already has the current canonical schema; no migration is needed".to_vec(),
+    };
+    let out = plan_report(is_json, &input);
+    match io::stdout().write_all(&out) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+// ---- S43.3: Workspace `doctor explain`
+
+#[unconfined]
+#[partial]
+fn push_indent(out: &mut Vec<u8>, spaces: usize) {
+    let mut i = 0usize;
+    while i < spaces {
+        out.push(32);
+        i = i.saturating_add(1);
+    }
+}
+
+/// Pretty-prints a valid compact JSON value at `base_indent` (e.g. 2 spaces for a top-level
+/// field of `ExplainEnvelope`), matching `serde_json::to_string_pretty`.
+#[unconfined]
+#[partial]
+fn pretty_json_at(compact: &[u8], base_indent: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut depth = base_indent;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut i = 0usize;
+    while i < compact.len() {
+        let b = byte_at(compact, i);
+        if in_str {
+            out.push(b);
+            if esc {
+                esc = false;
+            } else if b == 92 {
+                esc = true;
+            } else if b == 34 {
+                in_str = false;
+            }
+            i = i.saturating_add(1);
+            continue;
+        }
+        if b == 34 {
+            in_str = true;
+            out.push(b);
+        } else if b == 123 || b == 91 {
+            let close = if b == 123 { 125u8 } else { 93u8 };
+            let next_i = i.saturating_add(1);
+            if next_i < compact.len() && byte_at(compact, next_i) == close {
+                out.push(b);
+                out.push(close);
+                i = next_i.saturating_add(1);
+                continue;
+            }
+            out.push(b);
+            depth = depth.saturating_add(2);
+            out.push(10);
+            push_indent(&mut out, depth);
+        } else if b == 125 || b == 93 {
+            depth = depth.saturating_sub(2);
+            out.push(10);
+            push_indent(&mut out, depth);
+            out.push(b);
+        } else if b == 44 {
+            out.push(44);
+            out.push(10);
+            push_indent(&mut out, depth);
+        } else if b == 58 {
+            out.push(58);
+            out.push(32);
+        } else if b != 32 && b != 9 && b != 10 && b != 13 {
+            out.push(b);
+        }
+        i = i.saturating_add(1);
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn merge_finding_id_into_details(name: &str, details: &Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let body = match finding_id_for_name(name) {
+        Some(fid) => match details {
+            None => Some(format!("\"finding_id\":{}", json_str(fid)).into_bytes()),
+            Some(d) => {
+                let s = String::from_utf8_lossy(d);
+                if s.contains("\"finding_id\":") {
+                    Some(d.clone())
+                } else if d.is_empty() {
+                    Some(format!("\"finding_id\":{}", json_str(fid)).into_bytes())
+                } else {
+                    let mut out = d.clone();
+                    out.extend_from_slice(format!(",\"finding_id\":{}", json_str(fid)).as_bytes());
+                    Some(out)
+                }
+            }
+        },
+        None => details.clone(),
+    };
+    match body {
+        Some(inner) => {
+            let mut obj = Vec::new();
+            obj.push(123);
+            obj.extend_from_slice(&inner);
+            obj.push(125);
+            Some(obj)
+        }
+        None => None,
+    }
+}
+
+#[unconfined]
+#[partial]
+pub fn run_explain_in_workspace(
+    is_json: bool,
+    target: &[u8],
+    now_shown: &[u8],
+    fixers: &[DocFixer],
+    detectors: &[DocDetector],
+    findings: &[DocFinding],
+    asked_now: Option<write::Moment>,
+    no_db_flag: bool,
+) -> u8 {
+    let Some(entry) = doctor_explain_lookup(target, findings) else {
+        return fail("error: unknown finding id or check name for doctor explain\n", 7);
+    };
+    let checks = match crate::examining::collect_for_explain(no_db_flag, asked_now) {
+        Ok(c) => c,
+        Err(status) => return status,
+    };
+
+    let mut matched_check: Option<&CheckItem> = None;
+    for chk in &checks {
+        let name_matches = is_same(&chk.name, &entry.check_name);
+        let fid_matches = match std::str::from_utf8(&chk.name) {
+            Ok(cn) => match finding_id_for_name(cn) {
+                Some(fid) => is_same(fid.as_bytes(), &entry.finding_id),
+                None => false,
+            },
+            Err(_) => false,
+        };
+        if name_matches || fid_matches {
+            matched_check = Some(chk);
+            break;
+        }
+    }
+
+    let obs = match matched_check {
+        None => {
+            let cname = String::from_utf8_lossy(&entry.check_name).into_owned();
+            ExplainObs {
+                status: b"not_observed".to_vec(),
+                message: Some(
+                    format!(
+                        "The flat doctor run did not emit `{cname}` for this workspace (the check may only run in --repair or in a mode this workspace does not trigger)"
+                    )
+                    .into_bytes(),
+                ),
+                details_compact: None,
+                details_pretty: None,
+            }
+        }
+        Some(chk) => {
+            let status_bytes = if chk.status == 0 {
+                b"ok".to_vec()
+            } else if chk.status == 1 {
+                b"warn".to_vec()
+            } else {
+                b"error".to_vec()
+            };
+            let cname = String::from_utf8_lossy(&chk.name).into_owned();
+            let compact = merge_finding_id_into_details(&cname, &chk.details);
+            let pretty = match &compact {
+                Some(c) => Some(pretty_json_at(c, 2)),
+                None => None,
+            };
+            ExplainObs {
+                status: status_bytes,
+                message: chk.message.clone(),
+                details_compact: compact,
+                details_pretty: pretty,
+            }
+        }
+    };
+
+    let Some(out) = doctor_explain_observed(is_json, target, now_shown, fixers, detectors, findings, &obs) else {
+        return fail("error: unknown finding id or check name for doctor explain\n", 7);
+    };
+    match io::stdout().write_all(&out) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}

@@ -1,0 +1,1028 @@
+//! S43: DB-backed `doctor`, `doctor migrate-schema plan`, `doctor --git-runtime-files`,
+//! `doctor --robot-triage`, and workspace `doctor explain` pure core.
+
+use crate::answer::{push_number, push_quoted};
+use crate::examining::CheckItem;
+use crate::text::{contains, is_same, lowered, starts};
+use crate::told::{
+    DocDetector, DocFinding, DocFixer, det_fast, det_sev, det_subsys, doctor_explain_lookup,
+    explain_next_cmds, find_detector, is_empty_bytes, matching_fixers, push_explain_det_text,
+    push_explain_fixers_json, push_explain_fixers_text, push_explain_next_text, push_opt_bool,
+    push_opt_quoted, push_pretty_str_array, z_to_offset,
+};
+
+ghost { use Rattle.beads_rattle.specs.DoctorDb as twin };
+ghost { use Rattle.beads_rattle.specs.Examining as examining_spec };
+ghost { use Rattle.beads_rattle.specs.Answer as answer_spec };
+
+#[derive(Clone, Drop)]
+pub struct RawComp {
+    pub suffix: Vec<u8>,
+    pub present: bool,
+    pub length: Option<u64>,
+    pub sha256: Option<Vec<u8>>,
+    pub unix_mode: Option<u64>,
+}
+
+#[derive(Clone, Drop)]
+pub struct TableWitness {
+    pub name: Vec<u8>,
+    pub row_count: u64,
+    pub rows_sha256: Vec<u8>,
+}
+
+#[derive(Drop)]
+pub struct PlanInput {
+    pub database_path: Vec<u8>,
+    pub from_version: u64,
+    pub to_version: u64,
+    pub components: Vec<RawComp>,
+    pub integrity_check: Vec<u8>,
+    pub schema_sha256: Vec<u8>,
+    pub contents_sha256: Vec<u8>,
+    pub tables: Vec<TableWitness>,
+    pub note: Vec<u8>,
+}
+
+#[derive(Drop)]
+pub struct ExplainObs {
+    pub status: Vec<u8>,
+    pub message: Option<Vec<u8>>,
+    pub details_compact: Option<Vec<u8>>,
+    pub details_pretty: Option<Vec<u8>>,
+}
+
+// ---- Small helpers
+
+fn put(out: &mut Vec<u8>, text: &[u8])
+    ensures { out.new ≡ out.old ++ text.now }
+{
+    out.extend_from_slice(text);
+}
+
+fn own(text: &[u8]) -> Vec<u8>
+    ensures { result ≡ text.now }
+{
+    let mut out = Vec::new();
+    put(&mut out, text);
+    out
+}
+
+fn push_truth(out: &mut Vec<u8>, it: bool)
+    ensures { out.new ≡ out.old ++ answer_spec.truth it }
+{
+    if it {
+        put(out, b"true");
+    } else {
+        put(out, b"false");
+    }
+}
+
+fn push_option_nat(out: &mut Vec<u8>, val: Option<u64>)
+    ensures { out.new ≡ out.old ++ examining_spec.option_nat val }
+{
+    match val {
+        None => put(out, b"null"),
+        Some(n) => push_number(out, n),
+    }
+}
+
+fn option_bytes<'a>(fallback: &'a [u8], opt: &'a Option<Vec<u8>>) -> &'a [u8]
+    ensures { result.now ≡ examining_spec.option_bytes fallback.now opt.now }
+{
+    match opt {
+        None => fallback,
+        Some(text) => text.as_slice(),
+    }
+}
+
+fn is_ascii_ws(c: u8) -> bool
+    ensures { result ≡ examining_spec.is_ascii_ws c }
+{
+    c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11
+}
+
+fn drop_ws(text: &[u8]) -> &[u8]
+    ensures { result.now ≡ examining_spec.drop_ws text.now }
+{
+    let mut left = text;
+    'ws: while let [c, rest @ ..] = left {
+        if !is_ascii_ws(*c) {
+            return left;
+        }
+        left = rest;
+    }
+    left
+}
+
+fn has_byte(target: u8, text: &[u8]) -> bool
+    ensures { result ≡ examining_spec.has_byte target text.now }
+{
+    for &c in text {
+        if c == target {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_digit(c: u8) -> bool
+    ensures { result ≡ twin.is_digit c }
+{
+    47 < c && c < 58
+}
+
+fn strip_prefix_bytes<'a>(pref: &[u8], xs: &'a [u8]) -> &'a [u8]
+    ensures { result.now ≡ twin.strip_prefix_bytes pref.now xs.now }
+{
+    let mut lp = pref;
+    let mut lx = xs;
+    'sp: while let [p, ps @ ..] = lp {
+        match lx {
+            [] => return lx,
+            [x, rest @ ..] => {
+                if *p == *x {
+                    lp = ps;
+                    lx = rest;
+                } else {
+                    return lx;
+                }
+            }
+        }
+    }
+    lx
+}
+
+fn ends_with(suf: &[u8], xs: &[u8]) -> bool
+    ensures { result ≡ twin.ends_with suf.now xs.now }
+{
+    let mut left = xs;
+    'ew: while let [_, rest @ ..] = left {
+        if is_same(left, suf) {
+            return true;
+        }
+        left = rest;
+    }
+    is_empty_bytes(suf)
+}
+
+// ---- S43.1: `doctor --robot-triage` (`br.doctor.triage.v1`)
+
+fn count_status(st: u8, checks: &[CheckItem]) -> usize
+    ensures { result ≡ twin.count_status st checks.now }
+{
+    let mut count: usize = 0;
+    for one in checks {
+        if one.status == st {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn triage_summary(warn_n: usize, err_n: usize) -> Vec<u8>
+    ensures { result ≡ twin.triage_summary warn_n err_n }
+{
+    let mut out = Vec::new();
+    if warn_n == 0 && err_n == 0 {
+        put(&mut out, b"workspace healthy");
+    } else {
+        push_number(&mut out, err_n as u64);
+        put(&mut out, b" error(s) and ");
+        push_number(&mut out, warn_n as u64);
+        put(&mut out, b" warning(s) detected");
+    }
+    out
+}
+
+fn triage_recommended(warn_n: usize, err_n: usize) -> &'static [u8]
+    ensures { result.now ≡ twin.triage_recommended warn_n err_n }
+{
+    if 0 < err_n {
+        b"br doctor --repair --dry-run"
+    } else if 0 < warn_n {
+        b"br doctor"
+    } else {
+        b"br doctor health"
+    }
+}
+
+fn triage_sev(st: u8) -> &'static [u8]
+    ensures { result.now ≡ twin.triage_sev st }
+{
+    if st == 2 { b"P0" } else { b"P2" }
+}
+
+fn push_triage_finding_json(out: &mut Vec<u8>, is_first: bool, one: &CheckItem)
+    ensures { out.new ≡ out.old ++ twin.triage_finding_json is_first one.now }
+{
+    if !is_first {
+        put(out, b",\n");
+    }
+    put(out, b"    {\n      \"id\": ");
+    push_quoted(out, &one.name);
+    put(out, b",\n      \"severity\": ");
+    push_quoted(out, triage_sev(one.status));
+    put(out, b",\n      \"message\": ");
+    push_quoted(out, option_bytes(b"", &one.message));
+    put(out, b"\n    }");
+}
+
+fn push_triage_findings_walk(out: &mut Vec<u8>, checks: &[CheckItem])
+    ensures { out.new ≡ out.old ++ twin.triage_findings_walk true checks.now }
+{
+    let mut is_first = true;
+    for one in checks {
+        if one.status != 0 {
+            push_triage_finding_json(out, is_first, one);
+            is_first = false;
+        }
+    }
+}
+
+fn has_triage_finding(checks: &[CheckItem]) -> bool
+    ensures { result ≡ twin.has_triage_finding checks.now }
+{
+    for one in checks {
+        if one.status != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn push_triage_findings_block(out: &mut Vec<u8>, checks: &[CheckItem])
+    ensures { out.new ≡ out.old ++ twin.triage_findings_block checks.now }
+{
+    if has_triage_finding(checks) {
+        put(out, b"[\n");
+        push_triage_findings_walk(out, checks);
+        put(out, b"\n  ]");
+    } else {
+        put(out, b"[]");
+    }
+}
+
+fn push_triage_head(out: &mut Vec<u8>, warn_n: usize, err_n: usize)
+    ensures { out.new ≡ out.old ++ twin.triage_head warn_n err_n }
+{
+    put(out, b"{\n  \"schema_version\": \"br.doctor.triage.v1\",\n  \"summary\": ");
+    let summary = triage_summary(warn_n, err_n);
+    push_quoted(out, &summary);
+    put(out, b",\n  \"findings\": ");
+}
+
+fn push_triage_tail_a(out: &mut Vec<u8>, warn_n: usize, err_n: usize)
+    ensures { out.new ≡ out.old ++ twin.triage_tail_a warn_n err_n }
+{
+    put(out, b",\n  \"actions_planned\": [],\n  \"recommended_command\": ");
+    push_quoted(out, triage_recommended(warn_n, err_n));
+    put(out, b",\n  \"capabilities_url\": \"br doctor capabilities --format json\",\n  \"robot_docs_command\": \"br doctor robot-docs\",\n  \"quick_ref\": {\n    \"healthy\": ");
+}
+
+fn push_triage_tail_b(out: &mut Vec<u8>, ok_n: usize, warn_n: usize, err_n: usize)
+    ensures { out.new ≡ out.old ++ twin.triage_tail_b ok_n warn_n err_n }
+{
+    push_number(out, ok_n as u64);
+    put(out, b",\n    \"warn\": ");
+    push_number(out, warn_n as u64);
+    put(out, b",\n    \"error\": ");
+    push_number(out, err_n as u64);
+    put(out, b"\n  }\n}\n");
+}
+
+fn push_triage_tail(out: &mut Vec<u8>, ok_n: usize, warn_n: usize, err_n: usize)
+    ensures { out.new ≡ out.old ++ twin.triage_tail ok_n warn_n err_n }
+{
+    push_triage_tail_a(out, warn_n, err_n);
+    push_triage_tail_b(out, ok_n, warn_n, err_n);
+}
+
+pub fn triage_report(checks: &[CheckItem]) -> Vec<u8>
+    ensures { result ≡ twin.triage_report checks.now }
+{
+    let ok_n = count_status(0, checks);
+    let warn_n = count_status(1, checks);
+    let err_n = count_status(2, checks);
+    let mut out = Vec::new();
+    push_triage_head(&mut out, warn_n, err_n);
+    push_triage_findings_block(&mut out, checks);
+    push_triage_tail(&mut out, ok_n, warn_n, err_n);
+    out
+}
+
+// ---- S43.2: `doctor --git-runtime-files` runtime path classifier
+
+fn is_legacy_rec_tail(s: &[u8]) -> bool
+    ensures { result ≡ twin.is_legacy_rec_tail s.now }
+{
+    match s {
+        [] => true,
+        [c, ..] => *c == 95 || *c == 45 || *c == 46,
+    }
+}
+
+fn is_legacy_recovery_suffix(s: &[u8]) -> bool
+    ensures { result ≡ twin.is_legacy_recovery_suffix s.now }
+{
+    starts(b".stale_", s)
+        || starts(b".rebuild_", s)
+        || (starts(b".bad", s) && is_legacy_rec_tail(strip_prefix_bytes(b".bad", s)))
+        || (starts(b".corrupt", s) && is_legacy_rec_tail(strip_prefix_bytes(b".corrupt", s)))
+}
+
+fn is_exact_sidecar_a(s: &[u8]) -> bool
+    ensures { result ≡ twin.is_exact_sidecar_a s.now }
+{
+    is_same(s, b"")
+        || is_same(s, b"-wal")
+        || is_same(s, b"-shm")
+        || is_same(s, b"-journal")
+        || is_same(s, b"-wal-cert")
+}
+
+fn is_exact_sidecar_b(s: &[u8]) -> bool
+    ensures { result ≡ twin.is_exact_sidecar_b s.now }
+{
+    is_same(s, b"-wal-cert-head")
+        || is_same(s, b"-fsqlite-ns-gate")
+        || is_same(s, b"-fsqlite-ns-use")
+        || is_same(s, b".fsqlite-migration-state")
+}
+
+fn is_sidecar_legacy_a(s: &[u8]) -> bool
+    ensures { result ≡ twin.is_sidecar_legacy_a s.now }
+{
+    (starts(b"-wal", s) && is_legacy_recovery_suffix(strip_prefix_bytes(b"-wal", s)))
+        || (starts(b"-shm", s) && is_legacy_recovery_suffix(strip_prefix_bytes(b"-shm", s)))
+        || (starts(b"-journal", s) && is_legacy_recovery_suffix(strip_prefix_bytes(b"-journal", s)))
+        || (starts(b"-wal-cert", s) && is_legacy_recovery_suffix(strip_prefix_bytes(b"-wal-cert", s)))
+}
+
+fn is_sidecar_legacy_b(s: &[u8]) -> bool
+    ensures { result ≡ twin.is_sidecar_legacy_b s.now }
+{
+    (starts(b"-wal-cert-head", s) && is_legacy_recovery_suffix(strip_prefix_bytes(b"-wal-cert-head", s)))
+        || (starts(b"-fsqlite-ns-gate", s) && is_legacy_recovery_suffix(strip_prefix_bytes(b"-fsqlite-ns-gate", s)))
+        || (starts(b"-fsqlite-ns-use", s) && is_legacy_recovery_suffix(strip_prefix_bytes(b"-fsqlite-ns-use", s)))
+        || (starts(b".fsqlite-migration-state", s) && is_legacy_recovery_suffix(strip_prefix_bytes(b".fsqlite-migration-state", s)))
+}
+
+fn is_runtime_db_suffix(s: &[u8]) -> bool
+    ensures { result ≡ twin.is_runtime_db_suffix s.now }
+{
+    is_exact_sidecar_a(s)
+        || is_exact_sidecar_b(s)
+        || is_legacy_recovery_suffix(s)
+        || is_sidecar_legacy_a(s)
+        || is_sidecar_legacy_b(s)
+}
+
+fn is_runtime_comp(comp: &[u8]) -> bool
+    ensures { result ≡ twin.is_runtime_comp comp.now }
+{
+    is_same(comp, b".br_recovery")
+        || is_same(comp, b".br_history")
+        || is_same(comp, b".write-waiters.lock")
+        || (starts(b".br-wal-index-", comp) && 14 < comp.len())
+}
+
+fn has_runtime_comp_walk(path: &[u8]) -> bool
+    ensures { result ≡ twin.has_runtime_comp_walk [] path.now }
+{
+    let mut cur = Vec::new();
+    for &c in path {
+        if c == 47 {
+            if is_runtime_comp(&cur) {
+                return true;
+            }
+            cur = Vec::new();
+        } else {
+            cur.push(c);
+        }
+    }
+    is_runtime_comp(&cur)
+}
+
+fn opt_db_match(db_rel: &Option<Vec<u8>>, path: &[u8]) -> bool
+    ensures { result ≡ twin.opt_db_match db_rel.now path.now }
+{
+    match db_rel {
+        None => false,
+        Some(db) => starts(db, path) && is_runtime_db_suffix(strip_prefix_bytes(db, path)),
+    }
+}
+
+fn after_last_db_walk(path: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ twin.after_last_db_walk None path.now }
+{
+    let mut best: Option<Vec<u8>> = None;
+    let mut left = path;
+    'db: while let [_, rest @ ..] = left {
+        if starts(b".db", left) {
+            best = Some(own(strip_prefix_bytes(b".db", left)));
+        }
+        left = rest;
+    }
+    best
+}
+
+fn option_db_tail(opt: &Option<Vec<u8>>) -> bool
+    ensures { result ≡ twin.option_db_tail opt.now }
+{
+    match opt {
+        None => false,
+        Some(tail) => is_runtime_db_suffix(tail),
+    }
+}
+
+fn has_db_runtime_tail(path: &[u8]) -> bool
+    ensures { result ≡ twin.has_db_runtime_tail path.now }
+{
+    let tail = after_last_db_walk(path);
+    option_db_tail(&tail)
+}
+
+fn is_root_ns_or_mig(path: &[u8]) -> bool
+    ensures { result ≡ twin.is_root_ns_or_mig path.now }
+{
+    (ends_with(b"-fsqlite-ns-gate", path) && 16 < path.len())
+        || (ends_with(b"-fsqlite-ns-use", path) && 15 < path.len())
+        || (ends_with(b".fsqlite-migration-state", path) && 24 < path.len())
+}
+
+fn is_vacuum_sidecar(path: &[u8]) -> bool
+    ensures { result ≡ twin.is_vacuum_sidecar path.now }
+{
+    ends_with(b".vacuum-wal", path)
+        || ends_with(b".vacuum-shm", path)
+        || ends_with(b".vacuum-journal", path)
+        || ends_with(b".vacuum-wal-cert", path)
+        || ends_with(b".vacuum-wal-cert-head", path)
+}
+
+fn is_root_runtime_file(path: &[u8]) -> bool
+    ensures { result ≡ twin.is_root_runtime_file path.now }
+{
+    ends_with(b".lock", path)
+        || has_db_runtime_tail(path)
+        || is_root_ns_or_mig(path)
+        || is_vacuum_sidecar(path)
+}
+
+pub fn is_runtime_git_path(path: &[u8], db_rel: &Option<Vec<u8>>) -> bool
+    ensures { result ≡ twin.is_runtime_git_path path.now db_rel.now }
+{
+    has_runtime_comp_walk(path)
+        || opt_db_match(db_rel, path)
+        || (!has_byte(47, path) && is_root_runtime_file(path))
+}
+
+// ---- S43.3: Workspace `doctor explain` rendering
+
+fn push_explain_obs_details_json(out: &mut Vec<u8>, details: &Option<Vec<u8>>)
+    ensures { out.new ≡ out.old ++ twin.explain_obs_details_json details.now }
+{
+    match details {
+        None => put(out, b"null"),
+        Some(body) => put(out, body),
+    }
+}
+
+fn push_explain_obs_json_a1(out: &mut Vec<u8>, fid: &[u8], cname: &[u8])
+    ensures { out.new ≡ out.old ++ twin.explain_obs_json_a1 fid.now cname.now }
+{
+    put(out, b"{\n  \"schema_version\": \"br.doctor.explain.v1\",\n  \"finding_id\": ");
+    push_quoted(out, fid);
+    put(out, b",\n  \"check_name\": ");
+    push_quoted(out, cname);
+}
+
+fn push_explain_obs_json_a2(out: &mut Vec<u8>, det: &Option<DocDetector>)
+    ensures { out.new ≡ out.old ++ twin.explain_obs_json_a2 det.now }
+{
+    put(out, b",\n  \"subsystem\": ");
+    push_opt_quoted(out, &det_subsys(det));
+    put(out, b",\n  \"severity_default\": ");
+    push_opt_quoted(out, &det_sev(det));
+    put(out, b",\n  \"fast_path\": ");
+    push_opt_bool(out, det_fast(det));
+}
+
+fn push_explain_obs_json_a(out: &mut Vec<u8>, fid: &[u8], cname: &[u8], det: &Option<DocDetector>)
+    ensures { out.new ≡ out.old ++ twin.explain_obs_json_a fid.now cname.now det.now }
+{
+    push_explain_obs_json_a1(out, fid, cname);
+    push_explain_obs_json_a2(out, det);
+}
+
+fn push_explain_obs_json_b(out: &mut Vec<u8>, obs_at: &[u8], obs: &ExplainObs)
+    ensures { out.new ≡ out.old ++ twin.explain_obs_json_b obs_at.now obs.now }
+{
+    put(out, b",\n  \"observed_status\": ");
+    push_quoted(out, &obs.status);
+    put(out, b",\n  \"observed_at\": ");
+    push_quoted(out, obs_at);
+    put(out, b",\n  \"message\": ");
+    push_opt_quoted(out, &obs.message);
+    put(out, b",\n  \"details\": ");
+    push_explain_obs_details_json(out, &obs.details_pretty);
+}
+
+fn push_explain_obs_json_c(out: &mut Vec<u8>, cname: &[u8], fixers: &[DocFixer])
+    ensures { out.new ≡ out.old ++ twin.explain_obs_json_c cname.now fixers.now }
+{
+    put(out, b",\n  \"fixers\": ");
+    push_explain_fixers_json(out, fixers);
+    put(out, b",\n  \"next_commands\": ");
+    let cmds = explain_next_cmds(cname, fixers);
+    push_pretty_str_array(out, b"    ", b"  ", &cmds);
+    put(out, b"\n}\n");
+}
+
+fn explain_obs_json(
+    now_shown: &[u8],
+    e: &DocFinding,
+    det: &Option<DocDetector>,
+    fixers: &[DocFixer],
+    obs: &ExplainObs,
+) -> Vec<u8>
+    ensures { result ≡ twin.explain_obs_json now_shown.now e.now det.now fixers.now obs.now }
+{
+    let obs_at = z_to_offset(now_shown);
+    let mut out = Vec::new();
+    push_explain_obs_json_a(&mut out, &e.finding_id, &e.check_name, det);
+    push_explain_obs_json_b(&mut out, &obs_at, obs);
+    push_explain_obs_json_c(&mut out, &e.check_name, fixers);
+    out
+}
+
+fn push_explain_obs_msg_line(out: &mut Vec<u8>, msg: &Option<Vec<u8>>)
+    ensures { out.new ≡ out.old ++ twin.explain_obs_msg_line msg.now }
+{
+    if let Some(m) = msg {
+        put(out, b"  message   : ");
+        put(out, m);
+        out.push(10);
+    }
+}
+
+fn push_explain_obs_det_line(out: &mut Vec<u8>, det: &Option<Vec<u8>>)
+    ensures { out.new ≡ out.old ++ twin.explain_obs_det_line det.now }
+{
+    if let Some(d) = det {
+        put(out, b"  details   : ");
+        put(out, d);
+        out.push(10);
+    }
+}
+
+fn push_explain_obs_text_head_a(out: &mut Vec<u8>, e: &DocFinding, det: &Option<DocDetector>)
+    ensures { out.new ≡ out.old ++ twin.explain_obs_text_head_a e.now det.now }
+{
+    put(out, &e.finding_id);
+    put(out, b" (");
+    put(out, &e.check_name);
+    put(out, b")\n");
+    push_explain_det_text(out, det);
+}
+
+fn push_explain_obs_text_head_b(out: &mut Vec<u8>, obs: &ExplainObs)
+    ensures { out.new ≡ out.old ++ twin.explain_obs_text_head_b obs.now }
+{
+    put(out, b"  observed  : ");
+    put(out, &obs.status);
+    out.push(10);
+    push_explain_obs_msg_line(out, &obs.message);
+    push_explain_obs_det_line(out, &obs.details_compact);
+}
+
+fn push_explain_obs_text_head(out: &mut Vec<u8>, e: &DocFinding, det: &Option<DocDetector>, obs: &ExplainObs)
+    ensures { out.new ≡ out.old ++ twin.explain_obs_text_head e.now det.now obs.now }
+{
+    push_explain_obs_text_head_a(out, e, det);
+    push_explain_obs_text_head_b(out, obs);
+}
+
+fn explain_obs_text(e: &DocFinding, det: &Option<DocDetector>, fixers: &[DocFixer], obs: &ExplainObs) -> Vec<u8>
+    ensures { result ≡ twin.explain_obs_text e.now det.now fixers.now obs.now }
+{
+    let mut out = Vec::new();
+    push_explain_obs_text_head(&mut out, e, det, obs);
+    push_explain_fixers_text(&mut out, fixers);
+    let cmds = explain_next_cmds(&e.check_name, fixers);
+    push_explain_next_text(&mut out, &cmds);
+    out
+}
+
+pub fn doctor_explain_observed(
+    is_json: bool,
+    target: &[u8],
+    now_shown: &[u8],
+    fixers: &[DocFixer],
+    detectors: &[DocDetector],
+    findings: &[DocFinding],
+    obs: &ExplainObs,
+) -> Option<Vec<u8>>
+    ensures {
+        result ≡ twin.doctor_explain_observed is_json target.now now_shown.now fixers.now detectors.now findings.now obs.now
+    }
+{
+    let e = doctor_explain_lookup(target, findings)?;
+    let det = find_detector(&e.check_name, detectors);
+    let matched = matching_fixers(&e.finding_id, &e.check_name, fixers);
+    if is_json {
+        Some(explain_obs_json(now_shown, &e, &det, &matched, obs))
+    } else {
+        Some(explain_obs_text(&e, &det, &matched, obs))
+    }
+}
+
+// ---- S43.4: Audit suspect close reasons & historical cycle labels
+
+fn is_date_shape_10(tail: &[u8]) -> bool
+    ensures { result ≡ twin.is_date_shape_10 tail.now }
+{
+    match tail {
+        [y0, y1, y2, y3, d0, m0, m1, d1, day0, day1] => {
+            is_digit(*y0)
+                && is_digit(*y1)
+                && is_digit(*y2)
+                && is_digit(*y3)
+                && *d0 == 45
+                && is_digit(*m0)
+                && is_digit(*m1)
+                && *d1 == 45
+                && is_digit(*day0)
+                && is_digit(*day1)
+        }
+        _ => false,
+    }
+}
+
+fn digit_val(b: u8) -> u64
+    ensures { result ≡ twin.digit_val b }
+{
+    b.saturating_sub(48) as u64
+}
+
+fn two_digits(a: u8, b: u8) -> u64
+    ensures { result ≡ twin.two_digits a b }
+{
+    let d = digit_val(a);
+    d + d + d + d + d + d + d + d + d + d + digit_val(b)
+}
+
+fn is_valid_mm_dd(tail: &[u8]) -> bool
+    ensures { result ≡ twin.is_valid_mm_dd tail.now }
+{
+    match tail {
+        [_, _, _, _, _, m0, m1, _, d0, d1] => {
+            let m = two_digits(*m0, *m1);
+            let d = two_digits(*d0, *d1);
+            0 < m && m < 13 && 0 < d && d < 32
+        }
+        _ => false,
+    }
+}
+
+pub fn is_historical_cycle_label(label: &[u8]) -> bool
+    ensures { result ≡ twin.is_historical_cycle_label label.now }
+{
+    let t = drop_ws(label);
+    if !starts(b"audit-historical-cycle-close-", t) {
+        return false;
+    }
+    let tail = strip_prefix_bytes(b"audit-historical-cycle-close-", t);
+    is_date_shape_10(tail) && is_valid_mm_dd(tail)
+}
+
+fn is_allowed_close_reason(low: &[u8]) -> bool
+    ensures { result ≡ twin.is_allowed_close_reason low.now }
+{
+    contains(b"auto-closed by doctor", low)
+        || contains(b"closed by epic close-eligible", low)
+        || contains(b"merged into", low)
+        || contains(b"superseded by", low)
+}
+
+pub fn suspect_close_pattern(reason: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ twin.suspect_close_pattern reason.now }
+{
+    let low = lowered(reason);
+    if is_allowed_close_reason(&low) {
+        None
+    } else if contains(b"forced close due to cycle", &low) {
+        Some(own(b"forced close due to cycle"))
+    } else if contains(b"due to dep cycle", &low) {
+        Some(own(b"due to dep cycle"))
+    } else if contains(b"due to dependency cycle", &low) {
+        Some(own(b"due to dependency cycle"))
+    } else if contains(b"temporarily closed", &low) {
+        Some(own(b"temporarily closed"))
+    } else if contains(b"wip close", &low) {
+        Some(own(b"wip close"))
+    } else {
+        None
+    }
+}
+
+// ---- S43.5: `ddl_token_fingerprint` & `migrate-schema plan` (`br.doctor.schema_migration.plan.v1`)
+
+fn is_ddl_space_or_delim(b: u8) -> bool
+    ensures { result ≡ twin.is_ddl_space_or_delim b }
+{
+    b == 32
+        || b == 9
+        || b == 10
+        || b == 13
+        || b == 11
+        || b == 12
+        || b == 34
+        || b == 96
+        || b == 91
+        || b == 93
+        || b == 40
+        || b == 41
+        || b == 59
+}
+
+fn is_ddl_word_byte(b: u8) -> bool
+    ensures { result ≡ twin.is_ddl_word_byte b }
+{
+    (47 < b && b < 58)
+        || (64 < b && b < 91)
+        || (96 < b && b < 123)
+        || b == 95
+        || b == 36
+        || b == 46
+}
+
+fn low_byte(b: u8) -> u8
+    ensures { result ≡ twin.low_byte b }
+{
+    if 64 < b && b < 91 { b + 32 } else { b }
+}
+
+fn emit_tok(out: &[u8], tok: &[u8]) -> Vec<u8>
+    ensures { result ≡ twin.emit_tok out.now tok.now }
+{
+    if is_empty_bytes(tok) {
+        own(out)
+    } else if is_empty_bytes(out) {
+        own(tok)
+    } else {
+        let mut res = own(out);
+        res.push(32);
+        put(&mut res, tok);
+        res
+    }
+}
+
+fn ddl_normal_st(b: u8) -> u8
+    ensures { result ≡ twin.ddl_normal_st b }
+{
+    if b == 45 {
+        1
+    } else if b == 47 {
+        2
+    } else if b == 39 {
+        6
+    } else {
+        0
+    }
+}
+
+fn ddl_normal_word(word: &[u8], b: u8) -> Vec<u8>
+    ensures { result ≡ twin.ddl_normal_word word.now b }
+{
+    if b == 45 || b == 47 || is_ddl_space_or_delim(b) {
+        Vec::new()
+    } else if b == 39 {
+        let mut res = Vec::new();
+        res.push(39);
+        res
+    } else if is_ddl_word_byte(b) {
+        let mut res = own(word);
+        res.push(low_byte(b));
+        res
+    } else {
+        Vec::new()
+    }
+}
+
+fn ddl_normal_out(out: &[u8], word: &[u8], b: u8) -> Vec<u8>
+    ensures { result ≡ twin.ddl_normal_out out.now word.now b }
+{
+    if b == 45 || b == 47 || b == 39 || is_ddl_space_or_delim(b) {
+        emit_tok(out, word)
+    } else if is_ddl_word_byte(b) {
+        own(out)
+    } else {
+        let o1 = emit_tok(out, word);
+        let mut one = Vec::new();
+        one.push(b);
+        emit_tok(&o1, &one)
+    }
+}
+
+fn ddl_finish(st: u8, word: &[u8], out: &[u8]) -> Vec<u8>
+    ensures { result ≡ twin.ddl_finish st word.now out.now }
+{
+    if st == 0 {
+        emit_tok(out, word)
+    } else if st == 1 {
+        emit_tok(out, b"-")
+    } else if st == 2 {
+        emit_tok(out, b"/")
+    } else if st == 6 {
+        let mut w = own(word);
+        w.push(39);
+        emit_tok(out, &w)
+    } else if st == 7 {
+        emit_tok(out, word)
+    } else {
+        own(out)
+    }
+}
+
+pub fn ddl_token_fingerprint(sql: &[u8]) -> Vec<u8>
+    ensures { result ≡ twin.ddl_token_fingerprint sql.now }
+{
+    let mut st: u8 = 0;
+    let mut word: Vec<u8> = Vec::new();
+    let mut out: Vec<u8> = Vec::new();
+    for &b in sql {
+        if st == 0 {
+            let next_out = ddl_normal_out(&out, &word, b);
+            let next_word = ddl_normal_word(&word, b);
+            st = ddl_normal_st(b);
+            word = next_word;
+            out = next_out;
+        } else if st == 1 {
+            if b == 45 {
+                st = 3;
+                word = Vec::new();
+            } else {
+                let o1 = emit_tok(&out, b"-");
+                out = ddl_normal_out(&o1, b"", b);
+                word = ddl_normal_word(b"", b);
+                st = ddl_normal_st(b);
+            }
+        } else if st == 2 {
+            if b == 42 {
+                st = 4;
+                word = Vec::new();
+            } else {
+                let o1 = emit_tok(&out, b"/");
+                out = ddl_normal_out(&o1, b"", b);
+                word = ddl_normal_word(b"", b);
+                st = ddl_normal_st(b);
+            }
+        } else if st == 3 {
+            st = if b == 10 { 0 } else { 3 };
+            word = Vec::new();
+        } else if st == 4 {
+            st = if b == 42 { 5 } else { 4 };
+            word = Vec::new();
+        } else if st == 5 {
+            st = if b == 47 { 0 } else if b == 42 { 5 } else { 4 };
+            word = Vec::new();
+        } else if st == 6 {
+            st = if b == 39 { 7 } else { 6 };
+            word.push(b);
+        } else if b == 39 {
+            st = 6;
+            word.push(39);
+        } else {
+            let o1 = emit_tok(&out, &word);
+            out = ddl_normal_out(&o1, b"", b);
+            word = ddl_normal_word(b"", b);
+            st = ddl_normal_st(b);
+        }
+    }
+    ddl_finish(st, &word, &out)
+}
+
+fn push_raw_comp_json_a(out: &mut Vec<u8>, is_first: bool, c: &RawComp)
+    ensures { out.new ≡ out.old ++ twin.raw_comp_json_a is_first c.now }
+{
+    if !is_first {
+        put(out, b",\n");
+    }
+    put(out, b"      {\n        \"suffix\": ");
+    push_quoted(out, &c.suffix);
+    put(out, b",\n        \"present\": ");
+    push_truth(out, c.present);
+}
+
+fn push_raw_comp_json_b(out: &mut Vec<u8>, c: &RawComp)
+    ensures { out.new ≡ out.old ++ twin.raw_comp_json_b c.now }
+{
+    put(out, b",\n        \"length\": ");
+    push_option_nat(out, c.length);
+    put(out, b",\n        \"sha256\": ");
+    push_opt_quoted(out, &c.sha256);
+}
+
+fn push_raw_comp_json_c(out: &mut Vec<u8>, c: &RawComp)
+    ensures { out.new ≡ out.old ++ twin.raw_comp_json_c c.now }
+{
+    put(out, b",\n        \"unix_mode\": ");
+    push_option_nat(out, c.unix_mode);
+    put(out, b"\n      }");
+}
+
+fn push_raw_comp_json(out: &mut Vec<u8>, is_first: bool, c: &RawComp)
+    ensures { out.new ≡ out.old ++ twin.raw_comp_json is_first c.now }
+{
+    push_raw_comp_json_a(out, is_first, c);
+    push_raw_comp_json_b(out, c);
+    push_raw_comp_json_c(out, c);
+}
+
+fn push_raw_comps_json(out: &mut Vec<u8>, comps: &[RawComp])
+    ensures { out.new ≡ out.old ++ twin.raw_comps_json true comps.now }
+{
+    let mut is_first = true;
+    for one in comps {
+        push_raw_comp_json(out, is_first, one);
+        is_first = false;
+    }
+}
+
+fn push_table_witness_json(out: &mut Vec<u8>, is_first: bool, t: &TableWitness)
+    ensures { out.new ≡ out.old ++ twin.table_witness_json is_first t.now }
+{
+    if !is_first {
+        put(out, b",\n");
+    }
+    put(out, b"      {\n        \"name\": ");
+    push_quoted(out, &t.name);
+    put(out, b",\n        \"row_count\": ");
+    push_number(out, t.row_count);
+    put(out, b",\n        \"rows_sha256\": ");
+    push_quoted(out, &t.rows_sha256);
+    put(out, b"\n      }");
+}
+
+fn push_table_witnesses_json(out: &mut Vec<u8>, tables: &[TableWitness])
+    ensures { out.new ≡ out.old ++ twin.table_witnesses_json true tables.now }
+{
+    let mut is_first = true;
+    for one in tables {
+        push_table_witness_json(out, is_first, one);
+        is_first = false;
+    }
+}
+
+fn push_plan_json_head(out: &mut Vec<u8>, p: &PlanInput)
+    ensures { out.new ≡ out.old ++ twin.plan_json_head p.now }
+{
+    put(out, b"{\n  \"schema_version\": \"br.doctor.schema_migration.plan.v1\",\n  \"eligible\": false,\n  \"database_path\": ");
+    push_quoted(out, &p.database_path);
+    put(out, b",\n  \"from_version\": ");
+    push_number(out, p.from_version);
+    put(out, b",\n  \"to_version\": ");
+    push_number(out, p.to_version);
+    put(out, b",\n  \"raw_witness\": {\n    \"components\": [\n");
+}
+
+fn push_plan_json_mid(out: &mut Vec<u8>, p: &PlanInput)
+    ensures { out.new ≡ out.old ++ twin.plan_json_mid p.now }
+{
+    put(out, b"\n    ]\n  },\n  \"logical_witness\": {\n    \"user_version\": ");
+    push_number(out, p.from_version);
+    put(out, b",\n    \"integrity_check\": ");
+    push_quoted(out, &p.integrity_check);
+    put(out, b",\n    \"schema_sha256\": ");
+    push_quoted(out, &p.schema_sha256);
+    put(out, b",\n    \"contents_sha256\": ");
+    push_quoted(out, &p.contents_sha256);
+    put(out, b",\n    \"tables\": [\n");
+}
+
+fn push_plan_json_tail(out: &mut Vec<u8>, note: &[u8])
+    ensures { out.new ≡ out.old ++ twin.plan_json_tail note.now }
+{
+    put(out, b"\n    ]\n  },\n  \"forecast\": null,\n  \"plan_token\": null,\n  \"apply_command\": null,\n  \"note\": ");
+    push_quoted(out, note);
+    put(out, b"\n}\n");
+}
+
+pub fn plan_report(is_json: bool, p: &PlanInput) -> Vec<u8>
+    ensures { result ≡ twin.plan_report is_json p.now }
+{
+    let mut out = Vec::new();
+    if is_json {
+        push_plan_json_head(&mut out, p);
+        push_raw_comps_json(&mut out, &p.components);
+        push_plan_json_mid(&mut out, p);
+        push_table_witnesses_json(&mut out, &p.tables);
+        push_plan_json_tail(&mut out, &p.note);
+    } else {
+        put(&mut out, &p.note);
+        out.push(10);
+    }
+    out
+}

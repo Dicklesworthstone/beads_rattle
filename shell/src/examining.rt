@@ -3224,7 +3224,7 @@ fn check_sync_conflict_markers(jsonl_path: &Path, checks: &mut Vec<CheckItem>) {
 
 #[unconfined]
 #[partial]
-fn check_jsonl_parse(jsonl_path: &Path, checks: &mut Vec<CheckItem>) -> Result<bool, ()> {
+fn check_jsonl_parse(jsonl_path: &Path, checks: &mut Vec<CheckItem>) -> Result<(u8, usize), ()> {
     let Ok(bytes) = fs::read(jsonl_path) else {
         return Err(());
     };
@@ -3286,7 +3286,7 @@ fn check_jsonl_parse(jsonl_path: &Path, checks: &mut Vec<CheckItem>) -> Result<b
             Some(format!("Parsed {record_count} records")),
             Some(format!("\"path\":{},\"records\":{record_count}", json_str(&p))),
         );
-        Ok(true)
+        Ok((0, record_count))
     } else {
         push_check(
             checks,
@@ -3303,7 +3303,7 @@ fn check_jsonl_parse(jsonl_path: &Path, checks: &mut Vec<CheckItem>) -> Result<b
                 json_raw_array(&examples)
             )),
         );
-        Ok(false)
+        Ok((1, 0))
     }
 }
 
@@ -4011,6 +4011,8 @@ struct DoctorFlags {
     no_db: bool,
     no_color: bool,
     is_quick: bool,
+    git_runtime_files: bool,
+    robot_triage: bool,
     asked_now: Option<write::Moment>,
     mutating: bool,
     unsupported: bool,
@@ -4025,6 +4027,8 @@ fn parse_doctor_flags(line: &Line) -> DoctorFlags {
         no_db: false,
         no_color: false,
         is_quick: false,
+        git_runtime_files: false,
+        robot_triage: false,
         asked_now: None,
         mutating: false,
         unsupported: false,
@@ -4044,8 +4048,9 @@ fn parse_doctor_flags(line: &Line) -> DoctorFlags {
             }
             Key::Own => match one.opt.name {
                 "--quick" => f.is_quick = true,
+                "--git-runtime-files" => f.git_runtime_files = true,
+                "--robot-triage" => f.robot_triage = true,
                 "--repair" | "--repair-indexes" | "--selftest" | "--bundle" => f.mutating = true,
-                "--git-runtime-files" | "--robot-triage" => f.unsupported = true,
                 _ => {}
             },
             Key::Refused => f.unsupported = true,
@@ -4111,13 +4116,56 @@ struct PreparedFlat {
     configured_jsonl: PathBuf,
     no_db: bool,
     now: write::Moment,
+    db_snap: Option<store::doctor::DoctorDb>,
     _ws_lock: Option<File>,
     _db_lock: Option<File>,
 }
 
 #[unconfined]
 #[partial]
-fn prepare_flat(beads_dir: PathBuf, no_db_flag: bool, asked_now: Option<write::Moment>) -> Result<PreparedFlat, u8> {
+pub(crate) fn has_workspace() -> bool {
+    discover_beads_dir().is_some()
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn prepare_for_migrate_plan(
+    asked_now: Option<write::Moment>,
+) -> Option<(PathBuf, String, PathBuf, Option<File>, Option<File>)> {
+    if env_nonempty("BD_DB") || env_nonempty("BD_DATABASE") || env_nonempty("BEADS_DB") {
+        return None;
+    }
+    let beads_dir = discover_beads_dir()?;
+    if beads_dir.join("redirect").exists() {
+        return None;
+    }
+    let _ = config_says_no_db(&beads_dir, false).ok()?;
+    let meta_info = read_metadata_json(&beads_dir).ok()?;
+    let db_name = match &meta_info.database {
+        Some(s) => s.clone(),
+        None => "beads.db".to_string(),
+    };
+    let db_path = {
+        let cand = PathBuf::from(&db_name);
+        if cand.is_absolute() { cand } else { beads_dir.join(cand) }
+    };
+    let ws_lock = lock_file_at(&beads_dir.join(".write.lock"));
+    let db_lock = match db_write_lock_path(&beads_dir, &db_name) {
+        Some(dlp) => lock_file_at(&dlp),
+        None => None,
+    };
+    let _ = asked_now;
+    Some((beads_dir, db_name, db_path, ws_lock, db_lock))
+}
+
+#[unconfined]
+#[partial]
+fn prepare_flat(
+    beads_dir: PathBuf,
+    no_db_flag: bool,
+    asked_now: Option<write::Moment>,
+    acquire_locks: bool,
+) -> Result<PreparedFlat, u8> {
     if beads_dir.join("redirect").exists() {
         return Err(fail(DISC_069, 7));
     }
@@ -4147,17 +4195,19 @@ fn prepare_flat(beads_dir: PathBuf, no_db_flag: bool, asked_now: Option<write::M
         let cand = PathBuf::from(&jsonl_name);
         if cand.is_absolute() { cand } else { beads_dir.join(cand) }
     };
-    if !no_db && db_path.exists() {
-        return Err(fail(DISC_069, 7));
-    }
     let mut ws_lock: Option<File> = None;
     let mut db_lock: Option<File> = None;
-    if !no_db {
+    if acquire_locks && !no_db {
         ws_lock = lock_file_at(&beads_dir.join(".write.lock"));
         if let Some(dlp) = db_write_lock_path(&beads_dir, &db_name) {
             db_lock = lock_file_at(&dlp);
         }
     }
+    let db_snap = if db_path.exists() {
+        store::doctor::read_doctor_db(&db_path)
+    } else {
+        None
+    };
     let now = write::now(asked_now);
     Ok(PreparedFlat {
         beads_dir,
@@ -4168,6 +4218,7 @@ fn prepare_flat(beads_dir: PathBuf, no_db_flag: bool, asked_now: Option<write::M
         configured_jsonl,
         no_db,
         now,
+        db_snap,
         _ws_lock: ws_lock,
         _db_lock: db_lock,
     })
@@ -4175,21 +4226,12 @@ fn prepare_flat(beads_dir: PathBuf, no_db_flag: bool, asked_now: Option<write::M
 
 #[unconfined]
 #[partial]
-fn check_early_group(prep: &PreparedFlat, checks: &mut Vec<CheckItem>) -> Result<(), ()> {
-    if prep.db_path.exists() {
-        let gate = sidecar_path(&prep.db_path, "-fsqlite-ns-gate");
-        let use_p = sidecar_path(&prep.db_path, "-fsqlite-ns-use");
-        if fs::symlink_metadata(&gate).is_ok() || fs::symlink_metadata(&use_p).is_ok() {
-            return Err(());
-        }
-        push_check(
-            checks,
-            "db.namespace_identity",
-            0,
-            Some("No persistent namespace sidecars; identity comparison is not applicable".to_string()),
-            Some(format!("\"state\":\"not_applicable\",\"database\":{}", json_str(&path_str(&prep.db_path)))),
-        );
-    }
+fn check_early_group(prep: &PreparedFlat, checks: &mut Vec<CheckItem>) -> Result<bool, ()> {
+    let live_inspectable = if prep.db_path.exists() {
+        crate::doctordb::check_namespace_identity(&prep.db_path, checks)?
+    } else {
+        true
+    };
     check_merge_artifacts(&prep.beads_dir, &prep.configured_jsonl, checks);
     check_base_jsonl(&prep.beads_dir, checks);
     check_doctor_runs_dir_size(&prep.repo_root, checks);
@@ -4199,15 +4241,21 @@ fn check_early_group(prep: &PreparedFlat, checks: &mut Vec<CheckItem>) -> Result
     }
     check_write_lock_writable(&prep.beads_dir, checks);
     check_root_gitignore_writable(&prep.repo_root, checks);
-    check_db_sidecar_modes(&prep.db_path, checks)?;
+    crate::doctordb::check_db_sidecar_modes(&prep.db_path, checks);
     check_config_yaml_secret_mode(&prep.beads_dir, checks);
     check_multiple_br_in_path(checks);
-    Ok(())
+    Ok(live_inspectable)
 }
 
 #[unconfined]
 #[partial]
-fn check_late_group(prep: &PreparedFlat, local_routes: Option<&[RouteEntry]>, is_quick: bool, checks: &mut Vec<CheckItem>) -> Result<(), ()> {
+fn check_late_group(
+    prep: &PreparedFlat,
+    local_routes: Option<&[RouteEntry]>,
+    is_quick: bool,
+    live_inspectable: bool,
+    checks: &mut Vec<CheckItem>,
+) -> Result<(), ()> {
     check_permissions_beads_dir(&prep.beads_dir, checks);
     check_config_yaml_and_unknown(&prep.beads_dir, checks)?;
     check_policy_unknown_keys(&prep.beads_dir, checks)?;
@@ -4232,29 +4280,12 @@ fn check_late_group(prep: &PreparedFlat, local_routes: Option<&[RouteEntry]>, is
             )),
         );
     } else {
-        let prev_dir = env::current_dir().ok();
-        let can_cd = prep.beads_dir == prep.repo_root.join(".beads") && env::set_current_dir(&prep.repo_root).is_ok();
-        let ok_clean = if can_cd && !store::is_shut(&prep.db_name) && !store::is_loose(&prep.db_name) {
-            match store::facts(&prep.db_name, store::Use::Without) {
-                Some(st) => !st.merging && !st.is_aged,
-                None => false,
-            }
-        } else {
-            false
-        };
-        if let Some(prev) = prev_dir {
-            let _ = env::set_current_dir(prev);
-        }
-        if !ok_clean {
-            return Err(());
-        }
-        push_check(
+        crate::doctordb::check_sync_merge_pending_db(
+            &prep.db_path,
+            live_inspectable,
+            prep.db_snap.as_ref(),
             checks,
-            "sync.merge_pending",
-            0,
-            Some("No pending sync merge requires artifact reconciliation".to_string()),
-            None,
-        );
+        )?;
     }
 
     let selected_jsonl: Option<PathBuf> = if prep.configured_jsonl.exists() {
@@ -4273,11 +4304,10 @@ fn check_late_group(prep: &PreparedFlat, local_routes: Option<&[RouteEntry]>, is
     check_jsonl_size(selected_jsonl.as_deref(), checks);
     check_jsonl_duplicate_ids(selected_jsonl.as_deref(), checks);
 
-    let mut jsonl_parsed_ok = false;
-    if let Some(jp) = &selected_jsonl {
+    let (jsonl_count_state, jsonl_count) = if let Some(jp) = &selected_jsonl {
         check_sync_jsonl_path(jp, &prep.beads_dir, checks)?;
         check_sync_conflict_markers(jp, checks);
-        jsonl_parsed_ok = check_jsonl_parse(jp, checks)?;
+        check_jsonl_parse(jp, checks)?
     } else {
         push_check(
             checks,
@@ -4286,9 +4316,10 @@ fn check_late_group(prep: &PreparedFlat, local_routes: Option<&[RouteEntry]>, is
             Some("No JSONL file found (.beads/issues.jsonl or .beads/beads.jsonl)".to_string()),
             None,
         );
-    }
+        (2u8, 0usize)
+    };
 
-    if !is_quick && jsonl_parsed_ok {
+    if !is_quick && jsonl_count_state == 0 {
         if let Some(jp) = &selected_jsonl {
             check_dependency_graph_jsonl(jp, prep.now.seconds, checks);
         }
@@ -4306,20 +4337,76 @@ fn check_late_group(prep: &PreparedFlat, local_routes: Option<&[RouteEntry]>, is
             return Err(());
         }
     } else {
-        push_check(checks, "db_bloat", 0, None, None);
+        crate::doctordb::check_db_bloat(&prep.db_path, selected_jsonl.as_deref(), checks);
         check_wal_oversized(&prep.db_path, checks);
         check_recovery_and_debris(&prep.beads_dir, &prep.db_path, prep.now, checks)?;
-        check_database_sidecars_missing_db(&prep.db_path, checks);
-        let dp = path_str(&prep.db_path);
-        push_check(
-            checks,
-            "db.exists",
-            2,
-            Some(format!("Missing database file at {dp}")),
-            Some(format!("\"path\":{}", json_str(&dp))),
-        );
+        crate::doctordb::check_database_sidecars_full(&prep.db_path, checks);
+        if prep.db_path.exists() {
+            crate::doctordb::inspect_existing_db(
+                &prep.db_path,
+                &prep.beads_dir,
+                selected_jsonl.as_deref(),
+                jsonl_count_state,
+                jsonl_count,
+                is_quick,
+                live_inspectable,
+                prep.now.seconds,
+                prep.db_snap.as_ref(),
+                checks,
+            )?;
+        } else {
+            let dp = path_str(&prep.db_path);
+            push_check(
+                checks,
+                "db.exists",
+                2,
+                Some(format!("Missing database file at {dp}")),
+                Some(format!("\"path\":{}", json_str(&dp))),
+            );
+        }
     }
     Ok(())
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn collect_for_explain(
+    no_db_flag: bool,
+    asked_now: Option<write::Moment>,
+) -> Result<Vec<CheckItem>, u8> {
+    if env::var_os("BR_STARTUP_CACHE").is_some()
+        || env_nonempty("BD_DB")
+        || env_nonempty("BD_DATABASE")
+        || env_nonempty("BEADS_DB")
+    {
+        return Err(fail(DISC_069, 7));
+    }
+    let Some(beads_dir) = discover_beads_dir() else {
+        return Err(fail(DISC_069, 7));
+    };
+    let prep = prepare_flat(beads_dir, no_db_flag, asked_now, false)?;
+    let mut checks: Vec<CheckItem> = Vec::new();
+    let Ok(live_inspectable) = check_early_group(&prep, &mut checks) else {
+        return Err(fail(DISC_069, 7));
+    };
+    check_inner_gitignore_present(&prep.beads_dir, &mut checks, &beads_rattle::examining::inner_gitignore_missing);
+    check_orphan_tmp_files(&prep.beads_dir, prep.now, &mut checks);
+    if check_br_history_size(&prep.beads_dir, &mut checks).is_err() {
+        return Err(fail(DISC_069, 7));
+    }
+    check_root_gitignore(&prep.beads_dir, &mut checks, &beads_rattle::examining::root_gitignore_offending);
+    let Ok(local_routes) = check_routes_jsonl(&prep.beads_dir, &mut checks) else {
+        return Err(fail(DISC_069, 7));
+    };
+    let rust_log_env = match env::var("RUST_LOG") {
+        Ok(s) => Some(s.into_bytes()),
+        Err(_) => None,
+    };
+    checks.push(beads_rattle::examining::rust_log_check(&rust_log_env));
+    if check_late_group(&prep, local_routes.as_deref(), false, live_inspectable, &mut checks).is_err() {
+        return Err(fail(DISC_069, 7));
+    }
+    Ok(checks)
 }
 
 #[unconfined]
@@ -4347,7 +4434,7 @@ where
     if f.unsupported {
         return fail(DISC_069, 7);
     }
-    let is_json = f.is_json || env_is_json();
+    let is_json = f.is_json || f.robot_triage || env_is_json();
     if !is_json && !f.is_quiet && !f.no_color && !env_is_toon() && setup::is_in_colors() {
         return fail(DISC_069, 7);
     }
@@ -4362,7 +4449,7 @@ where
     let Some(beads_dir) = discover_beads_dir() else {
         let input = ReportInput {
             is_json,
-            is_quiet: f.is_quiet,
+            is_quiet: if f.robot_triage { false } else { f.is_quiet },
             is_quick: f.is_quick,
             no_workspace: true,
             engine: None,
@@ -4376,15 +4463,15 @@ where
         return ans.status;
     };
 
-    let prep = match prepare_flat(beads_dir, f.no_db, f.asked_now) {
+    let prep = match prepare_flat(beads_dir, f.no_db, f.asked_now, true) {
         Ok(p) => p,
         Err(status) => return status,
     };
     let engine = collect_engine_info(&prep.beads_dir, &prep.db_path, prep.now);
     let mut checks: Vec<CheckItem> = Vec::new();
-    if check_early_group(&prep, &mut checks).is_err() {
+    let Ok(live_inspectable) = check_early_group(&prep, &mut checks) else {
         return fail(DISC_069, 7);
-    }
+    };
     check_inner_gitignore_present(&prep.beads_dir, &mut checks, &inner_gitignore_missing);
     check_orphan_tmp_files(&prep.beads_dir, prep.now, &mut checks);
     if check_br_history_size(&prep.beads_dir, &mut checks).is_err() {
@@ -4399,15 +4486,29 @@ where
         Err(_) => None,
     };
     checks.push(rust_log_check(&rust_log_env));
-    if check_late_group(&prep, local_routes.as_deref(), f.is_quick, &mut checks).is_err() {
+    let eff_quick = f.is_quick && !f.robot_triage;
+    if check_late_group(&prep, local_routes.as_deref(), eff_quick, live_inspectable, &mut checks).is_err() {
         return fail(DISC_069, 7);
     }
+    if f.git_runtime_files {
+        if crate::doctordb::check_git_tracked_runtime_files(&prep.beads_dir, &prep.db_path, &mut checks).is_err() {
+            return fail(DISC_069, 7);
+        }
+    }
+    if f.robot_triage {
+        let out = beads_rattle::doctordb::triage_report(&checks);
+        return match io::stdout().write_all(&out) {
+            Ok(()) => 0,
+            Err(_) => 1,
+        };
+    }
 
-    let file_anomalies = classify_file_state(&prep.db_path, &prep.configured_jsonl, prep.now);
+    let mut file_anomalies = classify_file_state(&prep.db_path, &prep.configured_jsonl, prep.now);
+    crate::doctordb::append_all_check_anomalies(&mut file_anomalies, &checks);
     let report_input = ReportInput {
         is_json,
         is_quiet: f.is_quiet,
-        is_quick: f.is_quick,
+        is_quick: eff_quick,
         no_workspace: false,
         engine: Some(engine),
         file_anomalies,
@@ -4458,11 +4559,19 @@ where
         | More::DoctorMigrateSchemaRecover
         | More::DoctorMigrateSchemaHeal
         | More::DoctorMigrateSchemaUndo => return Some(fail(DISC_070, 7)),
-        More::DoctorMigrateSchemaPlan => return Some(fail(DISC_069, 7)),
-        More::DoctorHealth | More::DoctorLs | More::Doctor => {}
+        More::DoctorMigrateSchemaPlan | More::DoctorHealth | More::DoctorLs | More::Doctor => {}
         _ => return None,
     }
     let f = parse_doctor_flags(line);
+    if more != More::Doctor && f.git_runtime_files {
+        return Some(fail(
+            "error: --git-runtime-files requires the flat doctor report; omit doctor subcommands\n",
+            7,
+        ));
+    }
+    if more == More::DoctorMigrateSchemaPlan {
+        return Some(crate::doctordb::run_migrate_plan(f.is_json, f.asked_now));
+    }
     if more == More::DoctorHealth {
         return Some(run_health(f.is_json, health));
     }

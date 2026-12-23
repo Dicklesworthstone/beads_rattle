@@ -1,0 +1,1005 @@
+//! Read-only SQLite + WAL inspection for `br doctor` and `br doctor migrate-schema plan` (S43).
+
+use super::{
+    INDEXES, OWN, OWN_ROWS, Pages, Row, Table, Value, byte, four, frames, free_list, has_column,
+    header_of, is_index_of, is_known_row, less, page, page_size, pages, push_eight,
+    push_sized, rows_of, two, varint,
+};
+use beads_rattle::doctordb::{TableWitness, ddl_token_fingerprint};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+#[derive(Clone, Drop)]
+pub enum RawVal {
+    Null,
+    /// Two's-complement 64-bit signed integer bit pattern (little-endian encoding matches `i64::to_le_bytes`).
+    Int(u64),
+    Float(u64),
+    Text(Vec<u8>),
+    Blob(Vec<u8>),
+}
+
+#[derive(Clone, Drop)]
+pub struct FullRow {
+    pub rowid: u64,
+    pub values: Vec<RawVal>,
+}
+
+#[derive(Clone, Drop)]
+pub struct SchemaEntry {
+    pub obj_type: Vec<u8>,
+    pub name: Vec<u8>,
+    pub tbl_name: Vec<u8>,
+    pub root: usize,
+    pub sql: Option<Vec<u8>>,
+}
+
+#[derive(Drop)]
+pub struct FullTable {
+    pub name: Vec<u8>,
+    pub rows: Vec<FullRow>,
+}
+
+#[derive(Drop)]
+pub struct DoctorDb {
+    pub header_user_version: u32,
+    pub effective_user_version: u32,
+    pub schema_cookie: u32,
+    pub is_canonical_v19: bool,
+    pub integrity_clean: bool,
+    pub schema_rows: Vec<SchemaEntry>,
+    pub tables: Vec<FullTable>,
+}
+
+#[derive(Drop)]
+pub struct LogicalWitnessData {
+    pub user_version: u32,
+    pub integrity_check: Vec<u8>,
+    pub schema_sha256: Vec<u8>,
+    pub contents_sha256: Vec<u8>,
+    pub tables: Vec<TableWitness>,
+}
+
+#[unconfined]
+#[partial]
+fn payload_marking(
+    pages: &Pages,
+    place: &[u8],
+    at: usize,
+    total: usize,
+    is_index: bool,
+    used: &mut Vec<bool>,
+) -> Option<Vec<u8>> {
+    let usable = pages.usable;
+    let most = if is_index {
+        less(less(usable, 12)?.saturating_mul(64) / 255, 23)?
+    } else {
+        less(usable, 35)?
+    };
+    let room = less(usable, 4)?;
+    if room == 0 {
+        return None;
+    }
+    let local = if total <= most {
+        total
+    } else {
+        let least = less(less(usable, 12)?.saturating_mul(32) / 255, 23)?;
+        let more = least.saturating_add(less(total, least)? % room);
+        if more <= most { more } else { least }
+    };
+    let end = at.saturating_add(local);
+    if end > usable {
+        return None;
+    }
+    let mut out = place.get(at..end)?.to_vec();
+    if local < total {
+        let mut next = four(place, end)? as usize;
+        let mut seen = 0usize;
+        while out.len() < total {
+            seen = seen.saturating_add(1);
+            if next == 0 || seen > pages.count {
+                return None;
+            }
+            let slot = used.get_mut(next)?;
+            if *slot {
+                return None;
+            }
+            *slot = true;
+            let over = page(pages, next)?;
+            next = four(over, 0)? as usize;
+            let take = usable.min(less(total, out.len())?.saturating_add(4));
+            out.extend_from_slice(over.get(4..take)?);
+        }
+        if next != 0 {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+#[unconfined]
+#[partial]
+fn record_full(data: &[u8]) -> Option<Vec<RawVal>> {
+    let (size, mut at) = varint(data, 0)?;
+    if size > data.len() as u64 {
+        return None;
+    }
+    let size = size as usize;
+    let mut kinds: Vec<u64> = Vec::new();
+    while at < size {
+        let (kind, next) = varint(data, at)?;
+        kinds.push(kind);
+        at = next;
+    }
+    if at != size {
+        return None;
+    }
+    let mut values: Vec<RawVal> = Vec::new();
+    for &kind in kinds.iter() {
+        let width: usize = match kind {
+            0 | 8 | 9 => 0,
+            1 => 1,
+            2 => 2,
+            3 => 3,
+            4 => 4,
+            5 => 6,
+            6 | 7 => 8,
+            10 | 11 => return None,
+            _ => (kind.wrapping_sub(12) / 2) as usize,
+        };
+        let raw = data.get(at..at.saturating_add(width))?;
+        at = at.saturating_add(width);
+        values.push(match kind {
+            0 => RawVal::Null,
+            8 => RawVal::Int(0),
+            9 => RawVal::Int(1),
+            1 | 2 | 3 | 4 | 5 | 6 => {
+                let is_below = byte(raw, 0) >= 128;
+                let mut value = if is_below { u64::MAX } else { 0u64 };
+                for &one in raw.iter() {
+                    value = value.wrapping_mul(256).wrapping_add(u64::from(one));
+                }
+                RawVal::Int(value)
+            }
+            7 => {
+                let mut bits = 0u64;
+                for &one in raw.iter() {
+                    bits = bits.wrapping_mul(256).wrapping_add(u64::from(one));
+                }
+                RawVal::Float(bits)
+            }
+            _ => {
+                if kind % 2 == 1 {
+                    RawVal::Text(raw.to_vec())
+                } else {
+                    RawVal::Blob(raw.to_vec())
+                }
+            }
+        });
+    }
+    if at != data.len() { None } else { Some(values) }
+}
+
+#[unconfined]
+#[partial]
+fn read_tree_full(pages: &Pages, root: usize, is_index: bool, used: &mut Vec<bool>) -> Option<Vec<FullRow>> {
+    let (leaf, inner): (u8, u8) = if is_index { (0x0a, 0x02) } else { (0x0d, 0x05) };
+    let mut out: Vec<FullRow> = Vec::new();
+    let mut least = 0u64;
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    stack.push((root, 0));
+    loop {
+        let Some((number, child)) = stack.pop() else {
+            break;
+        };
+        let place = page(pages, number)?;
+        let head: usize = if number == 1 { 100 } else { 0 };
+        let kind = byte(place, head);
+        let start = if kind == leaf {
+            head.saturating_add(8)
+        } else if kind == inner {
+            head.saturating_add(12)
+        } else {
+            return None;
+        };
+        let cells = two(place, head.saturating_add(3))?;
+        if child == 0 {
+            let slot = used.get_mut(number)?;
+            if *slot {
+                return None;
+            }
+            *slot = true;
+            let begin = match two(place, head.saturating_add(5))? {
+                0 => 65536,
+                b => b,
+            };
+            if begin < start.saturating_add(cells.saturating_mul(2)) || begin > pages.usable {
+                return None;
+            }
+            let mut i = 0usize;
+            while i < cells {
+                if two(place, start.saturating_add(i.saturating_mul(2)))? < begin {
+                    return None;
+                }
+                i = i.saturating_add(1);
+            }
+        }
+        let (mut i, end) = if kind == leaf {
+            (0, cells)
+        } else {
+            (child.saturating_sub(1), child)
+        };
+        while i < end {
+            let mut at = two(place, start.saturating_add(i.saturating_mul(2)))?;
+            if kind == inner {
+                at = at.saturating_add(4);
+            }
+            let (first, next) = varint(place, at)?;
+            if is_index {
+                let bytes = payload_marking(pages, place, next, first as usize, true, used)?;
+                out.push(FullRow { rowid: 0, values: record_full(&bytes)? });
+            } else if kind == leaf {
+                let (number, next) = varint(place, next)?;
+                if number < least {
+                    return None;
+                }
+                least = number.saturating_add(1);
+                let bytes = payload_marking(pages, place, next, first as usize, false, used)?;
+                out.push(FullRow { rowid: number, values: record_full(&bytes)? });
+            } else {
+                if first.saturating_add(1) < least {
+                    return None;
+                }
+                least = first.saturating_add(1);
+            }
+            i = i.saturating_add(1);
+        }
+        if kind == inner {
+            if child < cells {
+                stack.push((number, child.saturating_add(1)));
+                let at = two(place, start.saturating_add(child.saturating_mul(2)))?;
+                stack.push((four(place, at)? as usize, 0));
+            } else {
+                stack.push((four(place, head.saturating_add(8))? as usize, 0));
+            }
+        }
+    }
+    Some(out)
+}
+
+#[unconfined]
+#[partial]
+fn raw_to_store_val(v: &RawVal) -> Value {
+    match v {
+        RawVal::Null => Value::Null,
+        RawVal::Int(bits) => {
+            if *bits >= 0x8000000000000000u64 {
+                Value::Below(0u64.wrapping_sub(*bits))
+            } else {
+                Value::Number(*bits)
+            }
+        }
+        RawVal::Text(b) => Value::Text(b.clone()),
+        RawVal::Float(_) | RawVal::Blob(_) => Value::Other,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn full_rows_to_store(rows: &[FullRow]) -> Vec<Row> {
+    let mut out = Vec::new();
+    for r in rows {
+        let mut vals = Vec::new();
+        for v in &r.values {
+            vals.push(raw_to_store_val(v));
+        }
+        out.push(Row { number: r.rowid, values: vals });
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn raw_text<'a>(values: &'a [RawVal], i: usize) -> Option<&'a [u8]> {
+    match values.get(i) {
+        Some(RawVal::Text(b)) => Some(b.as_slice()),
+        _ => None,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn raw_usize(values: &[RawVal], i: usize) -> Option<usize> {
+    match values.get(i) {
+        Some(RawVal::Int(n)) if *n < 0x8000000000000000u64 => Some(*n as usize),
+        _ => None,
+    }
+}
+
+/// Check if an arbitrary path is a regular non-symlink file and read its bytes,
+/// returning `Some(None)` if not found, `None` on I/O error or non-regular file.
+#[unconfined]
+#[partial]
+fn read_sidecar_bytes(path: &Path) -> Option<Option<Vec<u8>>> {
+    let s = path.to_str()?;
+    super::contents(s)
+}
+
+#[unconfined]
+#[partial]
+fn sidecar_path_of(db_path: &Path, suf: &str) -> std::path::PathBuf {
+    let mut s = db_path.to_string_lossy().into_owned();
+    s.push_str(suf);
+    std::path::PathBuf::from(s)
+}
+
+#[unconfined]
+#[partial]
+fn find_index_spec(name: &[u8]) -> Option<(&'static str, &'static str, &'static [usize], super::Takes)> {
+    for &(n, tbl, cols, takes) in INDEXES.iter() {
+        if n.as_bytes() == name {
+            return Some((n, tbl, cols, takes));
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+pub fn read_doctor_db(db_path: &Path) -> Option<DoctorDb> {
+    let meta = fs::symlink_metadata(db_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let shm_p = sidecar_path_of(db_path, "-shm");
+    let wal_p = sidecar_path_of(db_path, "-wal");
+    let index1 = read_sidecar_bytes(&shm_p)?;
+    let wal = read_sidecar_bytes(&wal_p)?;
+    let main = read_sidecar_bytes(db_path)??;
+    let index2 = read_sidecar_bytes(&shm_p)?;
+    if header_of(index1.as_deref()) != header_of(index2.as_deref()) {
+        return None;
+    }
+    let wal_bytes = match wal {
+        Some(w) => w,
+        None => Vec::new(),
+    };
+    let header_user_version = four(&main, 60)?;
+    let fr = frames(index1.as_deref(), &wal_bytes, false)?;
+    let pg = pages(&main, &wal_bytes, &fr)?;
+    let first = page(&pg, 1)?;
+    if page_size(first)? != pg.size {
+        return None;
+    }
+    let effective_user_version = four(first, 60)?;
+    let schema_cookie = four(first, 40)?;
+    let free = free_list(&pg)?;
+
+    let mut used: Vec<bool> = Vec::new();
+    while used.len() <= pg.count {
+        used.push(false);
+    }
+    let mut integrity_clean = true;
+    for &fp in &free {
+        if fp == 0 || fp > pg.count {
+            integrity_clean = false;
+        } else if let Some(slot) = used.get_mut(fp) {
+            if *slot {
+                integrity_clean = false;
+            }
+            *slot = true;
+        }
+    }
+
+    let raw_schema = read_tree_full(&pg, 1, false, &mut used)?;
+    let store_schema = full_rows_to_store(&raw_schema);
+
+    let mut schema_rows: Vec<SchemaEntry> = Vec::new();
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    let mut roots: Vec<usize> = Vec::new();
+    let mut all_known_v19 = true;
+    let mut tables: Vec<FullTable> = Vec::new();
+    let mut store_tables: Vec<Table> = Vec::new();
+    let mut index_entries: Vec<(Vec<u8>, Vec<Row>)> = Vec::new();
+
+    let mut idx = 0usize;
+    while idx < raw_schema.len() {
+        let row = raw_schema.get(idx)?;
+        let srow = store_schema.get(idx)?;
+        idx = idx.saturating_add(1);
+
+        let obj_type = raw_text(&row.values, 0)?.to_vec();
+        let name = raw_text(&row.values, 1)?.to_vec();
+        let tbl_name = raw_text(&row.values, 2)?.to_vec();
+        let root = raw_usize(&row.values, 3)?;
+        let sql = match row.values.get(4) {
+            Some(RawVal::Text(b)) => Some(b.clone()),
+            Some(RawVal::Null) | None => None,
+            _ => return None,
+        };
+        if !is_known_row(&srow.values, &OWN_ROWS) {
+            all_known_v19 = false;
+        }
+        names.push(name.clone());
+        if root != 0 {
+            roots.push(root);
+        }
+        if obj_type.as_slice() == b"table" {
+            let rows = read_tree_full(&pg, root, false, &mut used)?;
+            store_tables.push(Table {
+                name: name.clone(),
+                rows: full_rows_to_store(&rows),
+            });
+            tables.push(FullTable {
+                name: name.clone(),
+                rows,
+            });
+        } else if obj_type.as_slice() == b"index" {
+            let entries = read_tree_full(&pg, root, true, &mut used)?;
+            index_entries.push((name.clone(), full_rows_to_store(&entries)));
+        }
+        schema_rows.push(SchemaEntry {
+            obj_type,
+            name,
+            tbl_name,
+            root,
+            sql,
+        });
+    }
+
+    // Check every page 1..=pg.count was visited (no unreferenced "never used" pages).
+    let mut pno = 1usize;
+    while pno <= pg.count {
+        if used.get(pno) != Some(&true) {
+            integrity_clean = false;
+        }
+        pno = pno.saturating_add(1);
+    }
+
+    // Check canonical v19 shape.
+    let mut uniq_names = names.clone();
+    uniq_names.sort_unstable();
+    uniq_names.dedup();
+    let mut uniq_roots = roots.clone();
+    uniq_roots.sort_unstable();
+    uniq_roots.dedup();
+    let mut roots_in_bounds = true;
+    for &r in &roots {
+        if r < 2 || r > pg.count {
+            roots_in_bounds = false;
+        }
+    }
+    let is_canonical_v19 = effective_user_version == 19
+        && all_known_v19
+        && names.len() == OWN
+        && uniq_names.len() == OWN
+        && uniq_roots.len() == OWN
+        && roots.len() == OWN
+        && roots_in_bounds;
+
+    // Verify every index in sqlite_master against INDEXES and its table rows.
+    for (iname, entries) in &index_entries {
+        match find_index_spec(iname) {
+            Some((_, tbl_name, cols, takes)) => match rows_of(tbl_name.as_bytes(), &store_tables) {
+                Some(trows) => {
+                    if !is_index_of(entries, trows, cols, takes) {
+                        integrity_clean = false;
+                    }
+                }
+                None => integrity_clean = false,
+            },
+            None => integrity_clean = false,
+        }
+    }
+
+    Some(DoctorDb {
+        header_user_version,
+        effective_user_version,
+        schema_cookie,
+        is_canonical_v19,
+        integrity_clean,
+        schema_rows,
+        tables,
+    })
+}
+
+#[unconfined]
+#[partial]
+pub fn table_has_column(db: &DoctorDb, table_name: &str, col_name: &str) -> bool {
+    for entry in &db.schema_rows {
+        if entry.obj_type.as_slice() == b"table" && entry.name.as_slice() == table_name.as_bytes() {
+            if let Some(sql) = &entry.sql {
+                return has_column(sql, col_name.as_bytes());
+            }
+        }
+    }
+    false
+}
+
+#[unconfined]
+#[partial]
+pub fn find_table<'a>(db: &'a DoctorDb, name: &str) -> Option<&'a [FullRow]> {
+    for t in &db.tables {
+        if t.name.as_slice() == name.as_bytes() {
+            return Some(t.rows.as_slice());
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+pub fn raw_val_str<'a>(v: &'a RawVal) -> Option<&'a str> {
+    match v {
+        RawVal::Text(b) => std::str::from_utf8(b).ok(),
+        _ => None,
+    }
+}
+
+#[unconfined]
+#[partial]
+pub fn col_str<'a>(row: &'a FullRow, idx: usize) -> Option<&'a str> {
+    raw_val_str(row.values.get(idx)?)
+}
+
+#[unconfined]
+#[partial]
+pub fn col_int(row: &FullRow, idx: usize) -> Option<u64> {
+    match row.values.get(idx) {
+        Some(RawVal::Int(n)) => Some(*n),
+        _ => None,
+    }
+}
+
+#[unconfined]
+#[partial]
+pub fn col_is_null(row: &FullRow, idx: usize) -> bool {
+    match row.values.get(idx) {
+        Some(RawVal::Null) | None => true,
+        _ => false,
+    }
+}
+
+#[unconfined]
+#[partial]
+pub fn latest_metadata(db: &DoctorDb, key: &str) -> Option<String> {
+    let rows = find_table(db, "metadata")?;
+    let mut best_rowid = 0u64;
+    let mut found: Option<Option<String>> = None;
+    for row in rows {
+        if col_str(row, 0) == Some(key) {
+            if found.is_none() || row.rowid >= best_rowid {
+                best_rowid = row.rowid;
+                found = Some(col_str(row, 1).map(|v| v.to_string()));
+            }
+        }
+    }
+    match found {
+        Some(Some(v)) if !v.is_empty() => Some(v),
+        _ => None,
+    }
+}
+
+#[unconfined]
+#[partial]
+pub fn all_metadata_rows_for_key(db: &DoctorDb, key: &str) -> Vec<Option<String>> {
+    let mut out = Vec::new();
+    let Some(rows) = find_table(db, "metadata") else {
+        return out;
+    };
+    for row in rows {
+        if col_str(row, 0) == Some(key) {
+            let val = match row.values.get(1) {
+                Some(RawVal::Text(b)) => match std::str::from_utf8(b) {
+                    Ok(s) => Some(s.to_string()),
+                    Err(_) => None,
+                },
+                _ => None,
+            };
+            out.push(val);
+        }
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn encode_raw_val(out: &mut Vec<u8>, v: &RawVal) {
+    match v {
+        RawVal::Null => out.push(0),
+        RawVal::Int(bits) => {
+            out.push(1);
+            push_eight(out, *bits);
+        }
+        RawVal::Float(bits) => {
+            out.push(2);
+            push_eight(out, *bits);
+        }
+        RawVal::Text(bytes) => {
+            out.push(3);
+            push_sized(out, bytes);
+        }
+        RawVal::Blob(bytes) => {
+            out.push(4);
+            push_sized(out, bytes);
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn canonical_table_info(name: &[u8]) -> Option<(usize, bool)> {
+    match name {
+        b"blocked_issues_cache" => Some((3, false)),
+        b"capacity_exemption_history" => Some((10, true)),
+        b"capacity_exemptions" => Some((11, false)),
+        b"capacity_occupancy" => Some((6, false)),
+        b"child_counters" => Some((2, false)),
+        b"close_metadata" => Some((8, false)),
+        b"comments" => Some((5, true)),
+        b"config" => Some((2, false)),
+        b"dependencies" => Some((7, false)),
+        b"dirty_issues" => Some((2, false)),
+        b"events" => Some((11, true)),
+        b"export_hashes" => Some((3, false)),
+        b"gate_result_history" => Some((11, true)),
+        b"gate_results" => Some((7, false)),
+        b"issues" => Some((39, false)),
+        b"labels" => Some((2, false)),
+        b"metadata" => Some((2, false)),
+        b"sqlite_sequence" => Some((2, false)),
+        _ => None,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn sort_schema_tuples(items: &mut Vec<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)>) {
+    let mut i = 1usize;
+    while i < items.len() {
+        let mut j = i;
+        while j > 0 && j < items.len() {
+            let prev = j.saturating_sub(1);
+            let swap = match (items.get(prev), items.get(j)) {
+                (Some(a), Some(b)) => b < a,
+                _ => false,
+            };
+            if !swap {
+                break;
+            }
+            items.swap(prev, j);
+            j = prev;
+        }
+        i = i.saturating_add(1);
+    }
+}
+
+#[unconfined]
+#[partial]
+fn sort_bytes_vecs(items: &mut Vec<Vec<u8>>) {
+    let mut i = 1usize;
+    while i < items.len() {
+        let mut j = i;
+        while j > 0 && j < items.len() {
+            let prev = j.saturating_sub(1);
+            let swap = match (items.get(prev), items.get(j)) {
+                (Some(a), Some(b)) => b < a,
+                _ => false,
+            };
+            if !swap {
+                break;
+            }
+            items.swap(prev, j);
+            j = prev;
+        }
+        i = i.saturating_add(1);
+    }
+}
+
+#[unconfined]
+#[partial]
+pub fn compute_logical_witness(db: &DoctorDb) -> Option<LogicalWitnessData> {
+    if !db.is_canonical_v19 || !db.integrity_clean {
+        return None;
+    }
+
+    // 1. schema_sha256: SELECT type, name, tbl_name, COALESCE(sql, '') FROM sqlite_master ORDER BY 1,2,3,4
+    let mut srows: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
+    for entry in &db.schema_rows {
+        let ddl = match &entry.sql {
+            Some(s) => s.clone(),
+            None => Vec::new(),
+        };
+        srows.push((
+            entry.obj_type.clone(),
+            entry.name.clone(),
+            entry.tbl_name.clone(),
+            ddl,
+        ));
+    }
+    sort_schema_tuples(&mut srows);
+    let mut schema_buf: Vec<u8> = Vec::new();
+    for (t, n, tbl, ddl) in &srows {
+        for field in [t, n, tbl] {
+            let mut enc = Vec::new();
+            encode_raw_val(&mut enc, &RawVal::Text(field.clone()));
+            push_sized(&mut schema_buf, &enc);
+        }
+        let fp = ddl_token_fingerprint(ddl);
+        push_sized(&mut schema_buf, &fp);
+    }
+    let schema_sha256 = super::super::write::sha256(&schema_buf);
+
+    // 2. tables (WHERE type='table' ORDER BY name) + contents_sha256
+    let mut tnames: Vec<Vec<u8>> = Vec::new();
+    for entry in &db.schema_rows {
+        if entry.obj_type.as_slice() == b"table" {
+            tnames.push(entry.name.clone());
+        }
+    }
+    sort_bytes_vecs(&mut tnames);
+
+    let mut contents_buf: Vec<u8> = Vec::new();
+    let mut table_witnesses: Vec<TableWitness> = Vec::new();
+
+    for tname in &tnames {
+        let (col_count, int_pk_col0) = canonical_table_info(tname)?;
+        let rows = find_table(db, std::str::from_utf8(tname).ok()?)?;
+        let mut encoded_rows: Vec<Vec<u8>> = Vec::new();
+        for row in rows {
+            let mut enc = Vec::new();
+            let mut ci = 0usize;
+            while ci < col_count {
+                if ci == 0 && int_pk_col0 && matches!(row.values.get(0), Some(RawVal::Null) | None) {
+                    encode_raw_val(&mut enc, &RawVal::Int(row.rowid));
+                } else if tname.as_slice() == b"issues" && ci == 38 && row.values.get(38).is_none() {
+                    // `prerequisites TEXT NOT NULL DEFAULT ''` added via ALTER TABLE
+                    encode_raw_val(&mut enc, &RawVal::Text(Vec::new()));
+                } else {
+                    match row.values.get(ci) {
+                        Some(v) => encode_raw_val(&mut enc, v),
+                        None => encode_raw_val(&mut enc, &RawVal::Null),
+                    }
+                }
+                ci = ci.saturating_add(1);
+            }
+            encoded_rows.push(enc);
+        }
+        sort_bytes_vecs(&mut encoded_rows);
+
+        let mut table_buf: Vec<u8> = Vec::new();
+        push_sized(&mut table_buf, tname);
+        for enc in &encoded_rows {
+            push_sized(&mut table_buf, enc);
+            push_sized(&mut contents_buf, tname);
+            push_sized(&mut contents_buf, enc);
+        }
+        let rows_sha256 = super::super::write::sha256(&table_buf);
+        table_witnesses.push(TableWitness {
+            name: tname.clone(),
+            row_count: encoded_rows.len() as u64,
+            rows_sha256,
+        });
+    }
+
+    let contents_sha256 = super::super::write::sha256(&contents_buf);
+
+    Some(LogicalWitnessData {
+        user_version: db.effective_user_version,
+        integrity_check: b"ok".to_vec(),
+        schema_sha256,
+        contents_sha256,
+        tables: table_witnesses,
+    })
+}
+
+/// Compute `br`'s direct blocked_issues_map from `issues` + `dependencies` rows in `DoctorDb`.
+#[unconfined]
+#[partial]
+pub fn compute_direct_blocked_map(db: &DoctorDb) -> Option<HashMap<String, Vec<String>>> {
+    let issues = find_table(db, "issues")?;
+    let deps = find_table(db, "dependencies")?;
+
+    let mut issue_status: HashMap<String, String> = HashMap::new();
+    let mut issue_type: HashMap<String, String> = HashMap::new();
+    let mut issue_template: HashMap<String, bool> = HashMap::new();
+    for row in issues {
+        let Some(id) = col_str(row, 0) else { continue };
+        let status = col_str(row, 7).unwrap_or("").to_string();
+        let itype = col_str(row, 9).unwrap_or("").to_string();
+        let is_tmpl = col_int(row, 35).unwrap_or(0) != 0;
+        issue_status.insert(id.to_string(), status);
+        issue_type.insert(id.to_string(), itype);
+        issue_template.insert(id.to_string(), is_tmpl);
+    }
+
+    let mut blocked: HashMap<String, Vec<String>> = HashMap::new();
+    let mut children_by_parent: HashMap<String, Vec<String>> = HashMap::new();
+
+    for row in deps {
+        let Some(issue_id) = col_str(row, 0) else { continue };
+        let Some(dep_id) = col_str(row, 1) else { continue };
+        let Some(dtype) = col_str(row, 2) else { continue };
+
+        if dtype == "parent-child" {
+            if !issue_id.starts_with("external:") && !dep_id.starts_with("external:") {
+                let entry = children_by_parent.entry(dep_id.to_string()).or_insert_with(Vec::new);
+                entry.push(issue_id.to_string());
+            }
+        } else if (dtype == "blocks" || dtype == "conditional-blocks" || dtype == "waits-for")
+            && !dep_id.starts_with("external:")
+        {
+            let target_st = issue_status.get(dep_id);
+            let target_tmpl = match issue_template.get(dep_id) {
+                Some(&b) => b,
+                None => false,
+            };
+            let blocks_it = match target_st {
+                None => true,
+                Some(st) => st != "closed" && st != "tombstone" && !target_tmpl,
+            };
+            if blocks_it && !issue_id.is_empty() {
+                let st_label = match target_st {
+                    Some(s) if !s.is_empty() => s.as_str(),
+                    _ => "unknown",
+                };
+                let b_ref = format!("{dep_id}:{st_label}");
+                let entry = blocked.entry(issue_id.to_string()).or_insert_with(Vec::new);
+                entry.push(b_ref);
+            }
+        }
+    }
+
+    // Propagate blocked parents to children.
+    if !children_by_parent.is_empty() && !blocked.is_empty() {
+        let mut queue: Vec<String> = Vec::new();
+        for k in blocked.keys() {
+            queue.push(k.clone());
+        }
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(parent_id) = queue.pop() {
+            if !seen.insert(parent_id.clone()) {
+                continue;
+            }
+            if let Some(children) = children_by_parent.get(&parent_id) {
+                for child_id in children {
+                    let marker = format!("{parent_id}:parent-blocked");
+                    let entry = blocked.entry(child_id.clone()).or_insert_with(Vec::new);
+                    let mut has = false;
+                    for e in entry.iter() {
+                        if e == &marker {
+                            has = true;
+                            break;
+                        }
+                    }
+                    if !has {
+                        entry.push(marker);
+                        queue.push(child_id.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // Add blockers for epic parents with open non-template children.
+    for row in deps {
+        let Some(child_id) = col_str(row, 0) else { continue };
+        let Some(parent_id) = col_str(row, 1) else { continue };
+        let Some(dtype) = col_str(row, 2) else { continue };
+        if dtype != "parent-child"
+            || child_id.starts_with("external:")
+            || parent_id.starts_with("external:")
+        {
+            continue;
+        }
+        let parent_is_epic = match issue_type.get(parent_id) {
+            Some(t) => t == "epic",
+            None => false,
+        };
+        if !parent_is_epic {
+            continue;
+        }
+        let child_open = match issue_status.get(child_id) {
+            Some(s) => s != "closed" && s != "tombstone",
+            None => false,
+        };
+        let child_tmpl = match issue_template.get(child_id) {
+            Some(&b) => b,
+            None => false,
+        };
+        if child_open && !child_tmpl && !parent_id.is_empty() && !child_id.is_empty() {
+            let entry = blocked.entry(parent_id.to_string()).or_insert_with(Vec::new);
+            entry.push(format!("{child_id}:child-open"));
+        }
+    }
+
+    // Sort and dedup every blocker list, drop empty.
+    let mut clean: HashMap<String, Vec<String>> = HashMap::new();
+    for (k, mut v) in blocked {
+        v.sort_unstable();
+        v.dedup();
+        if !v.is_empty() {
+            clean.insert(k, v);
+        }
+    }
+    Some(clean)
+}
+
+#[unconfined]
+#[partial]
+pub fn load_cached_blocked_map(db: &DoctorDb) -> Option<HashMap<String, Vec<String>>> {
+    let rows = find_table(db, "blocked_issues_cache")?;
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for row in rows {
+        let Some(id) = col_str(row, 0) else { continue };
+        let mut blockers: Vec<String> = Vec::new();
+        if let Some(json_s) = col_str(row, 1) {
+            let tokens = beads_rattle::json::scan(json_s.as_bytes())?;
+            if !beads_rattle::json::is_json(&tokens) {
+                return None;
+            }
+            for tok in &tokens {
+                if let beads_rattle::Token::Text(b) = tok {
+                    if let Ok(s) = std::str::from_utf8(b) {
+                        blockers.push(s.to_string());
+                    }
+                }
+            }
+        }
+        blockers.sort_unstable();
+        blockers.dedup();
+        map.insert(id.to_string(), blockers);
+    }
+    Some(map)
+}
+
+/// Returns `(blocked_cache_mismatch, ready_projection_mismatch)`.
+#[unconfined]
+#[partial]
+pub fn check_projection_parity(db: &DoctorDb, now_secs: u64) -> Option<(bool, bool)> {
+    let direct = compute_direct_blocked_map(db)?;
+    let cached = load_cached_blocked_map(db)?;
+    let blocked_mismatch = direct != cached;
+
+    let issues = find_table(db, "issues")?;
+    let mut cached_ready: HashSet<String> = HashSet::new();
+    let mut direct_ready: HashSet<String> = HashSet::new();
+    for row in issues {
+        let Some(id) = col_str(row, 0) else { continue };
+        if col_str(row, 7) != Some("open") {
+            continue;
+        }
+        if col_int(row, 34).unwrap_or(0) != 0 {
+            continue;
+        }
+        if col_int(row, 33).unwrap_or(0) != 0 {
+            continue;
+        }
+        if id.contains("-wisp-") {
+            continue;
+        }
+        if col_int(row, 35).unwrap_or(0) != 0 {
+            continue;
+        }
+        if let Some(defer_s) = col_str(row, 20) {
+            if !defer_s.is_empty() {
+                if let Some(d) = beads_rattle::dates::date(defer_s.as_bytes()) {
+                    // `d.at` is seconds since 1 March -400; unix epoch 1970-01-01 is 865565 * 86400.
+                    let unix_sec = d.at.saturating_sub(865565 * 86400);
+                    if unix_sec > now_secs {
+                        continue;
+                    }
+                }
+            }
+        }
+        if !cached.contains_key(id) {
+            cached_ready.insert(id.to_string());
+        }
+        if !direct.contains_key(id) {
+            direct_ready.insert(id.to_string());
+        }
+    }
+    let ready_mismatch = cached_ready != direct_ready;
+    Some((blocked_mismatch, ready_mismatch))
+}

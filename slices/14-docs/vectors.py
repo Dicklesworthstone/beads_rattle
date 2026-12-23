@@ -492,6 +492,8 @@ def equation(name, arguments, text, case, is_agreed_refusal):
     if name.startswith("told_dexp_"):
         if name in ("told_dexp_git_rf", "told_dexp_bad_env"):
             return None  # shell env / flat-doctor prefix check
+        if name in ("told_dexp_ws_text", "told_dexp_ws_json"):
+            return None  # inside a workspace: answered by slice 24 (doctordb), whose own equations cover it; tested on the running program
         body = out.partition(NEXT)[0]
         is_json = "--json" in words
         if "--list" in words:

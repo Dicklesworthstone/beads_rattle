@@ -5,6 +5,25 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### TOON for the other reads, and `doctor` beside a database: slices 18 and 24 (2026-12-23)
+
+The first two slices of a second round, which works on what the port still refused, by number. Joined with the seventeen slices below,
+and checked again as one port: the spec admitted (93 modules, 11,780 declarations, 0 refused; 7,783 equations from goldens), `bazel build
+//...` exit 0, and all 18,172 cases with both programs: 16,348 equal to `br`, 1,824 refused as agreed, 0 different.
+
+- TOON where `--format toon`, `BR_OUTPUT_FORMAT` or `TOON_DEFAULT_FORMAT` asks for it, and JSON where a variable asks for JSON, for `dep list`,
+  `dep tree`, `graph`, `stats`, `count`, `stale`, `coordination`, `scheduler`, `capacity list`, `audit`, `query`, and `show` without an id;
+  the options of slice 03 with TOON for `list`, `search`, `ready` and `blocked`. 31 older refusals are answered (DISC-045, 048, 054, 114 and
+  024 in part). The rich panels of a terminal stay refused
+- `doctor` and `doctor --quick` beside an existing `beads.db`, read without writing (S43.4); `doctor --robot-triage`, `doctor
+  --git-runtime-files` (the index of git, read), `doctor migrate-schema plan`, and `doctor explain` inside a workspace (S43.1 to S43.5). 9
+  older refusals answered (DISC-065 and 069 in part)
+- Found at the join: slice 14's equations for `doctor explain` had modelled the old refusal inside a workspace; they now leave those two
+  cases to the running program, where they pass. Every older refusal that another slice answers is now left so (`vectors.py`), since the
+  owner's generator never saw it answered
+
+**Not planted** (the owner's order).
+
 ### `init`, `history`, `agents`, `upgrade --help`, `completions`: slice 13 (2026-12-22)
 
 Joined with the sixteen slices below, and checked again as one port: the spec admitted (90 modules, 11,604 declarations, 0 refused; 7,691
