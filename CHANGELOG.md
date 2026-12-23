@@ -5,6 +5,22 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### `init`, `history` and `agents` in TOON and in a terminal: slice 31 (2026-12-23)
+
+Joined with the slices below, and checked again as one port: the spec admitted (108 modules, 12,928 declarations, 0 refused; 8,354
+equations from goldens, and 15 facts about DISC-068), `bazel build //...` exit 0, and all 19,115 cases with both programs: 17,631 equal
+to `br`, 1,484 refused as agreed, 0 different. None of the 1,484 is answered by the joined program while still listed as refused.
+
+- TOON for `init`, `history` and `agents` where `--format toon`, `BR_OUTPUT_FORMAT` or `TOON_DEFAULT_FORMAT` asks for it, and their rich
+  panels where stdout is a terminal (slice 31). No case of DISC-063 is refused now
+- The generator of equations leaves a case that a slice answers to the running program before any of its parts, the base's own too, and
+  not only where a slice owns the case: the base's model of `sync --status` lacked that `br` rebuilds an older database from its file
+  (found by slice 20 in its own tree). 87 equations of the base's generators went to conform that way, where their cases pass
+- Every run of every agent now uses the join's own folder for the cases, `/var/tmp/beads-rattle`: br lays its panels out with the real
+  path before the wrapper hides it, and a lane's longer folder of each step had changed their widths (found by slice 31)
+
+**Not planted** (the owner's order).
+
 ### Damaged databases, git read by the port, edge numbers and dates, every filter, and `--db`: slices 21, 25, 27, 29 and 30 (2026-12-23)
 
 Joined with the slices below, and checked again as one port: the spec admitted (106 modules, 12,817 declarations, 0 refused; 8,363

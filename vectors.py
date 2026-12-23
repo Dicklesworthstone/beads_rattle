@@ -675,6 +675,11 @@ def main():
             else:
                 own["lines"].append(f"pub {name} : {made}\n{name} = refl\n")
             continue
+        # The same for the base's own generators below (sync_, the rows beside, the folder's): their model of the folder lacks what a
+        # slice answers now (slice 20: 12 `sync --status` cases of databases of an older schema, which br builds again from the file).
+        if name in answered_by:
+            left.append(name)
+            continue
         if PENDING and name.startswith(PENDING):
             pending += 1
             continue

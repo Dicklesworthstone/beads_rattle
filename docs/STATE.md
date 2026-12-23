@@ -5,18 +5,21 @@ figures, lint, labels, the swarm's commands, the options of `update` and `create
 `completions`, `capabilities`, `schema`, `query`, `doctor` without writing, TOON, help), at phase 4: all cases pass. Their planted wrong
 versions were stopped on the owner's order and only partly run (CHANGELOG). A second round of slices (18 to 31) works on what is still
 refused, by number: 18 (TOON for the other reads), 19 (the format variables), 21 (damaged databases), 24 (`doctor` beside a database),
-25 (git read by the port), 26 (text beyond ASCII), 27 (edge numbers and dates), 29 (every filter) and 30 (`--db PATH`) are in.
+25 (git read by the port), 26 (text beyond ASCII), 27 (edge numbers and dates), 29 (every filter), 30 (`--db PATH`) and 31 (`init`,
+`history` and `agents` in TOON and in a terminal) are in.
 
 Gates of the join, on the build host, on the code of the commit that wrote these lines:
 
 ```
-cases:               19037, of which the slices' new ones captured again in the joined tree, each 3 times with equal results
-check-spec:          ADMITTED, 106 modules, 12817 declarations, 0 refused; 8363 equations from goldens, and 15 facts about DISC-068
-build:               bazel build //...  exit 0 (657 s, on a loaded host; the first run stopped at one goal, answered by hand: CHANGELOG)
-conform (beads):     {"verdict": "PASS", "passed": 17541, "refused_as_agreed": 1496, "failed": 0, "unclear": 0, "pending": 0, "cases": 19037}
+cases:               19115, of which the slices' new ones captured again in the joined tree, each 3 times with equal results
+check-spec:          ADMITTED, 108 modules, 12928 declarations, 0 refused; 8354 equations from goldens, and 15 facts about DISC-068
+build:               bazel build //...  exit 0 (699 s, on a loaded host)
+conform (beads):     {"verdict": "PASS", "passed": 17631, "refused_as_agreed": 1484, "failed": 0, "unclear": 0, "pending": 0, "cases": 19115}
 conform (beads.o3):  the same
-agreed refusals:     1496, of which the joined program answers 0
-corpus_check:        the program of the join before (5e93ac9) on 462 real trackers, JSON and text: 38,393 questions, 0 wrong, 0 refused
+agreed refusals:     1484, of which the joined program answers 0
+share of real calls: the program of 6604cd3 on the forms of 473,966 calls of 30 days: none refused for its form (it was
+                     0.93 % on 17c9f26); 3.76 % wrong use, which br refuses too
+corpus_check:        the program of 5e93ac9 on 462 real trackers, JSON and text: 38,393 questions, 0 wrong, 0 refused
                      without a number
 plant-bugs:          wrong specs of each slice, all caught, but 07 and 09 have none run; wrong cores and shells of 01, 02, 04, 05 and
                      17 in part, all caught; the rest not run, and the older lists not run again on the joined code
