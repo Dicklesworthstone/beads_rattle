@@ -219,7 +219,7 @@ def asked(number, path, br, port, words_of_each, beside):
                 found[name + ": ONLY THE PORT REFUSES, without a number"] += 1
             elif ours.returncode == theirs.returncode and ours.stdout == theirs.stdout:
                 found[name + ": equal"] += 1
-            elif words[0] == "search" and ours.returncode == 0 and by_br_query(place, words, br, env, ours.stdout):
+            elif not is_text and words[0] == "search" and ours.returncode == 0 and by_br_query(place, words, br, env, ours.stdout):
                 found["search: br's engine misses what its own query finds by SQLite (DISC-017)"] += 1
             elif is_text and words[0] == "search" and ours.returncode == 0 and is_known_search(place, [*words, "--json"], br, port, env):
                 found["search as text: the same search as JSON is one that br's engine gets wrong (DISC-017)"] += 1

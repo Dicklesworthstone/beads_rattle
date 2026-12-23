@@ -5,6 +5,28 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### TOON for every read, `capabilities`, `schema`, `robot-docs`, `query`, and `doctor` without writing: slices 14, 15 and 16 (2026-12-22)
+
+Joined with the thirteen slices below, and checked again as one port: the spec admitted (85 modules, 11,209 declarations, 0 refused; 7,509
+equations from goldens), `bazel build //...` exit 0, and all 17,745 cases with both programs: 15,894 equal to `br`, 1,851 refused as agreed,
+0 different.
+
+- **TOON** (slice 16): `--format toon`, `--stats`, `BR_OUTPUT_FORMAT` and `TOON_DEFAULT_FORMAT` for the reads of the port's first
+  commands, as `br` writes it, with its own streamed form for `list`. Since the variables now count for the shared path, 30 inputs that
+  other slices had agreed to refuse are answered, each equal to `br`'s golden: TOON for `show`, `comments`, `dep cycles`, `list`, `ready`,
+  `blocked`, `search` and `create --dry-run`, and `BR_OUTPUT_FORMAT=json` for `gate`, `epic`, `dep import`, `lint`, `orphans`,
+  `changelog`, `vcs-status`, `label`, `q`, `defer` and `delete`. They are listed in `slices/16-toon/answered.txt`
+- `capabilities`, `schema`, `robot-docs`, `query run`, `query list`, `doctor capabilities`, `doctor robot-docs`, `doctor explain --list`
+  (slice 14). `query save` and `query delete` write to the database alone: DISC-064. `doctor explain` of a finding runs the live checks:
+  DISC-065. TOON or a terminal for `query`: DISC-114
+- `doctor`, `doctor --quick`, `doctor health`, `doctor ls`, `doctor migrate-schema plan` with `--no-db` (slice 15). Beside an existing
+  database, and the checks of git's files: DISC-069. Everything that writes the database or files (`--repair`, `undo`, `migrate-schema
+  apply|recover|heal|undo`): DISC-070
+- Found by the join's gates and mended in it: slices 01 and 02 refused TOON before slice 16's writers, which answer it, were asked. Both now
+  hand it on
+
+**Not planted**: none of the three ran wrong cores or shells; wrong specs 14 26, all caught; 15 and 16 none.
+
 ### The swarm's commands, and the other options of `update` and `create`: slices 10 and 11 (2026-12-22)
 
 Joined with the eleven slices below, and checked again as one port: the spec admitted (78 modules, 10,190 declarations, 0 refused; 7,017

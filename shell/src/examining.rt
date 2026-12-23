@@ -1,0 +1,4473 @@
+//! S35: `br doctor`, `br doctor health`, `br doctor ls` shell.
+
+use crate::line::{Key, Level, Line, More};
+use crate::{fail, setup, store, write};
+use beads_rattle::answer::push_quoted;
+use beads_rattle::examining::{AnomalyItem, CheckItem, EngineFile, EngineInfo, HealthInput, OpenerLease, ReportInput, RunEntry};
+use beads_rattle::fields::{find, flag_in, text_in};
+use beads_rattle::issues;
+use beads_rattle::json::{is_json, parts_of, scan};
+use beads_rattle::text::{is_blank, is_same, lowered, starts};
+use beads_rattle::{Answer, Token};
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write as _};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+const DISC_069: &str = "error: the port cannot honestly run this br doctor check without SQLite/git/parser support (DISC-069)\n";
+const DISC_070: &str = "error: br doctor would mutate the workspace or produce a repair/bundle/selftest here, and the port is read-only (DISC-070)\n";
+
+const WAL_OVERSIZED_BYTES: u64 = 32 * 1024 * 1024;
+const CRLF_SCAN_PREFIX_BYTES: usize = 64 * 1024;
+const JSONL_OVERSIZED_THRESHOLD_BYTES: u64 = 100 * 1024 * 1024;
+const ORPHAN_TMP_AGE_THRESHOLD_SECS: u64 = 3600;
+const BR_HISTORY_SNAPSHOT_THRESHOLD: usize = 100;
+const DOCTOR_RUNS_THRESHOLD: usize = 50;
+const RECOVERY_AGED_TTL_DAYS: u64 = 30;
+const DEFAULT_STALE_LOCK_THRESHOLD_SECS: u64 = 300;
+const RECOVERY_ARTIFACT_LIMIT: usize = 50;
+const FOREIGN_DEBRIS_SCAN_LIMIT: usize = 4096;
+
+const INNER_GITIGNORE_ALL: [&str; 15] = [
+    "*.db",
+    "*.db-journal",
+    "*.db-shm",
+    "*.db-wal*",
+    "*-fsqlite-ns-gate",
+    "*-fsqlite-ns-use",
+    "*.vacuum-wal-cert*",
+    "*.fsqlite-migration-state",
+    ".br-wal-index-*/",
+    ".br_recovery/",
+    ".br_history/",
+    ".write.lock",
+    ".write-waiters.lock/",
+    "*.lock",
+    "*.tmp",
+];
+
+// ---- Small panic-free helpers (no closures, no unchecked indexing/arithmetic)
+
+#[unconfined]
+#[partial]
+fn byte_at(s: &[u8], i: usize) -> u8 {
+    match s.get(i) {
+        Some(&b) => b,
+        None => 0,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn json_str(text: &str) -> String {
+    json_str_bytes(text.as_bytes())
+}
+
+#[unconfined]
+#[partial]
+fn json_str_bytes(text: &[u8]) -> String {
+    let mut buf = Vec::new();
+    push_quoted(&mut buf, text);
+    match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(_) => "\"\"".to_string(),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn json_str_array(items: &[String]) -> String {
+    let mut out = String::from("[");
+    let mut first = true;
+    for item in items {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(&json_str(item));
+    }
+    out.push(']');
+    out
+}
+
+#[unconfined]
+#[partial]
+fn json_bytes_array(items: &[Vec<u8>]) -> String {
+    let mut out = String::from("[");
+    let mut first = true;
+    for item in items {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(&json_str_bytes(item));
+    }
+    out.push(']');
+    out
+}
+
+#[unconfined]
+#[partial]
+fn json_str_slice_array(items: &[&str]) -> String {
+    let mut out = String::from("[");
+    let mut first = true;
+    for item in items {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(&json_str(item));
+    }
+    out.push(']');
+    out
+}
+
+#[unconfined]
+#[partial]
+fn json_raw_array(items: &[String]) -> String {
+    let mut out = String::from("[");
+    let mut first = true;
+    for item in items {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(item);
+    }
+    out.push(']');
+    out
+}
+
+#[unconfined]
+#[partial]
+fn octal(val: u32, min_width: usize) -> String {
+    let mut digits: Vec<u8> = Vec::new();
+    let mut n = val;
+    if n == 0 {
+        digits.push(48);
+    } else {
+        while n > 0 {
+            digits.push(48u8.saturating_add((n & 7) as u8));
+            n >>= 3;
+        }
+    }
+    while digits.len() < min_width {
+        digits.push(48);
+    }
+    digits.reverse();
+    match String::from_utf8(digits) {
+        Ok(s) => s,
+        Err(_) => "0".to_string(),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn join_strings(items: &[String], sep: &str) -> String {
+    let mut out = String::new();
+    let mut first = true;
+    for item in items {
+        if !first {
+            out.push_str(sep);
+        }
+        first = false;
+        out.push_str(item);
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn join_strs(items: &[&str], sep: &str) -> String {
+    let mut out = String::new();
+    let mut first = true;
+    for item in items {
+        if !first {
+            out.push_str(sep);
+        }
+        first = false;
+        out.push_str(item);
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn join_bytes_lossy(items: &[Vec<u8>], sep: &str) -> String {
+    let mut out = String::new();
+    let mut first = true;
+    for item in items {
+        if !first {
+            out.push_str(sep);
+        }
+        first = false;
+        out.push_str(&String::from_utf8_lossy(item));
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn sort_strings(items: &mut Vec<String>) {
+    let mut i = 1usize;
+    while i < items.len() {
+        let mut j = i;
+        while j > 0 && j < items.len() {
+            let prev = j.saturating_sub(1);
+            let swap = match (items.get(prev), items.get(j)) {
+                (Some(a), Some(b)) => b < a,
+                _ => false,
+            };
+            if !swap {
+                break;
+            }
+            items.swap(prev, j);
+            j = prev;
+        }
+        i = i.saturating_add(1);
+    }
+}
+
+#[unconfined]
+#[partial]
+fn dedup_sorted_strings(items: &mut Vec<String>) {
+    let mut out: Vec<String> = Vec::new();
+    for s in items.iter() {
+        let dup = match out.last() {
+            Some(prev) => prev == s,
+            None => false,
+        };
+        if !dup {
+            out.push(s.clone());
+        }
+    }
+    *items = out;
+}
+
+#[unconfined]
+#[partial]
+fn sort_paths(items: &mut Vec<PathBuf>) {
+    let mut i = 1usize;
+    while i < items.len() {
+        let mut j = i;
+        while j > 0 && j < items.len() {
+            let prev = j.saturating_sub(1);
+            let swap = match (items.get(prev), items.get(j)) {
+                (Some(a), Some(b)) => b < a,
+                _ => false,
+            };
+            if !swap {
+                break;
+            }
+            items.swap(prev, j);
+            j = prev;
+        }
+        i = i.saturating_add(1);
+    }
+}
+
+#[unconfined]
+#[partial]
+fn dedup_sorted_paths(items: &mut Vec<PathBuf>) {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for p in items.iter() {
+        let dup = match out.last() {
+            Some(prev) => prev == p,
+            None => false,
+        };
+        if !dup {
+            out.push(p.clone());
+        }
+    }
+    *items = out;
+}
+
+#[unconfined]
+#[partial]
+fn push_check(checks: &mut Vec<CheckItem>, name: &str, status: u8, message: Option<String>, details: Option<String>) {
+    let msg_bytes = match message {
+        Some(s) => Some(s.into_bytes()),
+        None => None,
+    };
+    let det_bytes = match details {
+        Some(s) => Some(s.into_bytes()),
+        None => None,
+    };
+    checks.push(CheckItem {
+        name: name.as_bytes().to_vec(),
+        status,
+        message: msg_bytes,
+        details: det_bytes,
+    });
+}
+
+#[unconfined]
+#[partial]
+fn discover_beads_dir() -> Option<PathBuf> {
+    if let Some(val) = env::var_os("BEADS_DIR") {
+        if val.as_bytes().len() != 0 {
+            let p = PathBuf::from(val);
+            if p.is_dir() {
+                return Some(p);
+            }
+            return None;
+        }
+    }
+    let mut cur = env::current_dir().ok()?;
+    loop {
+        let candidate = cur.join(".beads");
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn path_str(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+#[unconfined]
+#[partial]
+fn file_name_str(p: &Path) -> Option<String> {
+    let name = p.file_name()?;
+    let s = name.to_str()?;
+    Some(s.to_string())
+}
+
+#[unconfined]
+#[partial]
+fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path_str(db_path);
+    s.push_str(suffix);
+    PathBuf::from(s)
+}
+
+#[unconfined]
+#[partial]
+fn read_db_user_version(db_path: &Path) -> Option<u64> {
+    let mut file = File::open(db_path).ok()?;
+    let mut buf = [0u8; 100];
+    file.read_exact(&mut buf).ok()?;
+    let hdr = buf.get(..16)?;
+    if !is_same(hdr, b"SQLite format 3\0") {
+        return None;
+    }
+    let b0 = u64::from(byte_at(&buf, 60));
+    let b1 = u64::from(byte_at(&buf, 61));
+    let b2 = u64::from(byte_at(&buf, 62));
+    let b3 = u64::from(byte_at(&buf, 63));
+    Some((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+}
+
+#[unconfined]
+#[partial]
+fn mtime_moment(meta: &fs::Metadata) -> Option<write::Moment> {
+    let modified = meta.modified().ok()?;
+    let since = modified.duration_since(UNIX_EPOCH).ok()?;
+    Some(write::Moment {
+        seconds: since.as_secs(),
+        nanos: since.subsec_nanos(),
+    })
+}
+
+/// Returns `Some((age_secs, age_nanos))` if `now >= mtime`, `None` if `mtime > now` (future).
+#[unconfined]
+#[partial]
+fn moment_diff(now: write::Moment, mtime: write::Moment) -> Option<(u64, u32)> {
+    if mtime.seconds > now.seconds || (mtime.seconds == now.seconds && mtime.nanos > now.nanos) {
+        return None;
+    }
+    if now.nanos >= mtime.nanos {
+        Some((now.seconds.saturating_sub(mtime.seconds), now.nanos.saturating_sub(mtime.nanos)))
+    } else {
+        Some((
+            now.seconds.saturating_sub(mtime.seconds).saturating_sub(1),
+            1000000000u32.saturating_add(now.nanos).saturating_sub(mtime.nanos),
+        ))
+    }
+}
+
+#[unconfined]
+#[partial]
+fn moment_lt(a: write::Moment, b: write::Moment) -> bool {
+    a.seconds < b.seconds || (a.seconds == b.seconds && a.nanos < b.nanos)
+}
+
+#[unconfined]
+#[partial]
+fn age_secs_opt(meta: &fs::Metadata, now: write::Moment) -> Option<u64> {
+    let m = mtime_moment(meta)?;
+    let (secs, _) = moment_diff(now, m)?;
+    Some(secs)
+}
+
+#[unconfined]
+#[partial]
+fn age_gt_secs(meta: &fs::Metadata, now: write::Moment, threshold: u64) -> bool {
+    let Some(m) = mtime_moment(meta) else {
+        return false;
+    };
+    let Some((secs, nanos)) = moment_diff(now, m) else {
+        return false;
+    };
+    secs > threshold || (secs == threshold && nanos > 0)
+}
+
+#[unconfined]
+#[partial]
+fn env_is_json() -> bool {
+    let first = env_format("BR_OUTPUT_FORMAT");
+    if first != 0 {
+        return first == 2;
+    }
+    env_format("TOON_DEFAULT_FORMAT") == 2
+}
+
+#[unconfined]
+#[partial]
+fn env_is_toon() -> bool {
+    let first = env_format("BR_OUTPUT_FORMAT");
+    if first != 0 {
+        return first == 3;
+    }
+    env_format("TOON_DEFAULT_FORMAT") == 3
+}
+
+/// 0 = unset/other, 1 = text/plain/csv, 2 = json, 3 = toon.
+#[unconfined]
+#[partial]
+fn env_format(name: &str) -> u8 {
+    let Ok(val) = env::var(name) else {
+        return 0;
+    };
+    let lower = lowered(write::trimmed(val.as_bytes()));
+    if is_same(&lower, b"json") {
+        2
+    } else if is_same(&lower, b"toon") {
+        3
+    } else if is_same(&lower, b"text") || is_same(&lower, b"plain") || is_same(&lower, b"csv") {
+        1
+    } else {
+        0
+    }
+}
+
+#[unconfined]
+#[partial]
+fn strip_matching_quotes(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix('"') {
+        if let Some(inner) = rest.strip_suffix('"') {
+            return inner;
+        }
+    }
+    if let Some(rest) = s.strip_prefix('\'') {
+        if let Some(inner) = rest.strip_suffix('\'') {
+            return inner;
+        }
+    }
+    s
+}
+
+#[unconfined]
+#[partial]
+fn str_lower(s: &str) -> String {
+    match String::from_utf8(lowered(s.as_bytes())) {
+        Ok(v) => v,
+        Err(_) => String::new(),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn replace_byte(s: &str, from: u8, to: u8) -> String {
+    let mut out = Vec::new();
+    for &b in s.as_bytes() {
+        out.push(if b == from { to } else { b });
+    }
+    match String::from_utf8(out) {
+        Ok(v) => v,
+        Err(_) => String::new(),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn parse_u64_ascii(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    let mut val = 0u64;
+    for &c in b {
+        if c < 48 || 57 < c {
+            return None;
+        }
+        val = val.checked_mul(10)?;
+        val = val.checked_add(u64::from(c.saturating_sub(48)))?;
+    }
+    Some(val)
+}
+
+// ---- S35.1: `doctor health`
+
+#[unconfined]
+#[partial]
+fn run_health<H>(is_json: bool, health: H) -> u8
+where
+    H: Fn(&HealthInput) -> Answer + Drop,
+    requires h_any { (arguments : _) → H-Fn.pre health arguments }
+{
+    let input = match discover_beads_dir() {
+        None => HealthInput {
+            is_json,
+            beads_dir_present: false,
+            db_present: false,
+            jsonl_present: false,
+            merge_artifacts_present: false,
+            orphan_write_lock: false,
+            orphan_sync_lock: false,
+            schema_user_version: None,
+        },
+        Some(beads_dir) => {
+            let db_path = beads_dir.join("beads.db");
+            let db_present = db_path.is_file();
+            let jsonl_present = beads_dir.join("issues.jsonl").is_file() || beads_dir.join("beads.jsonl").is_file();
+            let mut merge_present = false;
+            if let Ok(entries) = fs::read_dir(&beads_dir) {
+                for entry in entries {
+                    if let Ok(entry) = entry {
+                        let name_os = entry.file_name();
+                        let name = name_os.to_string_lossy();
+                        if name.starts_with("MERGE_") || name.contains(".bad_") || name.contains(".rej") {
+                            merge_present = true;
+                        }
+                    }
+                }
+            }
+            let orphan_write_lock = beads_dir.join(".write.lock").exists();
+            let orphan_sync_lock = beads_dir.join(".sync.lock").exists();
+            let schema_user_version = if db_present { read_db_user_version(&db_path) } else { None };
+            HealthInput {
+                is_json,
+                beads_dir_present: true,
+                db_present,
+                jsonl_present,
+                merge_artifacts_present: merge_present,
+                orphan_write_lock,
+                orphan_sync_lock,
+                schema_user_version,
+            }
+        }
+    };
+    let ans = health(&input);
+    if io::stdout().write_all(&ans.text).is_err() {
+        return 1;
+    }
+    ans.status
+}
+
+// ---- S35.2: `doctor ls`
+
+#[unconfined]
+#[partial]
+fn parse_report_exit_code(bytes: &[u8]) -> Option<(bool, u64)> {
+    let tokens = scan(bytes)?;
+    if !is_json(&tokens) {
+        return None;
+    }
+    let parts = parts_of(&tokens);
+    let val = find(b"exit_code", &parts);
+    if let [Token::Number(digits)] = val {
+        let text = std::str::from_utf8(digits).ok()?;
+        let (neg, body) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text),
+        };
+        let abs = parse_u64_ascii(body)?;
+        if neg {
+            if abs > 2147483648 {
+                return None;
+            }
+            return Some((abs != 0, abs));
+        }
+        if abs > 2147483647 {
+            return None;
+        }
+        return Some((false, abs));
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn count_lines_rust(bytes: &[u8]) -> u64 {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let mut count = 0u64;
+    for &b in bytes {
+        if b == 10 {
+            count = count.saturating_add(1);
+        }
+    }
+    if bytes.last() != Some(&10) {
+        count = count.saturating_add(1);
+    }
+    count
+}
+
+#[unconfined]
+#[partial]
+fn run_ls<L>(is_json: bool, runs_list: L) -> u8
+where
+    L: Fn(bool, &[u8], &[RunEntry]) -> Vec<u8> + Drop,
+    requires l_any { (arguments : _) → L-Fn.pre runs_list arguments }
+{
+    let repo_root = match discover_beads_dir() {
+        Some(bd) => match bd.parent() {
+            Some(p) => p.to_path_buf(),
+            None => bd,
+        },
+        None => match env::current_dir() {
+            Ok(d) => d,
+            Err(_) => PathBuf::from("."),
+        },
+    };
+    let runs_dir = match env::var_os("BR_DOCTOR_RUNS_DIR") {
+        Some(v) if v.as_bytes().len() != 0 => PathBuf::from(v).join("runs"),
+        _ => repo_root.join(".doctor").join("runs"),
+    };
+    let mut dir_names: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&runs_dir) {
+        for entry in entries {
+            if let Ok(entry) = entry {
+                if entry.path().is_dir() {
+                    dir_names.push(entry.file_name().to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    sort_strings(&mut dir_names);
+    let mut rows: Vec<RunEntry> = Vec::new();
+    for name in dir_names {
+        let p = runs_dir.join(&name);
+        let action_count = match fs::read(p.join("actions.jsonl")) {
+            Ok(bytes) => count_lines_rust(&bytes),
+            Err(_) => 0,
+        };
+        let (has_exit, exit_neg, exit_abs) = match fs::read(p.join("report.json")) {
+            Ok(bytes) => match parse_report_exit_code(&bytes) {
+                Some((neg, abs)) => (true, neg, abs),
+                None => (false, false, 0),
+            },
+            Err(_) => (false, false, 0),
+        };
+        rows.push(RunEntry {
+            run_id: name.into_bytes(),
+            has_exit,
+            exit_neg,
+            exit_abs,
+            action_count,
+        });
+    }
+    let out = runs_list(is_json, path_str(&runs_dir).as_bytes(), &rows);
+    if io::stdout().write_all(&out).is_err() {
+        return 1;
+    }
+    0
+}
+
+// ---- YAML parsing for `config.yaml` and `policy.yaml`
+
+#[derive(Drop)]
+struct YamlKv {
+    key: String,
+    value: String,
+}
+
+#[derive(Drop)]
+struct YamlOpen {
+    indent: usize,
+    within: usize,
+    full: String,
+}
+
+#[unconfined]
+#[partial]
+fn find_yaml_colon(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if byte_at(b, i) == 58 {
+            let next_i = i.saturating_add(1);
+            if next_i == b.len() || byte_at(b, next_i) == 32 {
+                return Some(i);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn strip_yaml_comment(s: &str) -> &str {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if byte_at(b, i) == 35 && (i == 0 || byte_at(b, i.saturating_sub(1)) == 32 || byte_at(b, i.saturating_sub(1)) == 9) {
+            return match s.get(..i) {
+                Some(front) => front.trim(),
+                None => s.trim(),
+            };
+        }
+        i = i.saturating_add(1);
+    }
+    s.trim()
+}
+
+/// Flattened leaf keys + values for simple YAML mappings (preserves original key spelling).
+/// Returns `None` if YAML has unsupported/malformed syntax (caller refuses with DISC-069).
+#[unconfined]
+#[partial]
+fn parse_simple_yaml(text: &[u8]) -> Option<Vec<YamlKv>> {
+    let _ = setup::yaml_keys(text)?;
+    let body = std::str::from_utf8(text).ok()?;
+    let mut out: Vec<YamlKv> = Vec::new();
+    let mut opened: Vec<YamlOpen> = Vec::new();
+    let mut block: Option<(usize, usize)> = None;
+    let mut list: Option<(usize, usize)> = None;
+    let mut valued: Option<usize> = None;
+
+    for raw in body.lines() {
+        let line = match raw.strip_suffix('\r') {
+            Some(l) => l,
+            None => raw,
+        };
+        let mut indent = 0usize;
+        for &c in line.as_bytes() {
+            if c == 32 {
+                indent = indent.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        let content = line.get(indent..)?;
+        let trimmed = content.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((at, b_at)) = block {
+            if b_at == usize::MAX && at < indent {
+                block = Some((at, indent));
+                continue;
+            }
+            if b_at != usize::MAX && b_at <= indent {
+                continue;
+            }
+            block = None;
+        }
+        if let Some((at, l_at)) = list {
+            if l_at == indent && (content.starts_with("- ") || content == "-") {
+                continue;
+            }
+            if at < indent {
+                return None;
+            }
+            list = None;
+        }
+        if let Some(at) = valued {
+            if at < indent {
+                return None;
+            }
+            valued = None;
+        }
+        if indent == 0 && trimmed == "---" {
+            continue;
+        }
+        if content.starts_with("- ") || content == "-" {
+            let top = opened.pop()?;
+            out.push(YamlKv { key: top.full, value: String::new() });
+            list = Some((top.indent, indent));
+            continue;
+        }
+        loop {
+            let (at, within) = match opened.last() {
+                Some(top) => (top.indent, top.within),
+                None => {
+                    if indent != 0 {
+                        return None;
+                    }
+                    break;
+                }
+            };
+            if within == usize::MAX && at < indent {
+                if let Some(top) = opened.last_mut() {
+                    top.within = indent;
+                }
+                break;
+            }
+            if within == indent {
+                break;
+            }
+            if within != usize::MAX && within < indent {
+                return None;
+            }
+            let _ = opened.pop();
+        }
+        let colon_pos = find_yaml_colon(content)?;
+        let raw_key = content.get(..colon_pos)?.trim();
+        let key = strip_matching_quotes(raw_key);
+        let after = content.get(colon_pos.saturating_add(1)..)?;
+        let raw_val = strip_yaml_comment(after);
+        let full = match opened.last() {
+            Some(parent) if !parent.full.is_empty() => format!("{}.{key}", parent.full),
+            _ => key.to_string(),
+        };
+        if raw_val.is_empty() {
+            opened.push(YamlOpen { indent, within: usize::MAX, full });
+            continue;
+        }
+        if raw_val.starts_with('|') || raw_val.starts_with('>') {
+            block = Some((indent, usize::MAX));
+            out.push(YamlKv { key: full, value: String::new() });
+            continue;
+        }
+        valued = Some(indent);
+        if raw_val == "{}" {
+            continue;
+        }
+        out.push(YamlKv { key: full, value: raw_val.to_string() });
+    }
+    for top in opened {
+        out.push(YamlKv { key: top.full, value: String::new() });
+    }
+    Some(out)
+}
+
+#[unconfined]
+#[partial]
+fn yaml_bool_true(v: &str) -> bool {
+    let unq = strip_matching_quotes(v.trim());
+    let lower = lowered(unq.as_bytes());
+    is_same(&lower, b"true") || is_same(&lower, b"1") || is_same(&lower, b"yes") || is_same(&lower, b"on")
+}
+
+// ---- Known config keys + nearest key hints (from config/mod.rs)
+
+const KNOWN_KEYS: [&str; 16] = [
+    "issue_prefix",
+    "min_hash_length",
+    "max_hash_length",
+    "max_collision_prob",
+    "default_priority",
+    "default_type",
+    "display.color",
+    "sync.auto_flush",
+    "sync.auto_import",
+    "sync.history_enabled",
+    "no_db",
+    "db",
+    "actor",
+    "claim_exclusive",
+    "lock_timeout",
+    "external_projects.<name>",
+];
+
+#[unconfined]
+#[partial]
+fn is_known_config_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = str_lower(trimmed);
+    let underscore = replace_byte(&lower, 45, 95);
+    let hyphen = replace_byte(&lower, 95, 45);
+    if underscore.starts_with("external_projects.") || hyphen.starts_with("external-projects.") {
+        return true;
+    }
+    if hyphen.starts_with("git.")
+        || hyphen.starts_with("routing.")
+        || hyphen.starts_with("validation.")
+        || hyphen.starts_with("directory.")
+        || hyphen.starts_with("sync.")
+        || hyphen.starts_with("display.")
+    {
+        return true;
+    }
+    let exact: [&str; 32] = [
+        "issue_prefix", "issue-prefix", "prefix",
+        "min_hash_length", "min-hash-length",
+        "max_hash_length", "max-hash-length",
+        "max_collision_prob", "max-collision-prob",
+        "default_priority", "default-priority",
+        "default_type", "default-type",
+        "display.color", "display-color", "display_color",
+        "no_auto_flush", "no-auto-flush", "no.auto.flush",
+        "no_auto_import", "no-auto-import", "no.auto.import",
+        "no_history", "no-history", "no.history",
+        "no_db", "no-db", "no.db",
+        "db", "database", "actor", "claim_exclusive",
+    ];
+    for e in exact {
+        if lower == e || underscore == e || hyphen == e {
+            return true;
+        }
+    }
+    let more: [&str; 16] = [
+        "claim-exclusive", "claim.exclusive",
+        "lock_timeout", "lock-timeout",
+        "no-daemon", "json", "identity", "flush-debounce",
+        "remote-sync-interval", "no-git-ops", "no-push",
+        "sync-branch", "external-projects", "hierarchy.max-depth",
+        "sync.auto_flush", "sync.auto_import",
+    ];
+    for e in more {
+        if lower == e || underscore == e || hyphen == e {
+            return true;
+        }
+    }
+    false
+}
+
+#[unconfined]
+#[partial]
+fn nearest_config_keys(key: &str, limit: usize) -> Vec<&'static str> {
+    let lower = replace_byte(&str_lower(key.trim()), 45, 95);
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    for &b in lower.as_bytes() {
+        if b == 46 || b == 95 || b == 32 {
+            if cur.len() >= 2 {
+                if let Ok(s) = String::from_utf8(cur) {
+                    tokens.push(s);
+                }
+            }
+            cur = Vec::new();
+        } else {
+            cur.push(b);
+        }
+    }
+    if cur.len() >= 2 {
+        if let Ok(s) = String::from_utf8(cur) {
+            tokens.push(s);
+        }
+    }
+    let mut scored: Vec<(usize, &'static str)> = Vec::new();
+    for spec in KNOWN_KEYS {
+        let mut score = 0usize;
+        for tok in &tokens {
+            if spec.contains(tok.as_str()) {
+                score = score.saturating_add(1);
+            }
+        }
+        if score > 0 {
+            scored.push((score, spec));
+        }
+    }
+    // Sort by descending score, ascending key
+    let mut i = 1usize;
+    while i < scored.len() {
+        let mut j = i;
+        while j > 0 && j < scored.len() {
+            let prev = j.saturating_sub(1);
+            let swap = match (scored.get(prev), scored.get(j)) {
+                (Some(&(s1, k1)), Some(&(s2, k2))) => s2 > s1 || (s2 == s1 && k2 < k1),
+                _ => false,
+            };
+            if !swap {
+                break;
+            }
+            scored.swap(prev, j);
+            j = prev;
+        }
+        i = i.saturating_add(1);
+    }
+    let mut out = Vec::new();
+    for &(_, k) in &scored {
+        if out.len() >= limit {
+            break;
+        }
+        out.push(k);
+    }
+    out
+}
+
+// ---- Unknown policy.yaml keys (from close_policy.rs)
+
+#[unconfined]
+#[partial]
+fn is_known_policy_leaf(path: &str) -> bool {
+    if path == "allow_bypass" {
+        return true;
+    }
+    let known: [&str; 22] = [
+        "close_policy.require_close_reason.enabled",
+        "close_policy.require_close_reason.min_length",
+        "close_policy.require_close_reason.regex",
+        "close_policy.require_acceptance_criteria_satisfied.enabled",
+        "close_policy.forbid_self_close_after_in_progress.enabled",
+        "close_policy.forbid_close_with_deferred_dependents.enabled",
+        "close_policy.attribution.tier",
+        "close_policy.attribution.fields",
+        "close_policy.require_typed_references.enabled",
+        "close_policy.require_typed_references.required_kinds",
+        "workflow.strict",
+        "workflow.statuses",
+        "workflow.transitions",
+        "workflow.class_transitions",
+        "workflow.entry_routes",
+        "workflow.required_fields",
+        "workflow.status_groups.ready",
+        "workflow.capacity",
+        "close_policy",
+        "workflow",
+        "workflow.gates",
+        "workflow.status_groups",
+    ];
+    for k in known {
+        if path == k {
+            return true;
+        }
+    }
+    path.starts_with("workflow.capacity.")
+        || path.starts_with("workflow.transitions.")
+        || path.starts_with("workflow.class_transitions.")
+        || path.starts_with("workflow.entry_routes.")
+        || path.starts_with("workflow.required_fields.")
+}
+
+#[unconfined]
+#[partial]
+fn unknown_policy_keys_from(kvs: &[YamlKv]) -> Option<Vec<String>> {
+    let mut unknown: Vec<String> = Vec::new();
+    for kv in kvs {
+        if kv.key.starts_with("workflow.gates.") {
+            return None;
+        }
+        if !is_known_policy_leaf(&kv.key) {
+            let top = match kv.key.split_once('.') {
+                Some((head, _)) => head,
+                None => kv.key.as_str(),
+            };
+            if top != "close_policy" && top != "workflow" && top != "allow_bypass" {
+                unknown.push(top.to_string());
+            } else {
+                unknown.push(kv.key.clone());
+            }
+        }
+    }
+    sort_strings(&mut unknown);
+    dedup_sorted_strings(&mut unknown);
+    Some(unknown)
+}
+
+// ---- Engine block + file state classification
+
+#[unconfined]
+#[partial]
+fn collect_engine_info(beads_dir: &Path, db_path: &Path, now: write::Moment) -> EngineInfo {
+    let suffixes = [
+        "-wal",
+        "-shm",
+        "-wal-cert",
+        "-wal-cert-head",
+        "-ns",
+        "-journal",
+        "-fsqlite-ns-gate",
+        "-fsqlite-ns-use",
+    ];
+    let mut sidecars = Vec::new();
+    for suffix in suffixes {
+        let p = sidecar_path(db_path, suffix);
+        if let Ok(meta) = fs::metadata(&p) {
+            sidecars.push(EngineFile {
+                file: path_str(&p).into_bytes(),
+                bytes: meta.len(),
+                age_s: age_secs_opt(&meta, now),
+            });
+        }
+    }
+    let mut leases: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = db_path.parent() {
+        if let Ok(entries) = fs::read_dir(parent) {
+            for entry in entries {
+                if let Ok(entry) = entry {
+                    let p = entry.path();
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let lname = str_lower(&name);
+                    if name.starts_with(".br-db-openers-") && lname.ends_with(".lock") {
+                        leases.push(p);
+                    }
+                }
+            }
+        }
+    }
+    sort_paths(&mut leases);
+    let lease = match leases.first() {
+        None => None,
+        Some(p) => {
+            let age_s = match fs::metadata(p) {
+                Ok(m) => age_secs_opt(&m, now),
+                Err(_) => None,
+            };
+            let held = match File::open(p) {
+                Ok(f) => match f.try_lock() {
+                    Ok(()) => 1u8,
+                    Err(_) => 2u8,
+                },
+                Err(_) => 0u8,
+            };
+            Some(OpenerLease {
+                file: path_str(p).into_bytes(),
+                age_s,
+                held,
+            })
+        }
+    };
+    let mut rec_paths: Vec<PathBuf> = Vec::new();
+    let rec_root = beads_dir.join(".br_recovery");
+    if let Ok(entries) = fs::read_dir(&rec_root) {
+        for entry in entries {
+            if let Ok(entry) = entry {
+                let p = entry.path();
+                if p.is_dir() {
+                    match fs::read_dir(&p) {
+                        Ok(inner) => {
+                            for child in inner {
+                                if let Ok(child) = child {
+                                    rec_paths.push(child.path());
+                                }
+                            }
+                        }
+                        Err(_) => rec_paths.push(p),
+                    }
+                } else {
+                    rec_paths.push(p);
+                }
+            }
+        }
+    }
+    sort_paths(&mut rec_paths);
+    let truncated = rec_paths.len() > RECOVERY_ARTIFACT_LIMIT;
+    if truncated {
+        rec_paths.truncate(RECOVERY_ARTIFACT_LIMIT);
+    }
+    let mut recovery_artifacts = Vec::new();
+    for p in rec_paths {
+        if let Ok(meta) = fs::metadata(&p) {
+            recovery_artifacts.push(EngineFile {
+                file: path_str(&p).into_bytes(),
+                bytes: meta.len(),
+                age_s: age_secs_opt(&meta, now),
+            });
+        }
+    }
+    EngineInfo {
+        database: path_str(db_path).into_bytes(),
+        sidecars,
+        lease,
+        recovery_artifacts,
+        recovery_artifacts_truncated: truncated,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn file_has_conflict_markers(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let mut start = true;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if start {
+            if let Some(rest) = bytes.get(i..) {
+                if starts(b"<<<<<<<", rest)
+                    || starts(b"=======", rest)
+                    || starts(b">>>>>>>", rest)
+                    || starts(b"|||||||", rest)
+                {
+                    return true;
+                }
+            }
+        }
+        start = byte_at(&bytes, i) == 10;
+        i = i.saturating_add(1);
+    }
+    false
+}
+
+#[unconfined]
+#[partial]
+fn classify_file_state(db_path: &Path, jsonl_path: &Path, now: write::Moment) -> Vec<AnomalyItem> {
+    let mut out = Vec::new();
+    if !db_path.is_file() && jsonl_path.is_file() {
+        out.push(AnomalyItem {
+            code: b"database_missing".to_vec(),
+            severity: 2,
+            message: b"database file missing".to_vec(),
+        });
+    }
+    if db_path.is_file() {
+        if let Ok(mut f) = File::open(db_path) {
+            let mut hdr = [0u8; 16];
+            if f.read_exact(&mut hdr).is_err() || !is_same(&hdr, b"SQLite format 3\0") {
+                out.push(AnomalyItem {
+                    code: b"database_not_sqlite".to_vec(),
+                    severity: 2,
+                    message: b"database file is not SQLite".to_vec(),
+                });
+            }
+        }
+    }
+    let wal_path = sidecar_path(db_path, "-wal");
+    let shm_path = sidecar_path(db_path, "-shm");
+    let has_wal = wal_path.is_file();
+    let has_shm = shm_path.is_file();
+    if has_shm && !has_wal {
+        out.push(AnomalyItem {
+            code: b"sidecar_mismatch".to_vec(),
+            severity: 1,
+            message: b"sidecar mismatch (WAL=false, SHM=true)".to_vec(),
+        });
+    }
+    if has_wal {
+        if let Ok(meta) = fs::metadata(&wal_path) {
+            if meta.len() > 0 && meta.len() < 32 {
+                out.push(AnomalyItem {
+                    code: b"truncated_wal".to_vec(),
+                    severity: 2,
+                    message: b"truncated WAL sidecar (<32 bytes)".to_vec(),
+                });
+            }
+        }
+    }
+    if jsonl_path.is_file() && file_has_conflict_markers(jsonl_path) {
+        out.push(AnomalyItem {
+            code: b"jsonl_conflict_markers".to_vec(),
+            severity: 3,
+            message: b"JSONL contains merge conflict markers".to_vec(),
+        });
+    }
+    if sidecar_path(db_path, "-journal").is_file() {
+        out.push(AnomalyItem {
+            code: b"journal_sidecar_present".to_vec(),
+            severity: 1,
+            message: b"journal sidecar present (incomplete transaction)".to_vec(),
+        });
+    }
+    if let Some(parent) = db_path.parent() {
+        let old_lock = parent.join(".beads.lock");
+        if old_lock.is_file() {
+            if let Ok(meta) = fs::metadata(&old_lock) {
+                if age_gt_secs(&meta, now, 300) {
+                    out.push(AnomalyItem {
+                        code: b"orphaned_lock_file".to_vec(),
+                        severity: 1,
+                        message: b"orphaned lock file (.beads.lock) present".to_vec(),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---- Metadata & Config path resolution
+
+#[derive(Drop)]
+struct MetaInfo {
+    present: bool,
+    empty: bool,
+    wrong_shape: bool,
+    bytes: usize,
+    database: Option<String>,
+    jsonl_export: Option<String>,
+}
+
+#[unconfined]
+#[partial]
+fn read_metadata_json(beads_dir: &Path) -> Result<MetaInfo, ()> {
+    let p = beads_dir.join("metadata.json");
+    if !p.is_file() {
+        return Ok(MetaInfo {
+            present: false,
+            empty: false,
+            wrong_shape: false,
+            bytes: 0,
+            database: None,
+            jsonl_export: None,
+        });
+    }
+    let Ok(body) = fs::read(&p) else {
+        return Err(());
+    };
+    if is_blank(&body) {
+        return Err(());
+    }
+    let Some(tokens) = scan(&body) else {
+        return Err(());
+    };
+    if !is_json(&tokens) {
+        return Err(());
+    }
+    let is_obj = match tokens.first() {
+        Some(Token::Mark(123)) => true,
+        _ => false,
+    };
+    if !is_obj {
+        return Err(());
+    }
+    let parts = parts_of(&tokens);
+    let database = extract_nonempty_str(b"database", &parts);
+    let jsonl_export = extract_nonempty_str(b"jsonl_export", &parts);
+    Ok(MetaInfo {
+        present: true,
+        empty: false,
+        wrong_shape: false,
+        bytes: body.len(),
+        database,
+        jsonl_export,
+    })
+}
+
+#[unconfined]
+#[partial]
+fn extract_nonempty_str(key: &[u8], parts: &[beads_rattle::Part]) -> Option<String> {
+    match find(key, parts) {
+        [Token::Text(raw)] => {
+            let s = std::str::from_utf8(raw.as_slice()).ok()?;
+            if s.trim().is_empty() { None } else { Some(s.to_string()) }
+        }
+        _ => None,
+    }
+}
+
+// ---- Individual doctor checks (exact br 0.7.6 messages & details)
+
+#[unconfined]
+#[partial]
+fn check_merge_artifacts(beads_dir: &Path, canonical_jsonl: &Path, checks: &mut Vec<CheckItem>) {
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(beads_dir) {
+        for entry in entries {
+            if let Ok(entry) = entry {
+                let name_os = entry.file_name();
+                if let Some(name) = name_os.to_str() {
+                    if name == "beads.base.jsonl" {
+                        continue;
+                    }
+                    if name.contains(".base.jsonl") || name.contains(".left.jsonl") || name.contains(".right.jsonl") {
+                        names.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    sort_strings(&mut names);
+    if names.is_empty() {
+        push_check(checks, "jsonl.merge_artifacts", 0, None, None);
+        return;
+    }
+    let mut art_objs: Vec<String> = Vec::new();
+    for name in &names {
+        let path = beads_dir.join(name);
+        let kind = if name.contains(".left.jsonl") {
+            "merge-left"
+        } else if name.contains(".right.jsonl") {
+            "merge-right"
+        } else {
+            "stale-base-variant"
+        };
+        let has_cm = file_has_conflict_markers(&path);
+        art_objs.push(format!(
+            "{{\"path\":{},\"artifact_kind\":{},\"conflict_markers_found\":{}}}",
+            json_str(&path_str(&path)),
+            json_str(kind),
+            if has_cm { "true" } else { "false" }
+        ));
+    }
+    let details = format!(
+        "\"files\":{},\"artifacts\":{},\"canonical_jsonl\":{},\"recovery\":[{{\"kind\":\"quarantine\",\"command\":\"br doctor --repair\"}},{{\"kind\":\"undo\",\"command\":\"br doctor undo <run-id>\"}}]",
+        json_str_array(&names),
+        json_raw_array(&art_objs),
+        json_str(&path_str(canonical_jsonl))
+    );
+    push_check(
+        checks,
+        "jsonl.merge_artifacts",
+        1,
+        Some("Merge artifacts detected in .beads/".to_string()),
+        Some(details),
+    );
+}
+
+#[unconfined]
+#[partial]
+fn check_base_jsonl(beads_dir: &Path, checks: &mut Vec<CheckItem>) {
+    let base_path = beads_dir.join("beads.base.jsonl");
+    let meta = match fs::symlink_metadata(&base_path) {
+        Ok(m) => m,
+        Err(_) => {
+            push_check(checks, "base_jsonl", 0, None, None);
+            return;
+        }
+    };
+    if meta.file_type().is_symlink() {
+        push_check(
+            checks,
+            "base_jsonl",
+            1,
+            Some(format!("{} is a symlink — refusing to trust it as a merge anchor", path_str(&base_path))),
+            Some(format!("\"path\":{},\"kind\":\"symlink\"", json_str(&path_str(&base_path)))),
+        );
+        return;
+    }
+    let live = beads_dir.join("issues.jsonl");
+    let Ok(live_meta) = fs::symlink_metadata(&live) else {
+        push_check(checks, "base_jsonl", 0, None, None);
+        return;
+    };
+    if !live_meta.is_file() || live_meta.len() == 0 {
+        push_check(checks, "base_jsonl", 0, None, None);
+        return;
+    }
+    if let (Some(base_m), Some(live_m)) = (mtime_moment(&meta), mtime_moment(&live_meta)) {
+        if moment_lt(base_m, live_m) {
+            push_check(
+                checks,
+                "base_jsonl",
+                1,
+                Some(format!(
+                    "Merge anchor {} is older than the live JSONL — 3-way merges will diff against stale state",
+                    path_str(&base_path)
+                )),
+                Some(format!(
+                    "\"path\":{},\"kind\":\"stale\",\"live_jsonl\":{}",
+                    json_str(&path_str(&base_path)),
+                    json_str(&path_str(&live))
+                )),
+            );
+            return;
+        }
+    }
+    push_check(checks, "base_jsonl", 0, None, None);
+}
+
+#[unconfined]
+#[partial]
+fn check_doctor_runs_dir_size(repo_root: &Path, checks: &mut Vec<CheckItem>) {
+    let runs_dir = repo_root.join(".doctor").join("runs");
+    let Ok(entries) = fs::read_dir(&runs_dir) else {
+        push_check(checks, "doctor.runs_dir", 0, None, None);
+        return;
+    };
+    let mut count = 0usize;
+    for entry in entries {
+        if let Ok(entry) = entry {
+            if entry.path().is_dir() {
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    if count > DOCTOR_RUNS_THRESHOLD {
+        push_check(
+            checks,
+            "doctor.runs_dir",
+            1,
+            Some(format!(
+                "{count} run directories accumulated in {}; consider pruning (operator-driven; doctor cannot auto-prune its own audit history)",
+                path_str(&runs_dir)
+            )),
+            Some(format!(
+                "\"runs_dir\":{},\"run_count\":{count},\"threshold\":{DOCTOR_RUNS_THRESHOLD},\"remediation\":\"Operator: review and prune via `find .doctor/runs/ -maxdepth 1 -mtime +30 | xargs mv -t .doctor/runs/quarantine/`\"",
+                json_str(&path_str(&runs_dir))
+            )),
+        );
+    } else {
+        push_check(checks, "doctor.runs_dir", 0, None, None);
+    }
+}
+
+#[unconfined]
+#[partial]
+fn check_doctor_runs_creatable(repo_root: &Path, checks: &mut Vec<CheckItem>) {
+    let doctor_dir = repo_root.join(".doctor");
+    let Ok(meta) = fs::symlink_metadata(&doctor_dir) else {
+        push_check(checks, "doctor.runs_creatable", 0, None, None);
+        return;
+    };
+    if !meta.is_dir() {
+        push_check(checks, "doctor.runs_creatable", 0, None, None);
+        return;
+    }
+    let mode = meta.permissions().mode();
+    if (mode & 0o200) == 0 {
+        let mo = octal(mode & 0o777, 1);
+        let p = path_str(&doctor_dir);
+        push_check(
+            checks,
+            "doctor.runs_creatable",
+            1,
+            Some(format!(
+                "{p} is not writable by owner (mode {mo}); next `br doctor --repair` will fail to create a per-run audit dir"
+            )),
+            Some(format!(
+                "\"path\":{},\"mode_octal\":{},\"remediation\":{}",
+                json_str(&p),
+                json_str(&mo),
+                json_str(&format!("`chmod u+w {p}` or move it aside before re-running `--repair`"))
+            )),
+        );
+        return;
+    }
+    push_check(checks, "doctor.runs_creatable", 0, None, None);
+}
+
+#[unconfined]
+#[partial]
+fn check_recovery_dir_writable(beads_dir: &Path, checks: &mut Vec<CheckItem>) {
+    let rec_dir = beads_dir.join(".br_recovery");
+    let Ok(meta) = fs::symlink_metadata(&rec_dir) else {
+        push_check(checks, "permissions.recovery_dir", 0, None, None);
+        return;
+    };
+    if !meta.is_dir() {
+        push_check(checks, "permissions.recovery_dir", 0, None, None);
+        return;
+    }
+    let mode = meta.permissions().mode();
+    if (mode & 0o200) == 0 {
+        let mo = octal(mode & 0o777, 1);
+        let p = path_str(&rec_dir);
+        push_check(
+            checks,
+            "permissions.recovery_dir",
+            1,
+            Some(format!(
+                "{p} is not writable by owner (mode {mo}); next `br doctor --repair` will fail to quarantine the DB family before rebuild"
+            )),
+            Some(format!(
+                "\"path\":{},\"mode_octal\":{},\"remediation\":{}",
+                json_str(&p),
+                json_str(&mo),
+                json_str(&format!("`chmod u+w {p}` or move it aside before re-running `--repair`"))
+            )),
+        );
+        return;
+    }
+    push_check(checks, "permissions.recovery_dir", 0, None, None);
+}
+
+#[unconfined]
+#[partial]
+fn check_write_lock_writable(beads_dir: &Path, checks: &mut Vec<CheckItem>) {
+    let lock_path = beads_dir.join(".write.lock");
+    let Ok(meta) = fs::symlink_metadata(&lock_path) else {
+        push_check(checks, "permissions.write_lock", 0, None, None);
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        push_check(
+            checks,
+            "permissions.write_lock",
+            0,
+            Some(
+                ".beads/.write.lock is not a regular file; permission probe skipped \
+                 (the write_lock check reports the non-regular node itself)"
+                    .to_string(),
+            ),
+            None,
+        );
+        return;
+    }
+    let mode = meta.permissions().mode();
+    if (mode & 0o200) == 0 {
+        let mo = octal(mode & 0o777, 1);
+        let p = path_str(&lock_path);
+        push_check(
+            checks,
+            "permissions.write_lock",
+            1,
+            Some(format!(
+                "{p} is not writable by owner (mode {mo}); every mutating `br` invocation will fail to acquire the workspace lock"
+            )),
+            Some(format!(
+                "\"path\":{},\"mode_octal\":{},\"remediation\":{}",
+                json_str(&p),
+                json_str(&mo),
+                json_str(&format!("`chmod u+w {p}` (preserve the existing lock file)"))
+            )),
+        );
+        return;
+    }
+    push_check(checks, "permissions.write_lock", 0, None, None);
+}
+
+#[unconfined]
+#[partial]
+fn check_root_gitignore_writable(repo_root: &Path, checks: &mut Vec<CheckItem>) {
+    let gi = repo_root.join(".gitignore");
+    let Ok(meta) = fs::symlink_metadata(&gi) else {
+        push_check(checks, "permissions.root_gitignore", 0, None, None);
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        push_check(checks, "permissions.root_gitignore", 0, None, None);
+        return;
+    }
+    let mode = meta.permissions().mode();
+    if (mode & 0o200) == 0 {
+        let mo = octal(mode & 0o777, 1);
+        let p = path_str(&gi);
+        push_check(
+            checks,
+            "permissions.root_gitignore",
+            1,
+            Some(format!(
+                "{p} is not writable by owner (mode {mo}); `doctor --repair` will skip `.gitignore` repair until owner-write is restored"
+            )),
+            Some(format!(
+                "\"path\":{},\"mode_octal\":{},\"remediation\":{}",
+                json_str(&p),
+                json_str(&mo),
+                json_str(&format!("`chmod u+w {p}` or hand-edit before re-running `--repair`"))
+            )),
+        );
+        return;
+    }
+    push_check(checks, "permissions.root_gitignore", 0, None, None);
+}
+
+#[unconfined]
+#[partial]
+fn check_db_sidecar_modes(db_path: &Path, checks: &mut Vec<CheckItem>) -> Result<(), ()> {
+    for suffix in ["-fsqlite-ns-gate", "-fsqlite-ns-use"] {
+        let p = sidecar_path(db_path, suffix);
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if meta.is_file() && !meta.file_type().is_symlink() {
+                if (meta.permissions().mode() & 0o077) != 0 {
+                    return Err(());
+                }
+            }
+        }
+    }
+    push_check(checks, "permissions.db_sidecars", 0, None, None);
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn check_config_yaml_secret_mode(beads_dir: &Path, checks: &mut Vec<CheckItem>) {
+    let config = beads_dir.join("config.yaml");
+    let Ok(meta) = fs::symlink_metadata(&config) else {
+        push_check(checks, "permissions.config_yaml_secrets", 0, None, None);
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        push_check(checks, "permissions.config_yaml_secrets", 0, None, None);
+        return;
+    }
+    let mode = meta.permissions().mode();
+    if (mode & 0o004) == 0 {
+        push_check(checks, "permissions.config_yaml_secrets", 0, None, None);
+        return;
+    }
+    let Ok(bytes) = fs::read(&config) else {
+        push_check(checks, "permissions.config_yaml_secrets", 0, None, None);
+        return;
+    };
+    let Ok(contents) = std::str::from_utf8(&bytes) else {
+        push_check(checks, "permissions.config_yaml_secrets", 0, None, None);
+        return;
+    };
+    let lower = str_lower(contents);
+    let keywords = ["token", "secret", "password", "api_key", "private_key"];
+    let mut matched: Vec<&str> = Vec::new();
+    for kw in keywords {
+        if lower.contains(kw) {
+            matched.push(kw);
+        }
+    }
+    if matched.is_empty() {
+        push_check(checks, "permissions.config_yaml_secrets", 0, None, None);
+        return;
+    }
+    let mo = octal(mode & 0o777, 1);
+    let p = path_str(&config);
+    push_check(
+        checks,
+        "permissions.config_yaml_secrets",
+        1,
+        Some(format!(
+            "{p} is world-readable (mode {mo}) and appears to contain secret-shaped values; consider `chmod 0600 {p}`"
+        )),
+        Some(format!(
+            "\"path\":{},\"mode_octal\":{},\"matched_keywords\":{},\"remediation\":{}",
+            json_str(&p),
+            json_str(&mo),
+            json_str_slice_array(&matched),
+            json_str(&format!("chmod 0600 {p}"))
+        )),
+    );
+}
+
+#[unconfined]
+#[partial]
+fn check_multiple_br_in_path(checks: &mut Vec<CheckItem>) {
+    let path_var = match env::var("PATH") {
+        Ok(v) => v,
+        Err(_) => String::new(),
+    };
+    let mut found: Vec<String> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for dir in path_var.split(':') {
+        if dir.is_empty() {
+            continue;
+        }
+        let candidate = PathBuf::from(dir).join("br");
+        let key = match fs::canonicalize(&candidate) {
+            Ok(c) => c,
+            Err(_) => candidate.clone(),
+        };
+        if seen.contains(&key) {
+            continue;
+        }
+        if candidate.is_file() {
+            if let Ok(meta) = fs::metadata(&candidate) {
+                if (meta.permissions().mode() & 0o111) != 0 {
+                    found.push(path_str(&candidate));
+                    seen.insert(key);
+                }
+            }
+        }
+    }
+    if found.len() <= 1 {
+        push_check(checks, "br_path_dupes", 0, None, None);
+        return;
+    }
+    push_check(
+        checks,
+        "br_path_dupes",
+        1,
+        Some(format!(
+            "Found {} `br` executables on $PATH — operator may be confused which one runs",
+            found.len()
+        )),
+        Some(format!(
+            "\"br_paths\":{},\"remediation\":\"Reorder PATH so the canonical install resolves first, or remove stale copies\"",
+            json_str_array(&found)
+        )),
+    );
+}
+
+#[unconfined]
+#[partial]
+fn check_inner_gitignore_present<G2>(beads_dir: &Path, checks: &mut Vec<CheckItem>, inner_gitignore_missing: &G2)
+where
+    G2: Fn(&[u8]) -> Vec<Vec<u8>>,
+    requires g2_any { (arguments : _) → G2-Fn.pre inner_gitignore_missing.now arguments }
+{
+    let path = beads_dir.join(".gitignore");
+    let p = path_str(&path);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let joined = join_strs(&INNER_GITIGNORE_ALL, ", ");
+            push_check(
+                checks,
+                "gitignore.beads_inner_present",
+                1,
+                Some(format!("{p} is missing; transient .beads/ state can leak into git history")),
+                Some(format!(
+                    "\"path\":{},\"kind\":\"missing\",\"expected_patterns\":{},\"remediation\":{}",
+                    json_str(&p),
+                    json_str_slice_array(&INNER_GITIGNORE_ALL),
+                    json_str(&format!("Create {p} with at least: {joined}"))
+                )),
+            );
+            return;
+        }
+        Err(_) => {
+            push_check(checks, "gitignore.beads_inner_present", 0, None, None);
+            return;
+        }
+    };
+    if meta.file_type().is_symlink() {
+        let joined = join_strs(&INNER_GITIGNORE_ALL, ", ");
+        push_check(
+            checks,
+            "gitignore.beads_inner_present",
+            1,
+            Some(format!(
+                "{p} is a symlink; git ignore files in the working tree must be regular files to reliably protect .beads/ state"
+            )),
+            Some(format!(
+                "\"path\":{},\"kind\":\"symlink\",\"expected_patterns\":{},\"remediation\":{}",
+                json_str(&p),
+                json_str_slice_array(&INNER_GITIGNORE_ALL),
+                json_str(&format!("Replace {p} with a regular file containing at least: {joined}"))
+            )),
+        );
+        return;
+    }
+    let Ok(bytes) = fs::read(&path) else {
+        push_check(checks, "gitignore.beads_inner_present", 0, None, None);
+        return;
+    };
+    if std::str::from_utf8(&bytes).is_err() {
+        push_check(checks, "gitignore.beads_inner_present", 0, None, None);
+        return;
+    }
+    let missing = inner_gitignore_missing(&bytes);
+    if missing.is_empty() {
+        push_check(checks, "gitignore.beads_inner_present", 0, None, None);
+    } else {
+        let joined = join_bytes_lossy(&missing, ", ");
+        push_check(
+            checks,
+            "gitignore.beads_inner_present",
+            1,
+            Some(format!("{p} exists but is missing expected pattern(s): {joined}")),
+            Some(format!(
+                "\"path\":{},\"kind\":\"incomplete\",\"missing_patterns\":{}",
+                json_str(&p),
+                json_bytes_array(&missing)
+            )),
+        );
+    }
+}
+
+#[unconfined]
+#[partial]
+fn is_orphan_tmp_name(name: &str) -> bool {
+    if name.ends_with(".tmp") {
+        return true;
+    }
+    if name.contains(".tmp.") {
+        if let Some((_, tail)) = name.rsplit_once('.') {
+            if tail.is_empty() {
+                return false;
+            }
+            for &b in tail.as_bytes() {
+                if b < 48 || 57 < b {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+    false
+}
+
+#[unconfined]
+#[partial]
+fn check_orphan_tmp_files(beads_dir: &Path, now: write::Moment, checks: &mut Vec<CheckItem>) {
+    let Ok(entries) = fs::read_dir(beads_dir) else {
+        push_check(checks, "tmp_files_orphan", 0, None, None);
+        return;
+    };
+    let mut orphans: Vec<String> = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else { continue };
+        if !is_orphan_tmp_name(name) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if age_gt_secs(&meta, now, ORPHAN_TMP_AGE_THRESHOLD_SECS) {
+            orphans.push(name.to_string());
+        }
+    }
+    sort_strings(&mut orphans);
+    if orphans.is_empty() {
+        push_check(checks, "tmp_files_orphan", 0, None, None);
+    } else {
+        push_check(
+            checks,
+            "tmp_files_orphan",
+            1,
+            Some(format!(
+                "{} orphan tmp file(s) older than {ORPHAN_TMP_AGE_THRESHOLD_SECS}s under {}",
+                orphans.len(),
+                path_str(beads_dir)
+            )),
+            Some(format!(
+                "\"files\":{},\"age_threshold_secs\":{ORPHAN_TMP_AGE_THRESHOLD_SECS},\"remediation\":\"Verify no peer process is writing, then run br doctor --repair to quarantine the tmp files\"",
+                json_str_array(&orphans)
+            )),
+        );
+    }
+}
+
+#[unconfined]
+#[partial]
+fn check_br_history_size(beads_dir: &Path, checks: &mut Vec<CheckItem>) -> Result<(), ()> {
+    let history = beads_dir.join(".br_history");
+    match fs::symlink_metadata(&history) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            push_check(checks, "br_history.size", 0, None, None);
+            return Ok(());
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => return Err(()),
+        Err(_) => return Err(()),
+        Ok(_) => {}
+    }
+    let Ok(entries) = fs::read_dir(&history) else {
+        return Err(());
+    };
+    let mut count = 0usize;
+    for entry in entries {
+        if let Ok(entry) = entry {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".jsonl") && entry.path().is_file() {
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    if count > BR_HISTORY_SNAPSHOT_THRESHOLD {
+        let p = path_str(&history);
+        push_check(
+            checks,
+            "br_history.size",
+            1,
+            Some(format!("{count} snapshot file(s) accumulated in {p}; consider pruning")),
+            Some(format!(
+                "\"history_dir\":{},\"snapshot_count\":{count},\"threshold\":{BR_HISTORY_SNAPSHOT_THRESHOLD},\"remediation\":\"Review and archive old snapshots; `br history` commands manage selectively\"",
+                json_str(&p)
+            )),
+        );
+    } else {
+        push_check(checks, "br_history.size", 0, None, None);
+    }
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn check_root_gitignore<G1>(beads_dir: &Path, checks: &mut Vec<CheckItem>, root_gitignore_offending: &G1)
+where
+    G1: Fn(&[u8]) -> Vec<Vec<u8>>,
+    requires g1_any { (arguments : _) → G1-Fn.pre root_gitignore_offending.now arguments }
+{
+    let Some(project_root) = beads_dir.parent() else {
+        return;
+    };
+    let gi = project_root.join(".gitignore");
+    let meta = match fs::symlink_metadata(&gi) {
+        Ok(m) => m,
+        Err(_) => return,
+    };
+    if !meta.is_file() {
+        return;
+    }
+    let Ok(bytes) = fs::read(&gi) else {
+        return;
+    };
+    if std::str::from_utf8(&bytes).is_err() {
+        return;
+    }
+    let offending = root_gitignore_offending(&bytes);
+    if offending.is_empty() {
+        push_check(checks, "gitignore.beads_inner", 0, None, None);
+    } else {
+        let joined = join_bytes_lossy(&offending, ", ");
+        push_check(
+            checks,
+            "gitignore.beads_inner",
+            1,
+            Some(format!(
+                "Root .gitignore excludes .beads/.gitignore — br's ignore rules are ineffective. \
+                 Remove the offending line(s) from .gitignore to fix: {joined}"
+            )),
+            Some(format!(
+                "\"gitignore_path\":{},\"offending_patterns\":{}",
+                json_str(&path_str(&gi)),
+                json_bytes_array(&offending)
+            )),
+        );
+    }
+}
+
+#[derive(Drop)]
+struct RouteEntry {
+    prefix: String,
+    path: String,
+}
+
+#[unconfined]
+#[partial]
+fn check_routes_jsonl(beads_dir: &Path, checks: &mut Vec<CheckItem>) -> Result<Option<Vec<RouteEntry>>, ()> {
+    let routes_path = beads_dir.join("routes.jsonl");
+    if !routes_path.is_file() {
+        push_check(
+            checks,
+            "routes_jsonl",
+            0,
+            Some("No routes.jsonl present (cross-project routing is optional)".to_string()),
+            None,
+        );
+        return Ok(None);
+    }
+    let Ok(body) = fs::read(&routes_path) else {
+        return Err(());
+    };
+    let Ok(text) = std::str::from_utf8(&body) else {
+        return Err(());
+    };
+    let mut valid_routes: Vec<RouteEntry> = Vec::new();
+    let mut malformed: Vec<String> = Vec::new();
+    let mut line_no = 0usize;
+    for raw in text.lines() {
+        line_no = line_no.saturating_add(1);
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(tokens) = scan(line.as_bytes()) else {
+            return Err(());
+        };
+        if !is_json(&tokens) {
+            return Err(());
+        }
+        let is_obj = match tokens.first() {
+            Some(Token::Mark(123)) => true,
+            _ => false,
+        };
+        let parts = if is_obj { parts_of(&tokens) } else { Vec::new() };
+        let mut reasons: Vec<&str> = Vec::new();
+        let mut prefix_val: Option<String> = None;
+        let mut path_val: Option<String> = None;
+        match find(b"prefix", &parts) {
+            [] => reasons.push("missing `prefix` field"),
+            [Token::Text(bytes)] => {
+                if bytes.is_empty() {
+                    reasons.push("empty `prefix` field");
+                } else {
+                    prefix_val = Some(String::from_utf8_lossy(bytes.as_slice()).into_owned());
+                }
+            }
+            _ => reasons.push("non-string `prefix` field"),
+        }
+        match find(b"path", &parts) {
+            [] => reasons.push("missing `path` field"),
+            [Token::Text(bytes)] => {
+                if bytes.is_empty() {
+                    reasons.push("empty `path` field");
+                } else {
+                    path_val = Some(String::from_utf8_lossy(bytes.as_slice()).into_owned());
+                }
+            }
+            _ => reasons.push("non-string `path` field"),
+        }
+        if reasons.is_empty() {
+            if let (Some(pr), Some(pa)) = (prefix_val, path_val) {
+                valid_routes.push(RouteEntry { prefix: pr, path: pa });
+            }
+        } else {
+            let reason_joined = join_strs(&reasons, "; ");
+            malformed.push(format!(
+                "{{\"line\":{line_no},\"reason\":{},\"reasons\":{}}}",
+                json_str(&reason_joined),
+                json_str_slice_array(&reasons)
+            ));
+        }
+    }
+    let p = path_str(&routes_path);
+    if malformed.is_empty() {
+        let count = valid_routes.len();
+        push_check(
+            checks,
+            "routes_jsonl",
+            0,
+            Some(format!("{count} routes parsed cleanly")),
+            Some(format!("\"path\":{},\"valid_count\":{count}", json_str(&p))),
+        );
+        Ok(Some(valid_routes))
+    } else {
+        let bad = malformed.len();
+        let valid_count = valid_routes.len();
+        let arr = json_raw_array(&malformed);
+        push_check(
+            checks,
+            "routes_jsonl",
+            1,
+            Some(format!(
+                "{bad} malformed route line(s) in routes.jsonl ({valid_count} valid). Operator must rewrite manually; doctor never auto-rewrites routes."
+            )),
+            Some(format!(
+                "\"path\":{},\"valid_count\":{valid_count},\"malformed_lines\":{arr}",
+                json_str(&p)
+            )),
+        );
+        Ok(None)
+    }
+}
+
+#[unconfined]
+#[partial]
+fn check_permissions_beads_dir(beads_dir: &Path, checks: &mut Vec<CheckItem>) {
+    let mut ro_paths: Vec<String> = Vec::new();
+    let mut ro_objs: Vec<String> = Vec::new();
+    let Ok(meta) = fs::metadata(beads_dir) else {
+        push_check(
+            checks,
+            "permissions.beads_dir",
+            0,
+            Some(format!("{} not stat-able; deferring to beads_dir check", path_str(beads_dir))),
+            None,
+        );
+        return;
+    };
+    let mode = meta.permissions().mode() & 0o777;
+    if (mode & 0o200) == 0 {
+        let p = path_str(beads_dir);
+        let mo = octal(mode, 3);
+        let obj = format!(
+            "{{\"path\":{},\"mode_octal\":{},\"fix\":{},\"kind\":\"directory\"}}",
+            json_str(&p),
+            json_str(&mo),
+            json_str(&format!("chmod u+w {p}"))
+        );
+        ro_paths.push(p);
+        ro_objs.push(obj);
+    }
+    for child_name in ["issues.jsonl", "beads.db"] {
+        let child = beads_dir.join(child_name);
+        let Ok(cmeta) = fs::metadata(&child) else { continue };
+        let cmode = cmeta.permissions().mode() & 0o777;
+        if (cmode & 0o200) == 0 {
+            let p = path_str(&child);
+            let mo = octal(cmode, 3);
+            let obj = format!(
+                "{{\"path\":{},\"mode_octal\":{},\"fix\":{},\"kind\":\"file\"}}",
+                json_str(&p),
+                json_str(&mo),
+                json_str(&format!("chmod u+w {p}"))
+            );
+            ro_paths.push(p);
+            ro_objs.push(obj);
+        }
+    }
+    let bd = path_str(beads_dir);
+    if ro_objs.is_empty() {
+        push_check(
+            checks,
+            "permissions.beads_dir",
+            0,
+            Some("`.beads/` and critical children are user-writable".to_string()),
+            Some(format!("\"beads_dir\":{}", json_str(&bd))),
+        );
+    } else {
+        let arr = json_raw_array(&ro_objs);
+        push_check(
+            checks,
+            "permissions.beads_dir",
+            1,
+            Some(format!(
+                "{} path(s) under .beads/ lack the user-write bit: {}. Operator must fix manually; doctor never auto-chmods.",
+                ro_objs.len(),
+                join_strings(&ro_paths, ", ")
+            )),
+            Some(format!("\"beads_dir\":{},\"readonly_paths\":{arr}", json_str(&bd))),
+        );
+    }
+}
+
+#[unconfined]
+#[partial]
+fn check_config_yaml_and_unknown(beads_dir: &Path, checks: &mut Vec<CheckItem>) -> Result<(), ()> {
+    let config_path = beads_dir.join("config.yaml");
+    if !config_path.is_file() {
+        push_check(
+            checks,
+            "config.yaml",
+            0,
+            Some("No .beads/config.yaml present (project config is optional)".to_string()),
+            None,
+        );
+        push_check(checks, "config.unknown_keys", 0, None, None);
+        return Ok(());
+    }
+    let Ok(bytes) = fs::read(&config_path) else {
+        return Err(());
+    };
+    let p = path_str(&config_path);
+    if is_blank(&bytes) {
+        push_check(
+            checks,
+            "config.yaml",
+            0,
+            Some("config.yaml is empty (all defaults)".to_string()),
+            Some(format!("\"path\":{},\"bytes\":0", json_str(&p))),
+        );
+        push_check(checks, "config.unknown_keys", 0, None, None);
+        return Ok(());
+    }
+    let Some(kvs) = parse_simple_yaml(&bytes) else {
+        return Err(());
+    };
+    push_check(
+        checks,
+        "config.yaml",
+        0,
+        Some(format!("config.yaml parses cleanly ({} bytes)", bytes.len())),
+        Some(format!("\"path\":{},\"bytes\":{}", json_str(&p), bytes.len())),
+    );
+    let mut unknown_names: Vec<String> = Vec::new();
+    let mut unknown_objs: Vec<String> = Vec::new();
+    for kv in &kvs {
+        if !is_known_config_key(&kv.key) {
+            let near = nearest_config_keys(&kv.key, 3);
+            unknown_names.push(kv.key.clone());
+            unknown_objs.push(format!(
+                "{{\"key\":{},\"nearest\":{}}}",
+                json_str(&kv.key),
+                json_str_slice_array(&near)
+            ));
+        }
+    }
+    if unknown_objs.is_empty() {
+        push_check(checks, "config.unknown_keys", 0, None, None);
+    } else {
+        let arr = json_raw_array(&unknown_objs);
+        push_check(
+            checks,
+            "config.unknown_keys",
+            1,
+            Some(format!(
+                "config.yaml sets {} key(s) br does not read: {} (run `br config schema` for the keys it honors)",
+                unknown_names.len(),
+                join_strings(&unknown_names, ", ")
+            )),
+            Some(format!("\"path\":{},\"unknown_keys\":{arr}", json_str(&p))),
+        );
+    }
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn check_policy_unknown_keys(beads_dir: &Path, checks: &mut Vec<CheckItem>) -> Result<(), ()> {
+    let policy_path = beads_dir.join("policy.yaml");
+    if !policy_path.is_file() {
+        return Ok(());
+    }
+    let Ok(bytes) = fs::read(&policy_path) else {
+        return Err(());
+    };
+    if is_blank(&bytes) {
+        push_check(checks, "policy.unknown_keys", 0, None, None);
+        return Ok(());
+    }
+    let Some(kvs) = parse_simple_yaml(&bytes) else {
+        return Err(());
+    };
+    let Some(unknown) = unknown_policy_keys_from(&kvs) else {
+        return Err(());
+    };
+    if unknown.is_empty() {
+        push_check(checks, "policy.unknown_keys", 0, None, None);
+    } else {
+        let p = path_str(&policy_path);
+        push_check(
+            checks,
+            "policy.unknown_keys",
+            1,
+            Some(format!(
+                "{p} has {} unknown key(s) that br ignores, so the rules they were meant to configure are NOT enforced: {}. Check for typos (run `br doctor` for details).",
+                unknown.len(),
+                join_strings(&unknown, ", ")
+            )),
+            Some(format!("\"path\":{},\"unknown_keys\":{}", json_str(&p), json_str_array(&unknown))),
+        );
+    }
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn check_metadata_json(beads_dir: &Path, meta: &MetaInfo, checks: &mut Vec<CheckItem>) {
+    let metadata_path = beads_dir.join("metadata.json");
+    let p = path_str(&metadata_path);
+    if !meta.present {
+        push_check(
+            checks,
+            "metadata.json",
+            0,
+            Some("No .beads/metadata.json present (br uses defaults: beads.db + issues.jsonl)".to_string()),
+            None,
+        );
+        return;
+    }
+    if meta.empty {
+        push_check(
+            checks,
+            "metadata.json",
+            1,
+            Some("metadata.json is empty".to_string()),
+            Some(format!(
+                "\"path\":{},\"reason\":\"empty_file\",\"recommended_fix\":{}",
+                json_str(&p),
+                json_str(&format!("Either delete {p} so br uses defaults, or write a valid JSON object."))
+            )),
+        );
+        return;
+    }
+    if meta.wrong_shape {
+        push_check(
+            checks,
+            "metadata.json",
+            1,
+            Some("metadata.json top-level value must be a JSON object".to_string()),
+            Some(format!("\"path\":{},\"reason\":\"wrong_top_level_shape\"", json_str(&p))),
+        );
+        return;
+    }
+    let mut drift_fields: Vec<&str> = Vec::new();
+    let mut drift_objs: Vec<String> = Vec::new();
+    if let Some(db_name) = &meta.database {
+        let cand = PathBuf::from(db_name);
+        let target = if cand.is_absolute() { cand } else { beads_dir.join(cand) };
+        if !target.exists() {
+            drift_fields.push("database");
+            drift_objs.push(format!(
+                "{{\"field\":\"database\",\"value\":{},\"expected_path\":{},\"reason\":\"target_missing\"}}",
+                json_str(db_name),
+                json_str(&path_str(&target))
+            ));
+        }
+    }
+    if let Some(jsonl_name) = &meta.jsonl_export {
+        let cand = PathBuf::from(jsonl_name);
+        let target = if cand.is_absolute() { cand } else { beads_dir.join(cand) };
+        if !target.exists() {
+            drift_fields.push("jsonl_export");
+            drift_objs.push(format!(
+                "{{\"field\":\"jsonl_export\",\"value\":{},\"expected_path\":{},\"reason\":\"target_missing\"}}",
+                json_str(jsonl_name),
+                json_str(&path_str(&target))
+            ));
+        }
+    }
+    if drift_objs.is_empty() {
+        let db_j = match &meta.database {
+            Some(s) => json_str(s),
+            None => "null".to_string(),
+        };
+        let jl_j = match &meta.jsonl_export {
+            Some(s) => json_str(s),
+            None => "null".to_string(),
+        };
+        push_check(
+            checks,
+            "metadata.json",
+            0,
+            Some(format!("metadata.json parses cleanly ({} bytes); declared targets exist on disk", meta.bytes)),
+            Some(format!(
+                "\"path\":{},\"bytes\":{},\"database\":{db_j},\"jsonl_export\":{jl_j}",
+                json_str(&p),
+                meta.bytes
+            )),
+        );
+    } else {
+        let arr = json_raw_array(&drift_objs);
+        push_check(
+            checks,
+            "metadata.json",
+            1,
+            Some(format!(
+                "metadata.json declares {} field(s) ({}) pointing at files that don't exist; operator must reconcile by either renaming the on-disk file or editing metadata.json.",
+                drift_objs.len(),
+                join_strs(&drift_fields, ", ")
+            )),
+            Some(format!(
+                "\"path\":{},\"drift\":{arr},\"recommended_fix\":{}",
+                json_str(&p),
+                json_str(&format!("Inspect {p} and the listed expected_path entries; either rename the file or update metadata.json."))
+            )),
+        );
+    }
+}
+
+#[unconfined]
+#[partial]
+fn parse_cargo_field(body: &str, field: &str) -> Option<String> {
+    let mut in_pkg = false;
+    for raw in body.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            let sec = match rest.strip_suffix(']') {
+                Some(s) => s.trim(),
+                None => rest.trim(),
+            };
+            in_pkg = sec == "package";
+            continue;
+        }
+        if !in_pkg {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(field) {
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix('=') {
+                let before_comment = match rest.split_once('#') {
+                    Some((head, _)) => head,
+                    None => rest,
+                };
+                let val = before_comment.trim();
+                if let Some(inner) = val.strip_prefix('"') {
+                    if let Some(done) = inner.strip_suffix('"') {
+                        return Some(done.to_string());
+                    }
+                }
+                if let Some(inner) = val.strip_prefix('\'') {
+                    if let Some(done) = inner.strip_suffix('\'') {
+                        return Some(done.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn parse_semver3(s: &str) -> Option<(u64, u64, u64)> {
+    let no_build = match s.split_once('+') {
+        Some((head, _)) => head,
+        None => s,
+    };
+    let core = match no_build.split_once('-') {
+        Some((head, _)) => head,
+        None => no_build,
+    };
+    let (a_s, rest1) = core.split_once('.')?;
+    let (b_s, c_s) = rest1.split_once('.')?;
+    if c_s.contains('.') {
+        return None;
+    }
+    Some((parse_u64_ascii(a_s)?, parse_u64_ascii(b_s)?, parse_u64_ascii(c_s)?))
+}
+
+#[unconfined]
+#[partial]
+fn check_binary_version_mismatch(beads_dir: &Path, checks: &mut Vec<CheckItem>) {
+    let mut found_root: Option<PathBuf> = None;
+    if let Some(parent) = beads_dir.parent() {
+        let mut cur = parent.to_path_buf();
+        let mut depth = 0usize;
+        while depth < 32 {
+            let cand = cur.join("Cargo.toml");
+            if let Ok(body) = fs::read_to_string(&cand) {
+                if let Some(name) = parse_cargo_field(&body, "name") {
+                    if name == "beads_rust" {
+                        found_root = Some(cur);
+                    }
+                    break;
+                }
+            }
+            if !cur.pop() {
+                break;
+            }
+            depth = depth.saturating_add(1);
+        }
+    }
+    let Some(repo_root) = found_root else {
+        push_check(
+            checks,
+            "binary_version",
+            0,
+            Some("Running br 0.7.6; no beads_rust Cargo.toml reachable from .beads/ — not flagging".to_string()),
+            Some("\"binary_version\":\"0.7.6\",\"not_in_beads_rust_repo\":true".to_string()),
+        );
+        return;
+    };
+    let cargo_path = repo_root.join("Cargo.toml");
+    let cp = path_str(&cargo_path);
+    let tree_ver = match fs::read_to_string(&cargo_path) {
+        Ok(b) => parse_cargo_field(&b, "version"),
+        Err(_) => None,
+    };
+    let Some(tv) = tree_ver else {
+        push_check(
+            checks,
+            "binary_version",
+            0,
+            Some(format!("Running br 0.7.6; beads_rust Cargo.toml at {cp} has no readable version")),
+            Some(format!("\"binary_version\":\"0.7.6\",\"cargo_toml\":{}", json_str(&cp))),
+        );
+        return;
+    };
+    let Some((maj, min, pat)) = parse_semver3(&tv) else {
+        push_check(
+            checks,
+            "binary_version",
+            0,
+            Some(format!("Running br 0.7.6; Cargo.toml version {tv} is not parseable semver")),
+            None,
+        );
+        return;
+    };
+    let is_newer = maj > 0 || (maj == 0 && (min > 7 || (min == 7 && pat > 6)));
+    if is_newer {
+        let rr = path_str(&repo_root);
+        push_check(
+            checks,
+            "binary_version",
+            1,
+            Some(format!(
+                "Running br 0.7.6 but beads_rust Cargo.toml at {cp} declares {tv}. Rebuild + reinstall to pick up the newer tree."
+            )),
+            Some(format!(
+                "\"binary_version\":\"0.7.6\",\"tree_version\":{},\"cargo_toml\":{},\"repo_root\":{},\"recommended_fix\":{}",
+                json_str(&tv),
+                json_str(&cp),
+                json_str(&rr),
+                json_str(&format!("cd {rr} && cargo install --path . --locked"))
+            )),
+        );
+    } else {
+        push_check(
+            checks,
+            "binary_version",
+            0,
+            Some(format!("Running br 0.7.6; matches (or is ahead of) Cargo.toml at {cp} ({tv})")),
+            Some(format!(
+                "\"binary_version\":\"0.7.6\",\"tree_version\":{},\"cargo_toml\":{}",
+                json_str(&tv),
+                json_str(&cp)
+            )),
+        );
+    }
+}
+
+#[unconfined]
+#[partial]
+fn check_orphaned_write_lock(beads_dir: &Path, now: write::Moment, checks: &mut Vec<CheckItem>) {
+    let lock_path = beads_dir.join(".write.lock");
+    let Ok(meta) = fs::symlink_metadata(&lock_path) else {
+        push_check(
+            checks,
+            "write_lock",
+            0,
+            Some("No .beads/.write.lock present (no writer contention)".to_string()),
+            None,
+        );
+        return;
+    };
+    let lp = path_str(&lock_path);
+    if !meta.file_type().is_file() {
+        let kind = if meta.file_type().is_symlink() {
+            "symlink"
+        } else if meta.file_type().is_dir() {
+            "directory"
+        } else if meta.file_type().is_fifo() {
+            "fifo"
+        } else {
+            "unknown"
+        };
+        push_check(
+            checks,
+            "write_lock",
+            2,
+            Some(format!(
+                ".beads/.write.lock is a {kind}, not a regular file; a symlinked or otherwise \
+                 non-regular lock node silently relocates or breaks workspace mutual exclusion. \
+                 Verify no live writer is running, then move the node aside manually — \
+                 br never modifies the lock node itself; the next mutating call recreates a \
+                 regular lock file"
+            )),
+            Some(format!(
+                "\"path\":{},\"reason\":\"non_regular_lock_node\",\"node_kind\":{}",
+                json_str(&lp),
+                json_str(kind)
+            )),
+        );
+        return;
+    }
+    let threshold = match env::var("BR_DOCTOR_STALE_LOCK_THRESHOLD_SECS") {
+        Ok(s) => match parse_u64_ascii(s.trim()) {
+            Some(v) => v,
+            None => DEFAULT_STALE_LOCK_THRESHOLD_SECS,
+        },
+        Err(_) => DEFAULT_STALE_LOCK_THRESHOLD_SECS,
+    };
+    let Some(modified) = mtime_moment(&meta) else {
+        push_check(
+            checks,
+            "write_lock",
+            0,
+            Some(".beads/.write.lock present but mtime unreadable; cannot assess staleness".to_string()),
+            Some(format!("\"path\":{}", json_str(&lp))),
+        );
+        return;
+    };
+    let Some((age_secs, _)) = moment_diff(now, modified) else {
+        push_check(
+            checks,
+            "write_lock",
+            1,
+            Some(".beads/.write.lock has an mtime in the future (clock skew?); review manually".to_string()),
+            Some(format!("\"path\":{},\"reason\":\"mtime_in_future\"", json_str(&lp))),
+        );
+        return;
+    };
+    if age_secs < threshold {
+        push_check(
+            checks,
+            "write_lock",
+            0,
+            Some(format!(".beads/.write.lock is {age_secs}s old (within {threshold}s threshold); not stale")),
+            Some(format!(
+                "\"path\":{},\"age_secs\":{age_secs},\"threshold_secs\":{threshold},\"reason\":\"persistent_advisory_inode\"",
+                json_str(&lp)
+            )),
+        );
+        return;
+    }
+    match OpenOptions::new().read(true).write(true).open(&lock_path) {
+        Ok(file) => match file.try_lock() {
+            Ok(()) => {
+                push_check(
+                    checks,
+                    "write_lock",
+                    0,
+                    Some(format!(
+                        ".beads/.write.lock file is {age_secs}s old but the advisory lock is FREE \
+                         (non-blocking probe acquired it). Lock acquisition never updates mtime, \
+                         so file age alone is not evidence of an orphan."
+                    )),
+                    Some(format!(
+                        "\"path\":{},\"age_secs\":{age_secs},\"reason\":\"probe_acquired_free\"",
+                        json_str(&lp)
+                    )),
+                );
+            }
+            Err(_) => {
+                push_check(
+                    checks,
+                    "write_lock",
+                    0,
+                    Some(
+                        ".beads/.write.lock is currently held by a live process (non-blocking \
+                         probe would block) — possibly this doctor run itself, which holds the \
+                         workspace lock while checking; a held advisory lock is never an orphan"
+                            .to_string(),
+                    ),
+                    Some(format!(
+                        "\"path\":{},\"age_secs\":{age_secs},\"reason\":\"persistent_advisory_inode\",\"probe_result\":\"would_block_live_holder\"",
+                        json_str(&lp)
+                    )),
+                );
+            }
+        },
+        Err(_) => {
+            let mtime_str = match write::clock_of(write::Moment { seconds: modified.seconds, nanos: 0 }) {
+                Some(d) => match String::from_utf8(d.shown) {
+                    Ok(s) => s,
+                    Err(_) => "1970-01-01T00:00:00Z".to_string(),
+                },
+                None => "1970-01-01T00:00:00Z".to_string(),
+            };
+            push_check(
+                checks,
+                "write_lock",
+                1,
+                Some(format!(
+                    ".beads/.write.lock is {age_secs}s old (threshold {threshold}s) and the \
+                     lock state could not be probed. Investigate whether a process holds it; do \
+                     NOT move or rename the file — a holder keeps the old inode locked while the \
+                     next writer would create and lock a new one, splitting mutual exclusion."
+                )),
+                Some(format!(
+                    "\"path\":{},\"mtime\":{},\"age_secs\":{age_secs},\"threshold_secs\":{threshold},\"reason\":\"stale_mtime\",\"probe\":\"failed\",\"investigate_holders\":\"lsof -- .beads/.write.lock; pgrep -af 'br ' | grep -v doctor | grep -v grep\",\"env_override\":\"BR_DOCTOR_STALE_LOCK_THRESHOLD_SECS\"",
+                    json_str(&lp),
+                    json_str(&mtime_str)
+                )),
+            );
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn is_dot_beads_name(p: &Path) -> bool {
+    match file_name_str(p) {
+        Some(n) => n == ".beads",
+        None => false,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn check_routes_targets(beads_dir: &Path, local_routes: Option<&[RouteEntry]>, checks: &mut Vec<CheckItem>) {
+    let Some(routes) = local_routes else {
+        let local_path = beads_dir.join("routes.jsonl");
+        if !local_path.is_file() {
+            push_check(
+                checks,
+                "routes.targets",
+                0,
+                Some("No local or town routes.jsonl present (route targets are optional)".to_string()),
+                None,
+            );
+        } else {
+            push_check(
+                checks,
+                "routes.targets",
+                1,
+                Some("Could not resolve route targets because routes.jsonl is invalid".to_string()),
+                Some(format!("\"path\":{}", json_str(&path_str(&local_path)))),
+            );
+        }
+        return;
+    };
+    let routes_path = beads_dir.join("routes.jsonl");
+    let rp = path_str(&routes_path);
+    let base_dir = match beads_dir.parent() {
+        Some(p) => p,
+        None => beads_dir,
+    };
+    let mut resolved_count = 0usize;
+    let mut unresolved: Vec<String> = Vec::new();
+    for r in routes {
+        if r.path.trim().is_empty() {
+            unresolved.push(format!(
+                "{{\"route_file\":{},\"prefix\":{},\"path\":{},\"reason\":\"empty route path\"}}",
+                json_str(&rp),
+                json_str(&r.prefix),
+                json_str(&r.path)
+            ));
+            continue;
+        }
+        let target = if r.path == "." {
+            base_dir.join(".beads")
+        } else {
+            let p = PathBuf::from(&r.path);
+            let full = if p.is_absolute() { p } else { base_dir.join(p) };
+            if is_dot_beads_name(&full) { full } else { full.join(".beads") }
+        };
+        let resolved = match fs::canonicalize(&target) {
+            Ok(c) => c,
+            Err(_) => target.clone(),
+        };
+        if resolved.is_dir() && is_dot_beads_name(&resolved) {
+            resolved_count = resolved_count.saturating_add(1);
+        } else if !resolved.is_dir() {
+            let reason = format!(
+                "Configuration error: Redirect target not found: {}",
+                path_str(&resolved)
+            );
+            unresolved.push(format!(
+                "{{\"route_file\":{},\"prefix\":{},\"path\":{},\"target\":{},\"reason\":{}}}",
+                json_str(&rp),
+                json_str(&r.prefix),
+                json_str(&r.path),
+                json_str(&path_str(&target)),
+                json_str(&reason)
+            ));
+        } else {
+            let reason = format!(
+                "Configuration error: Redirect target must be a .beads or _beads directory: {}",
+                path_str(&resolved)
+            );
+            unresolved.push(format!(
+                "{{\"route_file\":{},\"prefix\":{},\"path\":{},\"target\":{},\"reason\":{}}}",
+                json_str(&rp),
+                json_str(&r.prefix),
+                json_str(&r.path),
+                json_str(&path_str(&target)),
+                json_str(&reason)
+            ));
+        }
+    }
+    let paths_arr = json_str_array(&[rp]);
+    if unresolved.is_empty() {
+        push_check(
+            checks,
+            "routes.targets",
+            0,
+            Some(format!("{resolved_count} route target(s) resolved cleanly")),
+            Some(format!(
+                "\"paths\":{paths_arr},\"route_count\":{},\"resolved_count\":{resolved_count}",
+                routes.len()
+            )),
+        );
+    } else {
+        let arr = json_raw_array(&unresolved);
+        push_check(
+            checks,
+            "routes.targets",
+            1,
+            Some(format!(
+                "{} route target(s) failed to resolve ({resolved_count} resolved). Update routes.jsonl or the referenced project paths.",
+                unresolved.len()
+            )),
+            Some(format!(
+                "\"paths\":{paths_arr},\"route_count\":{},\"resolved_count\":{resolved_count},\"unresolved_routes\":{arr}",
+                routes.len()
+            )),
+        );
+    }
+}
+
+// ---- JSONL checks + dependency graph audit
+
+#[unconfined]
+#[partial]
+fn check_jsonl_world_writable(jsonl_path: Option<&Path>, checks: &mut Vec<CheckItem>) {
+    let Some(path) = jsonl_path else {
+        push_check(checks, "permissions.jsonl_world_writable", 0, None, None);
+        return;
+    };
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        push_check(checks, "permissions.jsonl_world_writable", 0, None, None);
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        push_check(checks, "permissions.jsonl_world_writable", 0, None, None);
+        return;
+    }
+    let mode = meta.permissions().mode();
+    if (mode & 0o002) != 0 {
+        let mo = octal(mode & 0o777, 1);
+        let p = path_str(path);
+        push_check(
+            checks,
+            "permissions.jsonl_world_writable",
+            1,
+            Some(format!(
+                "{p} is world-writable (mode {mo}); anyone could inject issues that `br sync` reimports"
+            )),
+            Some(format!(
+                "\"path\":{},\"mode_octal\":{},\"remediation\":{}",
+                json_str(&p),
+                json_str(&mo),
+                json_str(&format!("chmod o-w {p}"))
+            )),
+        );
+        return;
+    }
+    push_check(checks, "permissions.jsonl_world_writable", 0, None, None);
+}
+
+#[unconfined]
+#[partial]
+fn check_jsonl_crlf(jsonl_path: Option<&Path>, checks: &mut Vec<CheckItem>) {
+    let Some(path) = jsonl_path else {
+        push_check(checks, "jsonl_crlf", 0, None, None);
+        return;
+    };
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        push_check(checks, "jsonl_crlf", 0, None, None);
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+        push_check(checks, "jsonl_crlf", 0, None, None);
+        return;
+    }
+    let Ok(mut f) = File::open(path) else {
+        push_check(checks, "jsonl_crlf", 0, None, None);
+        return;
+    };
+    let flen = meta.len();
+    let want = if flen < (CRLF_SCAN_PREFIX_BYTES as u64) { flen as usize } else { CRLF_SCAN_PREFIX_BYTES };
+    let mut buf = vec![0u8; want];
+    let Ok(n) = f.read(&mut buf) else {
+        push_check(checks, "jsonl_crlf", 0, None, None);
+        return;
+    };
+    let mut has_crlf = false;
+    let mut i = 0usize;
+    while i.saturating_add(1) < n {
+        if byte_at(&buf, i) == 13 && byte_at(&buf, i.saturating_add(1)) == 10 {
+            has_crlf = true;
+            break;
+        }
+        i = i.saturating_add(1);
+    }
+    if has_crlf {
+        let p = path_str(path);
+        push_check(
+            checks,
+            "jsonl_crlf",
+            1,
+            Some(format!(
+                "{p} contains CRLF line endings (scanned first {n} bytes); git diff and streaming JSONL parsers may misbehave"
+            )),
+            Some(format!(
+                "\"path\":{},\"scanned_bytes\":{n},\"remediation\":\"Convert line endings to LF for the selected JSONL export\"",
+                json_str(&p)
+            )),
+        );
+    } else {
+        push_check(checks, "jsonl_crlf", 0, None, None);
+    }
+}
+
+#[unconfined]
+#[partial]
+fn check_jsonl_bom(jsonl_path: Option<&Path>, checks: &mut Vec<CheckItem>) {
+    let Some(path) = jsonl_path else {
+        push_check(checks, "jsonl_bom", 0, None, None);
+        return;
+    };
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        push_check(checks, "jsonl_bom", 0, None, None);
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() < 3 {
+        push_check(checks, "jsonl_bom", 0, None, None);
+        return;
+    }
+    let Ok(mut f) = File::open(path) else {
+        push_check(checks, "jsonl_bom", 0, None, None);
+        return;
+    };
+    let mut head = [0u8; 3];
+    if f.read_exact(&mut head).is_ok() && byte_at(&head, 0) == 0xEF && byte_at(&head, 1) == 0xBB && byte_at(&head, 2) == 0xBF {
+        let p = path_str(path);
+        push_check(
+            checks,
+            "jsonl_bom",
+            1,
+            Some(format!(
+                "{p} starts with a UTF-8 BOM (0xEF 0xBB 0xBF); JSONL parsers will fail on the first record"
+            )),
+            Some(format!(
+                "\"path\":{},\"remediation\":\"`br doctor --repair` strips the BOM when the selected JSONL is inside the workspace; otherwise strip it manually\"",
+                json_str(&p)
+            )),
+        );
+    } else {
+        push_check(checks, "jsonl_bom", 0, None, None);
+    }
+}
+
+#[unconfined]
+#[partial]
+fn check_jsonl_eof_newline(jsonl_path: Option<&Path>, checks: &mut Vec<CheckItem>) {
+    let Some(path) = jsonl_path else {
+        push_check(checks, "jsonl_eof_newline", 0, None, None);
+        return;
+    };
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        push_check(checks, "jsonl_eof_newline", 0, None, None);
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+        push_check(checks, "jsonl_eof_newline", 0, None, None);
+        return;
+    }
+    let Ok(mut f) = File::open(path) else {
+        push_check(checks, "jsonl_eof_newline", 0, None, None);
+        return;
+    };
+    if f.seek(SeekFrom::End(-1)).is_err() {
+        push_check(checks, "jsonl_eof_newline", 0, None, None);
+        return;
+    }
+    let mut last = [0u8; 1];
+    if f.read_exact(&mut last).is_err() || byte_at(&last, 0) == 10 {
+        push_check(checks, "jsonl_eof_newline", 0, None, None);
+    } else {
+        let p = path_str(path);
+        push_check(
+            checks,
+            "jsonl_eof_newline",
+            1,
+            Some(format!("{p} does not end with a newline; line-oriented tools may skip the last record")),
+            Some(format!(
+                "\"path\":{},\"last_byte\":{},\"remediation\":\"`br doctor --repair` will append a single newline when the selected JSONL is inside the workspace; otherwise append one manually\"",
+                json_str(&p),
+                byte_at(&last, 0)
+            )),
+        );
+    }
+}
+
+#[unconfined]
+#[partial]
+fn check_jsonl_size(jsonl_path: Option<&Path>, checks: &mut Vec<CheckItem>) {
+    let Some(path) = jsonl_path else {
+        push_check(checks, "jsonl_size", 0, None, None);
+        return;
+    };
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        push_check(checks, "jsonl_size", 0, None, None);
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        push_check(checks, "jsonl_size", 0, None, None);
+        return;
+    }
+    let bytes = meta.len();
+    if bytes > JSONL_OVERSIZED_THRESHOLD_BYTES {
+        let p = path_str(path);
+        push_check(
+            checks,
+            "jsonl_size",
+            1,
+            Some(format!(
+                "{p} is {} MB (>{} MB threshold); flushes will be slow and may pressure low-RAM hosts",
+                bytes / (1024 * 1024),
+                JSONL_OVERSIZED_THRESHOLD_BYTES / (1024 * 1024)
+            )),
+            Some(format!(
+                "\"path\":{},\"size_bytes\":{bytes},\"threshold_bytes\":{JSONL_OVERSIZED_THRESHOLD_BYTES},\"remediation\":\"Close stale issues, archive old comments, or split the workspace\"",
+                json_str(&p)
+            )),
+        );
+    } else {
+        push_check(checks, "jsonl_size", 0, None, None);
+    }
+}
+
+#[unconfined]
+#[partial]
+fn check_jsonl_duplicate_ids(jsonl_path: Option<&Path>, checks: &mut Vec<CheckItem>) {
+    let Some(path) = jsonl_path else {
+        push_check(checks, "jsonl.duplicate_ids", 0, None, None);
+        return;
+    };
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        push_check(checks, "jsonl.duplicate_ids", 0, None, None);
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+        push_check(checks, "jsonl.duplicate_ids", 0, None, None);
+        return;
+    }
+    let Ok(bytes) = fs::read(path) else {
+        push_check(checks, "jsonl.duplicate_ids", 0, None, None);
+        return;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        push_check(checks, "jsonl.duplicate_ids", 0, None, None);
+        return;
+    };
+    let mut counts: HashMap<String, u64> = HashMap::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(tokens) = scan(line.as_bytes()) {
+            if is_json(&tokens) {
+                let is_obj = match tokens.first() {
+                    Some(Token::Mark(123)) => true,
+                    _ => false,
+                };
+                if is_obj {
+                    let parts = parts_of(&tokens);
+                    if let [Token::Text(id_bytes)] = find(b"id", &parts) {
+                        if !id_bytes.is_empty() {
+                            let id = String::from_utf8_lossy(id_bytes.as_slice()).into_owned();
+                            let prev = match counts.get(&id) {
+                                Some(&c) => c,
+                                None => 0,
+                            };
+                            counts.insert(id, prev.saturating_add(1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut dup_ids: Vec<String> = Vec::new();
+    let mut total = 0u64;
+    for (id, c) in counts {
+        if c > 1 {
+            dup_ids.push(id);
+            total = total.saturating_add(c);
+        }
+    }
+    if dup_ids.is_empty() {
+        push_check(checks, "jsonl.duplicate_ids", 0, None, None);
+        return;
+    }
+    sort_strings(&mut dup_ids);
+    let mut sample: Vec<String> = Vec::new();
+    for id in &dup_ids {
+        if sample.len() >= 5 {
+            break;
+        }
+        sample.push(id.clone());
+    }
+    let p = path_str(path);
+    push_check(
+        checks,
+        "jsonl.duplicate_ids",
+        1,
+        Some(format!(
+            "{p} contains {} duplicate id(s) across {total} record(s); usually an unresolved merge artifact",
+            dup_ids.len()
+        )),
+        Some(format!(
+            "\"path\":{},\"distinct_duplicate_ids\":{},\"total_duplicate_records\":{total},\"sample_duplicate_ids\":{},\"remediation\":\"If SQLite is authoritative, run `br sync --flush-only` to regenerate JSONL; if JSONL is authoritative, edit out stale duplicate records before import/rebuild\"",
+            json_str(&p),
+            dup_ids.len(),
+            json_str_array(&sample)
+        )),
+    );
+}
+
+#[unconfined]
+#[partial]
+fn check_sync_jsonl_path(jsonl_path: &Path, beads_dir: &Path, checks: &mut Vec<CheckItem>) -> Result<(), ()> {
+    let p = path_str(jsonl_path);
+    let bd = path_str(beads_dir);
+    let Ok(meta) = fs::symlink_metadata(jsonl_path) else {
+        return Err(());
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(());
+    }
+    let Ok(canon_p) = fs::canonicalize(jsonl_path) else { return Err(()) };
+    let Ok(canon_bd) = fs::canonicalize(beads_dir) else { return Err(()) };
+    if !canon_p.starts_with(&canon_bd) || !p.ends_with(".jsonl") {
+        return Err(());
+    }
+    push_check(
+        checks,
+        "sync_jsonl_path",
+        0,
+        Some("JSONL path is within sync allowlist".to_string()),
+        Some(format!("\"path\":{},\"beads_dir\":{}", json_str(&p), json_str(&bd))),
+    );
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn check_sync_conflict_markers(jsonl_path: &Path, checks: &mut Vec<CheckItem>) {
+    if !jsonl_path.exists() {
+        return;
+    }
+    let Ok(bytes) = fs::read(jsonl_path) else {
+        return;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return;
+    };
+    let mut marker_objs: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    let mut line_no = 0usize;
+    for raw in text.lines() {
+        line_no = line_no.saturating_add(1);
+        let line = match raw.strip_suffix('\r') {
+            Some(l) => l,
+            None => raw,
+        };
+        let found = if let Some(branch) = line.strip_prefix("<<<<<<<") {
+            Some(("Start", branch.trim()))
+        } else if line.starts_with("=======") {
+            Some(("Separator", ""))
+        } else if let Some(branch) = line.strip_prefix(">>>>>>>") {
+            Some(("End", branch.trim()))
+        } else {
+            None
+        };
+        if let Some((kind, branch)) = found {
+            total = total.saturating_add(1);
+            if marker_objs.len() < 5 {
+                marker_objs.push(format!(
+                    "{{\"line\":{line_no},\"type\":{},\"branch\":{}}}",
+                    json_str(kind),
+                    json_str(branch)
+                ));
+            }
+        }
+    }
+    if total == 0 {
+        push_check(
+            checks,
+            "sync_conflict_markers",
+            0,
+            Some("No merge conflict markers found".to_string()),
+            None,
+        );
+    } else {
+        let preview = json_raw_array(&marker_objs);
+        push_check(
+            checks,
+            "sync_conflict_markers",
+            2,
+            Some(format!("Found {total} merge conflict marker(s) in JSONL")),
+            Some(format!(
+                "\"path\":{},\"count\":{total},\"markers_preview\":{preview},\"remediation\":\"Resolve git merge conflicts in the JSONL file before running sync\"",
+                json_str(&path_str(jsonl_path))
+            )),
+        );
+    }
+}
+
+#[unconfined]
+#[partial]
+fn check_jsonl_parse(jsonl_path: &Path, checks: &mut Vec<CheckItem>) -> Result<bool, ()> {
+    let Ok(bytes) = fs::read(jsonl_path) else {
+        return Err(());
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Err(());
+    };
+    let mut record_count = 0usize;
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut preview: Vec<String> = Vec::new();
+    let mut line_nums: Vec<String> = Vec::new();
+    let mut examples: Vec<String> = Vec::new();
+    let mut invalid_count = 0usize;
+    let mut line_no = 0usize;
+    for raw in text.lines() {
+        line_no = line_no.saturating_add(1);
+        let line = match raw.strip_suffix('\r') {
+            Some(l) => l,
+            None => raw,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        record_count = record_count.saturating_add(1);
+        let err_msg = if line_no == 1 && starts(b"\xEF\xBB\xBF", line.as_bytes()) {
+            Some("expected value at line 1 column 1".to_string())
+        } else if trimmed.starts_with("<<<<<<<") || trimmed.starts_with("=======") || trimmed.starts_with(">>>>>>>") {
+            Some("expected value at line 1 column 1".to_string())
+        } else {
+            let Ok(parsed) = issues::read(trimmed.as_bytes()) else {
+                return Err(());
+            };
+            let Some(first) = parsed.first() else {
+                return Err(());
+            };
+            let id = String::from_utf8_lossy(&first.id).into_owned();
+            if seen_ids.contains(&id) {
+                Some(format!("Duplicate issue id '{id}'"))
+            } else {
+                seen_ids.insert(id);
+                None
+            }
+        };
+        if let Some(msg) = err_msg {
+            invalid_count = invalid_count.saturating_add(1);
+            if preview.len() < 10 {
+                preview.push(format!("line {line_no}: {msg}"));
+                line_nums.push(format!("{line_no}"));
+                examples.push(format!("{{\"line\":{line_no},\"error\":{}}}", json_str(&msg)));
+            }
+        }
+    }
+    let p = path_str(jsonl_path);
+    if invalid_count == 0 {
+        push_check(
+            checks,
+            "jsonl.parse",
+            0,
+            Some(format!("Parsed {record_count} records")),
+            Some(format!("\"path\":{},\"records\":{record_count}", json_str(&p))),
+        );
+        Ok(true)
+    } else {
+        push_check(
+            checks,
+            "jsonl.parse",
+            2,
+            Some(format!(
+                "Malformed or invalid issue records: {invalid_count} ({})",
+                join_strings(&preview, "; ")
+            )),
+            Some(format!(
+                "\"path\":{},\"records\":{record_count},\"invalid_lines\":{},\"invalid_count\":{invalid_count},\"invalid_examples\":{}",
+                json_str(&p),
+                json_raw_array(&line_nums),
+                json_raw_array(&examples)
+            )),
+        );
+        Ok(false)
+    }
+}
+
+#[derive(Drop)]
+struct GraphIssue {
+    id: String,
+    status: String,
+    kind: String,
+    pinned: bool,
+    template: bool,
+    ephemeral: bool,
+    defer_secs: u64,
+    bonds: Vec<(String, String)>,
+}
+
+#[unconfined]
+#[partial]
+fn is_term_status(s: &str) -> bool {
+    s == "closed" || s == "tombstone"
+}
+
+#[unconfined]
+#[partial]
+fn is_forward_blocking_kind(k: &str) -> bool {
+    k == "blocks" || k == "conditional-blocks" || k == "waits-for"
+}
+
+#[unconfined]
+#[partial]
+fn raw_graph_extras(bytes: &[u8]) -> HashMap<String, (bool, Vec<(String, String)>)> {
+    let mut extras: HashMap<String, (bool, Vec<(String, String)>)> = HashMap::new();
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return extras;
+    };
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(tokens) = scan(trimmed.as_bytes()) else {
+            continue;
+        };
+        let parts = parts_of(&tokens);
+        let id = String::from_utf8_lossy(text_in(b"id", &parts)).into_owned();
+        if id.is_empty() {
+            continue;
+        }
+        let ephemeral = flag_in(b"ephemeral", &parts);
+        let mut raw_bonds: Vec<(String, String)> = Vec::new();
+        for dep in issues::deps_in(&parts) {
+            let target = String::from_utf8_lossy(text_in(b"depends_on_id", &dep)).into_owned();
+            let kind = String::from_utf8_lossy(&issues::kind_shown(lowered(text_in(b"type", &dep)))).into_owned();
+            raw_bonds.push((target, kind));
+        }
+        extras.insert(id, (ephemeral, raw_bonds));
+    }
+    extras
+}
+
+#[unconfined]
+#[partial]
+fn check_dependency_graph_jsonl(jsonl_path: &Path, now_secs: u64, checks: &mut Vec<CheckItem>) {
+    let Ok(bytes) = fs::read(jsonl_path) else { return };
+    let Ok(parsed) = issues::read(&bytes) else { return };
+    let mut extras = raw_graph_extras(&bytes);
+    let mut g_issues: Vec<GraphIssue> = Vec::new();
+    for it in &parsed {
+        let id = String::from_utf8_lossy(&it.id).into_owned();
+        let (ephemeral, bonds) = match extras.remove(&id) {
+            Some(v) => v,
+            None => {
+                let mut fb: Vec<(String, String)> = Vec::new();
+                for b in &it.bonds {
+                    fb.push((
+                        String::from_utf8_lossy(&b.target).into_owned(),
+                        String::from_utf8_lossy(&b.kind).into_owned(),
+                    ));
+                }
+                (it.wisp, fb)
+            }
+        };
+        let defer_secs = it.defer.saturating_sub(865565 * 86400);
+        g_issues.push(GraphIssue {
+            id,
+            status: String::from_utf8_lossy(&it.status).into_owned(),
+            kind: String::from_utf8_lossy(&it.kind).into_owned(),
+            pinned: it.pinned,
+            template: it.template,
+            ephemeral,
+            defer_secs,
+            bonds,
+        });
+    }
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut idx = 0usize;
+    for gi in &g_issues {
+        by_id.insert(gi.id.clone(), idx);
+        idx = idx.saturating_add(1);
+    }
+    let mut children_by_parent: HashMap<String, Vec<String>> = HashMap::new();
+    for gi in &g_issues {
+        for (target, kind) in &gi.bonds {
+            if kind == "parent-child" && !gi.id.starts_with("external:") && !target.starts_with("external:") {
+                let mut list = match children_by_parent.remove(target) {
+                    Some(v) => v,
+                    None => Vec::new(),
+                };
+                list.push(gi.id.clone());
+                children_by_parent.insert(target.clone(), list);
+            }
+        }
+    }
+    let mut gated: HashSet<String> = HashSet::new();
+    for gi in &g_issues {
+        let mut direct = false;
+        for (target, kind) in &gi.bonds {
+            if is_forward_blocking_kind(kind) && target != &gi.id {
+                if target.starts_with("external:") {
+                    direct = true;
+                } else if let Some(&ti) = by_id.get(target) {
+                    if let Some(t_issue) = g_issues.get(ti) {
+                        if !is_term_status(&t_issue.status) && !t_issue.template {
+                            direct = true;
+                        }
+                    }
+                }
+            }
+        }
+        if direct {
+            gated.insert(gi.id.clone());
+        }
+    }
+    let mut queue: Vec<String> = Vec::new();
+    for id in &gated {
+        queue.push(id.clone());
+    }
+    while let Some(pid) = queue.pop() {
+        if let Some(children) = children_by_parent.get(&pid) {
+            for cid in children {
+                if gated.insert(cid.clone()) {
+                    queue.push(cid.clone());
+                }
+            }
+        }
+    }
+    for (pid, children) in &children_by_parent {
+        if let Some(&pi) = by_id.get(pid) {
+            if let Some(p_issue) = g_issues.get(pi) {
+                if p_issue.kind == "epic" {
+                    let mut has_open_child = false;
+                    for cid in children {
+                        if let Some(&ci) = by_id.get(cid) {
+                            if let Some(c_issue) = g_issues.get(ci) {
+                                if !is_term_status(&c_issue.status) && !c_issue.template {
+                                    has_open_child = true;
+                                }
+                            }
+                        }
+                    }
+                    if has_open_child {
+                        gated.insert(pid.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut dead_edge_objs: Vec<String> = Vec::new();
+    let mut dangling_ids: Vec<String> = Vec::new();
+    let mut fu_ids: Vec<String> = Vec::new();
+    let mut fu_ready: Vec<String> = Vec::new();
+    let mut fu_excluded_objs: Vec<String> = Vec::new();
+    let mut fu_stale_blocked: Vec<String> = Vec::new();
+
+    for gi in &g_issues {
+        if is_term_status(&gi.status) || gi.status == "draft" {
+            continue;
+        }
+        let mut targets: Vec<&str> = Vec::new();
+        for (target, kind) in &gi.bonds {
+            if is_forward_blocking_kind(kind) && target != &gi.id {
+                targets.push(target.as_str());
+            }
+        }
+        if targets.is_empty() {
+            continue;
+        }
+        let mut satisfied: Vec<&str> = Vec::new();
+        let mut dangling: Vec<&str> = Vec::new();
+        let mut live_count = 0usize;
+        for &t in &targets {
+            if t.starts_with("external:") {
+                live_count = live_count.saturating_add(1);
+            } else if let Some(&ti) = by_id.get(t) {
+                if let Some(t_issue) = g_issues.get(ti) {
+                    if is_term_status(&t_issue.status) {
+                        satisfied.push(t);
+                    } else if t_issue.template {
+                        // NonGating
+                    } else {
+                        live_count = live_count.saturating_add(1);
+                    }
+                }
+            } else {
+                dangling.push(t);
+            }
+        }
+        if !satisfied.is_empty() || !dangling.is_empty() {
+            let mut dead: Vec<&str> = Vec::new();
+            for &s in &satisfied {
+                dead.push(s);
+            }
+            for &d in &dangling {
+                dead.push(d);
+            }
+            dead_edge_objs.push(format!(
+                "{{\"id\":{},\"dead_blockers\":{},\"satisfied_blockers\":{},\"dangling_blockers\":{}}}",
+                json_str(&gi.id),
+                json_str_slice_array(&dead),
+                json_str_slice_array(&satisfied),
+                json_str_slice_array(&dangling)
+            ));
+            if !dangling.is_empty() {
+                dangling_ids.push(gi.id.clone());
+            }
+        }
+        if live_count == 0 {
+            fu_ids.push(gi.id.clone());
+            let mut reasons: Vec<&str> = Vec::new();
+            let mut stale_b = false;
+            if gi.status == "in_progress" {
+                reasons.push("claimed (status in_progress)");
+            } else if gi.status == "blocked" {
+                stale_b = true;
+            } else if gi.status == "deferred" {
+                reasons.push("status deferred");
+            } else if gi.status == "pinned" {
+                reasons.push("status pinned");
+            } else if gi.status != "open" {
+                reasons.push("custom status");
+            }
+            if gi.defer_secs > now_secs {
+                reasons.push("defer_until in the future");
+            }
+            if gi.pinned {
+                reasons.push("pinned");
+            }
+            if gi.ephemeral {
+                reasons.push("ephemeral");
+            }
+            if gi.id.contains("-wisp-") {
+                reasons.push("wisp");
+            }
+            if gi.template {
+                reasons.push("template");
+            }
+            let h_gated = gated.contains(&gi.id);
+            if h_gated {
+                reasons.push("blocked through the parent-child hierarchy");
+            }
+            stale_b = stale_b && !h_gated && !gi.template;
+            if stale_b {
+                fu_stale_blocked.push(gi.id.clone());
+            } else if reasons.is_empty() {
+                fu_ready.push(gi.id.clone());
+            } else {
+                fu_excluded_objs.push(format!(
+                    "{{\"id\":{},\"reasons\":{}}}",
+                    json_str(&gi.id),
+                    json_str_slice_array(&reasons)
+                ));
+            }
+        }
+    }
+
+    if dead_edge_objs.is_empty() {
+        push_check(checks, "dep.dead_closed_blocking_edges", 0, None, None);
+    } else {
+        let arr = json_raw_array(&dead_edge_objs);
+        if dangling_ids.is_empty() {
+            push_check(
+                checks,
+                "dep.dead_closed_blocking_edges",
+                0,
+                Some(format!(
+                    "{} open issue(s) have blocking edges whose blockers are closed (satisfied dependencies — the normal result of completing work)",
+                    dead_edge_objs.len()
+                )),
+                Some(format!(
+                    "\"count\":{},\"issues\":{arr},\"dangling_count\":0,\"note\":\"Satisfied edges record completed dependencies and need no action; removing them would delete dependency history.\"",
+                    dead_edge_objs.len()
+                )),
+            );
+        } else {
+            push_check(
+                checks,
+                "dep.dead_closed_blocking_edges",
+                1,
+                Some(format!(
+                    "{} open issue(s) have dangling blocking edges (blocker absent from JSONL): {}",
+                    dangling_ids.len(),
+                    join_strings(&dangling_ids, ", ")
+                )),
+                Some(format!(
+                    "\"count\":{},\"issues\":{arr},\"dangling_count\":{},\"remediation\":\"Remove or update the dangling `blocks`/dependency edges (e.g. `br dep remove`) so each blocker reflects an existing issue. Edges whose blockers are merely closed (`satisfied_blockers`) are history and should be left alone.\"",
+                    dead_edge_objs.len(),
+                    dangling_ids.len()
+                )),
+            );
+        }
+    }
+
+    if fu_ids.is_empty() {
+        push_check(checks, "dep.fully_unblocked_open", 0, None, None);
+    } else {
+        let ex_arr = json_raw_array(&fu_excluded_objs);
+        let base_det = format!(
+            "\"count\":{},\"issues\":{},\"ready\":{},\"excluded\":{ex_arr},\"stale_blocked\":{}",
+            fu_ids.len(),
+            json_str_array(&fu_ids),
+            json_str_array(&fu_ready),
+            json_str_array(&fu_stale_blocked)
+        );
+        if fu_stale_blocked.is_empty() {
+            push_check(
+                checks,
+                "dep.fully_unblocked_open",
+                0,
+                Some(format!(
+                    "{} open issue(s) have all blockers completed ({} ready to work, {} deliberately excluded from ready)",
+                    fu_ids.len(),
+                    fu_ready.len(),
+                    fu_excluded_objs.len()
+                )),
+                Some(base_det),
+            );
+        } else {
+            push_check(
+                checks,
+                "dep.fully_unblocked_open",
+                1,
+                Some(format!(
+                    "{} open issue(s) still have status `blocked` although every blocker is closed or absent and no parent-child blocker gates them: {}",
+                    fu_stale_blocked.len(),
+                    join_strings(&fu_stale_blocked, ", ")
+                )),
+                Some(format!(
+                    "{base_det},\"remediation\":\"These issues have status `blocked` but no live blocker or parent-child gate remains — update their status (e.g. `br update <id> --status open`) so they surface as ready.\""
+                )),
+            );
+        }
+    }
+}
+
+// ---- DB-missing checks (`wal_size`, recovery artifacts, foreign debris, `db.sidecars`, `db.exists`)
+
+#[unconfined]
+#[partial]
+fn db_prefix_str(db_path: &Path) -> String {
+    match file_name_str(db_path) {
+        Some(n) => n,
+        None => "beads.db".to_string(),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn recovery_artifacts_for_db(beads_dir: &Path, db_path: &Path) -> Vec<PathBuf> {
+    let prefix = db_prefix_str(db_path);
+    let bad_prefix = format!("{prefix}.bad_");
+    let mut out: Vec<PathBuf> = Vec::new();
+    let rec_dir = beads_dir.join(".br_recovery");
+    if rec_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&rec_dir) {
+            for entry in entries {
+                if let Ok(entry) = entry {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with(prefix.as_str()) {
+                        out.push(entry.path());
+                    }
+                }
+            }
+        }
+    }
+    let db_parent = match db_path.parent() {
+        Some(p) => p,
+        None => beads_dir,
+    };
+    if let Ok(entries) = fs::read_dir(db_parent) {
+        for entry in entries {
+            if let Ok(entry) = entry {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(bad_prefix.as_str()) {
+                    out.push(entry.path());
+                }
+            }
+        }
+    }
+    sort_paths(&mut out);
+    dedup_sorted_paths(&mut out);
+    out
+}
+
+#[unconfined]
+#[partial]
+fn check_recovery_and_debris(beads_dir: &Path, db_path: &Path, now: write::Moment, checks: &mut Vec<CheckItem>) -> Result<(), ()> {
+    let artifacts = recovery_artifacts_for_db(beads_dir, db_path);
+    let prefix = db_prefix_str(db_path);
+    let marker_prefix = format!("{prefix}.");
+    for p in &artifacts {
+        if let Some(name) = file_name_str(p) {
+            if name.starts_with(marker_prefix.as_str()) && name.ends_with(".verification-failed.json") {
+                return Err(());
+            }
+        }
+    }
+    if artifacts.is_empty() {
+        push_check(checks, "db.recovery_artifacts", 0, None, None);
+    } else {
+        let mut disp: Vec<String> = Vec::new();
+        for p in &artifacts {
+            disp.push(path_str(p));
+        }
+        push_check(
+            checks,
+            "db.recovery_artifacts",
+            1,
+            Some(format!("Preserved recovery artifacts remain for this database family ({} item(s))", disp.len())),
+            Some(format!("\"artifacts\":{}", json_str_array(&disp))),
+        );
+    }
+    let ttl_secs = RECOVERY_AGED_TTL_DAYS.saturating_mul(86400);
+    let mut aged: Vec<String> = Vec::new();
+    for p in &artifacts {
+        if let Ok(meta) = fs::metadata(p) {
+            if age_gt_secs(&meta, now, ttl_secs) {
+                aged.push(path_str(p));
+            }
+        }
+    }
+    if aged.is_empty() {
+        push_check(checks, "db.recovery_artifacts.aged", 0, None, None);
+    } else {
+        push_check(
+            checks,
+            "db.recovery_artifacts.aged",
+            1,
+            Some(format!(
+                "{} recovery artifact(s) older than {RECOVERY_AGED_TTL_DAYS} days — eligible for quarantine via --repair",
+                aged.len()
+            )),
+            Some(format!("\"artifacts\":{},\"ttl_days\":{RECOVERY_AGED_TTL_DAYS}", json_str_array(&aged))),
+        );
+    }
+    let mut f_dirs: Vec<String> = Vec::new();
+    let mut f_files: Vec<String> = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut truncated = false;
+    let mut budget = FOREIGN_DEBRIS_SCAN_LIMIT;
+    let rebuild_prefix = format!("{prefix}.rebuild_");
+    if let Ok(entries) = fs::read_dir(beads_dir) {
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() && !name.starts_with(".br_") && (name.starts_with("recovery") || name.starts_with("snapshot") || name.starts_with(".beads_snap")) {
+                let mut stack = vec![entry.path()];
+                while let Some(dir) = stack.pop() {
+                    if let Ok(inner) = fs::read_dir(&dir) {
+                        for child in inner {
+                            let Ok(child) = child else { continue };
+                            if budget == 0 {
+                                truncated = true;
+                                break;
+                            }
+                            budget = budget.saturating_sub(1);
+                            if let Ok(cft) = child.file_type() {
+                                if cft.is_dir() {
+                                    stack.push(child.path());
+                                } else if cft.is_file() {
+                                    let len = match child.metadata() {
+                                        Ok(m) => m.len(),
+                                        Err(_) => 0,
+                                    };
+                                    total_bytes = total_bytes.saturating_add(len);
+                                }
+                            }
+                        }
+                    }
+                }
+                f_dirs.push(path_str(&entry.path()));
+            } else if ft.is_file() && name.starts_with(rebuild_prefix.as_str()) {
+                let len = match entry.metadata() {
+                    Ok(m) => m.len(),
+                    Err(_) => 0,
+                };
+                total_bytes = total_bytes.saturating_add(len);
+                f_files.push(path_str(&entry.path()));
+            }
+        }
+    }
+    sort_strings(&mut f_dirs);
+    sort_strings(&mut f_files);
+    if f_dirs.is_empty() && f_files.is_empty() {
+        push_check(checks, "db.foreign_recovery_debris", 0, None, None);
+    } else {
+        let approx = if truncated { "at least " } else { "" };
+        let tenths = total_bytes.saturating_mul(10).saturating_add(524288) / 1048576;
+        let mb_whole = tenths / 10;
+        let mb_frac = tenths % 10;
+        let dir_word = if f_dirs.len() == 1 { "y" } else { "ies" };
+        let count_all = f_dirs.len().saturating_add(f_files.len());
+        push_check(
+            checks,
+            "db.foreign_recovery_debris",
+            0,
+            Some(format!(
+                "{count_all} foreign recovery artifact(s) in .beads/ were not created by br ({} director{dir_word}, {} file(s), {approx}{mb_whole}.{mb_frac} MB); br will not remove them",
+                f_dirs.len(),
+                f_files.len()
+            )),
+            Some(format!(
+                "\"directories\":{},\"files\":{},\"bytes\":{total_bytes},\"bytes_are_lower_bound\":{},\"remediation\":\"Inspect with `du -sh .beads/*` and remove what you no longer need. br never created these and will not delete them.\",\"finding_id\":\"fm-state_files-recovery-artifacts-orphaned\"",
+                json_str_array(&f_dirs),
+                json_str_array(&f_files),
+                if truncated { "true" } else { "false" }
+            )),
+        );
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PathKind {
+    Missing,
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+
+#[unconfined]
+#[partial]
+fn path_kind(p: &Path) -> PathKind {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_symlink() => PathKind::Symlink,
+        Ok(m) if m.is_file() => PathKind::File,
+        Ok(m) if m.is_dir() => PathKind::Directory,
+        Ok(_) => PathKind::Other,
+        Err(_) => PathKind::Missing,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn kind_desc(k: PathKind) -> &'static str {
+    match k {
+        PathKind::Missing => "missing",
+        PathKind::File => "regular file",
+        PathKind::Directory => "directory",
+        PathKind::Symlink => "symlink",
+        PathKind::Other => "special filesystem entry",
+    }
+}
+
+#[unconfined]
+#[partial]
+fn check_database_sidecars_missing_db(db_path: &Path, checks: &mut Vec<CheckItem>) {
+    let db_k = path_kind(db_path);
+    let wal_p = sidecar_path(db_path, "-wal");
+    let shm_p = sidecar_path(db_path, "-shm");
+    let jrn_p = sidecar_path(db_path, "-journal");
+    let wal_k = path_kind(&wal_p);
+    let shm_k = path_kind(&shm_p);
+    let jrn_k = path_kind(&jrn_p);
+
+    let mut findings: Vec<String> = Vec::new();
+    let mut info: Vec<String> = Vec::new();
+    let mut quarantine: Vec<String> = Vec::new();
+
+    for (p, k, label) in [(&wal_p, wal_k, "WAL"), (&shm_p, shm_k, "SHM"), (&jrn_p, jrn_k, "rollback journal")] {
+        if k != PathKind::Missing && db_k != PathKind::File {
+            quarantine.push(path_str(p));
+        }
+        if k != PathKind::Missing && k != PathKind::File {
+            findings.push(format!("{label} sidecar at {} is a {} instead of a regular file", path_str(p), kind_desc(k)));
+            quarantine.push(path_str(p));
+        }
+    }
+    if wal_k == PathKind::File && shm_k == PathKind::Missing {
+        info.push(format!(
+            "WAL sidecar exists without a matching SHM sidecar at {} (expected for frankensqlite)",
+            path_str(&wal_p)
+        ));
+    }
+    if shm_k == PathKind::File && wal_k == PathKind::Missing {
+        findings.push(format!("SHM sidecar exists without a matching WAL sidecar at {}", path_str(&shm_p)));
+        quarantine.push(path_str(&shm_p));
+    }
+    if db_k != PathKind::File && (wal_k != PathKind::Missing || shm_k != PathKind::Missing || jrn_k != PathKind::Missing) {
+        findings.push(format!(
+            "Database sidecars exist even though the primary database at {} is a {}",
+            path_str(db_path),
+            kind_desc(db_k)
+        ));
+    }
+    sort_strings(&mut quarantine);
+    dedup_sorted_strings(&mut quarantine);
+    if let Some(first_f) = findings.first() {
+        push_check(
+            checks,
+            "db.sidecars",
+            2,
+            Some(first_f.clone()),
+            Some(format!(
+                "\"findings\":{},\"quarantine_candidates\":{}",
+                json_str_array(&findings),
+                json_str_array(&quarantine)
+            )),
+        );
+    } else if let Some(first_i) = info.first() {
+        push_check(
+            checks,
+            "db.sidecars",
+            0,
+            Some(first_i.clone()),
+            Some(format!("\"findings\":{}", json_str_array(&info))),
+        );
+    } else {
+        push_check(checks, "db.sidecars", 0, None, None);
+    }
+}
+
+#[unconfined]
+#[partial]
+fn check_wal_oversized(db_path: &Path, checks: &mut Vec<CheckItem>) {
+    let wal_p = sidecar_path(db_path, "-wal");
+    let Ok(meta) = fs::symlink_metadata(&wal_p) else {
+        push_check(checks, "wal_size", 0, None, None);
+        return;
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        push_check(checks, "wal_size", 0, None, None);
+        return;
+    }
+    let bytes = meta.len();
+    if bytes > WAL_OVERSIZED_BYTES {
+        let p = path_str(&wal_p);
+        push_check(
+            checks,
+            "wal_size",
+            1,
+            Some(format!(
+                "{p} is {}MB (>{}MB threshold); SQLite auto-checkpoint may be blocked by a long-running read snapshot",
+                bytes / (1024 * 1024),
+                WAL_OVERSIZED_BYTES / (1024 * 1024)
+            )),
+            Some(format!(
+                "\"path\":{},\"size_bytes\":{bytes},\"threshold_bytes\":{WAL_OVERSIZED_BYTES},\"remediation\":\"Run `br doctor --repair --only fm-state_files-wal-oversized` or manually run `PRAGMA wal_checkpoint(TRUNCATE)` against the selected SQLite database\"",
+                json_str(&p)
+            )),
+        );
+    } else {
+        push_check(checks, "wal_size", 0, None, None);
+    }
+}
+
+#[unconfined]
+#[partial]
+fn lock_file_at(path: &Path) -> Option<File> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.file_type().is_file() {
+            return None;
+        }
+    }
+    let file = OpenOptions::new().read(true).write(true).create(true).open(path).ok()?;
+    if file.try_lock().is_ok() { Some(file) } else { None }
+}
+
+#[unconfined]
+#[partial]
+fn db_write_lock_path(beads_dir: &Path, db_name: &str) -> Option<PathBuf> {
+    let folder = fs::canonicalize(beads_dir).ok()?;
+    let mut key = b"beads-rust-database-write-authority-v1\0".to_vec();
+    key.extend_from_slice(folder.as_os_str().as_bytes());
+    key.push(47);
+    key.extend_from_slice(db_name.as_bytes());
+    let digest = String::from_utf8(write::sha256(&key).get(..24)?.to_vec()).ok()?;
+    Some(beads_dir.join(format!(".br-db-write-{digest}.lock")))
+}
+
+#[unconfined]
+#[partial]
+fn env_nonempty(name: &str) -> bool {
+    match env::var_os(name) {
+        Some(v) => v.as_bytes().len() != 0,
+        None => false,
+    }
+}
+
+#[derive(Drop)]
+struct DoctorFlags {
+    is_json: bool,
+    is_quiet: bool,
+    no_db: bool,
+    no_color: bool,
+    is_quick: bool,
+    asked_now: Option<write::Moment>,
+    mutating: bool,
+    unsupported: bool,
+}
+
+#[unconfined]
+#[partial]
+fn parse_doctor_flags(line: &Line) -> DoctorFlags {
+    let mut f = DoctorFlags {
+        is_json: false,
+        is_quiet: false,
+        no_db: false,
+        no_color: false,
+        is_quick: false,
+        asked_now: None,
+        mutating: false,
+        unsupported: false,
+    };
+    let mut at = 0usize;
+    while let Some(one) = line.given.get(at) {
+        at = at.saturating_add(1);
+        match one.opt.key {
+            Key::Json | Key::Robot => f.is_json = true,
+            Key::Quiet => f.is_quiet = true,
+            Key::NoDb => f.no_db = true,
+            Key::NoColor => f.no_color = true,
+            Key::Now => {
+                if let Some((seconds, nanos)) = crate::line::moment_in(one.value.as_str()) {
+                    f.asked_now = Some(write::Moment { seconds, nanos });
+                }
+            }
+            Key::Own => match one.opt.name {
+                "--quick" => f.is_quick = true,
+                "--repair" | "--repair-indexes" | "--selftest" | "--bundle" => f.mutating = true,
+                "--git-runtime-files" | "--robot-triage" => f.unsupported = true,
+                _ => {}
+            },
+            Key::Refused => f.unsupported = true,
+            _ => {}
+        }
+    }
+    f
+}
+
+#[unconfined]
+#[partial]
+fn config_says_no_db(beads_dir: &Path, mut no_db: bool) -> Result<bool, ()> {
+    if let Ok(v) = env::var("BD_NO_DB") {
+        if yaml_bool_true(&v) {
+            no_db = true;
+        }
+    }
+    let cfg_path = beads_dir.join("config.yaml");
+    if cfg_path.is_file() {
+        if let Ok(bytes) = fs::read(&cfg_path) {
+            if !is_blank(&bytes) {
+                let Some(kvs) = parse_simple_yaml(&bytes) else {
+                    return Err(());
+                };
+                for kv in &kvs {
+                    let lk = str_lower(&kv.key);
+                    if (lk == "no_db" || lk == "no-db" || lk == "no.db") && yaml_bool_true(&kv.value) {
+                        no_db = true;
+                    }
+                    if lk == "db" || lk == "database" {
+                        return Err(());
+                    }
+                }
+            }
+        }
+    }
+    Ok(no_db)
+}
+
+#[unconfined]
+#[partial]
+fn has_preservation_marker(beads_dir: &Path, db_path: &Path) -> bool {
+    let artifacts = recovery_artifacts_for_db(beads_dir, db_path);
+    let prefix = db_prefix_str(db_path);
+    let marker_prefix = format!("{prefix}.");
+    for p in &artifacts {
+        if let Some(name) = file_name_str(p) {
+            if name.starts_with(marker_prefix.as_str()) && name.ends_with(".verification-failed.json") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Drop)]
+struct PreparedFlat {
+    beads_dir: PathBuf,
+    repo_root: PathBuf,
+    meta_info: MetaInfo,
+    db_name: String,
+    db_path: PathBuf,
+    configured_jsonl: PathBuf,
+    no_db: bool,
+    now: write::Moment,
+    _ws_lock: Option<File>,
+    _db_lock: Option<File>,
+}
+
+#[unconfined]
+#[partial]
+fn prepare_flat(beads_dir: PathBuf, no_db_flag: bool, asked_now: Option<write::Moment>) -> Result<PreparedFlat, u8> {
+    if beads_dir.join("redirect").exists() {
+        return Err(fail(DISC_069, 7));
+    }
+    let repo_root = match beads_dir.parent() {
+        Some(p) => p.to_path_buf(),
+        None => beads_dir.clone(),
+    };
+    let Ok(no_db) = config_says_no_db(&beads_dir, no_db_flag) else {
+        return Err(fail(DISC_069, 7));
+    };
+    let Ok(meta_info) = read_metadata_json(&beads_dir) else {
+        return Err(fail(DISC_069, 7));
+    };
+    let db_name = match &meta_info.database {
+        Some(s) => s.clone(),
+        None => "beads.db".to_string(),
+    };
+    let jsonl_name = match &meta_info.jsonl_export {
+        Some(s) => s.clone(),
+        None => "issues.jsonl".to_string(),
+    };
+    let db_path = {
+        let cand = PathBuf::from(&db_name);
+        if cand.is_absolute() { cand } else { beads_dir.join(cand) }
+    };
+    let configured_jsonl = {
+        let cand = PathBuf::from(&jsonl_name);
+        if cand.is_absolute() { cand } else { beads_dir.join(cand) }
+    };
+    if !no_db && db_path.exists() {
+        return Err(fail(DISC_069, 7));
+    }
+    let mut ws_lock: Option<File> = None;
+    let mut db_lock: Option<File> = None;
+    if !no_db {
+        ws_lock = lock_file_at(&beads_dir.join(".write.lock"));
+        if let Some(dlp) = db_write_lock_path(&beads_dir, &db_name) {
+            db_lock = lock_file_at(&dlp);
+        }
+    }
+    let now = write::now(asked_now);
+    Ok(PreparedFlat {
+        beads_dir,
+        repo_root,
+        meta_info,
+        db_name,
+        db_path,
+        configured_jsonl,
+        no_db,
+        now,
+        _ws_lock: ws_lock,
+        _db_lock: db_lock,
+    })
+}
+
+#[unconfined]
+#[partial]
+fn check_early_group(prep: &PreparedFlat, checks: &mut Vec<CheckItem>) -> Result<(), ()> {
+    if prep.db_path.exists() {
+        let gate = sidecar_path(&prep.db_path, "-fsqlite-ns-gate");
+        let use_p = sidecar_path(&prep.db_path, "-fsqlite-ns-use");
+        if fs::symlink_metadata(&gate).is_ok() || fs::symlink_metadata(&use_p).is_ok() {
+            return Err(());
+        }
+        push_check(
+            checks,
+            "db.namespace_identity",
+            0,
+            Some("No persistent namespace sidecars; identity comparison is not applicable".to_string()),
+            Some(format!("\"state\":\"not_applicable\",\"database\":{}", json_str(&path_str(&prep.db_path)))),
+        );
+    }
+    check_merge_artifacts(&prep.beads_dir, &prep.configured_jsonl, checks);
+    check_base_jsonl(&prep.beads_dir, checks);
+    check_doctor_runs_dir_size(&prep.repo_root, checks);
+    check_doctor_runs_creatable(&prep.repo_root, checks);
+    if !prep.no_db {
+        check_recovery_dir_writable(&prep.beads_dir, checks);
+    }
+    check_write_lock_writable(&prep.beads_dir, checks);
+    check_root_gitignore_writable(&prep.repo_root, checks);
+    check_db_sidecar_modes(&prep.db_path, checks)?;
+    check_config_yaml_secret_mode(&prep.beads_dir, checks);
+    check_multiple_br_in_path(checks);
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn check_late_group(prep: &PreparedFlat, local_routes: Option<&[RouteEntry]>, is_quick: bool, checks: &mut Vec<CheckItem>) -> Result<(), ()> {
+    check_permissions_beads_dir(&prep.beads_dir, checks);
+    check_config_yaml_and_unknown(&prep.beads_dir, checks)?;
+    check_policy_unknown_keys(&prep.beads_dir, checks)?;
+    check_metadata_json(&prep.beads_dir, &prep.meta_info, checks);
+    check_binary_version_mismatch(&prep.beads_dir, checks);
+    check_orphaned_write_lock(&prep.beads_dir, prep.now, checks);
+    check_routes_targets(&prep.beads_dir, local_routes, checks);
+    push_check(checks, "startup_cache.health", 0, None, None);
+
+    if !prep.db_path.exists() {
+        let dp = path_str(&prep.db_path);
+        push_check(
+            checks,
+            "sync.merge_pending",
+            2,
+            Some(format!(
+                "Could not prove that no sync merge is pending: Sync conflict: Pending sync-merge state is unknown because database '{dp}' is missing"
+            )),
+            Some(format!(
+                "\"pending\":\"unknown\",\"database_path\":{},\"remediation\":\"Restore read-only access to the database family, then rerun `br doctor`. Mutating commands must remain disabled until pending merge state can be inspected.\",\"schema_user_version\":null,\"schema_expected\":19,\"schema_state\":\"indeterminate\"",
+                json_str(&dp)
+            )),
+        );
+    } else {
+        let prev_dir = env::current_dir().ok();
+        let can_cd = prep.beads_dir == prep.repo_root.join(".beads") && env::set_current_dir(&prep.repo_root).is_ok();
+        let ok_clean = if can_cd && !store::is_shut(&prep.db_name) && !store::is_loose(&prep.db_name) {
+            match store::facts(&prep.db_name, store::Use::Without) {
+                Some(st) => !st.merging && !st.is_aged,
+                None => false,
+            }
+        } else {
+            false
+        };
+        if let Some(prev) = prev_dir {
+            let _ = env::set_current_dir(prev);
+        }
+        if !ok_clean {
+            return Err(());
+        }
+        push_check(
+            checks,
+            "sync.merge_pending",
+            0,
+            Some("No pending sync merge requires artifact reconciliation".to_string()),
+            None,
+        );
+    }
+
+    let selected_jsonl: Option<PathBuf> = if prep.configured_jsonl.exists() {
+        Some(prep.configured_jsonl.clone())
+    } else if prep.meta_info.jsonl_export.is_none() && prep.configured_jsonl == prep.beads_dir.join("issues.jsonl") {
+        let alt = prep.beads_dir.join("beads.jsonl");
+        if alt.exists() { Some(alt) } else { None }
+    } else {
+        Some(prep.configured_jsonl.clone())
+    };
+
+    check_jsonl_world_writable(selected_jsonl.as_deref(), checks);
+    check_jsonl_crlf(selected_jsonl.as_deref(), checks);
+    check_jsonl_bom(selected_jsonl.as_deref(), checks);
+    check_jsonl_eof_newline(selected_jsonl.as_deref(), checks);
+    check_jsonl_size(selected_jsonl.as_deref(), checks);
+    check_jsonl_duplicate_ids(selected_jsonl.as_deref(), checks);
+
+    let mut jsonl_parsed_ok = false;
+    if let Some(jp) = &selected_jsonl {
+        check_sync_jsonl_path(jp, &prep.beads_dir, checks)?;
+        check_sync_conflict_markers(jp, checks);
+        jsonl_parsed_ok = check_jsonl_parse(jp, checks)?;
+    } else {
+        push_check(
+            checks,
+            "jsonl.parse",
+            1,
+            Some("No JSONL file found (.beads/issues.jsonl or .beads/beads.jsonl)".to_string()),
+            None,
+        );
+    }
+
+    if !is_quick && jsonl_parsed_ok {
+        if let Some(jp) = &selected_jsonl {
+            check_dependency_graph_jsonl(jp, prep.now.seconds, checks);
+        }
+    }
+
+    if prep.no_db {
+        push_check(
+            checks,
+            "db.no_db_mode",
+            0,
+            Some("--no-db (JSONL-only): skipped 4 DB-backed check(s)".to_string()),
+            Some("\"skipped_checks\":[\"db.recovery_dir_writable\",\"db.bloat_vs_jsonl\",\"db.wal_oversized\",\"db.inspect\"]".to_string()),
+        );
+        if has_preservation_marker(&prep.beads_dir, &prep.db_path) {
+            return Err(());
+        }
+    } else {
+        push_check(checks, "db_bloat", 0, None, None);
+        check_wal_oversized(&prep.db_path, checks);
+        check_recovery_and_debris(&prep.beads_dir, &prep.db_path, prep.now, checks)?;
+        check_database_sidecars_missing_db(&prep.db_path, checks);
+        let dp = path_str(&prep.db_path);
+        push_check(
+            checks,
+            "db.exists",
+            2,
+            Some(format!("Missing database file at {dp}")),
+            Some(format!("\"path\":{}", json_str(&dp))),
+        );
+    }
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn run_flat<R, G1, G2, D>(
+    f: DoctorFlags,
+    rust_log_check: R,
+    root_gitignore_offending: G1,
+    inner_gitignore_missing: G2,
+    doctor_report: D,
+) -> u8
+where
+    R: Fn(&Option<Vec<u8>>) -> CheckItem + Drop,
+    G1: Fn(&[u8]) -> Vec<Vec<u8>> + Drop,
+    G2: Fn(&[u8]) -> Vec<Vec<u8>> + Drop,
+    D: Fn(&ReportInput) -> Answer + Drop,
+    requires log_any { (arguments : _) → R-Fn.pre rust_log_check arguments }
+    requires root_gi_any { (arguments : _) → G1-Fn.pre root_gitignore_offending arguments }
+    requires inner_gi_any { (arguments : _) → G2-Fn.pre inner_gitignore_missing arguments }
+    requires report_any { (arguments : _) → D-Fn.pre doctor_report arguments }
+{
+    if f.mutating {
+        return fail(DISC_070, 7);
+    }
+    if f.unsupported {
+        return fail(DISC_069, 7);
+    }
+    let is_json = f.is_json || env_is_json();
+    if !is_json && !f.is_quiet && !f.no_color && !env_is_toon() && setup::is_in_colors() {
+        return fail(DISC_069, 7);
+    }
+    if env::var_os("BR_STARTUP_CACHE").is_some()
+        || env_nonempty("BD_DB")
+        || env_nonempty("BD_DATABASE")
+        || env_nonempty("BEADS_DB")
+    {
+        return fail(DISC_069, 7);
+    }
+
+    let Some(beads_dir) = discover_beads_dir() else {
+        let input = ReportInput {
+            is_json,
+            is_quiet: f.is_quiet,
+            is_quick: f.is_quick,
+            no_workspace: true,
+            engine: None,
+            file_anomalies: Vec::new(),
+            checks: Vec::new(),
+        };
+        let ans = doctor_report(&input);
+        if !ans.text.is_empty() && io::stdout().write_all(&ans.text).is_err() {
+            return 1;
+        }
+        return ans.status;
+    };
+
+    let prep = match prepare_flat(beads_dir, f.no_db, f.asked_now) {
+        Ok(p) => p,
+        Err(status) => return status,
+    };
+    let engine = collect_engine_info(&prep.beads_dir, &prep.db_path, prep.now);
+    let mut checks: Vec<CheckItem> = Vec::new();
+    if check_early_group(&prep, &mut checks).is_err() {
+        return fail(DISC_069, 7);
+    }
+    check_inner_gitignore_present(&prep.beads_dir, &mut checks, &inner_gitignore_missing);
+    check_orphan_tmp_files(&prep.beads_dir, prep.now, &mut checks);
+    if check_br_history_size(&prep.beads_dir, &mut checks).is_err() {
+        return fail(DISC_069, 7);
+    }
+    check_root_gitignore(&prep.beads_dir, &mut checks, &root_gitignore_offending);
+    let Ok(local_routes) = check_routes_jsonl(&prep.beads_dir, &mut checks) else {
+        return fail(DISC_069, 7);
+    };
+    let rust_log_env = match env::var("RUST_LOG") {
+        Ok(s) => Some(s.into_bytes()),
+        Err(_) => None,
+    };
+    checks.push(rust_log_check(&rust_log_env));
+    if check_late_group(&prep, local_routes.as_deref(), f.is_quick, &mut checks).is_err() {
+        return fail(DISC_069, 7);
+    }
+
+    let file_anomalies = classify_file_state(&prep.db_path, &prep.configured_jsonl, prep.now);
+    let report_input = ReportInput {
+        is_json,
+        is_quiet: f.is_quiet,
+        is_quick: f.is_quick,
+        no_workspace: false,
+        engine: Some(engine),
+        file_anomalies,
+        checks,
+    };
+    let ans = doctor_report(&report_input);
+    if !ans.text.is_empty() && io::stdout().write_all(&ans.text).is_err() {
+        return 1;
+    }
+    ans.status
+}
+
+// ---- Top-level entry point
+
+#[unconfined]
+#[partial]
+pub fn run<H, L, R, G1, G2, D>(
+    line: &Line,
+    health: H,
+    runs_list: L,
+    rust_log_check: R,
+    root_gitignore_offending: G1,
+    inner_gitignore_missing: G2,
+    doctor_report: D,
+) -> Option<u8>
+where
+    H: Fn(&HealthInput) -> Answer + Drop,
+    L: Fn(bool, &[u8], &[RunEntry]) -> Vec<u8> + Drop,
+    R: Fn(&Option<Vec<u8>>) -> CheckItem + Drop,
+    G1: Fn(&[u8]) -> Vec<Vec<u8>> + Drop,
+    G2: Fn(&[u8]) -> Vec<Vec<u8>> + Drop,
+    D: Fn(&ReportInput) -> Answer + Drop,
+    requires health_any { (arguments : _) → H-Fn.pre health arguments }
+    requires runs_any { (arguments : _) → L-Fn.pre runs_list arguments }
+    requires log_any { (arguments : _) → R-Fn.pre rust_log_check arguments }
+    requires root_gi_any { (arguments : _) → G1-Fn.pre root_gitignore_offending arguments }
+    requires inner_gi_any { (arguments : _) → G2-Fn.pre inner_gitignore_missing arguments }
+    requires report_any { (arguments : _) → D-Fn.pre doctor_report arguments }
+{
+    let more = match line.level {
+        Level::More(m) => m,
+        _ => return None,
+    };
+    match more {
+        More::DoctorCapabilities | More::DoctorRobotDocs | More::DoctorExplain => return None,
+        More::DoctorUndo
+        | More::DoctorMigrateSchemaApply
+        | More::DoctorMigrateSchemaRecover
+        | More::DoctorMigrateSchemaHeal
+        | More::DoctorMigrateSchemaUndo => return Some(fail(DISC_070, 7)),
+        More::DoctorMigrateSchemaPlan => return Some(fail(DISC_069, 7)),
+        More::DoctorHealth | More::DoctorLs | More::Doctor => {}
+        _ => return None,
+    }
+    let f = parse_doctor_flags(line);
+    if more == More::DoctorHealth {
+        return Some(run_health(f.is_json, health));
+    }
+    if more == More::DoctorLs {
+        return Some(run_ls(f.is_json, runs_list));
+    }
+    Some(run_flat(f, rust_log_check, root_gitignore_offending, inner_gitignore_missing, doctor_report))
+}
