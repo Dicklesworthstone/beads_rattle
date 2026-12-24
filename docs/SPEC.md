@@ -431,9 +431,13 @@ spec in AnTT has none of them, and only the goldens test them.
   it for the rest, as `br` does. Cases: setup_*, add_setup_*
   - **S13.1.1** The prefix of new ids (`issue_prefix`, `issue-prefix`, `prefix`, in any letters, in a file or as `BD_ISSUE_PREFIX` or
     `BD_PREFIX`; `issue.prefix` is another key). `br` makes one of the value: its letters, digits and `_-.:#`, 64 of them at most,
-    without the signs at the end. If nothing is left, each command fails, also with `--no-db`, a write once it holds its three
-    locks. Null, or nothing after the colon, is no value. A later layer's prefix takes the place of an earlier one's under the
-    same key; of two keys `br` takes either, by chance. The port refuses where any layer has one that `br` couldn't use.
+    without the signs at the end. If nothing is left, each write fails, once it holds its three locks, and so does each read that
+    makes its database from the file (`--no-db`, or no database), as `ready` and `blocked` do, which are `br`'s with `--no-db`
+    here. Beside a database another read fails only where it loads its merged configuration: `list` and `search` as text,
+    `stats` but not with `--json`, `show`, `comments`, `dep`, `graph`, `epic status`, `orphans`, `audit` and `label list ID`
+    always, `count`, `stale`, `lint`, `changelog`, `query list` and `label list-all` never. Null, or nothing after the colon,
+    is no value. A later layer's prefix takes the place of an earlier one's under the same key; of two keys `br` takes either,
+    by chance. The port refuses where any layer has one that `br` couldn't use.
     Cases: setup_list_prefix_*, add_setup_prefix_*
   - **S13.1.2** A whole number from 2^64 to 2^128-1 in the YAML, in ten or after `0x`, `0o` or `0b`, as a value, an item or a key
     of any name, fails `br` while it loads the file. A longer one is a fraction, and one with a zero before it a text or a fraction.

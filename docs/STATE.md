@@ -1,5 +1,44 @@
 # State of the port of beads_rattle
 
+Phase: join-62 of a fleet of slices, at phase 4. Of 25,650 cases, 25,641 are answered as `br` answers them, 3 are refused as
+agreed (DISC-069 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Of the 101 commands, 99 are
+answered in all their cases (94 at join-42): `doctor` has the 2 of DISC-069 and `ready` the 1 of DISC-022. Of the 472 options, 471
+(469 then) (`docs/SURFACE.tsv`). Since join-42, the last version here, it has joined slices 40 (a database that `br` makes from the
+file), 74, 75 and 80 (reviews of the counts, of coordination and of TOON) and 79 (the last refusals), and twenty joins of fixes by
+hand, most of them about what a database holds after a write and what `br` does beside a damaged one, which three slices had listed
+(CHANGELOG): 944 new cases. DISC-041 (rich output on a terminal) and DISC-025 (a session's capacity) are answered now.
+
+Gates of join-62, on the build host, on the code of the commit that wrote these lines:
+
+```
+cases:               25650; those new or changed since the base captured again, each 3 times with equal results
+check-spec:          ADMITTED, 151 modules, 17242 declarations, 0 refused; 10858 equations from goldens (4311 in Vectors.antt,
+                     6547 in 61 other modules), counted as the lines `= refl` of the Vectors files
+build:               bazel build //...  exit 0 (429 s)
+conform (beads):     {"verdict": "FAIL", "passed": 25641, "refused_as_agreed": 3, "failed": 6, "unclear": 0, "pending": 0, "cases": 25650}
+conform (beads.o3):  the same
+the 6 that fail:     those of join-42 below: the 3-byte user config is still in the build host's shared oracle home
+agreed refusals:     3 (DISC-069 2, DISC-022 1), of which the joined program answers 0
+errors:              legacy/errors_gate.py check: {"verdict": "PASS", "cases": 7512, "same": 7478, "differ": 34, "answered": 6995,
+                     "answered_differ": 0, "answered_not_captured": 0, "not_captured": 58}. Of the 34, 23 start a program
+                     (upgrade, version --check: DISC-042, DISC-062), 4 take the port's own --jsonl (DISC-024), in 6 br panics (status
+                     -6): 3 on an environment that isn't UTF-8 (DISC-301), revcnt_audit_sum_days_ovf_err and
+                     revcnt_audit_sum_huge_days_err ("DateTime - TimeDelta overflowed"), revfilt_tty_list_def_max_rich
+                     ("capacity overflow"): DISC-302; and revthin_doc_allowrep_preserv_json is a doctor --repair that the port refuses (DISC-070)
+reads after writes:  legacy/db_after_check.py on the 731 writes whose next reads differed on join-41's program (of its 14,450): 586
+                     the same now, 145 not (75 the next `list --json`, 39 `show`, 17 `config list`, 13 `query list`, 1 another).
+                     At join-44, the first join measured so, 81 were the same
+share of real calls: join-56's program on the forms of 473,966 calls of 30 days: 94.14 % answered; 3.81 % wrong use, 1.11 % an
+                     error of input or output, 0.94 % an issue that isn't on the tracker, each the same in br; none refused for its form
+```
+
+Known and not yet answered, found since join-42 by probes of the build host: where a write finds its database damaged (a WAL
+certificate, or a page that only a write reads) beside a file, `br` moves the database's files into `.br_recovery`, makes it again
+from the file, and goes on (`create`, `update`, `close`) or fails with CONFIG_ERROR (`comments add`, `label add`, `defer`); the port
+fails with the write's DATABASE_ERROR. 35 cases of `comments add` show it, in what a read finds after them. Later joins are at work on it.
+
+The lines of the gates of join-42 (the version before this one), kept as they were. Its paragraph:
+
 Phase: join-42 of a fleet of slices, at phase 4. Of 24,706 cases, 24,687 are answered as `br` answers them, 13 are refused as
 agreed (DISC-041 7, DISC-025 3, DISC-069 2, DISC-022 1), and 6 fail for the build host's shared home, not for the program (below).
 Of the 101 commands, 94 are answered in all their cases (95 at join-37: `doctor` now has the 2 of DISC-069), and of the 472 options
@@ -37,7 +76,7 @@ errors:              legacy/errors_gate.py check: {"verdict": "FAIL", "cases": 7
                      DISC-062); in 3 br panics on an environment that isn't UTF-8 (DISC-301)
 ```
 
-The lines of the gates of join-37 (the version before this one), kept as they were:
+The lines of the gates of join-37 (the version before join-42), kept as they were:
 
 ```
 cases:               21947; those new or changed since the base captured again, each 3 times with equal results
