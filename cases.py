@@ -12,6 +12,7 @@ import hashlib
 import json
 import pathlib
 import struct
+import zlib
 
 NOW = 1790000000  # 2026-09-21T14:13:20Z, as in legacy/oracle.py
 T = "2026-01-02T03:04:05Z"
@@ -1075,6 +1076,27 @@ def add(name, text, *words, before=()):
     case("add_" + name, text, [*before, "comments", "add", *words])
 
 
+def _pack_bundle_value(data):
+    """Compress hex: bundle files over 4 KB to zhex: so any slice calling bundle() gets zhex: automatically."""
+    if not isinstance(data, str):
+        return data
+    prefix, rest = "", data
+    if rest.startswith("group:"):
+        prefix += "group:"
+        rest = rest[6:]
+    if rest.startswith("mode:"):
+        mode, sep, tail = rest[5:].partition(":")
+        if sep:
+            prefix += "mode:" + mode + ":"
+            rest = tail
+    if rest.startswith("old:"):
+        prefix += "old:"
+        rest = rest[4:]
+    if rest.startswith("hex:") and len(rest) > 4 + 2 * 4096:
+        return prefix + "zhex:" + zlib.compress(bytes.fromhex(rest[4:]), 9).hex()
+    return data
+
+
 def bundle(home=None, root=None, **files):
     """A folder: issues.jsonl, config.yaml and what else the case names, by its path under .beads/ with / as __; the files
     of a home folder of its own, by their path in it, in `home`; and others in the folder, by their path, in `root`."""
@@ -1082,6 +1104,7 @@ def bundle(home=None, root=None, **files):
     out.update({".beads/" + path.replace("__", "/"): data for path, data in files.items()})
     out.update({"~/" + path: data for path, data in (home or {}).items()})
     out.update(root or {})
+    out = {k: _pack_bundle_value(v) for k, v in out.items()}
     return json.dumps(out, ensure_ascii=False)
 
 

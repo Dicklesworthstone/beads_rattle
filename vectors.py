@@ -12,6 +12,7 @@ import pathlib
 import re
 import sqlite3
 import tempfile
+import zlib
 
 HERE = pathlib.Path(__file__).parent
 DATABASES = json.loads((HERE / "legacy" / "databases" / "databases.json").read_text())
@@ -154,6 +155,8 @@ def bundled(value):
     """A file of a bundle, as legacy/oracle.py writes it."""
     if value.startswith("hex:"):
         return bytes.fromhex(value[4:])
+    if value.startswith("zhex:"):
+        return zlib.decompress(bytes.fromhex(value[5:]))
     if value.startswith("stored:"):
         stored, *changes = value[7:].split("|")
         kind, name = stored.partition("@")[0].split("/")
