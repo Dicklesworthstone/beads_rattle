@@ -227,8 +227,13 @@ def asked(number, path, br, port, words_of_each, beside):
                 found[name + ": only the port refuses, not as JSON (DISC-024)"] += 1
             elif answered and ours.returncode == 7 and ours.stderr.startswith(b"error: the port doesn't take "):
                 found[name + ": only the port refuses, an option that it doesn't take (DISC-024)"] += 1
+            elif not answered and ours.returncode == theirs.returncode and ours.stdout == theirs.stdout:
+                found[name + ": both fail alike (status and output)"] += 1
+            elif not answered and ours.returncode == 7:
+                found[name + ": both refuse"] += 1
             elif not answered:
-                found[name + ": both refuse" if ours.returncode == 7 else name + ": ONLY BR REFUSES"] += 1
+                found[name + ": ONLY BR REFUSES"] += 1
+                found[f"file {number}, {name}: br {theirs.returncode}, the port {ours.returncode}"] += 1
             elif ours.returncode == 7 and words[0] == "search" and not words[1].isascii():
                 found["search: only the port refuses, a text beyond ASCII (DISC-016)"] += 1
             elif ours.returncode == 7:
