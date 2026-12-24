@@ -5,6 +5,41 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Five slices and twenty joins by hand: a database made from the file, reviews, the last refusals, what a write leaves in the database (2026-12-24)
+
+Join-62, made on join-42 (21c5176) in twenty joins, and checked again as one port: the spec admitted (151 modules, 17,242
+declarations, 0 refused, 10,858 equations from goldens), `bazel build //...` exit 0, and all 25,650 cases with both programs:
+25,641 equal to `br`, 3 refused as agreed (DISC-069 2, DISC-022 1), and the 6 of `config path` that fail as at join-42, for the
+same file of the build host's shared home. Of the 101 commands 99 are answered in all their cases (94 before), and of the 472
+options 471 (469). The errors gate compares 7,512 of `br`'s errors: the port prints 7,478 the same, and all 6,995 that slices
+answered (6,994 before).
+
+- Slice 40, a database that `br` makes from the file, and reads of it (`shell/src/dbmade.rt`, `VectorsDbMade`)
+- Slices 74, 75 and 80, reviews of the counts (`count`, `stats`, `stale`, `orphans`, `changelog`, `lint`, `history`, `audit`), of
+  coordination and of TOON: the differences they found mended in the spec, the core and the shell
+- Slice 79, the last refusals: the 7 of DISC-041 (the rich panels of `where`, `info` and `config set` on a terminal) and the 3 of
+  DISC-025 (a session's capacity on `update`) answered. The one of DISC-022 stays: `br` refuses a `beads.db` that is a link, and
+  the oracle runs `ready` with `--no-db`
+- By hand, from the lists of three slices that compared what a read finds after each write (`legacy/db_after_check.py`) and
+  `br`'s errors: after every write that flushed, the live database is written as `br` writes it (it had been for `reopen` only),
+  with the dates of comments as `br`'s insert gives them; an opener lease; a chain of `redirect` files; the locks of `doctor`
+- By hand: the prefix of new ids is checked where `br` checks it, in each read that makes its database from the file, so in `ready`
+  and `blocked` always, and beside a database only in the reads that load the merged configuration (S13.1.1); `q`'s wisp goes into
+  the database as `create`'s does; `label add` and `label remove` keep in the database what `br`'s loop wrote before its refusal;
+  where the recovery of a missing database stops at a sidecar of mode 0, the read and the write leave `.br_recovery/` and an
+  empty `beads.db`, as `br`'s do
+- By hand, beside a damaged database: one whose `config` table is damaged is made again from the file; an import needs the indexes
+  that `br`'s does, and not those of `config`, `capacity_occupancy`, the labels' and the metadata's keys and the two of dependencies;
+  the folder of each issue (`source_repo_path`) in a database made again is that of the file `br` imported, and a row that the
+  database had keeps its own; issues that only the database has stay in the written file; `config list` refuses beside a WAL with
+  frames and no usable SHM, as `br`'s engine does at startup
+- What a read finds after a write: of the 731 writes whose next reads differed on join-41's program (of 14,450), 586 read the same
+  now and 145 don't. At join-44, the first join measured so, 81 did
+- Known and still to do (STATE.md): beside a damaged database and a file, `br`'s writes move the database aside and make it again
+  from the file, and the port's fail with the write's own error (35 cases of `comments add` show it). Of the 34 errors that
+  differ, 3 that no slice had looked at are panics of `br` (`audit summary --days` past its range 2, `list` on a terminal 1:
+  DISC-302), where the port refuses, and 1 is a `doctor --repair` that it refuses (DISC-070)
+
 ### Twelve slices of reviews and of `br`'s last errors: setup, sync, filters, `show`, writes, labels, `doctor`, help (2026-12-24)
 
 Join-42, made on join-37 (5dac2d9) in five joins, and checked again as one port: the spec admitted (146 modules, 16,892

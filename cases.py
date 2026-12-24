@@ -2114,6 +2114,15 @@ for kind in ("clean", "settled", "older_plain"):
             del files["issues.jsonl"]
             add(f"db_{kind}_{name}_no_db", bundle(**files), id_, "hi", "--json", "--no-db", before=["@bundle"])
         add(f"db_{kind}_{name}", bundle(**files), id_, "hi", "--json", before=["@bundle"])
+# The reads beside a sound database with an unusable prefix: br refuses it only where the command loads its merged configuration
+# (S13.1.1), which depends on the command and on the form of its answer. These held what the reads after a write found (12-24)
+UNPREFIXED = stored("clean", None if "issues.jsonl" in DATABASES["clean"] else ONE, **{"config.yaml": "issue_prefix: ''\n"})
+for name, words in (("list", ["list"]), ("list_json", ["list", "--json"]), ("list_csv", ["list", "--format", "csv"]),
+                    ("ready_csv", ["ready", "--format", "csv"]), ("ready_json", ["ready", "--json"]), ("show_json", ["show", "a-1", "--json"]),
+                    ("count", ["count"]), ("stats", ["stats"]), ("stats_json", ["stats", "--json"]), ("query_list", ["query", "list"]),
+                    ("label_list", ["label", "list", "a-1"]), ("changelog", ["changelog"]), ("orphans_json", ["orphans", "--json"]),
+                    ("lint", ["lint"])):
+    case(f"setup_list_prefix_db_{name}", UNPREFIXED, ["@bundle", *words])
 # A database of another version of the schema. br brings an older one up to date first: from 13 on with its rows, and below that
 # it makes a new one from the file if that has all of its issues, and else it reads the file.
 def aged(kind, version):
