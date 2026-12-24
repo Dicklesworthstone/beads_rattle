@@ -1,0 +1,570 @@
+//! Shared TTY / rich-output detection and helpers for slice 32 (`32-tty-panels`).
+
+use crate::write;
+use beads_rattle::edgetext::uni_lower;
+use beads_rattle::fast;
+use beads_rattle::fields::{find, number_in};
+use beads_rattle::issues::is_terminal;
+use beads_rattle::json::{parts_of, scan};
+use beads_rattle::panels::{ConfigRow, format_config_value};
+use beads_rattle::setting::{self, ConfigLayer};
+use beads_rattle::tasks::trimmed;
+use beads_rattle::text::{is_same, lowered, natural};
+use beads_rattle::{Named, Token};
+use std::env;
+use std::fs;
+use std::io::{self, IsTerminal};
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
+
+#[derive(Clone, Copy)]
+pub struct TtyInfo {
+    pub is_rich: bool,
+    pub color_on: bool,
+    pub width: u64,
+}
+
+#[unconfined]
+#[partial]
+pub fn term_width() -> u64 {
+    match env::var("COLUMNS") {
+        Ok(raw) => beads_rattle::oenv::parse_columns_terminal(raw.as_bytes()).unwrap_or(80) as u64,
+        Err(_) => 80,
+    }
+}
+
+/// Standard `OutputContext` rich detection (`src/output/context.rs`):
+/// - `is_rich = !no_color && stdout.is_terminal() && NO_COLOR empty/unset && TERM != "dumb" (ASCII CI)`
+/// - `color_on = is_rich && TERM != "unknown" (ASCII CI)`
+/// Rich panels/tables use PTY width (`rich_rust::Console::width()`, 80 in oracle), ignoring `$COLUMNS`.
+#[unconfined]
+#[partial]
+pub fn tty_info(no_color: bool) -> TtyInfo {
+    let width = 80;
+    if no_color || !io::stdout().is_terminal() {
+        return TtyInfo { is_rich: false, color_on: false, width };
+    }
+    if let Some(v) = env::var_os("NO_COLOR") {
+        if !v.as_bytes().is_empty() {
+            return TtyInfo { is_rich: false, color_on: false, width };
+        }
+    }
+    let mut is_unknown = false;
+    if let Ok(term) = env::var("TERM") {
+        let low = lowered(term.as_bytes());
+        if is_same(&low, b"dumb") {
+            return TtyInfo { is_rich: false, color_on: false, width };
+        }
+        if is_same(&low, b"unknown") {
+            is_unknown = true;
+        }
+    }
+    TtyInfo { is_rich: true, color_on: !is_unknown, width }
+}
+
+#[unconfined]
+#[partial]
+fn read_opt_path(path: Option<PathBuf>) -> Option<Vec<u8>> {
+    let p = path?;
+    fs::read(&p).ok()
+}
+
+/// Whether `display.color` (or `display-color` / `BD_DISPLAY_COLOR`) is explicitly set to false.
+#[unconfined]
+#[partial]
+pub fn display_color_disabled(in_folder: bool) -> bool {
+    let legacy_path = env::var("HOME").ok().map(|h| PathBuf::from(h).join(".beads").join("config.yaml"));
+    let user_path = env::var("HOME").ok().map(|h| {
+        let root = PathBuf::from(h).join(".config");
+        let beads_p = root.join("beads").join("config.yaml");
+        if beads_p.exists() {
+            beads_p
+        } else {
+            let bd_p = root.join("bd").join("config.yaml");
+            if bd_p.exists() { bd_p } else { beads_p }
+        }
+    });
+    let project_path = if in_folder { Some(PathBuf::from(".beads/config.yaml")) } else { None };
+    let legacy_yaml = read_opt_path(legacy_path);
+    let user_yaml = read_opt_path(user_path);
+    let project_yaml = read_opt_path(project_path);
+    let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for (k, v) in env::vars_os() {
+        let (kb, vb) = (k.as_bytes(), v.as_bytes());
+        if std::str::from_utf8(kb).is_ok() && std::str::from_utf8(vb).is_ok() {
+            pairs.push((kb.to_vec(), vb.to_vec()));
+        }
+    }
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut env_pairs = Vec::new();
+    for (k, v) in pairs {
+        env_pairs.push(Named { key: k, text: v });
+    }
+    let Ok(layer) = setting::build_startup_layer(&legacy_yaml, &user_yaml, &project_yaml, &env_pairs) else {
+        return false;
+    };
+    let mut val: Option<&[u8]> = None;
+    for e in &layer.runtime {
+        if is_same(&e.key, b"display.color") || is_same(&e.key, b"display-color") {
+            val = Some(&e.text);
+        }
+    }
+    for e in &layer.startup {
+        if is_same(&e.key, b"display.color") || is_same(&e.key, b"display-color") {
+            val = Some(&e.text);
+        }
+    }
+    match val {
+        Some(v) => {
+            let low = lowered(&trimmed(v));
+            is_same(&low, b"false") || is_same(&low, b"0") || is_same(&low, b"no") || is_same(&low, b"off")
+        }
+        None => false,
+    }
+}
+
+/// Like `tty_info`, but also checks `display.color: false` (honored by `show`, `list`, `ready`, `blocked`, `search`, `stats`, `query run`).
+#[unconfined]
+#[partial]
+pub fn tty_info_cfg(no_color: bool, in_folder: bool) -> TtyInfo {
+    let info = tty_info(no_color);
+    if info.is_rich && display_color_disabled(in_folder) {
+        return TtyInfo { is_rich: false, color_on: false, width: info.width };
+    }
+    info
+}
+
+/// Whether `br` falls back to plain layout with crossterm inline colors:
+/// on TTY, `!no_color`, `NO_COLOR` unset/empty, `TERM` case-insensitively `"dumb"` AND NOT `"dumb"` (`@TERM=DUMB`),
+/// and `display.color` not disabled.
+#[unconfined]
+#[partial]
+pub fn is_term_dumb_upper_colored(no_color: bool, in_folder: bool) -> bool {
+    if no_color || !io::stdout().is_terminal() {
+        return false;
+    }
+    if let Some(v) = env::var_os("NO_COLOR") {
+        if !v.as_bytes().is_empty() {
+            return false;
+        }
+    }
+    let Ok(term) = env::var("TERM") else {
+        return false;
+    };
+    let tb = term.as_bytes();
+    if is_same(tb, b"dumb") || !is_same(&lowered(tb), b"dumb") {
+        return false;
+    }
+    !display_color_disabled(in_folder)
+}
+
+/// Collect `(id, title)` pairs from `issues.jsonl` text for `delete_rich`.
+#[unconfined]
+#[partial]
+pub fn titles_from_jsonl(text: &[u8]) -> Vec<Named> {
+    let mut out = Vec::new();
+    let Ok(issues) = fast::read(text) else {
+        return out;
+    };
+    for it in issues {
+        out.push(Named { key: it.id, text: it.title });
+    }
+    out
+}
+
+/// Count how many issues `br lint` checks (matches `beads_rattle::lint` selection rules).
+#[unconfined]
+#[partial]
+pub fn lint_checked_count(kind: &Option<Vec<u8>>, status: &Option<Vec<u8>>, ids: &[Vec<u8>], text: &[u8]) -> u64 {
+    if !ids.is_empty() {
+        return ids.len() as u64;
+    }
+    let Ok(issues) = fast::issues_in(text) else {
+        return 0;
+    };
+    let mut n = 0u64;
+    for it in &issues {
+        if it.template {
+            continue;
+        }
+        if let Some(k) = kind {
+            if !is_same(&uni_lower(k), &it.kind) {
+                continue;
+            }
+        }
+        let st_ok = match status {
+            None => is_same(&it.status, b"open"),
+            Some(w) => {
+                let small = uni_lower(&trimmed(w));
+                if small.is_empty() {
+                    !is_terminal(&it.status) && !is_same(&it.status, b"deferred")
+                } else if is_same(&small, b"all") {
+                    !is_same(&it.status, b"tombstone")
+                } else if is_same(&small, b"inprogress") {
+                    is_same(&it.status, b"in_progress")
+                } else {
+                    is_same(&it.status, &small)
+                }
+            }
+        };
+        if st_ok {
+            n = n.saturating_add(1);
+        }
+    }
+    n
+}
+
+/// Count top-level object elements in a JSON array (`[ {...}, {...} ]`).
+#[unconfined]
+#[partial]
+pub fn json_array_len(json_bytes: &[u8]) -> u64 {
+    let Some(toks) = scan(json_bytes) else {
+        return 0;
+    };
+    let mut depth = 0u64;
+    let mut count = 0u64;
+    for t in &toks {
+        match t {
+            Token::Mark(91) => depth = depth.saturating_add(1),
+            Token::Mark(93) => depth = depth.saturating_sub(1),
+            Token::Mark(123) => {
+                if depth == 1 {
+                    count = count.saturating_add(1);
+                }
+                depth = depth.saturating_add(1);
+            }
+            Token::Mark(125) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    count
+}
+
+/// Extract optional unsigned integer field from top-level JSON object bytes (0 if absent).
+#[unconfined]
+#[partial]
+pub fn json_nat_field(json_bytes: &[u8], key: &[u8]) -> u64 {
+    let Some(toks) = scan(json_bytes) else {
+        return 0;
+    };
+    let parts = parts_of(&toks);
+    natural(number_in(key, &parts))
+}
+
+/// Extract text inside the trailing `(...)` of a plain status line (e.g. `... (blocks)\n`).
+#[unconfined]
+#[partial]
+pub fn extract_parens_tail(plain_line: &[u8]) -> Vec<u8> {
+    let mut close_pos: Option<usize> = None;
+    let mut i = plain_line.len();
+    while 0 < i {
+        i -= 1;
+        if plain_line.get(i) == Some(&41) {
+            close_pos = Some(i);
+            break;
+        }
+    }
+    let Some(end) = close_pos else {
+        return b"blocks".to_vec();
+    };
+    let mut j = end;
+    while 0 < j {
+        j -= 1;
+        if plain_line.get(j) == Some(&40) {
+            if let Some(inner) = plain_line.get(j.saturating_add(1)..end) {
+                return inner.to_vec();
+            }
+            break;
+        }
+    }
+    b"blocks".to_vec()
+}
+
+/// Extract optional string field from top-level JSON object bytes.
+#[unconfined]
+#[partial]
+pub fn json_str_opt(json_bytes: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+    let toks = scan(json_bytes)?;
+    let parts = parts_of(&toks);
+    match find(key, &parts) {
+        [Token::Text(s)] => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// Extract array-of-strings field from top-level JSON object bytes.
+#[unconfined]
+#[partial]
+pub fn json_str_vec(json_bytes: &[u8], key: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let Some(toks) = scan(json_bytes) else {
+        return out;
+    };
+    let parts = parts_of(&toks);
+    let arr = find(key, &parts);
+    let mut i = 0usize;
+    while i < arr.len() {
+        if let Some(Token::Text(s)) = arr.get(i) {
+            out.push(s.clone());
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Extract the `Issue prefix: <p>` line from `setting::info_page(false, ...)` plain text.
+#[unconfined]
+#[partial]
+pub fn extract_prefix_from_info_text(plain: &[u8]) -> Option<Vec<u8>> {
+    let prefix_hdr = b"Issue prefix: ";
+    let mut start = 0usize;
+    while start <= plain.len() {
+        let mut end = start;
+        while let Some(&b) = plain.get(end) {
+            if b == 10 {
+                break;
+            }
+            end = end.saturating_add(1);
+        }
+        if let Some(raw) = plain.get(start..end) {
+            if let (Some(head), Some(tail)) = (raw.get(..prefix_hdr.len()), raw.get(prefix_hdr.len()..)) {
+                if !tail.is_empty() && is_same(head, prefix_hdr) {
+                    return Some(tail.to_vec());
+                }
+            }
+        }
+        if plain.len() <= end {
+            break;
+        }
+        start = end.saturating_add(1);
+    }
+    None
+}
+
+/// Extract computed values (`prefix`, `min_hash_length`, `max_hash_length`, `actor`) from
+/// `setting::config_list_merged_run(false, ...)` plain text.
+#[unconfined]
+#[partial]
+pub fn extract_computed_from_config_text(plain: &[u8]) -> Vec<Named> {
+    let mut out = Vec::new();
+    let mut in_comp = false;
+    let mut start = 0usize;
+    while start <= plain.len() {
+        let mut end = start;
+        while let Some(&b) = plain.get(end) {
+            if b == 10 {
+                break;
+            }
+            end = end.saturating_add(1);
+        }
+        if let Some(raw) = plain.get(start..end) {
+            if is_same(raw, b"Computed values:") {
+                in_comp = true;
+            } else if in_comp && raw.get(0) == Some(&32) && raw.get(1) == Some(&32) {
+                if let Some(line) = raw.get(2..) {
+                    let mut colon_pos: Option<usize> = None;
+                    let mut i = 0usize;
+                    while let (Some(&b0), Some(&b1)) = (line.get(i), line.get(i.saturating_add(1))) {
+                        if b0 == 58 && b1 == 32 {
+                            colon_pos = Some(i);
+                            break;
+                        }
+                        i = i.saturating_add(1);
+                    }
+                    if let Some(at) = colon_pos {
+                        if let (Some(k), Some(v_raw)) = (line.get(..at), line.get(at.saturating_add(2)..)) {
+                            let v = format_config_value(v_raw);
+                            out.push(Named { key: k.to_vec(), text: v });
+                        }
+                    }
+                }
+            }
+        }
+        if plain.len() <= end {
+            break;
+        }
+        start = end.saturating_add(1);
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn layer_has_key(layer: &ConfigLayer, canonical: &[u8]) -> bool {
+    for e in &layer.runtime {
+        if is_same(&setting::canonical_key(&e.key), canonical) {
+            return true;
+        }
+    }
+    for e in &layer.startup {
+        if is_same(&setting::canonical_key(&e.key), canonical) {
+            return true;
+        }
+    }
+    false
+}
+
+#[unconfined]
+#[partial]
+fn pairs_has_key(pairs: &[Named], canonical: &[u8]) -> bool {
+    for e in pairs {
+        if is_same(&setting::canonical_key(&e.key), canonical) {
+            return true;
+        }
+    }
+    false
+}
+
+#[unconfined]
+#[partial]
+fn yaml_has_key(yaml: &Option<Vec<u8>>, canonical: &[u8]) -> bool {
+    let Some(bytes) = yaml else {
+        return false;
+    };
+    match setting::layer_from_yaml(bytes) {
+        Ok(layer) => layer_has_key(&layer, canonical),
+        Err(_) => false,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn jsonl_has_inferred_prefix(jsonl: &Option<Vec<u8>>) -> bool {
+    let Some(bytes) = jsonl else {
+        return false;
+    };
+    let Ok(issues) = fast::read(bytes) else {
+        return false;
+    };
+    for it in &issues {
+        if setting::parse_id_prefix(&it.id).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve the winning `ConfigSource` label for `key` across all 8 layers.
+#[unconfined]
+#[partial]
+pub fn resolve_config_source(
+    key: &[u8],
+    jsonl: &Option<Vec<u8>>,
+    db_pairs: &[Named],
+    legacy_yaml: &Option<Vec<u8>>,
+    user_yaml: &Option<Vec<u8>>,
+    project_yaml: &Option<Vec<u8>>,
+    env_pairs: &[Named],
+    cli_pairs: &[Named],
+) -> Vec<u8> {
+    let ck = setting::canonical_key(key);
+    if pairs_has_key(cli_pairs, &ck) {
+        return b"cli".to_vec();
+    }
+    if let Ok(env_layer) = setting::build_startup_layer(&None, &None, &None, env_pairs) {
+        if layer_has_key(&env_layer, &ck) {
+            return b"environment".to_vec();
+        }
+    }
+    if yaml_has_key(project_yaml, &ck) {
+        return b".beads/config".to_vec();
+    }
+    if yaml_has_key(user_yaml, &ck) {
+        return b"user config".to_vec();
+    }
+    if yaml_has_key(legacy_yaml, &ck) {
+        return b"legacy user".to_vec();
+    }
+    if pairs_has_key(db_pairs, &ck) {
+        return b"db".to_vec();
+    }
+    if is_same(&ck, b"issue_prefix") && jsonl_has_inferred_prefix(jsonl) {
+        return b"jsonl inference".to_vec();
+    }
+    b"default".to_vec()
+}
+
+#[unconfined]
+#[partial]
+fn has_pair_key(pairs: &[(Vec<u8>, Vec<u8>)], key: &[u8]) -> bool {
+    for p in pairs {
+        if is_same(&p.0, key) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Build sorted `Vec<ConfigRow>` from a single-scope `ConfigLayer` with a fixed source label.
+#[unconfined]
+#[partial]
+pub fn config_rows_fixed(layer: &ConfigLayer, source: &[u8]) -> Vec<ConfigRow> {
+    let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for e in &layer.runtime {
+        pairs.push((e.key.clone(), e.text.clone()));
+    }
+    for e in &layer.startup {
+        if !has_pair_key(&pairs, &e.key) {
+            pairs.push((e.key.clone(), e.text.clone()));
+        }
+    }
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = Vec::new();
+    for (k, v) in pairs {
+        out.push(ConfigRow { key: k, value: format_config_value(&v), source: source.to_vec() });
+    }
+    out
+}
+
+/// Build sorted `Vec<ConfigRow>` from a merged `ConfigLayer` resolving each key's winning source.
+#[unconfined]
+#[partial]
+pub fn config_rows_merged(
+    layer: &ConfigLayer,
+    jsonl: &Option<Vec<u8>>,
+    db_pairs: &[Named],
+    legacy_yaml: &Option<Vec<u8>>,
+    user_yaml: &Option<Vec<u8>>,
+    project_yaml: &Option<Vec<u8>>,
+    env_pairs: &[Named],
+    cli_pairs: &[Named],
+) -> Vec<ConfigRow> {
+    let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for e in &layer.runtime {
+        pairs.push((e.key.clone(), e.text.clone()));
+    }
+    for e in &layer.startup {
+        if !has_pair_key(&pairs, &e.key) {
+            pairs.push((e.key.clone(), e.text.clone()));
+        }
+    }
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = Vec::new();
+    for (k, v) in pairs {
+        let src = resolve_config_source(&k, jsonl, db_pairs, legacy_yaml, user_yaml, project_yaml, env_pairs, cli_pairs);
+        out.push(ConfigRow { key: k, value: format_config_value(&v), source: src });
+    }
+    out
+}
+
+/// Look up an existing value of `raw_key` in a single YAML file (for `config set`'s `Previous:` line).
+#[unconfined]
+#[partial]
+pub fn yaml_lookup_key(existing: &[u8], raw_key: &[u8]) -> Option<Vec<u8>> {
+    if existing.is_empty() {
+        return None;
+    }
+    let layer = setting::layer_from_yaml(existing).ok()?;
+    let ck = setting::canonical_key(raw_key);
+    for e in &layer.runtime {
+        if is_same(&setting::canonical_key(&e.key), &ck) {
+            return Some(e.text.clone());
+        }
+    }
+    for e in &layer.startup {
+        if is_same(&setting::canonical_key(&e.key), &ck) {
+            return Some(e.text.clone());
+        }
+    }
+    None
+}

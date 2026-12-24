@@ -1228,6 +1228,30 @@ fn format_row_hashes(pairs: &mut Vec<(Vec<u8>, Vec<u8>)>) -> Vec<u8> {
     rh_json
 }
 
+/// Recomputes `jsonl_row_hashes` and `jsonl_row_receipt_version` in `db.metadata` from exported JSONL bytes.
+#[unconfined]
+#[partial]
+pub fn set_row_hashes_from_jsonl(db: &mut Database, jsonl: &[u8]) {
+    let mut row_hashes: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut rest = jsonl;
+    while !rest.is_empty() {
+        let raw_line = first_line(rest);
+        let next = after_line(rest);
+        let trimmed = write::trimmed(raw_line);
+        if !trimmed.is_empty() {
+            let parts = parts_of_line(raw_line);
+            let id = text_in(b"id", &parts);
+            if !id.is_empty() {
+                row_hashes.push((id.to_vec(), write::sha256(trimmed)));
+            }
+        }
+        rest = next;
+    }
+    let rh_json = format_row_hashes(&mut row_hashes);
+    db_set_metadata(db, b"jsonl_row_hashes", &rh_json);
+    db_set_metadata(db, b"jsonl_row_receipt_version", b"1");
+}
+
 /// Populates `issues`, `labels`, `dependencies`, `comments`, `close_metadata`, `blocked_issues_cache`,
 /// `child_counters`, `export_hashes`, `sqlite_sequence`, and sync `metadata` from `jsonl` bytes.
 pub fn populate_from_jsonl(
@@ -1236,6 +1260,21 @@ pub fn populate_from_jsonl(
     now_db: &[u8],
     prefix: Option<&[u8]>,
     mark_exported: bool,
+) -> bool {
+    populate_from_jsonl_keeping(db, jsonl, now_db, prefix, mark_exported, &[])
+}
+
+/// `populate_from_jsonl`, where the issues named in `merge_tombs` keep the `closed_at` of their line, also when it has none.
+/// `br`'s import gives a closed issue or a tombstone without `closed_at` its `updated_at` (`sync/mod.rs` 14746, slice 50), but
+/// `sync --merge` makes the tombstone of an accepted deletion by an UPDATE of its row that leaves `closed_at` as it was
+/// (`apply_sync_merge_atomically`, `storage/sqlite.rs` 21758; slice 57, S78.4): NULL for an issue that was open.
+pub fn populate_from_jsonl_keeping(
+    db: &mut Database,
+    jsonl: &[u8],
+    now_db: &[u8],
+    prefix: Option<&[u8]>,
+    mark_exported: bool,
+    merge_tombs: &[Vec<u8>],
 ) -> bool {
     let Ok(all) = beads_rattle::fast::read(jsonl) else {
         return false;
@@ -1283,6 +1322,19 @@ pub fn populate_from_jsonl(
         };
         let created_db = rfc3339_to_db(&it.created.shown);
         let updated_db = rfc3339_to_db(&it.updated.shown);
+        let closed_val = if merge_tombs.iter().any(|t| t == &it.id) {
+            opt_date_val(b"closed_at", &parts)
+        } else if beads_rattle::issues::is_terminal(&status) {
+            let c = beads_rattle::issues::date_or(
+                beads_rattle::issues::date_in(b"updated_at", &parts),
+                text_in(b"closed_at", &parts),
+            );
+            Value::Text(rfc3339_to_db(&c.shown))
+        } else {
+            Value::Null
+        };
+        let ext_ref = reference_in(&parts);
+        let ext_ref_val = if ext_ref.is_empty() { Value::Null } else { Value::Text(ext_ref) };
 
         let vals = vec![
             Value::Text(it.id.clone()),
@@ -1301,12 +1353,12 @@ pub fn populate_from_jsonl(
             Value::Text(created_db),
             Value::Text(text_in(b"created_by", &parts).to_vec()),
             Value::Text(updated_db),
-            opt_date_val(b"closed_at", &parts),
+            closed_val,
             Value::Text(text_in(b"close_reason", &parts).to_vec()),
             Value::Text(text_in(b"closed_by_session", &parts).to_vec()),
             opt_date_val(b"due_at", &parts),
             opt_date_val(b"defer_until", &parts),
-            given_text_val(b"external_ref", &parts),
+            ext_ref_val,
             Value::Text(text_in(b"source_system", &parts).to_vec()),
             Value::Text(repo),
             opt_date_val(b"deleted_at", &parts),
@@ -1464,7 +1516,7 @@ pub fn populate_from_jsonl(
         }
     }
 
-    let reasons = beads_rattle::graph::blockers(&all, &beads_rattle::fast::all_links(&all));
+    let reasons = beads_rattle::edge_misc::local_blockers(&all);
     let mut blocked_rows: Vec<Row> = Vec::new();
     let mut blk_rowid = 1u64;
     let mut idx = 0usize;
@@ -1808,14 +1860,170 @@ pub fn export_db_jsonl(db: &Database, now_secs: u64, retention_days: Option<u64>
 
 // ---- Command-level DB mutations
 
-/// Applies a mutating command's resulting JSONL to `beads.db` when `--no-auto-flush` is set (keeping `issues.jsonl` untouched).
+fn collect_existing_source_paths(db: &Database) -> HashMap<Vec<u8>, Vec<u8>> {
+    let mut map: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    for r in db_rows(db, "issues").iter() {
+        if let (Some(id), Some(path)) = (text_of(&r.values, 0), text_of(&r.values, 36)) {
+            if !path.is_empty() {
+                map.insert(id.to_vec(), path.to_vec());
+            }
+        }
+    }
+    map
+}
+
+fn collect_own_comment_dates(db: &Database) -> HashMap<(u64, Vec<u8>), Vec<u8>> {
+    let mut map: HashMap<(u64, Vec<u8>), Vec<u8>> = HashMap::new();
+    for r in db_rows(db, "comments").iter() {
+        if let (Some(iid), Some(dt)) = (text_of(&r.values, 1), text_of(&r.values, 4)) {
+            if store::is_sqlite_date(dt) {
+                map.insert((r.number, iid.to_vec()), dt.to_vec());
+            }
+        }
+    }
+    map
+}
+
+fn restore_own_comment_dates(db: &mut Database, saved: &HashMap<(u64, Vec<u8>), Vec<u8>>) {
+    if saved.is_empty() {
+        return;
+    }
+    let mut rows = db_rows(db, "comments").to_vec();
+    for r in rows.iter_mut() {
+        if let (Some(iid), Some(dt)) = (text_of(&r.values, 1), text_of(&r.values, 4)) {
+            let key = (r.number, iid.to_vec());
+            if let Some(old_dt) = saved.get(&key) {
+                if dt == date_written(old_dt).as_slice() {
+                    if let Some(slot) = r.values.get_mut(4) {
+                        *slot = Value::Text(old_dt.clone());
+                    }
+                }
+            }
+        }
+    }
+    db_set_rows(db, "comments", rows);
+}
+
+fn apply_source_repo_paths(
+    db: &mut Database,
+    preserved: &HashMap<Vec<u8>, Vec<u8>>,
+    target_ids: &[Vec<u8>],
+    path_update: Option<&[u8]>,
+) {
+    let mut is_target: HashMap<Vec<u8>, bool> = HashMap::new();
+    if path_update.is_some() {
+        for id in target_ids.iter() {
+            is_target.insert(lowered(id), true);
+        }
+    }
+    let mut updated: Vec<Row> = Vec::new();
+    for r in db_rows(db, "issues").iter() {
+        let mut vals = r.values.clone();
+        if vals.len() > 36 {
+            if let Some(id) = text_of(&r.values, 0) {
+                let id_vec = id.to_vec();
+                let id_low = lowered(id);
+                if let Some(new_p) = path_update {
+                    if is_target.contains_key(&id_low) {
+                        vals[36] = if new_p.is_empty() {
+                            Value::Null
+                        } else {
+                            Value::Text(new_p.to_vec())
+                        };
+                        updated.push(Row { number: r.number, values: vals });
+                        continue;
+                    }
+                }
+                if matches!(vals.get(36), Some(Value::Null)) {
+                    if let Some(old_p) = preserved.get(&id_vec) {
+                        vals[36] = Value::Text(old_p.clone());
+                    }
+                }
+            }
+        }
+        updated.push(Row { number: r.number, values: vals });
+    }
+    db_set_rows(db, "issues", updated);
+}
+
+fn sync_jsonl_receipt(db: &mut Database, disk_jsonl: &[u8]) {
+    db_set_metadata(db, b"jsonl_content_hash", &store::file_hash(disk_jsonl));
+    if let Ok(all) = beads_rattle::fast::read(disk_jsonl) {
+        let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let (mut rest, mut line_no) = (disk_jsonl, 1usize);
+        for it in all.iter() {
+            while line_no < it.line {
+                rest = after_line(rest);
+                line_no = line_no.wrapping_add(1);
+            }
+            pairs.push((it.id.clone(), write::sha256(write::trimmed(first_line(rest)))));
+        }
+        let rh = format_row_hashes(&mut pairs);
+        db_set_metadata(db, b"jsonl_row_hashes", &rh);
+    }
+}
+
+fn row_hashes_of_jsonl(jsonl: &[u8]) -> Option<Vec<u8>> {
+    let all = beads_rattle::fast::read(jsonl).ok()?;
+    let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let (mut rest, mut line_no) = (jsonl, 1usize);
+    for it in all.iter() {
+        while line_no < it.line {
+            rest = after_line(rest);
+            line_no = line_no.wrapping_add(1);
+        }
+        pairs.push((it.id.clone(), write::sha256(write::trimmed(first_line(rest)))));
+    }
+    Some(format_row_hashes(&mut pairs))
+}
+
+/// Applies a mutating command's resulting JSONL to `beads.db` when `--no-auto-flush` is set or auto-flush fails
+/// (keeping `issues.jsonl` on disk untouched).
 #[unconfined]
 #[partial]
-pub fn apply_deferred_mutation(
+pub fn apply_deferred_mutation_ex(
+    state: Option<&State>,
+    old_jsonl: &[u8],
+    disk_jsonl: &[u8],
+    was_imported: bool,
+    new_jsonl: &[u8],
+    dirty_ids: &[Vec<u8>],
+    now_db: &[u8],
+    prefix: Option<&[u8]>,
+) -> bool {
+    apply_deferred_mutation_full(state, old_jsonl, disk_jsonl, was_imported, new_jsonl, dirty_ids, &[], None, now_db, prefix)
+}
+
+/// Like `apply_deferred_mutation`, also applying `path_update` (`Some(b"")` clears, `Some(p)` sets) on `target_ids`
+/// and preserving existing DB `source_repo_path` values on untouched rows.
+#[unconfined]
+#[partial]
+pub fn apply_deferred_mutation_with_paths(
     state: Option<&State>,
     old_jsonl: &[u8],
     new_jsonl: &[u8],
     dirty_ids: &[Vec<u8>],
+    target_ids: &[Vec<u8>],
+    path_update: Option<&[u8]>,
+    now_db: &[u8],
+    prefix: Option<&[u8]>,
+) -> bool {
+    apply_deferred_mutation_full(state, old_jsonl, old_jsonl, false, new_jsonl, dirty_ids, target_ids, path_update, now_db, prefix)
+}
+
+/// Full deferred-mutation DB writer combining `disk_jsonl` / `was_imported` receipt tracking (S72.1)
+/// with `source_repo_path` updates and own-comment-date preservation.
+#[unconfined]
+#[partial]
+pub fn apply_deferred_mutation_full(
+    state: Option<&State>,
+    old_jsonl: &[u8],
+    disk_jsonl: &[u8],
+    was_imported: bool,
+    new_jsonl: &[u8],
+    dirty_ids: &[Vec<u8>],
+    target_ids: &[Vec<u8>],
+    path_update: Option<&[u8]>,
     now_db: &[u8],
     prefix: Option<&[u8]>,
 ) -> bool {
@@ -1823,13 +2031,23 @@ pub fn apply_deferred_mutation(
         Some(s) if !store::is_replaced(s) && s.olds.is_none() && !s.is_empty_db => db_from_state(s),
         _ => db_empty(),
     };
-    let old_hash = match db_get_metadata(&db, b"jsonl_content_hash") {
-        Some(h) => h,
-        None => store::file_hash(old_jsonl),
+    let old_paths = collect_existing_source_paths(&db);
+    let old_own_comments = collect_own_comment_dates(&db);
+    let fresh_hash = was_imported || db_get_metadata(&db, b"jsonl_content_hash").is_none();
+    let old_hash = if fresh_hash {
+        store::file_hash(disk_jsonl)
+    } else {
+        db_get_metadata(&db, b"jsonl_content_hash").unwrap_or_else(|| store::file_hash(disk_jsonl))
     };
-    let old_import = match db_get_metadata(&db, b"last_import_time") {
-        Some(t) => t,
-        None => now_db.to_vec(),
+    let old_row_hashes = if fresh_hash {
+        row_hashes_of_jsonl(disk_jsonl)
+    } else {
+        db_get_metadata(&db, b"jsonl_row_hashes")
+    };
+    let old_import = if fresh_hash {
+        now_db.to_vec()
+    } else {
+        db_get_metadata(&db, b"last_import_time").unwrap_or_else(|| now_db.to_vec())
     };
     let old_export = db_get_metadata(&db, b"last_export_time").unwrap_or(Vec::new());
     let old_dirty = db_rows(&db, "dirty_issues").to_vec();
@@ -1844,6 +2062,8 @@ pub fn apply_deferred_mutation(
     if !populate_from_jsonl(&mut db, new_jsonl, now_db, prefix, false) {
         return false;
     }
+    apply_source_repo_paths(&mut db, &old_paths, target_ids, path_update);
+    restore_own_comment_dates(&mut db, &old_own_comments);
     db_set_rows(&mut db, "events", old_events);
     db_set_rows(&mut db, "gate_results", old_gates);
     db_set_rows(&mut db, "gate_result_history", old_ghist);
@@ -1854,6 +2074,9 @@ pub fn apply_deferred_mutation(
         db_set_rows(&mut db, "config", old_cfg);
     }
     db_set_metadata(&mut db, b"jsonl_content_hash", &old_hash);
+    if let Some(ref rh) = old_row_hashes {
+        db_set_metadata(&mut db, b"jsonl_row_hashes", rh);
+    }
     db_set_metadata(&mut db, b"last_import_time", &old_import);
     db_set_metadata(&mut db, b"last_export_time", &old_export);
 
@@ -1891,6 +2114,67 @@ pub fn apply_deferred_mutation(
     }
     db_set_rows(&mut db, "dirty_issues", dirty_rows);
     db_save(&mut db, "beads.db")
+}
+
+/// Persists `beads.db` after an auto-flushed `create`, `create --file`, or `update --source-repo-path` so
+/// machine-local `source_repo_path` is stored in the database while `issues.jsonl` stays machine-independent.
+#[unconfined]
+#[partial]
+pub fn apply_flushed_source_paths(
+    state: Option<&State>,
+    db_jsonl: &[u8],
+    disk_jsonl: &[u8],
+    target_ids: &[Vec<u8>],
+    path_update: Option<&[u8]>,
+    now_db: &[u8],
+    prefix: Option<&[u8]>,
+) -> bool {
+    let mut db = match state {
+        Some(s) if !store::is_replaced(s) && s.olds.is_none() && !s.is_empty_db => db_from_state(s),
+        _ => db_empty(),
+    };
+    let old_paths = collect_existing_source_paths(&db);
+    let old_own_comments = collect_own_comment_dates(&db);
+    let old_events = db_rows(&db, "events").to_vec();
+    let old_gates = db_rows(&db, "gate_results").to_vec();
+    let old_ghist = db_rows(&db, "gate_result_history").to_vec();
+    let old_cexs = db_rows(&db, "capacity_exemptions").to_vec();
+    let old_chist = db_rows(&db, "capacity_exemption_history").to_vec();
+    let old_cocc = db_rows(&db, "capacity_occupancy").to_vec();
+    let old_cfg = db_rows(&db, "config").to_vec();
+
+    if !populate_from_jsonl(&mut db, db_jsonl, now_db, prefix, true) {
+        return false;
+    }
+    apply_source_repo_paths(&mut db, &old_paths, target_ids, path_update);
+    restore_own_comment_dates(&mut db, &old_own_comments);
+    db_set_rows(&mut db, "events", old_events);
+    db_set_rows(&mut db, "gate_results", old_gates);
+    db_set_rows(&mut db, "gate_result_history", old_ghist);
+    db_set_rows(&mut db, "capacity_exemptions", old_cexs);
+    db_set_rows(&mut db, "capacity_exemption_history", old_chist);
+    db_set_rows(&mut db, "capacity_occupancy", old_cocc);
+    if !old_cfg.is_empty() {
+        db_set_rows(&mut db, "config", old_cfg);
+    }
+    if !is_same(db_jsonl, disk_jsonl) {
+        sync_jsonl_receipt(&mut db, disk_jsonl);
+    }
+    db_save(&mut db, "beads.db")
+}
+
+/// Applies a mutating command's resulting JSONL to `beads.db` when `--no-auto-flush` is set (keeping `issues.jsonl` untouched).
+#[unconfined]
+#[partial]
+pub fn apply_deferred_mutation(
+    state: Option<&State>,
+    old_jsonl: &[u8],
+    new_jsonl: &[u8],
+    dirty_ids: &[Vec<u8>],
+    now_db: &[u8],
+    prefix: Option<&[u8]>,
+) -> bool {
+    apply_deferred_mutation_ex(state, old_jsonl, old_jsonl, false, new_jsonl, dirty_ids, now_db, prefix)
 }
 
 /// Updates `beads.db` after a flush export (`sync --flush-only`).

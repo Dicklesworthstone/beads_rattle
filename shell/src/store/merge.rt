@@ -404,6 +404,89 @@ pub(crate) fn detect_collision(
 /// The rows after an import of the file (`import_from_jsonl`), of which `known` says the rest. `None` where the port refuses the
 /// file or where `br` fails (e.g. unresolved ID collision, displaced issue with local comments, duplicate `external_ref`).
 fn imported(rows: Vec<Entry>, known: &[Known], file: &[u8], counter: u64, how: Use) -> Option<Vec<Entry>> {
+    let mut seq_full = false;
+    imported_into(rows, known, file, counter, how, &mut seq_full)
+}
+
+#[unconfined]
+#[partial]
+fn parse_comment_num(raw: &[u8]) -> u64 {
+    let Ok(s) = std::str::from_utf8(raw) else {
+        return 0;
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    match trimmed.parse::<u64>() {
+        Ok(n) => n,
+        Err(_) => 0,
+    }
+}
+
+/// Whether importing `file` into `state` fails specifically because comment `AUTOINCREMENT` overflows `i64::MAX` (`database is full`).
+#[unconfined]
+#[partial]
+pub(crate) fn is_import_sequence_full(state: &State, file: &[u8]) -> bool {
+    if !is_importing(state, false) {
+        return false;
+    }
+    let (Some(rows), Some(known)) = (entries_of(state, Use::Read), known_of(state)) else {
+        return false;
+    };
+    let mut seq_full = false;
+    let _ = imported_into(rows, &known, file, state.counter, Use::Read, &mut seq_full);
+    if seq_full {
+        return true;
+    }
+    // `beads_rattle::fast::read` rejects `file` with `Err(0)` before `imported_into` runs when
+    // `comments_fit` detects an `i64::MAX` comment AUTOINCREMENT overflow inside `file` itself.
+    if !matches!(beads_rattle::fast::read(file), Err(0)) {
+        return false;
+    }
+    let mut used: BTreeSet<u64> = BTreeSet::new();
+    let mut most: u64 = state.counter;
+    let mut rest = file;
+    while !rest.is_empty() {
+        let line = first_line(rest);
+        rest = after_line(rest);
+        let parts = parts_of_line(line);
+        let id = text_in(b"id", &parts);
+        if id.is_empty() {
+            continue;
+        }
+        let is_wisp = beads_rattle::text::contains(b"-wisp-", &lowered(id))
+            || flag_in(b"ephemeral", &parts);
+        if is_wisp {
+            continue;
+        }
+        for c in beads_rattle::issues::comments_in(&parts).iter() {
+            let n = parse_comment_num(&c.number);
+            if n == 0 || used.contains(&n) {
+                if 9223372036854775807 <= most {
+                    return true;
+                }
+                most = most.saturating_add(1);
+                used.insert(most);
+            } else {
+                if most < n {
+                    most = n;
+                }
+                used.insert(n);
+            }
+        }
+    }
+    false
+}
+
+fn imported_into(
+    rows: Vec<Entry>,
+    known: &[Known],
+    file: &[u8],
+    counter: u64,
+    how: Use,
+    seq_full: &mut bool,
+) -> Option<Vec<Entry>> {
     let Ok(all) = beads_rattle::fast::read(file) else {
         return None;
     };
@@ -554,7 +637,11 @@ fn imported(rows: Vec<Entry>, known: &[Known], file: &[u8], counter: u64, how: U
                         for one in row.remarks.iter() {
                             numbers.taken.remove(&one.said.number);
                         }
-                        row.remarks = stored(&mut numbers, both)?;
+                        let Some(saved) = stored(&mut numbers, both) else {
+                            *seq_full = true;
+                            return None;
+                        };
+                        row.remarks = saved;
                     }
                 }
                 continue;
@@ -582,24 +669,32 @@ fn imported(rows: Vec<Entry>, known: &[Known], file: &[u8], counter: u64, how: U
                 }
             }
             let empty_assignee = issue.assignee.is_empty() && is_text(find(b"assignee", &parts));
+            let Some(saved_remarks) = stored(&mut numbers, remarks) else {
+                *seq_full = true;
+                return None;
+            };
             let entry = Entry {
                 id: target_id,
                 shown: line_shown(parts, !super::is_write_use(how)),
                 labels: issue.labels.clone(),
                 links,
-                remarks: stored(&mut numbers, remarks)?,
+                remarks: saved_remarks,
                 line: Some(close),
                 empty_assignee,
             };
             *rows.get_mut(existing_at)? = entry;
         } else {
             let empty_assignee = issue.assignee.is_empty() && is_text(find(b"assignee", &parts));
+            let Some(saved_remarks) = stored(&mut numbers, remarks) else {
+                *seq_full = true;
+                return None;
+            };
             let entry = Entry {
                 id: target_id,
                 shown: line_shown(parts, !super::is_write_use(how)),
                 labels: issue.labels.clone(),
                 links,
-                remarks: stored(&mut numbers, remarks)?,
+                remarks: saved_remarks,
                 line: Some(close),
                 empty_assignee,
             };
@@ -753,11 +848,12 @@ pub fn is_as_alone(state: &State, file: &[u8], ids: Option<&[&[u8]]>, is_closing
 /// What `br` answers a read from, or `None` if the port doesn't know. `file` is `None` if there is none, and `no_import` is for
 /// `--no-auto-import` and `--allow-stale`. `how` is the use that `state` was read for.
 pub fn source(state: &State, file: Option<&[u8]>, how: Use, no_import: bool) -> Option<Source> {
-    source_with_waits(state, file, how, no_import, false, false).map(|(src, _, _)| src)
+    source_with_waits(state, file, how, no_import, false, false, false).map(|(src, _, _, _)| src)
 }
 
 /// Like `source`, but when `allow_waits` is true, also accepts a stale/diverged `blocked_issues_cache` and returns the active
-/// `Wait` rows; when `allow_passing` is true, also accepts ephemeral / `-wisp-` rows stored in the database (S39).
+/// `Wait` rows; when `allow_passing` is true, also accepts ephemeral / `-wisp-` rows stored in the database (S39); when
+/// `allow_unclosed_tomb` is true, also accepts tombstone rows stored with SQL `closed_at = NULL` (e.g. after `sync --merge`, S78).
 pub fn source_with_waits(
     state: &State,
     file: Option<&[u8]>,
@@ -765,12 +861,13 @@ pub fn source_with_waits(
     no_import: bool,
     allow_waits: bool,
     allow_passing: bool,
-) -> Option<(Source, Option<Vec<super::Wait>>, bool)> {
+    allow_unclosed_tomb: bool,
+) -> Option<(Source, Option<Vec<super::Wait>>, bool, bool)> {
     if state.is_empty_db {
-        return Some((Source::Rows(Vec::new(), Vec::new()), None, false));
+        return Some((Source::Rows(Vec::new(), Vec::new()), None, false, false));
     }
     if state.is_replaced {
-        return Some((Source::File(Vec::new()), None, false));
+        return Some((Source::File(Vec::new()), None, false, false));
     }
     let no_import = no_import || state.merging;
     if let Some(file) = file {
@@ -779,6 +876,7 @@ pub fn source_with_waits(
             return Some((
                 Source::File(if state.olds.is_some() || !state.has_comments { Vec::new() } else { own_of(state)? }),
                 None,
+                false,
                 false,
             ));
         }
@@ -791,11 +889,21 @@ pub fn source_with_waits(
             is_imported = true;
         }
     }
-    let has_passing = rows.iter().any(|one| {
-        beads_rattle::text::contains(b"-wisp-", &lowered(&one.id))
+    let mut has_passing = false;
+    let mut has_unclosed_tomb = false;
+    for one in rows.iter() {
+        if beads_rattle::text::contains(b"-wisp-", &lowered(&one.id))
             || beads_rattle::text::contains(b"\"ephemeral\":true", &one.shown)
-    });
-    if has_passing && !allow_passing {
+        {
+            has_passing = true;
+        }
+        if beads_rattle::text::contains(b"\"status\":\"tombstone\"", &one.shown)
+            && !beads_rattle::text::contains(b"\"closed_at\":", &one.shown)
+        {
+            has_unclosed_tomb = true;
+        }
+    }
+    if (has_passing && !allow_passing) || (has_unclosed_tomb && !allow_unclosed_tomb) {
         return None;
     }
     let (mut text, mut own): (Vec<u8>, Vec<u64>) = (Vec::new(), Vec::new());
@@ -820,7 +928,7 @@ pub fn source_with_waits(
     }
     said.sort_unstable();
     let held = sorted(held);
-    let read = if has_passing { super::told_all(&text, how)? } else { told(&text, how)? };
+    let read = if has_passing || has_unclosed_tomb { super::told_all(&text, how)? } else { told(&text, how)? };
     if read.held.issues != held.issues
         || (state.has_labels && read.held.labels != held.labels)
         || (state.has_links && read.held.links != held.links)
@@ -844,5 +952,5 @@ pub fn source_with_waits(
     } else {
         None
     };
-    Some((Source::Rows(text, own), active_waits, has_passing))
+    Some((Source::Rows(text, own), active_waits, has_passing, has_unclosed_tomb))
 }

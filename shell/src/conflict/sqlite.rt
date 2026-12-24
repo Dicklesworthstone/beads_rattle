@@ -1,0 +1,1677 @@
+//! Low-level SQLite page, B-tree, freelist, WAL-certificate, and `sqlite_master` schema-reload
+//! diagnostics for slice `44-err-conflict` (S65).
+//! All functions are small, closure-free, and bounds-checked via `.get(...)` for fast Rattle builds.
+
+use crate::store::OWN_ROWS;
+use crate::write;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+// ---- Byte & integer primitives
+
+#[unconfined]
+#[partial]
+pub(crate) fn byte_at(b: &[u8], i: usize) -> u8 {
+    match b.get(i) {
+        Some(&v) => v,
+        None => 0,
+    }
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn u16_be(b: &[u8], i: usize) -> u16 {
+    ((byte_at(b, i) as u16) << 8) | (byte_at(b, i.saturating_add(1)) as u16)
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn u16_le(b: &[u8], i: usize) -> u16 {
+    (byte_at(b, i) as u16) | ((byte_at(b, i.saturating_add(1)) as u16) << 8)
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn u32_be(b: &[u8], i: usize) -> u32 {
+    ((byte_at(b, i) as u32) << 24)
+        | ((byte_at(b, i.saturating_add(1)) as u32) << 16)
+        | ((byte_at(b, i.saturating_add(2)) as u32) << 8)
+        | (byte_at(b, i.saturating_add(3)) as u32)
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn u32_le(b: &[u8], i: usize) -> u32 {
+    (byte_at(b, i) as u32)
+        | ((byte_at(b, i.saturating_add(1)) as u32) << 8)
+        | ((byte_at(b, i.saturating_add(2)) as u32) << 16)
+        | ((byte_at(b, i.saturating_add(3)) as u32) << 24)
+}
+
+#[unconfined]
+#[partial]
+fn varint_at(b: &[u8], start: usize) -> Option<(u64, usize)> {
+    let mut val = 0u64;
+    let mut i = 0usize;
+    while i < 8 {
+        let one = *b.get(start.saturating_add(i))?;
+        val = (val << 7) | u64::from(one & 0x7f);
+        i = i.saturating_add(1);
+        if one & 0x80 == 0 {
+            return Some((val, start.saturating_add(i)));
+        }
+    }
+    let last = *b.get(start.saturating_add(8))?;
+    val = (val << 8) | u64::from(last);
+    Some((val, start.saturating_add(9)))
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn format_utc_run_id(asked_now: Option<write::Moment>) -> String {
+    let m = write::now(asked_now);
+    let days = m.seconds / 86400;
+    let rem = m.seconds % 86400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    let us = m.nanos / 1000;
+    let z = days.saturating_add(719468);
+    let era = z / 146097;
+    let doe = z.saturating_sub(era.saturating_mul(146097));
+    let yoe = doe
+        .saturating_sub(doe / 1460)
+        .saturating_add(doe / 36524)
+        .saturating_sub(doe / 146096)
+        / 365;
+    let y = yoe.saturating_add(era.saturating_mul(400));
+    let doy = doe.saturating_sub(
+        yoe.saturating_mul(365)
+            .saturating_add(yoe / 4)
+            .saturating_sub(yoe / 100),
+    );
+    let mp = (5u64.saturating_mul(doy).saturating_add(2)) / 153;
+    let d = doy
+        .saturating_sub((153u64.saturating_mul(mp).saturating_add(2)) / 5)
+        .saturating_add(1);
+    let mo = if mp < 10 { mp.saturating_add(3) } else { mp.saturating_sub(9) };
+    let yr = if mo <= 2 { y.saturating_add(1) } else { y };
+    let pid = std::process::id();
+    format!("{yr:04}{mo:02}{d:02}T{hh:02}{mm:02}{ss:02}.{us:06}Z-{pid}-0")
+}
+
+// ---- CRC-32C & WAL certificate validation
+
+#[unconfined]
+#[partial]
+fn crc32c(data: &[u8]) -> u32 {
+    let mut sum = 0xffff_ffffu32;
+    let mut i = 0usize;
+    while i < data.len() {
+        sum ^= u32::from(byte_at(data, i));
+        let mut bit = 0usize;
+        while bit < 8 {
+            sum = if sum & 1 == 1 { (sum >> 1) ^ 0x82f6_3b78 } else { sum >> 1 };
+            bit = bit.saturating_add(1);
+        }
+        i = i.saturating_add(1);
+    }
+    sum ^ 0xffff_ffff
+}
+
+#[unconfined]
+#[partial]
+fn is_torn_cert_tail(bytes: &[u8], pos: usize) -> bool {
+    let Some(rest) = bytes.get(pos..) else {
+        return false;
+    };
+    if rest.len() < 8 {
+        return pos > 0 || b"FSQLCERT".as_slice().starts_with(rest);
+    }
+    if rest.len() >= 156 {
+        return false;
+    }
+    if rest.get(..8) != Some(b"FSQLCERT".as_slice()) {
+        return false;
+    }
+    if rest.len() < 10 {
+        return true;
+    }
+    if rest.get(8..10) != Some(b"\x04\x00".as_slice()) {
+        return false;
+    }
+    if rest.len() < 14 {
+        return true;
+    }
+    (u32_le(rest, 10) as usize) > rest.len()
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_cert_record_at(bytes: &[u8], pos: usize) -> Result<usize, Option<String>> {
+    let rem = bytes.len().saturating_sub(pos);
+    let has_magic = bytes.get(pos..pos.saturating_add(8)) == Some(b"FSQLCERT".as_slice());
+    if !has_magic {
+        if pos == 0 && bytes.len() < 156 {
+            if b"FSQLCERT".as_slice().starts_with(bytes) {
+                return Err(None);
+            }
+            return Err(Some(
+                "Database error: WAL file is corrupt: parallel WAL certificate sidecar starts with non-record garbage".to_string(),
+            ));
+        }
+        if rem >= 156 && (u32_le(bytes, bytes.len().saturating_sub(4)) as usize) == rem {
+            return Err(Some(
+                "Database error: WAL file is corrupt: parallel WAL certificate newest record is invalid: durable certificate record magic mismatch".to_string(),
+            ));
+        }
+        return Err(Some(
+            "Database error: WAL file is corrupt: parallel WAL certificate suffix does not start at a record boundary".to_string(),
+        ));
+    }
+    if rem < 156 {
+        if is_torn_cert_tail(bytes, pos) {
+            return Err(None);
+        }
+        return Err(Some(
+            "Database error: WAL file is corrupt: parallel WAL certificate suffix does not start at a record boundary".to_string(),
+        ));
+    }
+    let ver = u16_le(bytes, pos.saturating_add(8));
+    if ver != 4 {
+        return Err(Some(format!(
+            "Database error: WAL file is corrupt: parallel WAL certificate newest record is invalid: unsupported durable certificate record version {ver}"
+        )));
+    }
+    let declared = u32_le(bytes, pos.saturating_add(10)) as usize;
+    if declared < 156 || pos.saturating_add(declared) > bytes.len() {
+        let tail_foot = u32_le(bytes, bytes.len().saturating_sub(4)) as usize;
+        if tail_foot == rem {
+            return Err(Some(format!(
+                "Database error: WAL file is corrupt: parallel WAL certificate newest record is invalid: durable certificate record length mismatch: declared {declared}, actual {rem}"
+            )));
+        }
+        return Err(Some(
+            "Database error: WAL file is corrupt: parallel WAL certificate suffix does not start at a record boundary".to_string(),
+        ));
+    }
+    let end = pos.saturating_add(declared);
+    let footer = u32_le(bytes, end.saturating_sub(4)) as usize;
+    if footer != declared {
+        return Err(Some(format!(
+            "Database error: WAL file is corrupt: parallel WAL certificate suffix is invalid: durable certificate length footer mismatch: header={declared}, footer={footer}"
+        )));
+    }
+    let stored_crc = u32_le(bytes, end.saturating_sub(8));
+    let body = bytes.get(pos..end.saturating_sub(8)).unwrap_or(&[]);
+    if stored_crc != crc32c(body) {
+        return Err(Some(
+            "Database error: WAL file is corrupt: parallel WAL certificate newest record is invalid: durable certificate envelope checksum mismatch".to_string(),
+        ));
+    }
+    Ok(end)
+}
+
+#[unconfined]
+#[partial]
+fn read_regular_file(path: &Path) -> Option<Vec<u8>> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    fs::read(path).ok()
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn diagnose_wal_cert_err(cert_path: &Path, wal_len: u64) -> Option<String> {
+    if wal_len <= 32 {
+        return None;
+    }
+    if let Ok(m) = fs::metadata(cert_path) {
+        if m.is_dir() {
+            return Some("Database error: I/O error: Is a directory (os error 21)".to_string());
+        }
+    }
+    let Some(bytes) = read_regular_file(cert_path) else {
+        return None;
+    };
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        match diagnose_cert_record_at(&bytes, pos) {
+            Ok(next) => pos = next,
+            Err(err_opt) => return err_opt,
+        }
+    }
+    None
+}
+
+// ---- WAL index recovery frame check (for --no-db stale-SHM WAL recovery)
+
+#[unconfined]
+#[partial]
+fn wal_checksum_step(data: &[u8], mut s1: u32, mut s2: u32, big_endian: bool) -> (u32, u32) {
+    let mut at = 0usize;
+    while at.saturating_add(8) <= data.len() {
+        let w0 = if big_endian { u32_be(data, at) } else { u32_le(data, at) };
+        let w1 = if big_endian {
+            u32_be(data, at.saturating_add(4))
+        } else {
+            u32_le(data, at.saturating_add(4))
+        };
+        s1 = s1.wrapping_add(w0).wrapping_add(s2);
+        s2 = s2.wrapping_add(w1).wrapping_add(s1);
+        at = at.saturating_add(8);
+    }
+    (s1, s2)
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn validate_wal_frames_for_recovery(wal_path: &Path, wal_ps: u32, big_endian: bool, hdr: &[u8]) -> Option<String> {
+    let Some(wal) = read_regular_file(wal_path) else {
+        return None;
+    };
+    if wal.len() <= 32 {
+        return None;
+    }
+    let ps = wal_ps as usize;
+    let frame_len = 24usize.saturating_add(ps);
+    if frame_len == 0 {
+        return None;
+    }
+    let rem = wal.len().saturating_sub(32);
+    if rem % frame_len != 0 {
+        return Some("Sync conflict: WAL index recovery refuses a partial frame tail".to_string());
+    }
+    let count = rem / frame_len;
+    let hdr_salt = hdr.get(16..24)?;
+    let mut running = (u32_be(hdr, 24), u32_be(hdr, 28));
+    let mut idx = 0usize;
+    while idx < count {
+        let off = 32usize.saturating_add(idx.saturating_mul(frame_len));
+        if wal.get(off.saturating_add(8)..off.saturating_add(16)) != Some(hdr_salt) {
+            return Some(format!("Sync conflict: WAL index recovery refuses frame {idx} with mismatched salts"));
+        }
+        let h_slice = wal.get(off..off.saturating_add(8)).unwrap_or(&[]);
+        let p_slice = wal.get(off.saturating_add(24)..off.saturating_add(frame_len)).unwrap_or(&[]);
+        let mid = wal_checksum_step(h_slice, running.0, running.1, big_endian);
+        let exp = wal_checksum_step(p_slice, mid.0, mid.1, big_endian);
+        if (u32_be(&wal, off.saturating_add(16)), u32_be(&wal, off.saturating_add(20))) != exp {
+            return Some(format!("Sync conflict: WAL index recovery refuses frame {idx} with invalid checksum"));
+        }
+        running = exp;
+        idx = idx.saturating_add(1);
+    }
+    None
+}
+
+// ---- Lightweight SQLite page image + B-tree reader
+
+#[derive(Clone, Drop)]
+pub(crate) enum Field {
+    Null,
+    Int(u64),
+    Text(Vec<u8>),
+    Other,
+}
+
+#[derive(Clone, Drop)]
+pub(crate) struct TableRow {
+    pub(crate) rowid: u64,
+    pub(crate) page_no: usize,
+    pub(crate) fields: Vec<Field>,
+}
+
+#[derive(Drop)]
+pub(crate) struct RawDb {
+    pub(crate) main: Vec<u8>,
+    pub(crate) wal: Vec<u8>,
+    pub(crate) wal_pages: HashMap<usize, usize>,
+    pub(crate) page_size: usize,
+    pub(crate) usable: usize,
+    pub(crate) visible_pages: usize,
+    pub(crate) encoding: u32,
+    pub(crate) largest_root_btree: u32,
+    pub(crate) first_freelist_trunk: u32,
+    pub(crate) header_user_version: u32,
+    pub(crate) effective_user_version: u32,
+    pub(crate) schema_cookie: u32,
+}
+
+#[unconfined]
+#[partial]
+fn load_committed_wal_pages(wal: &[u8], shm: &[u8], db_ps: usize) -> (HashMap<usize, usize>, usize) {
+    let mut map = HashMap::new();
+    let mut db_pages = 0usize;
+    if wal.len() < 32 || shm.len() < 96 {
+        return (map, 0);
+    }
+    let magic = u32_be(wal, 0);
+    if magic != 0x377f_0682 && magic != 0x377f_0683 {
+        return (map, 0);
+    }
+    let wal_ps = u32_be(wal, 8) as usize;
+    if wal_ps != db_ps || shm.get(..48) != shm.get(48..96) || byte_at(shm, 12) != 1 {
+        return (map, 0);
+    }
+    let mx_frame = u32_le(shm, 16) as usize;
+    let frame_len = 24usize.saturating_add(db_ps);
+    let mut idx = 0usize;
+    while idx < mx_frame {
+        let off = 32usize.saturating_add(idx.saturating_mul(frame_len));
+        if off.saturating_add(frame_len) > wal.len() {
+            break;
+        }
+        let pno = u32_be(wal, off) as usize;
+        let commit_pages = u32_be(wal, off.saturating_add(4)) as usize;
+        if pno > 0 {
+            map.insert(pno, off.saturating_add(24));
+        }
+        if commit_pages > 0 {
+            db_pages = commit_pages;
+        }
+        idx = idx.saturating_add(1);
+    }
+    (map, db_pages)
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn load_raw_db(db_path: &Path) -> Option<RawDb> {
+    let main = read_regular_file(db_path)?;
+    if main.len() < 100 || main.get(..16) != Some(b"SQLite format 3\0".as_slice()) {
+        return None;
+    }
+    let enc_ps = u16_be(&main, 16);
+    let page_size = if enc_ps == 1 { 65536usize } else { enc_ps as usize };
+    if page_size < 512 || page_size > 65536 || (page_size & page_size.wrapping_sub(1)) != 0 {
+        return None;
+    }
+    let reserved = byte_at(&main, 20) as usize;
+    if reserved >= page_size {
+        return None;
+    }
+    let usable = page_size.saturating_sub(reserved);
+    let mut wal_s = db_path.to_string_lossy().into_owned();
+    wal_s.push_str("-wal");
+    let mut shm_s = db_path.to_string_lossy().into_owned();
+    shm_s.push_str("-shm");
+    let wal = read_regular_file(Path::new(wal_s.as_str())).unwrap_or_default();
+    let shm = read_regular_file(Path::new(shm_s.as_str())).unwrap_or_default();
+    let (wal_pages, wal_db_pages) = load_committed_wal_pages(&wal, &shm, page_size);
+    let page1_hdr: &[u8] = match wal_pages.get(&1) {
+        Some(&off) => wal.get(off..off.saturating_add(100)).unwrap_or(main.as_slice()),
+        None => main.as_slice(),
+    };
+    let hdr_pages = u32_be(page1_hdr, 28) as usize;
+    let file_pages = main.len() / page_size;
+    let mut visible_pages = if wal_db_pages > 0 { wal_db_pages } else { hdr_pages };
+    if visible_pages == 0 {
+        visible_pages = file_pages;
+    }
+    Some(RawDb {
+        header_user_version: u32_be(&main, 60),
+        effective_user_version: u32_be(page1_hdr, 60),
+        schema_cookie: u32_be(page1_hdr, 40),
+        encoding: u32_be(page1_hdr, 56),
+        largest_root_btree: u32_be(page1_hdr, 52),
+        first_freelist_trunk: u32_be(page1_hdr, 32),
+        main,
+        wal,
+        wal_pages,
+        page_size,
+        usable,
+        visible_pages,
+    })
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn fetch_page<'a>(db: &'a RawDb, pno: usize) -> Result<&'a [u8], String> {
+    if pno == 0 {
+        return Err("Database error: database disk image is malformed: invalid page number 0".to_string());
+    }
+    if let Some(&off) = db.wal_pages.get(&pno) {
+        if let Some(sl) = db.wal.get(off..off.saturating_add(db.page_size)) {
+            return Ok(sl);
+        }
+    }
+    let start = pno.saturating_sub(1).saturating_mul(db.page_size);
+    let end = start.saturating_add(db.page_size);
+    if let Some(sl) = db.main.get(start..end) {
+        return Ok(sl);
+    }
+    let got = db.main.len().saturating_sub(start);
+    if pno == 1 {
+        Err(format!(
+            "Database error: database disk image is malformed: short read fetching committed page 1: got {got} of {}",
+            db.page_size
+        ))
+    } else {
+        Err(format!(
+            "Database error: database disk image is malformed: short read fetching page {pno}: got {got} of {}",
+            db.page_size
+        ))
+    }
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn validate_btree_header(page: &[u8], pno: usize, usable: usize, is_index: bool) -> Result<(u8, usize, usize), String> {
+    let hdr_off: usize = if pno == 1 { 100 } else { 0 };
+    let ptype = byte_at(page, hdr_off);
+    let valid = if is_index { ptype == 0x02 || ptype == 0x0a } else { ptype == 0x05 || ptype == 0x0d };
+    if !valid {
+        return Err(format!(
+            "Database error: database disk image is malformed: failed to parse B-tree page {pno} at header offset {hdr_off}: database disk image is malformed: invalid B-tree page type flag: 0x{ptype:02x}"
+        ));
+    }
+    let hdr_size: usize = if ptype == 0x05 || ptype == 0x02 { 12 } else { 8 };
+    let cells = u16_be(page, hdr_off.saturating_add(3)) as usize;
+    let ptr_start = hdr_off.saturating_add(hdr_size);
+    let ptr_end = ptr_start.saturating_add(cells.saturating_mul(2));
+    if cells > 0 {
+        let mut min_ptr = usize::MAX;
+        let mut max_ptr = 0usize;
+        let mut i = 0usize;
+        while i < cells {
+            let p = u16_be(page, ptr_start.saturating_add(i.saturating_mul(2))) as usize;
+            if p < min_ptr {
+                min_ptr = p;
+            }
+            if p > max_ptr {
+                max_ptr = p;
+            }
+            i = i.saturating_add(1);
+        }
+        if min_ptr < ptr_end || max_ptr >= usable {
+            return Err(format!(
+                "Database error: database disk image is malformed: cell pointer outside the cell content area: pointers span [{min_ptr}, {max_ptr}], valid range is [{ptr_end}, {usable})"
+            ));
+        }
+    }
+    Ok((ptype, hdr_off, cells))
+}
+
+#[unconfined]
+#[partial]
+fn read_cell_payload(db: &RawDb, page: &[u8], at: usize, total: usize, is_index: bool) -> Result<Vec<u8>, String> {
+    let u = db.usable;
+    let max_local = if is_index {
+        u.saturating_sub(12).saturating_mul(64) / 255usize
+    } else {
+        u.saturating_sub(35)
+    };
+    let max_local = if is_index { max_local.saturating_sub(23) } else { max_local };
+    let local = if total <= max_local {
+        total
+    } else {
+        let min_local = u.saturating_sub(12).saturating_mul(32) / 255usize;
+        let min_local = min_local.saturating_sub(23);
+        let room = u.saturating_sub(4);
+        if room == 0 {
+            return Err("Database error: database disk image is malformed: cell extends past usable page size (payload bytes)".to_string());
+        }
+        let k = min_local.saturating_add(total.saturating_sub(min_local) % room);
+        if k <= max_local { k } else { min_local }
+    };
+    let end = at.saturating_add(local);
+    if end > u {
+        return Err("Database error: database disk image is malformed: cell extends past usable page size (payload bytes)".to_string());
+    }
+    let mut out = page.get(at..end).unwrap_or(&[]).to_vec();
+    if local < total {
+        if end.saturating_add(4) > u {
+            return Err("Database error: database disk image is malformed: cell extends past usable page size (payload bytes)".to_string());
+        }
+        let mut next = u32_be(page, end) as usize;
+        let mut hops = 0usize;
+        while out.len() < total {
+            hops = hops.saturating_add(1);
+            if next == 0 || hops > db.visible_pages.saturating_add(16) {
+                return Err("Database error: database disk image is malformed: invalid overflow chain".to_string());
+            }
+            let ov = fetch_page(db, next)?;
+            next = u32_be(ov, 0) as usize;
+            let need = total.saturating_sub(out.len());
+            let take = need.min(u.saturating_sub(4));
+            out.extend_from_slice(ov.get(4..4usize.saturating_add(take)).unwrap_or(&[]));
+        }
+    }
+    Ok(out)
+}
+
+#[unconfined]
+#[partial]
+fn decode_record(payload: &[u8]) -> Option<Vec<Field>> {
+    let (hdr_len_u64, mut at) = varint_at(payload, 0)?;
+    let hdr_len = hdr_len_u64 as usize;
+    if hdr_len < at || hdr_len > payload.len() {
+        return None;
+    }
+    let mut serials: Vec<u64> = Vec::new();
+    while at < hdr_len {
+        let (st, next) = varint_at(payload, at)?;
+        serials.push(st);
+        at = next;
+    }
+    if at != hdr_len {
+        return None;
+    }
+    let mut out: Vec<Field> = Vec::new();
+    let mut i = 0usize;
+    while i < serials.len() {
+        let st = match serials.get(i) {
+            Some(&s) => s,
+            None => break,
+        };
+        i = i.saturating_add(1);
+        let width: usize = match st {
+            0 | 8 | 9 => 0,
+            1 => 1,
+            2 => 2,
+            3 => 3,
+            4 => 4,
+            5 => 6,
+            6 | 7 => 8,
+            10 | 11 => return None,
+            _ => ((st.saturating_sub(12)) / 2) as usize,
+        };
+        let raw = payload.get(at..at.saturating_add(width))?;
+        at = at.saturating_add(width);
+        let f = match st {
+            0 => Field::Null,
+            8 => Field::Int(0),
+            9 => Field::Int(1),
+            1 | 2 | 3 | 4 | 5 | 6 => {
+                let mut v = if byte_at(raw, 0) >= 128 { u64::MAX } else { 0u64 };
+                let mut k = 0usize;
+                while k < raw.len() {
+                    v = v.wrapping_mul(256).wrapping_add(u64::from(byte_at(raw, k)));
+                    k = k.saturating_add(1);
+                }
+                Field::Int(v)
+            }
+            7 => Field::Other,
+            _ => {
+                if st % 2 == 1 {
+                    Field::Text(raw.to_vec())
+                } else {
+                    Field::Other
+                }
+            }
+        };
+        out.push(f);
+    }
+    if at != payload.len() { None } else { Some(out) }
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn read_table_btree(
+    db: &RawDb,
+    root: usize,
+    is_schema: bool,
+) -> Result<(Vec<TableRow>, Vec<usize>, bool), String> {
+    let mut rows: Vec<TableRow> = Vec::new();
+    let mut pages_visited: Vec<usize> = Vec::new();
+    let mut seen: HashSet<usize> = HashSet::new();
+    let mut stack: Vec<usize> = vec![root];
+    let mut prev_rowid: Option<u64> = None;
+    let mut out_of_order = false;
+    while let Some(pno) = stack.pop() {
+        if !seen.insert(pno) {
+            return Err(format!("Database error: database disk image is malformed: B-tree cycle on page {pno}"));
+        }
+        pages_visited.push(pno);
+        let page = fetch_page(db, pno)?;
+        let (ptype, hdr_off, cells) = validate_btree_header(page, pno, db.usable, false)?;
+        if ptype == 0x05 {
+            let right_child = u32_be(page, hdr_off.saturating_add(8)) as usize;
+            stack.push(right_child);
+            let ptr_start = hdr_off.saturating_add(12);
+            let mut i = cells;
+            while i > 0 {
+                i = i.saturating_sub(1);
+                let cp = u16_be(page, ptr_start.saturating_add(i.saturating_mul(2))) as usize;
+                let left_child = u32_be(page, cp) as usize;
+                stack.push(left_child);
+            }
+        } else {
+            let ptr_start = hdr_off.saturating_add(8);
+            let mut i = 0usize;
+            while i < cells {
+                let cp = u16_be(page, ptr_start.saturating_add(i.saturating_mul(2))) as usize;
+                let Some((plen, next1)) = varint_at(page, cp) else {
+                    return Err("Database error: database disk image is malformed: truncated cell varint".to_string());
+                };
+                let Some((rowid, next2)) = varint_at(page, next1) else {
+                    return Err("Database error: database disk image is malformed: truncated rowid varint".to_string());
+                };
+                if let Some(prev) = prev_rowid {
+                    if rowid <= prev {
+                        out_of_order = true;
+                    }
+                }
+                prev_rowid = Some(rowid);
+                let payload = read_cell_payload(db, page, next2, plen as usize, false)?;
+                let fields = match decode_record(&payload) {
+                    Some(f) => f,
+                    None => {
+                        if is_schema {
+                            return Err(format!(
+                                "Database error: database disk image is malformed: sqlite_master row {rowid} payload is not a valid SQLite record"
+                            ));
+                        }
+                        return Err("Database error: database disk image is malformed: invalid SQLite record".to_string());
+                    }
+                };
+                rows.push(TableRow { rowid, page_no: pno, fields });
+                i = i.saturating_add(1);
+            }
+        }
+    }
+    Ok((rows, pages_visited, out_of_order))
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn read_index_btree(db: &RawDb, root: usize) -> Result<Vec<Vec<Field>>, String> {
+    let mut rows: Vec<Vec<Field>> = Vec::new();
+    let mut seen: HashSet<usize> = HashSet::new();
+    let mut stack: Vec<usize> = vec![root];
+    while let Some(pno) = stack.pop() {
+        if !seen.insert(pno) {
+            return Err(format!("Database error: database disk image is malformed: B-tree cycle on page {pno}"));
+        }
+        let page = fetch_page(db, pno)?;
+        let (ptype, hdr_off, cells) = validate_btree_header(page, pno, db.usable, true)?;
+        if ptype == 0x02 {
+            let right_child = u32_be(page, hdr_off.saturating_add(8)) as usize;
+            stack.push(right_child);
+            let ptr_start = hdr_off.saturating_add(12);
+            let mut i = cells;
+            while i > 0 {
+                i = i.saturating_sub(1);
+                let cp = u16_be(page, ptr_start.saturating_add(i.saturating_mul(2))) as usize;
+                let left_child = u32_be(page, cp) as usize;
+                stack.push(left_child);
+                if let Some((plen, next)) = varint_at(page, cp.saturating_add(4)) {
+                    let payload = read_cell_payload(db, page, next, plen as usize, true)?;
+                    if let Some(fields) = decode_record(&payload) {
+                        rows.push(fields);
+                    }
+                }
+            }
+        } else {
+            let ptr_start = hdr_off.saturating_add(8);
+            let mut i = 0usize;
+            while i < cells {
+                let cp = u16_be(page, ptr_start.saturating_add(i.saturating_mul(2))) as usize;
+                if let Some((plen, next)) = varint_at(page, cp) {
+                    let payload = read_cell_payload(db, page, next, plen as usize, true)?;
+                    if let Some(fields) = decode_record(&payload) {
+                        rows.push(fields);
+                    }
+                }
+                i = i.saturating_add(1);
+            }
+        }
+    }
+    Ok(rows)
+}
+
+// ---- Text decoding & SQLite schema-reload validation
+
+#[unconfined]
+#[partial]
+fn decode_sqlite_text(raw: &[u8], encoding: u32) -> String {
+    if encoding == 2 || encoding == 3 {
+        let mut utf8: Vec<u8> = Vec::new();
+        let mut i = 0usize;
+        while i.saturating_add(2) <= raw.len() {
+            let u = if encoding == 2 { u16_le(raw, i) } else { u16_be(raw, i) };
+            let cp = u32::from(u);
+            if cp < 0x80 {
+                utf8.push(cp as u8);
+            } else if cp < 0x800 {
+                utf8.push((0xc0 | (cp >> 6)) as u8);
+                utf8.push((0x80 | (cp & 0x3f)) as u8);
+            } else {
+                utf8.push((0xe0 | (cp >> 12)) as u8);
+                utf8.push((0x80 | ((cp >> 6) & 0x3f)) as u8);
+                utf8.push((0x80 | (cp & 0x3f)) as u8);
+            }
+            i = i.saturating_add(2);
+        }
+        String::from_utf8_lossy(&utf8).into_owned()
+    } else {
+        String::from_utf8_lossy(raw).into_owned()
+    }
+}
+
+#[derive(Clone, Drop)]
+pub(crate) struct SchemaItem {
+    pub(crate) obj_type: String,
+    pub(crate) name: String,
+    pub(crate) tbl_name: String,
+    pub(crate) root: usize,
+    pub(crate) sql: Option<String>,
+    pub(crate) page_no: usize,
+    pub(crate) raw_type: Vec<u8>,
+    pub(crate) raw_name: Vec<u8>,
+    pub(crate) raw_tbl: Vec<u8>,
+    pub(crate) raw_sql: Option<Vec<u8>>,
+}
+
+#[unconfined]
+#[partial]
+fn field_text_bytes(fields: &[Field], i: usize) -> Option<&[u8]> {
+    match fields.get(i) {
+        Some(Field::Text(b)) => Some(b.as_slice()),
+        _ => None,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn field_usize(fields: &[Field], i: usize) -> Option<usize> {
+    match fields.get(i) {
+        Some(Field::Int(v)) => Some(*v as usize),
+        _ => None,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn parse_schema_rows(rows: &[TableRow], encoding: u32) -> Vec<SchemaItem> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < rows.len() {
+        if let Some(r) = rows.get(i) {
+            let rt = field_text_bytes(&r.fields, 0).unwrap_or(&[]).to_vec();
+            let rn = field_text_bytes(&r.fields, 1).unwrap_or(&[]).to_vec();
+            let rtb = field_text_bytes(&r.fields, 2).unwrap_or(&[]).to_vec();
+            let root = field_usize(&r.fields, 3).unwrap_or(0);
+            let rsql = match r.fields.get(4) {
+                Some(Field::Text(b)) => Some(b.clone()),
+                _ => None,
+            };
+            let sql = match &rsql {
+                Some(b) => Some(decode_sqlite_text(b, encoding)),
+                None => None,
+            };
+            out.push(SchemaItem {
+                obj_type: decode_sqlite_text(&rt, encoding),
+                name: decode_sqlite_text(&rn, encoding),
+                tbl_name: decode_sqlite_text(&rtb, encoding),
+                root,
+                sql,
+                page_no: r.page_no,
+                raw_type: rt,
+                raw_name: rn,
+                raw_tbl: rtb,
+                raw_sql: rsql,
+            });
+        }
+        i = i.saturating_add(1);
+    }
+    out
+}
+
+const SQL_KEYWORDS: [&str; 58] = [
+    "add", "all", "alter", "and", "as", "autoincrement", "between", "case", "check", "collate", "commit",
+    "constraint", "create", "default", "deferrable", "delete", "distinct", "drop", "else", "escape",
+    "except", "exists", "foreign", "from", "group", "having", "in", "index", "insert", "intersect",
+    "into", "is", "isnull", "join", "limit", "not", "nothing", "notnull", "null", "on", "or", "order",
+    "primary", "references", "returning", "select", "set", "table", "then", "to", "transaction",
+    "union", "unique", "update", "using", "values", "when", "where",
+];
+
+#[unconfined]
+#[partial]
+fn is_sql_keyword(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    let mut i = 0usize;
+    while i < SQL_KEYWORDS.len() {
+        if let Some(&kw) = SQL_KEYWORDS.get(i) {
+            if low == kw {
+                return true;
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    false
+}
+
+#[unconfined]
+#[partial]
+fn skip_sql_ws(b: &[u8], mut at: usize) -> usize {
+    loop {
+        while at < b.len() {
+            let c = byte_at(b, at);
+            if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
+                at = at.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        if b.get(at..at.saturating_add(2)) == Some(b"--".as_slice()) {
+            at = at.saturating_add(2);
+            while at < b.len() && byte_at(b, at) != b'\n' {
+                at = at.saturating_add(1);
+            }
+            continue;
+        }
+        if b.get(at..at.saturating_add(2)) == Some(b"/*".as_slice()) {
+            at = at.saturating_add(2);
+            while at.saturating_add(2) <= b.len() && b.get(at..at.saturating_add(2)) != Some(b"*/".as_slice()) {
+                at = at.saturating_add(1);
+            }
+            at = at.saturating_add(2).min(b.len());
+            continue;
+        }
+        break;
+    }
+    at
+}
+
+#[unconfined]
+#[partial]
+fn take_sql_word(b: &[u8], start: usize) -> Option<(String, usize, bool)> {
+    let at = skip_sql_ws(b, start);
+    let c = *b.get(at)?;
+    if c == b'"' || c == b'`' || c == b'[' {
+        let close = if c == b'[' { b']' } else { c };
+        let mut cur = at.saturating_add(1);
+        let mut out = Vec::new();
+        while cur < b.len() {
+            let ch = byte_at(b, cur);
+            if ch == close {
+                if close != b']' && byte_at(b, cur.saturating_add(1)) == close {
+                    out.push(close);
+                    cur = cur.saturating_add(2);
+                    continue;
+                }
+                return Some((String::from_utf8_lossy(&out).into_owned(), cur.saturating_add(1), true));
+            }
+            out.push(ch);
+            cur = cur.saturating_add(1);
+        }
+        return None;
+    }
+    if c.is_ascii_alphabetic() || c == b'_' {
+        let mut cur = at.saturating_add(1);
+        while cur < b.len() {
+            let ch = byte_at(b, cur);
+            if ch.is_ascii_alphanumeric() || ch == b'_' {
+                cur = cur.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        // Reject trailing `$` (SQLite accepts it, fsqlite rejects it!)
+        if byte_at(b, cur) == b'$' {
+            return None;
+        }
+        let s = String::from_utf8_lossy(b.get(at..cur).unwrap_or(&[])).into_owned();
+        return Some((s, cur, false));
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn take_sql_ident(b: &[u8], start: usize) -> Option<(String, usize)> {
+    let (w, next, quoted) = take_sql_word(b, start)?;
+    if !quoted && is_sql_keyword(&w) {
+        return None;
+    }
+    Some((w, next))
+}
+
+#[unconfined]
+#[partial]
+fn take_index_col(b: &[u8], start: usize) -> Option<(Option<String>, usize)> {
+    let at = skip_sql_ws(b, start);
+    let c = *b.get(at)?;
+    let (col_opt, mut cur) = if c.is_ascii_digit() {
+        let mut cur = at.saturating_add(1);
+        while cur < b.len() && byte_at(b, cur).is_ascii_digit() {
+            cur = cur.saturating_add(1);
+        }
+        let next_ch = byte_at(b, cur);
+        if next_ch.is_ascii_alphabetic() || next_ch == b'_' || next_ch == b'$' {
+            return None;
+        }
+        (None, cur)
+    } else {
+        let (ident, next) = take_sql_ident(b, at)?;
+        (Some(ident), next)
+    };
+    // Optional COLLATE <ident> and ASC|DESC
+    cur = skip_sql_ws(b, cur);
+    if let Some((w, n1, q1)) = take_sql_word(b, cur) {
+        if !q1 && w.eq_ignore_ascii_case("COLLATE") {
+            let (_, n2) = take_sql_ident(b, n1)?;
+            cur = skip_sql_ws(b, n2);
+        }
+    }
+    if let Some((w, n1, q1)) = take_sql_word(b, cur) {
+        if !q1 && (w.eq_ignore_ascii_case("ASC") || w.eq_ignore_ascii_case("DESC")) {
+            cur = skip_sql_ws(b, n1);
+        }
+    }
+    Some((col_opt, cur))
+}
+
+#[unconfined]
+#[partial]
+fn parse_create_index_sql(sql: &str) -> Option<(String, String, Vec<String>)> {
+    let b = sql.as_bytes();
+    let (w0, mut at, q0) = take_sql_word(b, 0)?;
+    if q0 || !w0.eq_ignore_ascii_case("CREATE") {
+        return None;
+    }
+    let (mut w1, n1, mut q1) = take_sql_word(b, at)?;
+    at = n1;
+    if !q1 && w1.eq_ignore_ascii_case("UNIQUE") {
+        let (wn, nn, qn) = take_sql_word(b, at)?;
+        w1 = wn;
+        at = nn;
+        q1 = qn;
+    }
+    if q1 || !w1.eq_ignore_ascii_case("INDEX") {
+        return None;
+    }
+    if let Some((wif, nif, qif)) = take_sql_word(b, at) {
+        if !qif && wif.eq_ignore_ascii_case("IF") {
+            let (wnot, nnot, qnot) = take_sql_word(b, nif)?;
+            let (wex, nex, qex) = take_sql_word(b, nnot)?;
+            if qnot || qex || !wnot.eq_ignore_ascii_case("NOT") || !wex.eq_ignore_ascii_case("EXISTS") {
+                return None;
+            }
+            at = nex;
+        }
+    }
+    let (idx_name, n2) = take_sql_ident(b, at)?;
+    let (won, n3, qon) = take_sql_word(b, n2)?;
+    if qon || !won.eq_ignore_ascii_case("ON") {
+        return None;
+    }
+    let (tbl_name, n4) = take_sql_ident(b, n3)?;
+    at = skip_sql_ws(b, n4);
+    if byte_at(b, at) != b'(' {
+        return None;
+    }
+    at = skip_sql_ws(b, at.saturating_add(1));
+    if byte_at(b, at) == b')' {
+        return None;
+    }
+    let mut cols: Vec<String> = Vec::new();
+    loop {
+        let (col_opt, next) = take_index_col(b, at)?;
+        if let Some(c) = col_opt {
+            cols.push(c);
+        }
+        at = skip_sql_ws(b, next);
+        let ch = byte_at(b, at);
+        if ch == b',' {
+            at = skip_sql_ws(b, at.saturating_add(1));
+            if byte_at(b, at) == b')' {
+                return None;
+            }
+        } else if ch == b')' {
+            at = skip_sql_ws(b, at.saturating_add(1));
+            break;
+        } else {
+            return None;
+        }
+    }
+    if at < b.len() {
+        if byte_at(b, at) == b';' {
+            at = skip_sql_ws(b, at.saturating_add(1));
+            if at < b.len() {
+                return None;
+            }
+        } else {
+            let (ww, _, qw) = take_sql_word(b, at)?;
+            if qw || !ww.eq_ignore_ascii_case("WHERE") {
+                return None;
+            }
+        }
+    }
+    Some((idx_name, tbl_name, cols))
+}
+
+#[unconfined]
+#[partial]
+fn table_has_column(table_sql: &str, col_name: &str) -> bool {
+    let b = table_sql.as_bytes();
+    let target = col_name.to_ascii_lowercase();
+    let mut at = 0usize;
+    while at < b.len() && byte_at(b, at) != b'(' {
+        at = at.saturating_add(1);
+    }
+    if at >= b.len() {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut expect_col = false;
+    while at < b.len() {
+        at = skip_sql_ws(b, at);
+        let ch = byte_at(b, at);
+        if ch == 0 {
+            break;
+        }
+        if ch == b'(' {
+            depth = depth.saturating_add(1);
+            at = at.saturating_add(1);
+            if depth == 1 {
+                expect_col = true;
+            }
+            continue;
+        }
+        if ch == b')' {
+            depth = depth.saturating_sub(1);
+            at = at.saturating_add(1);
+            if depth == 0 {
+                break;
+            }
+            continue;
+        }
+        if ch == b',' && depth == 1 {
+            at = at.saturating_add(1);
+            expect_col = true;
+            continue;
+        }
+        if ch == b'\'' {
+            at = at.saturating_add(1);
+            while at < b.len() {
+                if byte_at(b, at) == b'\'' {
+                    at = at.saturating_add(1);
+                    if byte_at(b, at) != b'\'' {
+                        break;
+                    }
+                }
+                at = at.saturating_add(1);
+            }
+            continue;
+        }
+        if depth == 1 && expect_col {
+            expect_col = false;
+            if let Some((w, next, _)) = take_sql_word(b, at) {
+                if w.to_ascii_lowercase() == target {
+                    return true;
+                }
+                at = next;
+                continue;
+            }
+        }
+        at = at.saturating_add(1);
+    }
+    false
+}
+
+#[unconfined]
+#[partial]
+fn count_table_autoindexes(table_sql: &str) -> usize {
+    let b = table_sql.as_bytes();
+    let mut count = 0usize;
+    let mut at = 0usize;
+    while at < b.len() {
+        if let Some(rest) = b.get(at..) {
+            if rest.starts_with(b"UNIQUE") {
+                count = count.saturating_add(1);
+            } else if rest.starts_with(b"PRIMARY KEY") {
+                let before = b.get(..at).unwrap_or(&[]);
+                if !before.ends_with(b"INTEGER ") {
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        at = at.saturating_add(1);
+    }
+    count
+}
+
+#[unconfined]
+#[partial]
+fn parse_autoindex_slot(idx_name: &str, tbl_name: &str) -> Option<usize> {
+    let prefix = format!("sqlite_autoindex_{}_", tbl_name.to_ascii_lowercase());
+    let low = idx_name.to_ascii_lowercase();
+    let tail = low.strip_prefix(prefix.as_str())?;
+    let tb = tail.as_bytes();
+    if tb.is_empty() {
+        return None;
+    }
+    let mut val = 0usize;
+    let mut i = 0usize;
+    while i < tb.len() {
+        let c = byte_at(tb, i);
+        if c < b'0' || c > b'9' {
+            return None;
+        }
+        val = val.saturating_mul(10).saturating_add(c.saturating_sub(b'0') as usize);
+        i = i.saturating_add(1);
+    }
+    Some(val)
+}
+
+#[derive(Drop)]
+struct TableMeta {
+    orig_name: String,
+    sql: String,
+    autoindex_slots: usize,
+    found_slots: HashSet<usize>,
+}
+
+#[unconfined]
+#[partial]
+fn check_schema_basics(db: &RawDb, items: &[SchemaItem]) -> Result<(), String> {
+    let mut seen_idx: HashMap<String, String> = HashMap::new();
+    let mut seen_roots: HashMap<usize, (String, String)> = HashMap::new();
+    let mut i = 0usize;
+    while i < items.len() {
+        let Some(it) = items.get(i) else {
+            break;
+        };
+        i = i.saturating_add(1);
+        let t = it.obj_type.as_str();
+        if t != "table" && t != "index" && t != "view" && t != "trigger" {
+            return Err(format!(
+                "Database error: database disk image is malformed: sqlite_master entry `{}` has unsupported type `{}`",
+                it.name, it.obj_type
+            ));
+        }
+        if t == "table" && !it.name.eq_ignore_ascii_case(&it.tbl_name) {
+            return Err(format!(
+                "Database error: database disk image is malformed: sqlite_master table `{}` has mismatched tbl_name `{}`",
+                it.name, it.tbl_name
+            ));
+        }
+        if t == "index" {
+            let key = it.name.to_ascii_lowercase();
+            if let Some(prev) = seen_idx.get(&key) {
+                return Err(format!(
+                    "Database error: database disk image is malformed: sqlite_master contains duplicate index entries for `{prev}` and `{}`",
+                    it.name
+                ));
+            }
+            seen_idx.insert(key, it.name.clone());
+        }
+        if t == "table" || t == "index" {
+            if it.root == 0 {
+                return Err(format!(
+                    "Database error: database disk image is malformed: sqlite_master entry `{}` has invalid rootpage 0",
+                    it.name
+                ));
+            }
+            if it.root == 1 {
+                return Err(format!(
+                    "Database error: database disk image is malformed: sqlite_master rootpage 1 is shared by sqlite_master and {t} `{}`",
+                    it.name
+                ));
+            }
+            if it.root > db.visible_pages {
+                return Err(format!(
+                    "Database error: database disk image is malformed: sqlite_master {t} `{}` has rootpage {}, which exceeds the visible database page count {}",
+                    it.name, it.root, db.visible_pages
+                ));
+            }
+            if db.largest_root_btree != 0 && it.root == 2 {
+                return Err(format!(
+                    "Database error: database disk image is malformed: sqlite_master {t} `{}` uses auto-vacuum pointer-map rootpage 2",
+                    it.name
+                ));
+            }
+            if let Some((pt, pn)) = seen_roots.get(&it.root) {
+                return Err(format!(
+                    "Database error: database disk image is malformed: sqlite_master rootpage {} is shared by {pt} `{pn}` and {t} `{}`",
+                    it.root, it.name
+                ));
+            }
+            seen_roots.insert(it.root, (it.obj_type.clone(), it.name.clone()));
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn validate_single_index(it: &SchemaItem, tables: &mut HashMap<String, TableMeta>) -> Result<(), String> {
+    let tbl_key = it.tbl_name.to_ascii_lowercase();
+    let Some(tmeta) = tables.get_mut(&tbl_key) else {
+        return Err(format!(
+            "Database error: database disk image is malformed: index `{}` refers to missing ordinary table `{}`",
+            it.name, it.tbl_name
+        ));
+    };
+    let Some(sql_str) = &it.sql else {
+        if let Some(slot) = parse_autoindex_slot(&it.name, &it.tbl_name) {
+            if slot == 0 || slot > tmeta.autoindex_slots {
+                return Err(format!(
+                    "Database error: database disk image is malformed: implicit index `{}` selects nonexistent declaration slot {slot} on table `{}`",
+                    it.name, it.tbl_name
+                ));
+            }
+            tmeta.found_slots.insert(slot);
+        }
+        return Ok(());
+    };
+    if let Some(slot) = parse_autoindex_slot(&it.name, &it.tbl_name) {
+        if slot >= 1 && slot <= tmeta.autoindex_slots {
+            return Err(format!(
+                "Database error: database disk image is malformed: explicit index `{}` collides with logical implicit index `{}`",
+                it.name, it.name
+            ));
+        }
+    }
+    let Some((decl_idx, decl_tbl, cols)) = parse_create_index_sql(sql_str) else {
+        return Err(format!(
+            "Database error: database disk image is malformed: could not parse CREATE INDEX SQL for `{}`",
+            it.name
+        ));
+    };
+    if !decl_idx.eq_ignore_ascii_case(&it.name) || !decl_tbl.eq_ignore_ascii_case(&it.tbl_name) {
+        return Err(format!(
+            "Database error: database disk image is malformed: CREATE INDEX SQL for `{}` declares index `{decl_idx}` on table `{decl_tbl}` instead of `{}`",
+            it.name, it.tbl_name
+        ));
+    }
+    let mut k = 0usize;
+    while k < cols.len() {
+        if let Some(col) = cols.get(k) {
+            if !table_has_column(&tmeta.sql, col) {
+                return Err(format!(
+                    "Database error: database disk image is malformed: invalid explicit index `{}` on table `{}` during schema reload: column {col} not found in table {}",
+                    it.name, it.tbl_name, it.tbl_name
+                ));
+            }
+        }
+        k = k.saturating_add(1);
+    }
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn validate_sqlite_master(db: &RawDb, items: &[SchemaItem]) -> Result<(), String> {
+    check_schema_basics(db, items)?;
+    let mut tables: HashMap<String, TableMeta> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < items.len() {
+        if let Some(it) = items.get(i) {
+            if it.obj_type == "table" {
+                let sql = it.sql.clone().unwrap_or_default();
+                let key = it.name.to_ascii_lowercase();
+                let slots = count_table_autoindexes(&sql);
+                if !tables.contains_key(&key) {
+                    order.push(key.clone());
+                }
+                tables.insert(
+                    key,
+                    TableMeta {
+                        orig_name: it.name.clone(),
+                        sql,
+                        autoindex_slots: slots,
+                        found_slots: HashSet::new(),
+                    },
+                );
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    let mut j = 0usize;
+    while j < items.len() {
+        if let Some(it) = items.get(j) {
+            if it.obj_type == "index" {
+                validate_single_index(it, &mut tables)?;
+            }
+        }
+        j = j.saturating_add(1);
+    }
+    let mut m = 0usize;
+    while m < order.len() {
+        if let Some(key) = order.get(m) {
+            if let Some(tmeta) = tables.get(key) {
+                let mut slot = 1usize;
+                while slot <= tmeta.autoindex_slots {
+                    if !tmeta.found_slots.contains(&slot) {
+                        return Err(format!(
+                            "Database error: database disk image is malformed: sqlite_master is missing implicit autoindex slot {slot} for table `{}`",
+                            tmeta.orig_name
+                        ));
+                    }
+                    slot = slot.saturating_add(1);
+                }
+            }
+        }
+        m = m.saturating_add(1);
+    }
+    Ok(())
+}
+
+// ---- Freelist validation (Stage 2 writable open)
+
+#[unconfined]
+#[partial]
+pub(crate) fn validate_freelist(db: &RawDb, items: &[SchemaItem]) -> Option<String> {
+    let mut trunk = db.first_freelist_trunk as usize;
+    if trunk == 0 {
+        return None;
+    }
+    let max_leaves = db.usable.saturating_sub(8) / 4;
+    let mut free_set: HashSet<usize> = HashSet::new();
+    let mut seen_trunks: HashSet<usize> = HashSet::new();
+    while trunk != 0 {
+        if !seen_trunks.insert(trunk) || trunk > db.visible_pages {
+            break;
+        }
+        let Ok(page) = fetch_page(db, trunk) else {
+            break;
+        };
+        free_set.insert(trunk);
+        let next_trunk = u32_be(page, 0) as usize;
+        let leaf_count = u32_be(page, 4) as usize;
+        if leaf_count > max_leaves {
+            return Some(format!(
+                "Database error: database disk image is malformed: freelist trunk {trunk} leaf_count {leaf_count} exceeds max {max_leaves}"
+            ));
+        }
+        let mut i = 0usize;
+        while i < leaf_count {
+            let lp = u32_be(page, 8usize.saturating_add(i.saturating_mul(4))) as usize;
+            if lp > 0 {
+                free_set.insert(lp);
+            }
+            i = i.saturating_add(1);
+        }
+        trunk = next_trunk;
+    }
+    let mut k = 0usize;
+    while k < items.len() {
+        if let Some(it) = items.get(k) {
+            if (it.obj_type == "table" || it.obj_type == "index") && free_set.contains(&it.root) {
+                return Some(format!(
+                    "Database error: database disk image is malformed: sqlite_master {} `{}` uses free rootpage {}",
+                    it.obj_type, it.name, it.root
+                ));
+            }
+        }
+        k = k.saturating_add(1);
+    }
+    None
+}
+
+// ---- High-level DB inspection bundles for Stage 1 / Stage 2 / Stage 3
+
+#[derive(Drop)]
+pub(crate) struct LoadedSchema {
+    pub(crate) db: RawDb,
+    pub(crate) items: Vec<SchemaItem>,
+    pub(crate) schema_pages: Vec<usize>,
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn load_and_validate_schema(db_path: &Path) -> Result<Option<LoadedSchema>, String> {
+    let Some(db) = load_raw_db(db_path) else {
+        return Ok(None);
+    };
+    let (rows, schema_pages, _) = read_table_btree(&db, 1, true)?;
+    let items = parse_schema_rows(&rows, db.encoding);
+    validate_sqlite_master(&db, &items)?;
+    // Also validate `sqlite_sequence` B-tree header (fsqlite reads it during schema reload!)
+    if let Some(seq_root) = find_root(&items, "table", "sqlite_sequence") {
+        let _ = read_table_btree(&db, seq_root, false)?;
+    }
+    Ok(Some(LoadedSchema { db, items, schema_pages }))
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn find_root(items: &[SchemaItem], obj_type: &str, name: &str) -> Option<usize> {
+    let mut i = 0usize;
+    while i < items.len() {
+        if let Some(it) = items.get(i) {
+            if it.obj_type == obj_type && it.name.eq_ignore_ascii_case(name) {
+                return Some(it.root);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn is_known_own_row(it: &SchemaItem) -> bool {
+    let mut key: Vec<u8> = Vec::new();
+    let parts: [&[u8]; 4] = [
+        it.raw_type.as_slice(),
+        it.raw_name.as_slice(),
+        it.raw_tbl.as_slice(),
+        match &it.raw_sql {
+            Some(s) => s.as_slice(),
+            None => b"",
+        },
+    ];
+    let mut i = 0usize;
+    while i < 4 {
+        let p = match parts.get(i) {
+            Some(&v) => v,
+            None => break,
+        };
+        let mut rest = p.len() as u64;
+        let mut b_idx = 0usize;
+        while b_idx < 8 {
+            key.push((rest & 0xff) as u8);
+            rest >>= 8;
+            b_idx = b_idx.saturating_add(1);
+        }
+        key.extend_from_slice(p);
+        i = i.saturating_add(1);
+    }
+    let digest = write::sha256(&key);
+    let mut k = 0usize;
+    while k < OWN_ROWS.len() {
+        if let Some(&h) = OWN_ROWS.get(k) {
+            if digest.starts_with(h.as_bytes()) {
+                return true;
+            }
+        }
+        k = k.saturating_add(1);
+    }
+    false
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn read_metadata_values(loaded: &LoadedSchema) -> Result<Vec<(String, Option<String>)>, String> {
+    let Some(root) = find_root(&loaded.items, "table", "metadata") else {
+        return Ok(Vec::new());
+    };
+    let (rows, _, _) = read_table_btree(&loaded.db, root, false)?;
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < rows.len() {
+        if let Some(r) = rows.get(i) {
+            if let Some(kb) = field_text_bytes(&r.fields, 0) {
+                let k = decode_sqlite_text(kb, loaded.db.encoding);
+                let v = match r.fields.get(1) {
+                    Some(Field::Text(vb)) => Some(decode_sqlite_text(vb, loaded.db.encoding)),
+                    _ => None,
+                };
+                out.push((k, v));
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    Ok(out)
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn root_page_first_byte(db: &RawDb, root: usize) -> Option<u8> {
+    let page = fetch_page(db, root).ok()?;
+    page.first().copied()
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn idx_metadata_has_pending_key(loaded: &LoadedSchema) -> bool {
+    let Some(root) = find_root(&loaded.items, "index", "idx_metadata_key") else {
+        return false;
+    };
+    let Ok(entries) = read_index_btree(&loaded.db, root) else {
+        return false;
+    };
+    let mut i = 0usize;
+    while i < entries.len() {
+        if let Some(fields) = entries.get(i) {
+            if let Some(kb) = field_text_bytes(fields, 0) {
+                if kb == b"sync_merge_pending_v1" || kb == b"sync_merge_pending_v2" {
+                    return true;
+                }
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    false
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn is_runtime_schema_incompatible(loaded: &LoadedSchema) -> bool {
+    if loaded.db.effective_user_version != 19 {
+        return false;
+    }
+    let mut has_extra = false;
+    let mut i = 0usize;
+    while i < loaded.items.len() {
+        if let Some(it) = loaded.items.get(i) {
+            if it.obj_type == "trigger" {
+                return false;
+            }
+            if !is_known_own_row(it) {
+                has_extra = true;
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    if !has_extra {
+        return false;
+    }
+    let expected_suffix = format!(".cookie-{}", loaded.db.schema_cookie);
+    let Ok(meta) = read_metadata_values(loaded) else {
+        return false;
+    };
+    let mut k = 0usize;
+    while k < meta.len() {
+        if let Some((mk, mv)) = meta.get(k) {
+            if mk == "runtime_schema_witness_v1" {
+                if let Some(val) = mv {
+                    if val.starts_with("schema-19.contract-") && val.ends_with(expected_suffix.as_str()) {
+                        return false;
+                    }
+                }
+            }
+        }
+        k = k.saturating_add(1);
+    }
+    true
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn check_schema_page_alias(loaded: &LoadedSchema) -> Option<String> {
+    if loaded.db.effective_user_version != 19 {
+        return None;
+    }
+    let mut aliased_page: Option<usize> = None;
+    let mut i = 0usize;
+    while i < loaded.items.len() {
+        if let Some(it) = loaded.items.get(i) {
+            if it.obj_type == "table" && it.root > 1 {
+                let mut p = 0usize;
+                while p < loaded.schema_pages.len() {
+                    if loaded.schema_pages.get(p) == Some(&it.root) {
+                        aliased_page = Some(it.root);
+                        break;
+                    }
+                    p = p.saturating_add(1);
+                }
+            }
+        }
+        if aliased_page.is_some() {
+            break;
+        }
+        i = i.saturating_add(1);
+    }
+    let ap = aliased_page?;
+    let mut wiped: HashSet<String> = HashSet::new();
+    let mut j = 0usize;
+    while j < loaded.items.len() {
+        if let Some(it) = loaded.items.get(j) {
+            if it.obj_type == "table" && it.page_no == ap {
+                wiped.insert(it.name.to_ascii_lowercase());
+            }
+        }
+        j = j.saturating_add(1);
+    }
+    let mut k = 0usize;
+    while k < loaded.items.len() {
+        if let Some(it) = loaded.items.get(k) {
+            if it.obj_type == "index" && it.page_no != ap && wiped.contains(&it.tbl_name.to_ascii_lowercase()) {
+                return Some(format!(
+                    "Database error: database disk image is malformed: index `{}` refers to missing ordinary table `{}`",
+                    it.name, it.tbl_name
+                ));
+            }
+        }
+        k = k.saturating_add(1);
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn issues_tree_out_of_order(loaded: &LoadedSchema) -> bool {
+    let Some(root) = find_root(&loaded.items, "table", "issues") else {
+        return false;
+    };
+    match read_table_btree(&loaded.db, root, false) {
+        Ok((_, _, ooo)) => ooo,
+        Err(_) => false,
+    }
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn check_shm_stale_read_mark(db_path: &Path) -> bool {
+    let mut shm_s = db_path.to_string_lossy().into_owned();
+    shm_s.push_str("-shm");
+    let Some(shm) = read_regular_file(Path::new(shm_s.as_str())) else {
+        return false;
+    };
+    if shm.len() < 120 || shm.get(..48) != shm.get(48..96) || byte_at(&shm, 12) != 1 {
+        return false;
+    }
+    let mx_frame = u32_le(&shm, 16);
+    let mut slot = 1usize;
+    while slot < 5 {
+        let rm = u32_le(&shm, 100usize.saturating_add(slot.saturating_mul(4)));
+        if rm != 0xffff_ffff && rm > mx_frame {
+            return true;
+        }
+        slot = slot.saturating_add(1);
+    }
+    false
+}

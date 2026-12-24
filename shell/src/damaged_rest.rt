@@ -1,0 +1,3309 @@
+//! Slice 36 (`36-damaged-rest`, S56): exact `fsqlite-btree-0.4.10` table/index seeks,
+//! phantom-empty index root detection (`fsqlite-vdbe-0.4.10`), per-command index-derived label
+//! and dependency scans, and JSON/text/JSONL patching helpers for the remaining 40 `DISC-026` cases.
+
+use crate::store::{byte, four, page, payload, text_of, two, varint, Pages, Row, Value};
+use beads_rattle::answer::push_listed;
+use beads_rattle::fields::text_in;
+use beads_rattle::issues::updated;
+use beads_rattle::json::scan;
+use beads_rattle::Token;
+use beads_rattle::record::{after_line, first_line, parts_of_line};
+use beads_rattle::text::lowered;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+
+/// Exact `TABLE_LEAF_INTERPOLATION_MAX_PROBES` from `fsqlite-btree-0.4.10/src/cursor.rs`.
+const TABLE_LEAF_INTERPOLATION_MAX_PROBES: usize = 3;
+
+/// Parsed structure of a SQLite table B-tree (`0x05` interior + `0x0d` leaf pages),
+/// preserving exact on-page cell order and interior separator rowids for `table_seek`.
+#[derive(Clone, Drop)]
+pub(crate) struct TableTree {
+    pub(crate) root: usize,
+    pub(crate) nodes: HashMap<usize, TableNode>,
+}
+
+#[derive(Clone, Drop)]
+pub(crate) enum TableNode {
+    /// Interior table page (`0x05`): `cells = (left_child, separator_rowid)`, plus `right_child`.
+    Interior {
+        cells: Vec<(usize, u64)>,
+        right_child: usize,
+    },
+    /// Leaf table page (`0x0d`): `cells = (rowid, values)` in exact on-page cell order.
+    Leaf {
+        cells: Vec<(u64, Vec<Value>)>,
+    },
+}
+
+/// Outcome of `fsqlite-btree-0.4.10` `BtCursor::table_seek`.
+#[derive(Drop)]
+pub(crate) enum TableSeek {
+    Found(Vec<Value>),
+    NotFound,
+    /// Right-edge successor check hit `target_rowid` on the next leaf (`DatabaseCorrupt`).
+    Corrupt,
+}
+
+/// Parsed structure of a SQLite index B-tree (`0x02` interior + `0x0a` leaf pages),
+/// preserving global in-order entry positions for `index_seek_prefix` (`LowerBound`).
+#[derive(Clone, Drop)]
+pub(crate) struct IndexTree {
+    pub(crate) root: usize,
+    pub(crate) entries: Vec<Vec<Value>>,
+    pub(crate) nodes: HashMap<usize, IndexNode>,
+}
+
+#[derive(Clone, Drop)]
+pub(crate) enum IndexNode {
+    /// Interior index page (`0x02`): `cells = (left_child, global_entry_idx, values)`, plus `right_child`.
+    Interior {
+        cells: Vec<(usize, usize, Vec<Value>)>,
+        right_child: usize,
+    },
+    /// Leaf index page (`0x0a`): `cells = (global_entry_idx, values)`.
+    Leaf {
+        cells: Vec<(usize, Vec<Value>)>,
+    },
+}
+
+/// Table B-tree plus `lowered(id) -> rowid` map for checking `issues` point lookups when `!issues_ordered`.
+#[derive(Clone, Drop)]
+pub(crate) struct IssuesSeek {
+    pub(crate) tree: TableTree,
+    pub(crate) id_to_rowid: HashMap<Vec<u8>, u64>,
+}
+
+impl IssuesSeek {
+    pub(crate) fn seek_id(&self, id: &[u8]) -> Option<TableSeek> {
+        let rowid = *self.id_to_rowid.get(&lowered(id))?;
+        Some(table_seek(&self.tree, rowid))
+    }
+}
+
+/// Extra damaged-DB read metadata carried by `SourceInfo` to read command handlers.
+#[derive(Clone, Drop)]
+pub(crate) struct DamagedRead {
+    /// Non-empty map of `canonical_id -> exact labels` in index scan/seek order (possibly unsorted or duplicated)
+    /// when `sqlite_autoindex_labels_1` diverged from `labels` or `labels` was unreadable.
+    pub(crate) labels_override: Option<HashMap<Vec<u8>, Vec<Vec<u8>>>>,
+    /// For `show`: lowercased issue IDs that have at least one cell in `sqlite_autoindex_labels_1`
+    /// while the `labels` table itself is unreadable (`exit 7` if any requested ID is in this set).
+    pub(crate) show_labels_broken_ids: HashSet<Vec<u8>>,
+    /// For `search`/`ready`/`list` (filtered): true when `labels` table is unreadable AND
+    /// `sqlite_autoindex_labels_1` has >= 1 cell (`exit 7` if >= 1 issue matches or a label filter is given).
+    pub(crate) labels_table_broken_nonempty: bool,
+    /// For `show`: `issues` B-tree when `!issues_ordered`, so point lookups verify `table_seek`.
+    pub(crate) issues_seek: Option<IssuesSeek>,
+}
+
+impl DamagedRead {
+    pub(crate) fn none() -> Self {
+        Self {
+            labels_override: None,
+            show_labels_broken_ids: HashSet::new(),
+            labels_table_broken_nonempty: false,
+            issues_seek: None,
+        }
+    }
+}
+
+/// Whether `root` has a non-zero page-type byte that is not a valid SQLite B-tree page type
+/// (`0x02`, `0x05`, `0x0a`, `0x0d`). In `fsqlite-vdbe-0.4.10/src/engine.rs:17945-17990`, `open_storage_cursor`
+/// treats such a page as an empty table cursor, so `Opcode::SeekGE` with an index key returns 0 rows
+/// (`TableSeekTarget::NoRows`) without parsing the page, whereas `0x00` fails `OpenRead`.
+pub(crate) fn is_phantom_empty_index(pages: &Pages, root: usize) -> bool {
+    let Some(place) = page(pages, root) else {
+        return false;
+    };
+    let head: usize = if root == 1 { 100 } else { 0 };
+    let kind = byte(place, head);
+    kind != 0x00 && kind != 0x02 && kind != 0x05 && kind != 0x0a && kind != 0x0d
+}
+
+/// Finds the first rowid in the leftmost non-empty leaf of subtree `start_page`.
+fn leftmost_leaf_rowid(tree: &TableTree, start_page: usize) -> Option<u64> {
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    stack.push((start_page, 0));
+    let mut steps = 0usize;
+    let limit = tree.nodes.len().saturating_mul(4).saturating_add(16);
+    while let Some((p, child_idx)) = stack.pop() {
+        steps = steps.saturating_add(1);
+        if steps > limit {
+            return None;
+        }
+        match tree.nodes.get(&p)? {
+            TableNode::Leaf { cells } => {
+                if let Some((rowid, _)) = cells.first() {
+                    return Some(*rowid);
+                }
+            }
+            TableNode::Interior { cells, right_child } => {
+                if child_idx < cells.len() {
+                    stack.push((p, child_idx.saturating_add(1)));
+                    if let Some(&(left_child, _)) = cells.get(child_idx) {
+                        stack.push((left_child, 0));
+                    }
+                } else if child_idx == cells.len() {
+                    stack.push((*right_child, 0));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Advances past the right edge of the current leaf using `stack` (exact match to `advance_next`
+/// in `fsqlite-btree-0.4.10/src/cursor.rs:4035-4060`) to find the first successor leaf's first rowid.
+fn successor_leaf_rowid(tree: &TableTree, stack: &[(usize, usize, usize)]) -> Option<u64> {
+    let mut depth = stack.len();
+    while depth > 0 {
+        depth = depth.wrapping_sub(1);
+        let &(parent_page, child_idx, cell_count) = stack.get(depth)?;
+        if child_idx < cell_count {
+            let TableNode::Interior { cells, right_child } = tree.nodes.get(&parent_page)? else {
+                return None;
+            };
+            let mut next_idx = child_idx.saturating_add(1);
+            while next_idx <= cell_count {
+                let next_child = if next_idx < cell_count {
+                    cells.get(next_idx)?.0
+                } else {
+                    *right_child
+                };
+                if let Some(rowid) = leftmost_leaf_rowid(tree, next_child) {
+                    return Some(rowid);
+                }
+                next_idx = next_idx.saturating_add(1);
+            }
+        }
+    }
+    None
+}
+
+fn leaf_rowid(cells: &[(u64, Vec<Value>)], idx: usize) -> u64 {
+    match cells.get(idx) {
+        Some((r, _)) => *r,
+        None => 0,
+    }
+}
+
+fn interior_sep(cells: &[(usize, u64)], idx: usize) -> u64 {
+    match cells.get(idx) {
+        Some(&(_, s)) => s,
+        None => 0,
+    }
+}
+
+/// Exact `fsqlite-btree-0.4.10` `search_integer_key_table_leaf` (`cursor.rs:4431-4540`).
+/// Returns `Ok(idx)` on Found, `Err(insert_idx)` on NotFound (`insert_idx == cells.len()` means `at_eof`).
+fn search_table_leaf(cells: &[(u64, Vec<Value>)], target: u64) -> Result<usize, usize> {
+    let count = cells.len();
+    if count == 0 {
+        return Err(0);
+    }
+    let first_rowid = leaf_rowid(cells, 0);
+    if target < first_rowid {
+        return Err(0);
+    }
+    if target == first_rowid {
+        return Ok(0);
+    }
+    let last_idx = count.wrapping_sub(1);
+    let last_rowid = leaf_rowid(cells, last_idx);
+    if target == last_rowid {
+        return Ok(last_idx);
+    }
+    if target > last_rowid {
+        return Err(count);
+    }
+    // Dense fast path: `first_rowid + (count - 1) == last_rowid`.
+    if let Ok(span) = u64::try_from(last_idx) {
+        if first_rowid.checked_add(span) == Some(last_rowid) {
+            if let Ok(offset) = usize::try_from(target.wrapping_sub(first_rowid)) {
+                if leaf_rowid(cells, offset) == target {
+                    return Ok(offset);
+                }
+            }
+        }
+    }
+    let mut lo = 0usize;
+    let mut hi = count;
+    let mut lo_rowid = first_rowid;
+    let mut hi_rowid = last_rowid;
+    let mut probe = 0usize;
+    while probe < TABLE_LEAF_INTERPOLATION_MAX_PROBES {
+        probe = probe.wrapping_add(1);
+        let window_len = hi.wrapping_sub(lo);
+        if window_len == 0 {
+            return Err(lo);
+        }
+        if hi_rowid <= lo_rowid {
+            break;
+        }
+        let denom = u128::from(hi_rowid.wrapping_sub(lo_rowid));
+        let max_off = window_len.wrapping_sub(1);
+        let probe_off: usize = if target <= lo_rowid {
+            0
+        } else if target >= hi_rowid {
+            max_off
+        } else {
+            let win_u128 = u128::try_from(window_len).unwrap_or(0);
+            let est = u128::from(target.wrapping_sub(lo_rowid)).saturating_mul(win_u128) / denom;
+            match usize::try_from(est) {
+                Ok(v) if v <= max_off => v,
+                _ => max_off,
+            }
+        };
+        let probe_idx = lo.saturating_add(probe_off);
+        let probe_rowid = leaf_rowid(cells, probe_idx);
+        if probe_rowid == target {
+            return Ok(probe_idx);
+        }
+        if probe_rowid < target {
+            lo = probe_idx.saturating_add(1);
+            if lo >= hi {
+                return Err(lo);
+            }
+            lo_rowid = leaf_rowid(cells, lo);
+        } else {
+            hi = probe_idx;
+            if lo >= hi {
+                return Err(lo);
+            }
+            hi_rowid = leaf_rowid(cells, hi.wrapping_sub(1));
+        }
+    }
+    // Fallback binary search over `[lo..hi)`.
+    while lo < hi {
+        let mid = lo.saturating_add(hi.wrapping_sub(lo) / 2);
+        let rowid = leaf_rowid(cells, mid);
+        if rowid == target {
+            return Ok(mid);
+        }
+        if rowid < target {
+            lo = mid.saturating_add(1);
+        } else {
+            hi = mid;
+        }
+    }
+    Err(lo)
+}
+
+/// Exact `fsqlite-btree-0.4.10` `BtCursor::table_seek` (`cursor.rs:4025-4062, 4431-4577`).
+pub(crate) fn table_seek(tree: &TableTree, target_rowid: u64) -> TableSeek {
+    let mut cur = tree.root;
+    let mut stack: Vec<(usize, usize, usize)> = Vec::new();
+    let max_depth = tree.nodes.len().saturating_add(8);
+    let mut depth = 0usize;
+    loop {
+        depth = depth.saturating_add(1);
+        if depth > max_depth {
+            return TableSeek::Corrupt;
+        }
+        let Some(node) = tree.nodes.get(&cur) else {
+            return TableSeek::Corrupt;
+        };
+        match node {
+            TableNode::Interior { cells, right_child } => {
+                let count = cells.len();
+                let mut lo = 0usize;
+                let mut hi = count;
+                while lo < hi {
+                    let mid = lo.saturating_add(hi.wrapping_sub(lo) / 2);
+                    let sep = interior_sep(cells, mid);
+                    if target_rowid <= sep {
+                        hi = mid;
+                    } else {
+                        lo = mid.saturating_add(1);
+                    }
+                }
+                stack.push((cur, lo, count));
+                cur = if lo < count {
+                    match cells.get(lo) {
+                        Some(&(left_child, _)) => left_child,
+                        None => return TableSeek::Corrupt,
+                    }
+                } else {
+                    *right_child
+                };
+            }
+            TableNode::Leaf { cells } => match search_table_leaf(cells, target_rowid) {
+                Ok(idx) => match cells.get(idx) {
+                    Some((_, vals)) => return TableSeek::Found(vals.clone()),
+                    None => return TableSeek::Corrupt,
+                },
+                Err(idx) => {
+                    if idx >= cells.len() {
+                        if let Some(succ) = successor_leaf_rowid(tree, &stack) {
+                            if succ == target_rowid {
+                                return TableSeek::Corrupt;
+                            }
+                        }
+                    }
+                    return TableSeek::NotFound;
+                }
+            },
+        }
+    }
+}
+
+/// SQLite comparison of a multi-column index cell's first column against a single `Text` prefix
+/// under `IndexSeekBias::LowerBound`: equal prefix compares as `Ordering::Greater` so binary search
+/// lands on the leftmost entry with `col0 >= target`.
+fn compare_index_prefix_lower_bound(cell_values: &[Value], target: &[u8]) -> Ordering {
+    match cell_values.first() {
+        None | Some(Value::Null) | Some(Value::Number(_)) | Some(Value::Below(_)) => Ordering::Less,
+        Some(Value::Text(s)) => match s.as_slice().cmp(target) {
+            Ordering::Less => Ordering::Less,
+            Ordering::Equal | Ordering::Greater => Ordering::Greater,
+        },
+        Some(Value::Other) => Ordering::Greater,
+    }
+}
+
+/// Exact `fsqlite-btree-0.4.10` `index_seek` (`LowerBound`) for a single-column `Text` prefix,
+/// returning the global in-order index into `tree.entries` (or `tree.entries.len()` at EOF).
+pub(crate) fn index_seek_prefix(tree: &IndexTree, target: &[u8]) -> usize {
+    let mut cur = tree.root;
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let max_depth = tree.nodes.len().saturating_add(8);
+    let mut depth = 0usize;
+    loop {
+        depth = depth.saturating_add(1);
+        if depth > max_depth {
+            return tree.entries.len();
+        }
+        let Some(node) = tree.nodes.get(&cur) else {
+            return tree.entries.len();
+        };
+        match node {
+            IndexNode::Interior { cells, right_child } => {
+                let count = cells.len();
+                let mut lo = 0usize;
+                let mut hi = count;
+                while lo < hi {
+                    let mid = lo.saturating_add(hi.wrapping_sub(lo) / 2);
+                    let ord = match cells.get(mid) {
+                        Some((_, _, vals)) => compare_index_prefix_lower_bound(vals, target),
+                        None => Ordering::Greater,
+                    };
+                    if ord == Ordering::Less {
+                        lo = mid.saturating_add(1);
+                    } else {
+                        hi = mid;
+                    }
+                }
+                stack.push((cur, lo));
+                cur = if lo < count {
+                    match cells.get(lo) {
+                        Some(&(left_child, _, _)) => left_child,
+                        None => return tree.entries.len(),
+                    }
+                } else {
+                    *right_child
+                };
+            }
+            IndexNode::Leaf { cells } => {
+                let count = cells.len();
+                let mut lo = 0usize;
+                let mut hi = count;
+                while lo < hi {
+                    let mid = lo.saturating_add(hi.wrapping_sub(lo) / 2);
+                    let ord = match cells.get(mid) {
+                        Some((_, vals)) => compare_index_prefix_lower_bound(vals, target),
+                        None => Ordering::Greater,
+                    };
+                    if ord == Ordering::Less {
+                        lo = mid.saturating_add(1);
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if lo < count {
+                    return match cells.get(lo) {
+                        Some(&(global_idx, _)) => global_idx,
+                        None => tree.entries.len(),
+                    };
+                }
+                // Fell off right edge of leaf: advance to first ancestor with `child_idx < cells.len()`.
+                while let Some((parent_page, child_idx)) = stack.pop() {
+                    if let Some(IndexNode::Interior { cells, .. }) = tree.nodes.get(&parent_page) {
+                        if let Some(&(_, global_idx, _)) = cells.get(child_idx) {
+                            return global_idx;
+                        }
+                    }
+                }
+                return tree.entries.len();
+            }
+        }
+    }
+}
+
+/// Extracts the trailing rowid from an index entry's values.
+fn entry_rowid(values: &[Value]) -> Option<u64> {
+    match values.last() {
+        Some(Value::Number(n)) => Some(*n),
+        _ => None,
+    }
+}
+
+/// Simulates `SELECT value FROM metadata WHERE key = ?` via `idx_metadata_key` (`SeekGE`) + `table_seek(metadata)`.
+/// Returns `None` on B-tree corruption, `Some(None)` if not found, `Some(Some(value))` if found.
+pub(crate) fn lookup_metadata_key(idx_tree: &IndexTree, tbl_tree: &TableTree, key: &[u8]) -> Option<Option<Vec<u8>>> {
+    let mut pos = index_seek_prefix(idx_tree, key);
+    while let Some(entry) = idx_tree.entries.get(pos) {
+        if text_of(entry, 0) != Some(key) {
+            break;
+        }
+        let rowid = entry_rowid(entry)?;
+        match table_seek(tbl_tree, rowid) {
+            TableSeek::Found(vals) => {
+                if text_of(&vals, 0) == Some(key) {
+                    return Some(text_of(&vals, 1).map(|v| v.to_vec()));
+                }
+            }
+            TableSeek::NotFound => {}
+            TableSeek::Corrupt => return None,
+        }
+        pos = pos.saturating_add(1);
+    }
+    Some(None)
+}
+
+/// Rebuilds the subset of `metadata` rows that `br` reads via `WHERE key = ?` using `idx_metadata_key` seeks.
+pub(crate) fn metadata_rows_via_index(idx_tree: &IndexTree, tbl_tree: &TableTree) -> Option<Vec<Row>> {
+    const KEYS: [&[u8]; 12] = [
+        b"runtime_schema_witness_v1",
+        b"jsonl_content_hash",
+        b"needs_flush",
+        b"jsonl_unimported_source",
+        b"jsonl_row_receipt_version",
+        b"blocked_cache_state",
+        b"jsonl_row_hashes",
+        b"sync_merge_pending_v1",
+        b"sync_merge_pending_v2",
+        b"last_export_time",
+        b"last_import_time",
+        b"import_omitted_ids",
+    ];
+    let mut out: Vec<Row> = Vec::new();
+    let mut row_num = 1u64;
+    for &key in KEYS.iter() {
+        if let Some(val) = lookup_metadata_key(idx_tree, tbl_tree, key)? {
+            let mut vals: Vec<Value> = Vec::new();
+            vals.push(Value::Text(key.to_vec()));
+            vals.push(Value::Text(val));
+            out.push(Row { number: row_num, values: vals });
+            row_num = row_num.saturating_add(1);
+        }
+    }
+    Some(out)
+}
+
+/// Unfiltered `list` (`get_all_list_relation_metadata`): covering scan of `sqlite_autoindex_labels_1` in leaf order.
+pub(crate) fn labels_covering(entries: &[Row]) -> Option<HashMap<Vec<u8>, Vec<Vec<u8>>>> {
+    let mut map: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
+    for entry in entries.iter() {
+        let issue_id = text_of(&entry.values, 0)?.to_vec();
+        let label = text_of(&entry.values, 1)?.to_vec();
+        map.entry(issue_id).or_insert_with(Vec::new).push(label);
+    }
+    Some(map)
+}
+
+/// `ready`, `search`, filtered `list` (`get_labels_for_issues`): scans all cells of `sqlite_autoindex_labels_1`
+/// in leaf order, seeks `labels` table by each cell's rowid, and keeps `(tbl_issue_id, tbl_label)` in scan order.
+pub(crate) fn labels_via_index_scan(entries: &[Row], tbl_tree: &TableTree) -> Option<HashMap<Vec<u8>, Vec<Vec<u8>>>> {
+    let mut map: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
+    for entry in entries.iter() {
+        let rowid = entry_rowid(&entry.values)?;
+        match table_seek(tbl_tree, rowid) {
+            TableSeek::Found(vals) => {
+                let issue_id = text_of(&vals, 0)?.to_vec();
+                let label = text_of(&vals, 1)?.to_vec();
+                map.entry(issue_id).or_insert_with(Vec::new).push(label);
+            }
+            TableSeek::NotFound => {}
+            TableSeek::Corrupt => return None,
+        }
+    }
+    Some(map)
+}
+
+/// `show` (`issue_detail_relation_presence` + `get_labels`): for each issue `id`, `SeekGE(id)` on
+/// `sqlite_autoindex_labels_1`, seeks `labels` table by rowid for matching cells, and filters `tbl_issue_id == id`.
+pub(crate) fn labels_for_show(
+    idx_tree: &IndexTree,
+    tbl_tree: &TableTree,
+    issue_ids: &[Vec<u8>],
+) -> Option<HashMap<Vec<u8>, Vec<Vec<u8>>>> {
+    let mut map: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
+    for id in issue_ids.iter() {
+        let mut pos = index_seek_prefix(idx_tree, id);
+        let mut list: Vec<Vec<u8>> = Vec::new();
+        while let Some(entry) = idx_tree.entries.get(pos) {
+            if text_of(entry, 0) != Some(id.as_slice()) {
+                break;
+            }
+            let rowid = entry_rowid(entry)?;
+            match table_seek(tbl_tree, rowid) {
+                TableSeek::Found(vals) => {
+                    if text_of(&vals, 0) == Some(id.as_slice()) {
+                        list.push(text_of(&vals, 1)?.to_vec());
+                    }
+                }
+                TableSeek::NotFound => {}
+                TableSeek::Corrupt => return None,
+            }
+            pos = pos.saturating_add(1);
+        }
+        if !list.is_empty() {
+            map.insert(id.clone(), list);
+        }
+    }
+    Some(map)
+}
+
+/// When `labels` table is broken on `Use::Show`, finds every issue ID (lowercased) whose
+/// `EXISTS(SELECT 1 FROM labels WHERE issue_id = ?)` probe finds a cell in `sqlite_autoindex_labels_1`.
+pub(crate) fn show_broken_label_ids(idx_tree: &IndexTree, issue_ids: &[Vec<u8>]) -> HashSet<Vec<u8>> {
+    let mut out: HashSet<Vec<u8>> = HashSet::new();
+    for id in issue_ids.iter() {
+        let pos = index_seek_prefix(idx_tree, id);
+        if let Some(entry) = idx_tree.entries.get(pos) {
+            if text_of(entry, 0) == Some(id.as_slice()) {
+                out.insert(lowered(id));
+            }
+        }
+    }
+    out
+}
+
+/// Incremental write export (`get_issues_for_export` -> `get_labels_for_issues` + `.sort(); .dedup()`).
+pub(crate) fn labels_for_export(entries: &[Row], tbl_tree: &TableTree) -> Option<Vec<Row>> {
+    let map = labels_via_index_scan(entries, tbl_tree)?;
+    let mut keys: Vec<Vec<u8>> = map.keys().cloned().collect();
+    keys.sort_unstable();
+    let mut out: Vec<Row> = Vec::new();
+    let mut row_num = 1u64;
+    for id in keys {
+        if let Some(mut labels) = map.get(&id).cloned() {
+            labels.sort_unstable();
+            labels.dedup();
+            for label in labels {
+                let mut vals: Vec<Value> = Vec::new();
+                vals.push(Value::Text(id.clone()));
+                vals.push(Value::Text(label));
+                out.push(Row { number: row_num, values: vals });
+                row_num = row_num.saturating_add(1);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Deduplicated synthetic `labels` rows from a `labels_override` map, so `store::merge::source_with_waits`
+/// passes its round-trip `told` verification (core `labels_from` sorts & dedups labels; `patch_json_labels`
+/// then restores exact order & duplicates on the rendered output).
+pub(crate) fn dedup_label_rows(map: &HashMap<Vec<u8>, Vec<Vec<u8>>>) -> Vec<Row> {
+    let mut keys: Vec<Vec<u8>> = map.keys().cloned().collect();
+    keys.sort_unstable();
+    let mut out: Vec<Row> = Vec::new();
+    let mut row_num = 1u64;
+    for id in keys {
+        if let Some(mut labels) = map.get(&id).cloned() {
+            labels.sort_unstable();
+            labels.dedup();
+            for label in labels {
+                let mut vals: Vec<Value> = Vec::new();
+                vals.push(Value::Text(id.clone()));
+                vals.push(Value::Text(label));
+                out.push(Row { number: row_num, values: vals });
+                row_num = row_num.saturating_add(1);
+            }
+        }
+    }
+    out
+}
+
+/// Incremental write export of `dependencies` when `!deps_ordered` (`odd_number`):
+/// `get_dependencies_full_for_issues` scans `idx_dependencies_issue` and calls `table_seek(dependencies, rowid)`,
+/// dropping any row whose `table_seek` returns `NotFound` and failing on `Corrupt`.
+pub(crate) fn deps_via_index_seek(idx_entries: &[Row], deps_tree: &TableTree) -> Option<Vec<Row>> {
+    let mut out: Vec<Row> = Vec::new();
+    for entry in idx_entries.iter() {
+        let idx_issue_id = text_of(&entry.values, 0)?;
+        let rowid = entry_rowid(&entry.values)?;
+        match table_seek(deps_tree, rowid) {
+            TableSeek::Found(vals) => {
+                if text_of(&vals, 0) == Some(idx_issue_id) {
+                    out.push(Row { number: rowid, values: vals });
+                }
+            }
+            TableSeek::NotFound => {}
+            TableSeek::Corrupt => return None,
+        }
+    }
+    Some(out)
+}
+
+// ---- JSON / text / JSONL patching helpers
+
+/// Skips a JSON string starting at the opening `"` (`at`), returning the index right after the closing `"`.
+fn skip_json_string(data: &[u8], at: usize) -> Option<usize> {
+    if data.get(at) != Some(&34) {
+        return None;
+    }
+    let mut i = at.saturating_add(1);
+    while i < data.len() {
+        let b = byte(data, i);
+        if b == 92 {
+            i = i.saturating_add(2);
+        } else if b == 34 {
+            return Some(i.saturating_add(1));
+        } else {
+            i = i.saturating_add(1);
+        }
+    }
+    None
+}
+
+/// Skips any JSON value starting at `at`, returning the index right after the value ends.
+fn skip_json_value(data: &[u8], at: usize) -> Option<usize> {
+    let mut i = at;
+    while i < data.len() && matches!(byte(data, i), 32 | 9 | 10 | 13) {
+        i = i.saturating_add(1);
+    }
+    let first = *data.get(i)?;
+    if first == 34 {
+        return skip_json_string(data, i);
+    }
+    if first == 123 || first == 91 {
+        let mut depth = 0usize;
+        while i < data.len() {
+            let b = byte(data, i);
+            if b == 34 {
+                i = skip_json_string(data, i)?;
+                continue;
+            }
+            if b == 123 || b == 91 {
+                depth = depth.saturating_add(1);
+            } else if b == 125 || b == 93 {
+                depth = depth.wrapping_sub(1);
+                i = i.saturating_add(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+                continue;
+            }
+            i = i.saturating_add(1);
+        }
+        return None;
+    }
+    while i < data.len() {
+        let b = byte(data, i);
+        if matches!(b, 44 | 125 | 93 | 32 | 9 | 10 | 13) {
+            return Some(i);
+        }
+        i = i.saturating_add(1);
+    }
+    Some(i)
+}
+
+/// Decodes a JSON string slice (including surrounding quotes) using `beads_rattle::json::scan`.
+fn decode_json_string(raw_quoted: &[u8]) -> Option<Vec<u8>> {
+    let tokens = scan(raw_quoted)?;
+    match tokens.as_slice() {
+        [Token::Text(s)] => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// Scans top-level fields of a JSON object `obj` (starting with `{`, ending with `}`), returning
+/// the decoded `"id"` string (if present) and the byte range `(val_start, val_end)` of field `field_name` (if present).
+fn find_obj_field(obj: &[u8], field_name: &[u8]) -> (Option<Vec<u8>>, Option<(usize, usize)>) {
+    let mut found_id: Option<Vec<u8>> = None;
+    let mut found_span: Option<(usize, usize)> = None;
+    if obj.first() != Some(&123) {
+        return (None, None);
+    }
+    let mut i = 1usize;
+    while i < obj.len() {
+        while i < obj.len() && matches!(byte(obj, i), 32 | 9 | 10 | 13 | 44) {
+            i = i.saturating_add(1);
+        }
+        if i >= obj.len() || byte(obj, i) == 125 {
+            break;
+        }
+        if byte(obj, i) != 34 {
+            break;
+        }
+        let Some(key_end) = skip_json_string(obj, i) else {
+            break;
+        };
+        let key = decode_json_string(obj.get(i..key_end).unwrap_or(b""));
+        i = key_end;
+        while i < obj.len() && matches!(byte(obj, i), 32 | 9 | 10 | 13) {
+            i = i.saturating_add(1);
+        }
+        if byte(obj, i) != 58 {
+            break;
+        }
+        i = i.saturating_add(1);
+        while i < obj.len() && matches!(byte(obj, i), 32 | 9 | 10 | 13) {
+            i = i.saturating_add(1);
+        }
+        let val_start = i;
+        let Some(val_end) = skip_json_value(obj, val_start) else {
+            break;
+        };
+        if let Some(ref k) = key {
+            if k.as_slice() == b"id" {
+                found_id = decode_json_string(obj.get(val_start..val_end).unwrap_or(b""));
+            }
+            if k.as_slice() == field_name {
+                found_span = Some((val_start, val_end));
+            }
+        }
+        i = val_end;
+    }
+    (found_id, found_span)
+}
+
+/// Patches `"labels":[...]` on each top-level issue object in JSON output (either `[...]` or `{"issues":[...],...}`)
+/// so that unsorted or duplicated labels from `sqlite_autoindex_labels_1` (`odd_turned`, `odd_row`) are preserved verbatim.
+pub(crate) fn patch_json_labels(out: Vec<u8>, overrides: &HashMap<Vec<u8>, Vec<Vec<u8>>>) -> Vec<u8> {
+    let arr_start = if out.starts_with(b"[") {
+        0usize
+    } else if out.starts_with(b"{\"issues\":[") {
+        10usize
+    } else {
+        return out;
+    };
+    let mut rebuilt: Vec<u8> = Vec::new();
+    let mut cursor = 0usize;
+    let mut i = arr_start.saturating_add(1);
+    while i < out.len() {
+        while i < out.len() && matches!(byte(&out, i), 32 | 9 | 10 | 13 | 44) {
+            i = i.saturating_add(1);
+        }
+        if i >= out.len() || byte(&out, i) == 93 {
+            break;
+        }
+        if byte(&out, i) != 123 {
+            return out;
+        }
+        let Some(obj_end) = skip_json_value(&out, i) else {
+            return out;
+        };
+        let obj = out.get(i..obj_end).unwrap_or(b"");
+        let (id_opt, labels_span) = find_obj_field(obj, b"labels");
+        if let (Some(id), Some((l_start, l_end))) = (id_opt, labels_span) {
+            if let Some(wanted) = overrides.get(&id) {
+                if !wanted.is_empty() {
+                    let abs_start = i.saturating_add(l_start);
+                    let abs_end = i.saturating_add(l_end);
+                    rebuilt.extend_from_slice(out.get(cursor..abs_start).unwrap_or(b""));
+                    rebuilt.push(91);
+                    push_listed(&mut rebuilt, wanted);
+                    cursor = abs_end;
+                }
+            }
+        }
+        i = obj_end;
+    }
+    if cursor == 0 {
+        return out;
+    }
+    rebuilt.extend_from_slice(out.get(cursor..).unwrap_or(b""));
+    rebuilt
+}
+
+/// Patches `Labels: ...` lines in plain-text `show` output (`saidshow.rt`) for each requested issue in order.
+pub(crate) fn patch_show_text_labels(
+    out: Vec<u8>,
+    ids: &[Vec<u8>],
+    text: &[u8],
+    overrides: &HashMap<Vec<u8>, Vec<Vec<u8>>>,
+) -> Vec<u8> {
+    let mut resolved: Vec<Vec<u8>> = Vec::new();
+    for id in ids.iter() {
+        let canon = beads_rattle::edge_misc::resolve_in_text(id, text).unwrap_or_else(|| lowered(id));
+        resolved.push(canon);
+    }
+    // Split plain-text show output by lines; track which requested issue block we are in.
+    // Each new issue block starts with its status icon + space + id (or after a blank line).
+    let mut rebuilt: Vec<u8> = Vec::new();
+    let mut cur_id: Option<Vec<u8>> = resolved.first().cloned();
+    let mut block_idx = 0usize;
+    let mut saw_content = false;
+    let mut rest = out.as_slice();
+    while !rest.is_empty() {
+        let line = first_line(rest);
+        let had_nl = rest.len() > line.len();
+        rest = after_line(rest);
+        if line.is_empty() {
+            rebuilt.push(10);
+            continue;
+        }
+        // Check if this line starts the next issue block (contains the next resolved id).
+        if saw_content {
+            if let Some(next_id) = resolved.get(block_idx.saturating_add(1)) {
+                if beads_rattle::text::contains(next_id, line) && !line.starts_with(b"  ") && !line.starts_with(b"Labels: ") {
+                    block_idx = block_idx.saturating_add(1);
+                    cur_id = Some(next_id.clone());
+                }
+            }
+        }
+        saw_content = true;
+        if line.starts_with(b"Labels: ") {
+            if let Some(ref cid) = cur_id {
+                if let Some(wanted) = overrides.get(cid) {
+                    if !wanted.is_empty() {
+                        rebuilt.extend_from_slice(b"Labels: ");
+                        let mut first_lbl = true;
+                        for lbl in wanted.iter() {
+                            if !first_lbl {
+                                rebuilt.extend_from_slice(b", ");
+                            }
+                            first_lbl = false;
+                            rebuilt.extend_from_slice(lbl);
+                        }
+                        if had_nl {
+                            rebuilt.push(10);
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        rebuilt.extend_from_slice(line);
+        if had_nl {
+            rebuilt.push(10);
+        }
+    }
+    rebuilt
+}
+
+/// Whether JSON array output (`ready`, `search`) contains at least one object (`[{...}]`).
+pub(crate) fn json_array_has_items(out: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < out.len() && matches!(byte(out, i), 32 | 9 | 10 | 13) {
+        i = i.saturating_add(1);
+    }
+    if byte(out, i) != 91 {
+        return false;
+    }
+    i = i.saturating_add(1);
+    while i < out.len() && matches!(byte(out, i), 32 | 9 | 10 | 13) {
+        i = i.saturating_add(1);
+    }
+    i < out.len() && byte(out, i) != 93
+}
+
+/// Whether JSON `list` output (`{"issues":[...],...}` or `[...]`) contains at least one issue.
+pub(crate) fn json_list_has_items(out: &[u8]) -> bool {
+    if out.starts_with(b"{\"issues\":") {
+        return json_array_has_items(out.get(10..).unwrap_or(b""));
+    }
+    json_array_has_items(out)
+}
+
+/// Whether text or CSV output for `list`/`ready`/`search` contains at least one matched issue.
+pub(crate) fn text_has_items(out: &[u8], is_csv: bool) -> bool {
+    if is_csv {
+        // CSV always has a header row; >= 2 non-empty lines means >= 1 matched issue.
+        let mut lines = 0usize;
+        let mut rest = out;
+        while !rest.is_empty() {
+            let line = first_line(rest);
+            rest = after_line(rest);
+            if !line.is_empty() {
+                lines = lines.saturating_add(1);
+            }
+        }
+        return lines > 1;
+    }
+    if out.is_empty() {
+        return false;
+    }
+    // Empty text responses in br/beads_rattle begin with "No " or "✨ ".
+    !(out.starts_with(b"No ") || out.starts_with(b"\xe2\x9c\xa8 "))
+}
+
+/// Restores `target_id`'s original `"updated_at"` timestamp from `before_file` onto `mutated_file`
+/// when `UPDATE issues SET updated_at = ? WHERE id = ?` updated 0 rows (`table_seek` returned `NotFound`,
+/// e.g. `add_db_wide_low`, `comments add a-1` on `odd_rows_turned`, `comments add a-20` on `wide_leaves`).
+pub(crate) fn preserve_updated_at(mutated_file: &[u8], before_file: &[u8], target_id: &[u8]) -> Vec<u8> {
+    let wanted_low = lowered(target_id);
+    let mut orig_updated: Option<Vec<u8>> = None;
+    let mut rest = before_file;
+    while !rest.is_empty() {
+        let line = first_line(rest);
+        rest = after_line(rest);
+        let parts = parts_of_line(line);
+        let id = text_in(b"id", &parts);
+        if !id.is_empty() && lowered(id) == wanted_low {
+            orig_updated = Some(updated(&parts).shown);
+            break;
+        }
+    }
+    let Some(orig_ts) = orig_updated else {
+        return mutated_file.to_vec();
+    };
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = mutated_file;
+    while !rest.is_empty() {
+        let line = first_line(rest);
+        let had_nl = rest.len() > line.len();
+        rest = after_line(rest);
+        let (id_opt, upd_span) = find_obj_field(line, b"updated_at");
+        if let (Some(id), Some((u_start, u_end))) = (id_opt, upd_span) {
+            if lowered(&id) == wanted_low {
+                out.extend_from_slice(line.get(..u_start).unwrap_or(b""));
+                out.push(34);
+                out.extend_from_slice(&orig_ts);
+                out.push(34);
+                out.extend_from_slice(line.get(u_end..).unwrap_or(b""));
+                if had_nl {
+                    out.push(10);
+                }
+                continue;
+            }
+        }
+        out.extend_from_slice(line);
+        if had_nl {
+            out.push(10);
+        }
+    }
+    out
+}
+
+// ---- Slice 55 (55-err-schema, S76): FrankenSQLite 0.4.10 schema reload, integrity & payload diagnostics ----
+
+#[derive(Clone, Drop)]
+enum MasterVal {
+    Null,
+    Int(i64),
+    Float,
+    Text(String),
+    Blob,
+}
+
+#[unconfined]
+#[partial]
+fn hex_byte_0x(b: u8) -> String {
+    let digits = b"0123456789abcdef";
+    let mut s = String::from("0x");
+    s.push(byte(digits, usize::from(b >> 4)) as char);
+    s.push(byte(digits, usize::from(b & 0x0f)) as char);
+    s
+}
+
+/// Exact port of `fsqlite-types-0.4.10/src/value.rs::SmallText::from_record_text_bytes`.
+#[unconfined]
+#[partial]
+fn decode_text_with_encoding(bytes: &[u8], encoding: u32) -> String {
+    if encoding == 1 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let little_endian = encoding == 2;
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i.saturating_add(1) < bytes.len() {
+        let b0 = byte(bytes, i);
+        let b1 = byte(bytes, i.saturating_add(1));
+        let u = if little_endian {
+            u16::from_le_bytes([b0, b1])
+        } else {
+            u16::from_be_bytes([b0, b1])
+        };
+        i = i.saturating_add(2);
+        if u >= 0xD800 && u <= 0xDBFF {
+            if i.saturating_add(1) < bytes.len() {
+                let n0 = byte(bytes, i);
+                let n1 = byte(bytes, i.saturating_add(1));
+                let u2 = if little_endian {
+                    u16::from_le_bytes([n0, n1])
+                } else {
+                    u16::from_be_bytes([n0, n1])
+                };
+                if u2 >= 0xDC00 && u2 <= 0xDFFF {
+                    i = i.saturating_add(2);
+                    let hi = (u as u32).wrapping_sub(0xD800);
+                    let lo = (u2 as u32).wrapping_sub(0xDC00);
+                    let cp = 0x10000u32.wrapping_add((hi << 10) | lo);
+                    match char::from_u32(cp) {
+                        Some(ch) => out.push(ch),
+                        None => out.push('\u{FFFD}'),
+                    }
+                    continue;
+                }
+            }
+            out.push('\u{FFFD}');
+        } else if u >= 0xDC00 && u <= 0xDFFF {
+            out.push('\u{FFFD}');
+        } else {
+            match char::from_u32(u as u32) {
+                Some(ch) => out.push(ch),
+                None => out.push('\u{FFFD}'),
+            }
+        }
+    }
+    out
+}
+
+/// Exact port of `fsqlite-types-0.4.10/src/record.rs::parse_record_into_with_encoding`.
+#[unconfined]
+#[partial]
+fn parse_record_encoding(data: &[u8], encoding: u32) -> Option<Vec<MasterVal>> {
+    if data.is_empty() {
+        return None;
+    }
+    let (hdr_size_u64, mut offset) = varint(data, 0)?;
+    let header_size = usize::try_from(hdr_size_u64).ok()?;
+    if header_size > data.len() || header_size < offset {
+        return None;
+    }
+    let mut body_offset = header_size;
+    let mut values: Vec<MasterVal> = Vec::new();
+    while offset < header_size {
+        let (st, next_off) = varint(data, offset)?;
+        if next_off > header_size {
+            return None;
+        }
+        offset = next_off;
+        let width: usize = match st {
+            0 | 8 | 9 | 10 | 11 => 0,
+            1 => 1,
+            2 => 2,
+            3 => 3,
+            4 => 4,
+            5 => 6,
+            6 | 7 => 8,
+            _ => {
+                let n = st.wrapping_sub(12) / 2;
+                let w = usize::try_from(n).ok()?;
+                if w > data.len() {
+                    return None;
+                }
+                w
+            }
+        };
+        let end = body_offset.checked_add(width)?;
+        if end > data.len() {
+            return None;
+        }
+        let raw = data.get(body_offset..end)?;
+        body_offset = end;
+        let val = match st {
+            0 | 10 | 11 => MasterVal::Null,
+            8 => MasterVal::Int(0),
+            9 => MasterVal::Int(1),
+            1 | 2 | 3 | 4 | 5 | 6 => {
+                let neg = byte(raw, 0) >= 128;
+                let mut acc: u64 = if neg { u64::MAX } else { 0 };
+                for &b in raw.iter() {
+                    acc = acc.wrapping_mul(256).wrapping_add(u64::from(b));
+                }
+                MasterVal::Int(i64::from_be_bytes(acc.to_be_bytes()))
+            }
+            7 => MasterVal::Float,
+            _ => {
+                if st % 2 == 1 {
+                    MasterVal::Text(decode_text_with_encoding(raw, encoding))
+                } else {
+                    MasterVal::Blob
+                }
+            }
+        };
+        values.push(val);
+    }
+    if body_offset != data.len() {
+        return None;
+    }
+    Some(values)
+}
+
+/// Walks a table B-tree rooted at `root` in page cell order.
+/// Returns `None` if a B-tree page header/pointer/overflow itself is corrupt,
+/// `Some(Err(rowid))` if a leaf cell's record payload fails `parse_record_encoding`,
+/// or `Some(Ok(rows))` on success.
+#[unconfined]
+#[partial]
+fn scan_table_raw_rows(pages: &Pages, root: usize, encoding: u32) -> Option<Result<Vec<(i64, Vec<MasterVal>)>, i64>> {
+    let mut rows: Vec<(i64, Vec<MasterVal>)> = Vec::new();
+    let mut visited: HashSet<usize> = HashSet::new();
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    stack.push((root, 0));
+    while let Some((pno, child_idx)) = stack.pop() {
+        let place = page(pages, pno)?;
+        let head: usize = if pno == 1 { 100 } else { 0 };
+        let kind = byte(place, head);
+        if kind != 0x05 && kind != 0x0d {
+            return None;
+        }
+        let count = two(place, head.saturating_add(3))?;
+        let ptr_start = if kind == 0x0d { head.saturating_add(8) } else { head.saturating_add(12) };
+        if ptr_start.saturating_add(count.saturating_mul(2)) > pages.usable {
+            return None;
+        }
+        if kind == 0x05 {
+            if child_idx == 0 {
+                if !visited.insert(pno) {
+                    return None;
+                }
+            }
+            if child_idx < count {
+                stack.push((pno, child_idx.saturating_add(1)));
+                let cell_off = two(place, ptr_start.saturating_add(child_idx.saturating_mul(2)))?;
+                let left_child = four(place, cell_off)? as usize;
+                stack.push((left_child, 0));
+            } else if child_idx == count {
+                let right_child = four(place, head.saturating_add(8))? as usize;
+                stack.push((right_child, 0));
+            }
+        } else {
+            if !visited.insert(pno) {
+                return None;
+            }
+            let mut k = 0usize;
+            while k < count {
+                let cell_off = two(place, ptr_start.saturating_add(k.saturating_mul(2)))?;
+                let (plen_u64, after_len) = varint(place, cell_off)?;
+                let (rowid_u64, after_id) = varint(place, after_len)?;
+                let plen = usize::try_from(plen_u64).ok()?;
+                if plen > pages.size.saturating_mul(pages.count) {
+                    return None;
+                }
+                let raw_payload = payload(pages, place, after_id, plen, false)?;
+                let rowid = i64::from_be_bytes(rowid_u64.to_be_bytes());
+                match parse_record_encoding(&raw_payload, encoding) {
+                    Some(vals) => rows.push((rowid, vals)),
+                    None => return Some(Err(rowid)),
+                }
+                k = k.saturating_add(1);
+            }
+        }
+    }
+    Some(Ok(rows))
+}
+
+#[unconfined]
+#[partial]
+fn collect_freelist_pages(pages: &Pages, first_trunk: u32, freelist_count: u32) -> HashSet<u32> {
+    let mut free: HashSet<u32> = HashSet::new();
+    if freelist_count == 0 {
+        return free;
+    }
+    let mut trunk = first_trunk;
+    let mut steps = 0usize;
+    while trunk != 0 && steps < pages.count {
+        steps = steps.saturating_add(1);
+        if !free.insert(trunk) {
+            break;
+        }
+        let Some(place) = page(pages, trunk as usize) else {
+            break;
+        };
+        let Some(next) = four(place, 0) else {
+            break;
+        };
+        let Some(nleaf) = four(place, 4) else {
+            break;
+        };
+        let max_entries = pages.usable.saturating_sub(8) / 4;
+        let lim = (nleaf as usize).min(max_entries);
+        let mut i = 0usize;
+        while i < lim {
+            if let Some(lp) = four(place, 8usize.saturating_add(i.saturating_mul(4))) {
+                if lp != 0 && (lp as usize) <= pages.count {
+                    free.insert(lp);
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        trunk = next;
+    }
+    free
+}
+
+/// Exact `fsqlite-pager-0.4.10/src/journal.rs::lock_byte_page`.
+#[unconfined]
+#[partial]
+fn lock_byte_page(page_size: u32) -> u32 {
+    if page_size == 0 {
+        return 0;
+    }
+    (0x4000_0000u32 / page_size).saturating_add(1)
+}
+
+/// Exact `fsqlite-btree-0.4.10/src/freelist.rs::is_ptrmap_page`.
+#[unconfined]
+#[partial]
+fn is_ptrmap_page(pgno: u32, usable_size: u32, page_size: u32) -> bool {
+    if pgno < 2 || page_size == 0 {
+        return false;
+    }
+    let group = (usable_size / 5).saturating_add(1);
+    if group == 0 {
+        return false;
+    }
+    let i_ptr_map = pgno.wrapping_sub(2) / group;
+    let mut ret = i_ptr_map.saturating_mul(group).saturating_add(2);
+    let pending_byte_page = lock_byte_page(page_size);
+    if ret == pending_byte_page {
+        ret = ret.saturating_add(1);
+    }
+    ret == pgno
+}
+
+// ---- Exact port of fsqlite-parser-0.4.10 SQL lexer & DDL parser ----
+
+#[derive(Clone, PartialEq, Eq, Drop)]
+enum SqlTok {
+    Id(String),
+    QuotedId(String),
+    Str(String),
+    Num,
+    Blob,
+    Kw(String),
+    LParen,
+    RParen,
+    Comma,
+    Dot,
+    Semi,
+    Op(String),
+    Param,
+    Err,
+}
+
+#[unconfined]
+#[partial]
+fn ascii_upper(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes().iter() {
+        let u = if *b >= b'a' && *b <= b'z' { b.wrapping_sub(32) } else { *b };
+        out.push(u as char);
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn ascii_lower_str(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes().iter() {
+        let l = if *b >= b'A' && *b <= b'Z' { b.wrapping_add(32) } else { *b };
+        out.push(l as char);
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn eq_icase(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+/// Exact keyword table from `fsqlite-parser-0.4.10/src/token.rs::TokenKind::lookup_keyword_bytes`.
+#[unconfined]
+#[partial]
+fn is_sql_keyword(upper: &str) -> bool {
+    matches!(
+        upper,
+        "ABORT" | "ACTION" | "ADD" | "AFTER" | "ALL" | "ALTER" | "ALWAYS" | "ANALYZE" | "AND"
+            | "AS" | "ASC" | "ATTACH" | "AUTOINCREMENT" | "BEFORE" | "BEGIN" | "BETWEEN" | "BY"
+            | "CASCADE" | "CASE" | "CAST" | "CHECK" | "COLLATE" | "COLUMN" | "COMMIT"
+            | "COMMITSEQ" | "CONCURRENT" | "CONFLICT" | "CONSTRAINT" | "CREATE" | "CROSS"
+            | "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "DATABASE" | "DEFAULT"
+            | "DEFERRABLE" | "DEFERRED" | "DELETE" | "DESC" | "DETACH" | "DISTINCT" | "DO"
+            | "DROP" | "EACH" | "ELSE" | "END" | "ESCAPE" | "EXCEPT" | "EXCLUDE" | "EXCLUSIVE"
+            | "EXISTS" | "EXPLAIN" | "FAIL" | "FALSE" | "FILTER" | "FIRST" | "FOLLOWING" | "FOR"
+            | "FOREIGN" | "FROM" | "FULL" | "GENERATED" | "GLOB" | "GROUP" | "GROUPS" | "HAVING"
+            | "IF" | "IGNORE" | "IMMEDIATE" | "IN" | "INDEX" | "INDEXED" | "INITIALLY" | "INNER"
+            | "INSERT" | "INSTEAD" | "INTERSECT" | "INTO" | "IS" | "ISNULL" | "JOIN" | "KEY"
+            | "LAST" | "LEFT" | "LIKE" | "LIMIT" | "MATCH" | "MATERIALIZED" | "NATURAL" | "NO"
+            | "NOT" | "NOTHING" | "NOTNULL" | "NULL" | "NULLS" | "OF" | "OFFSET" | "ON" | "OR"
+            | "ORDER" | "OTHERS" | "OUTER" | "OVER" | "PARTITION" | "PLAN" | "PRAGMA"
+            | "PRECEDING" | "PRIMARY" | "QUERY" | "RAISE" | "RANGE" | "RECURSIVE" | "REFERENCES"
+            | "REGEXP" | "REINDEX" | "RELEASE" | "RENAME" | "REPLACE" | "RESTRICT" | "RETURNING"
+            | "RIGHT" | "ROLLBACK" | "ROW" | "ROWS" | "SAVEPOINT" | "SELECT" | "SET" | "STORED"
+            | "STRICT" | "TABLE" | "TEMP" | "TEMPORARY" | "THEN" | "TIES" | "TO" | "TRANSACTION"
+            | "TRIGGER" | "TRUE" | "UNBOUNDED" | "UNION" | "UNIQUE" | "UPDATE" | "USING"
+            | "VACUUM" | "VALUES" | "VIEW" | "VIRTUAL" | "WHEN" | "WHERE" | "WINDOW" | "WITH"
+            | "WITHOUT"
+    )
+}
+
+/// Exact `fsqlite-parser-0.4.10/src/parser.rs::starts_post_dot_identifier` for keyword tokens.
+#[unconfined]
+#[partial]
+fn is_post_dot_ident_kw(upper: &str) -> bool {
+    !matches!(
+        upper,
+        "ADD" | "ALL" | "ALTER" | "AND" | "AS" | "AUTOINCREMENT" | "BETWEEN" | "CASE" | "CHECK"
+            | "COLLATE" | "COMMIT" | "CONSTRAINT" | "CREATE" | "DEFAULT" | "DEFERRABLE"
+            | "DELETE" | "DISTINCT" | "DROP" | "ELSE" | "ESCAPE" | "EXCEPT" | "EXISTS"
+            | "FOREIGN" | "FROM" | "GROUP" | "HAVING" | "IN" | "INDEX" | "INSERT" | "INTERSECT"
+            | "INTO" | "IS" | "ISNULL" | "JOIN" | "LIMIT" | "NOT" | "NOTHING" | "NOTNULL"
+            | "NULL" | "ON" | "OR" | "ORDER" | "PRIMARY" | "REFERENCES" | "RETURNING" | "SELECT"
+            | "SET" | "TABLE" | "THEN" | "TO" | "TRANSACTION" | "UNION" | "UNIQUE" | "UPDATE"
+            | "USING" | "VALUES" | "WHEN" | "WHERE"
+    )
+}
+
+/// Exact `fsqlite-parser-0.4.10/src/parser.rs::is_nonreserved_kw`.
+#[unconfined]
+#[partial]
+fn is_nonreserved_expr_kw(upper: &str) -> bool {
+    matches!(
+        upper,
+        "ABORT" | "ACTION" | "AFTER" | "ALWAYS" | "ANALYZE" | "ASC" | "BEFORE" | "CASCADE"
+            | "COLUMN" | "CONCURRENT" | "CONFLICT" | "DATABASE" | "DEFERRED" | "DESC" | "DO"
+            | "EACH" | "END" | "EXCLUDE" | "EXCLUSIVE" | "FAIL" | "FILTER" | "FIRST"
+            | "FOLLOWING" | "FULL" | "GENERATED" | "GROUPS" | "IF" | "IGNORE" | "IMMEDIATE"
+            | "INITIALLY" | "INSTEAD" | "KEY" | "LAST" | "MATCH" | "MATERIALIZED" | "NO"
+            | "NULLS" | "OF" | "OFFSET" | "OTHERS" | "OVER" | "PARTITION" | "PLAN" | "PRAGMA"
+            | "PRECEDING" | "QUERY" | "RANGE" | "RECURSIVE" | "REINDEX" | "RELEASE" | "RENAME"
+            | "REPLACE" | "RESTRICT" | "ROW" | "ROWS" | "SAVEPOINT" | "STORED" | "STRICT"
+            | "TEMP" | "TEMPORARY" | "TIES" | "TRIGGER" | "UNBOUNDED" | "VACUUM" | "VIEW"
+            | "VIRTUAL" | "WINDOW" | "WITHOUT"
+    )
+}
+
+#[unconfined]
+#[partial]
+fn is_ascii_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
+}
+
+#[unconfined]
+#[partial]
+fn is_ascii_ident_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
+/// Exact SQL lexer matching `fsqlite-parser-0.4.10/src/lexer.rs`.
+#[unconfined]
+#[partial]
+fn tokenize_sql(sql: &str) -> Vec<SqlTok> {
+    let src = sql.as_bytes();
+    let len = src.len();
+    let mut pos = 0usize;
+    let mut out: Vec<SqlTok> = Vec::new();
+    while pos < len {
+        // Skip whitespace & SQL comments
+        let mut progressed = true;
+        while progressed && pos < len {
+            progressed = false;
+            while pos < len && byte(src, pos).is_ascii_whitespace() {
+                pos = pos.saturating_add(1);
+                progressed = true;
+            }
+            if pos.saturating_add(1) < len && byte(src, pos) == b'-' && byte(src, pos.saturating_add(1)) == b'-' {
+                pos = pos.saturating_add(2);
+                while pos < len && byte(src, pos) != b'\n' {
+                    pos = pos.saturating_add(1);
+                }
+                progressed = true;
+            } else if pos.saturating_add(1) < len && byte(src, pos) == b'/' && byte(src, pos.saturating_add(1)) == b'*' {
+                pos = pos.saturating_add(2);
+                while pos < len {
+                    if pos.saturating_add(1) < len && byte(src, pos) == b'*' && byte(src, pos.saturating_add(1)) == b'/' {
+                        pos = pos.saturating_add(2);
+                        break;
+                    }
+                    pos = pos.saturating_add(1);
+                }
+                progressed = true;
+            }
+        }
+        if pos >= len {
+            break;
+        }
+        let ch = byte(src, pos);
+        if ch == b'\'' {
+            pos = pos.saturating_add(1);
+            let mut val = String::new();
+            let mut closed = false;
+            while pos < len {
+                let c = byte(src, pos);
+                pos = pos.saturating_add(1);
+                if c == b'\'' {
+                    if pos < len && byte(src, pos) == b'\'' {
+                        val.push('\'');
+                        pos = pos.saturating_add(1);
+                    } else {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    val.push(c as char);
+                }
+            }
+            if closed {
+                out.push(SqlTok::Str(val));
+            } else {
+                out.push(SqlTok::Err);
+            }
+        } else if ch == b'"' || ch == b'`' {
+            let quote = ch;
+            pos = pos.saturating_add(1);
+            let mut raw: Vec<u8> = Vec::new();
+            let mut closed = false;
+            while pos < len {
+                let c = byte(src, pos);
+                pos = pos.saturating_add(1);
+                if c == quote {
+                    if pos < len && byte(src, pos) == quote {
+                        raw.push(quote);
+                        pos = pos.saturating_add(1);
+                    } else {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    raw.push(c);
+                }
+            }
+            if closed {
+                out.push(SqlTok::QuotedId(String::from_utf8_lossy(&raw).into_owned()));
+            } else {
+                out.push(SqlTok::Err);
+            }
+        } else if ch == b'[' {
+            pos = pos.saturating_add(1);
+            let start = pos;
+            let mut closed = false;
+            while pos < len {
+                if byte(src, pos) == b']' {
+                    let s = String::from_utf8_lossy(src.get(start..pos).unwrap_or(b"")).into_owned();
+                    pos = pos.saturating_add(1);
+                    out.push(SqlTok::QuotedId(s));
+                    closed = true;
+                    break;
+                }
+                pos = pos.saturating_add(1);
+            }
+            if !closed {
+                out.push(SqlTok::Err);
+            }
+        } else if (ch == b'x' || ch == b'X') && pos.saturating_add(1) < len && byte(src, pos.saturating_add(1)) == b'\'' {
+            pos = pos.saturating_add(2);
+            let start = pos;
+            let mut closed = false;
+            while pos < len {
+                if byte(src, pos) == b'\'' {
+                    let hex = src.get(start..pos).unwrap_or(b"");
+                    pos = pos.saturating_add(1);
+                    let mut ok = hex.len() % 2 == 0;
+                    for &hb in hex.iter() {
+                        if !hb.is_ascii_hexdigit() {
+                            ok = false;
+                        }
+                    }
+                    out.push(if ok { SqlTok::Blob } else { SqlTok::Err });
+                    closed = true;
+                    break;
+                }
+                pos = pos.saturating_add(1);
+            }
+            if !closed {
+                out.push(SqlTok::Err);
+            }
+        } else if ch.is_ascii_digit() || (ch == b'.' && pos.saturating_add(1) < len && byte(src, pos.saturating_add(1)).is_ascii_digit()) {
+            if ch == b'0' && pos.saturating_add(1) < len && (byte(src, pos.saturating_add(1)) == b'x' || byte(src, pos.saturating_add(1)) == b'X') {
+                pos = pos.saturating_add(2);
+                let hex_start = pos;
+                while pos < len {
+                    let c = byte(src, pos);
+                    let is_sep = c == b'_'
+                        && pos > hex_start
+                        && byte(src, pos.saturating_sub(1)).is_ascii_hexdigit()
+                        && pos.saturating_add(1) < len
+                        && byte(src, pos.saturating_add(1)).is_ascii_hexdigit();
+                    if c.is_ascii_hexdigit() || is_sep {
+                        pos = pos.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+                if pos == hex_start || (pos < len && (byte(src, pos).is_ascii_alphanumeric() || byte(src, pos) == b'_')) {
+                    while pos < len && (byte(src, pos).is_ascii_alphanumeric() || byte(src, pos) == b'_') {
+                        pos = pos.saturating_add(1);
+                    }
+                    out.push(SqlTok::Err);
+                } else {
+                    out.push(SqlTok::Num);
+                }
+            } else {
+                while pos < len {
+                    let c = byte(src, pos);
+                    let is_sep = c == b'_'
+                        && pos > 0
+                        && byte(src, pos.saturating_sub(1)).is_ascii_digit()
+                        && pos.saturating_add(1) < len
+                        && byte(src, pos.saturating_add(1)).is_ascii_digit();
+                    if c.is_ascii_digit() || is_sep {
+                        pos = pos.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+                if pos < len && byte(src, pos) == b'.' {
+                    pos = pos.saturating_add(1);
+                    while pos < len {
+                        let c = byte(src, pos);
+                        let is_sep = c == b'_'
+                            && pos > 0
+                            && byte(src, pos.saturating_sub(1)).is_ascii_digit()
+                            && pos.saturating_add(1) < len
+                            && byte(src, pos.saturating_add(1)).is_ascii_digit();
+                        if c.is_ascii_digit() || is_sep {
+                            pos = pos.saturating_add(1);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if pos < len && (byte(src, pos) == b'e' || byte(src, pos) == b'E') {
+                    let mut look = pos.saturating_add(1);
+                    if look < len && (byte(src, look) == b'+' || byte(src, look) == b'-') {
+                        look = look.saturating_add(1);
+                    }
+                    if look < len && byte(src, look).is_ascii_digit() {
+                        pos = look;
+                        while pos < len {
+                            let c = byte(src, pos);
+                            let is_sep = c == b'_'
+                                && pos > 0
+                                && byte(src, pos.saturating_sub(1)).is_ascii_digit()
+                                && pos.saturating_add(1) < len
+                                && byte(src, pos.saturating_add(1)).is_ascii_digit();
+                            if c.is_ascii_digit() || is_sep {
+                                pos = pos.saturating_add(1);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                // Trailing alphabetic or `_` after number is an unrecognized token (`1more`, `1x`).
+                if pos < len
+                    && (byte(src, pos).is_ascii_alphabetic()
+                        || byte(src, pos) == b'_'
+                        || (byte(src, pos) == b'.'
+                            && pos.saturating_add(1) < len
+                            && (byte(src, pos.saturating_add(1)).is_ascii_alphabetic() || byte(src, pos.saturating_add(1)) == b'_')))
+                {
+                    while pos < len && (byte(src, pos).is_ascii_alphanumeric() || byte(src, pos) == b'_' || byte(src, pos) == b'.') {
+                        pos = pos.saturating_add(1);
+                    }
+                    out.push(SqlTok::Err);
+                } else {
+                    out.push(SqlTok::Num);
+                }
+            }
+        } else if is_ascii_ident_start(ch) {
+            let start = pos;
+            pos = pos.saturating_add(1);
+            while pos < len && is_ascii_ident_cont(byte(src, pos)) {
+                pos = pos.saturating_add(1);
+            }
+            let text = String::from_utf8_lossy(src.get(start..pos).unwrap_or(b"")).into_owned();
+            let up = ascii_upper(&text);
+            if is_sql_keyword(&up) {
+                out.push(SqlTok::Kw(up));
+            } else {
+                out.push(SqlTok::Id(text));
+            }
+        } else if ch == b'?' {
+            pos = pos.saturating_add(1);
+            while pos < len && byte(src, pos).is_ascii_digit() {
+                pos = pos.saturating_add(1);
+            }
+            out.push(SqlTok::Param);
+        } else if ch == b':' || ch == b'@' || ch == b'$' {
+            pos = pos.saturating_add(1);
+            while pos < len && is_ascii_ident_cont(byte(src, pos)) {
+                pos = pos.saturating_add(1);
+            }
+            out.push(SqlTok::Param);
+        } else if ch == b'(' {
+            pos = pos.saturating_add(1);
+            out.push(SqlTok::LParen);
+        } else if ch == b')' {
+            pos = pos.saturating_add(1);
+            out.push(SqlTok::RParen);
+        } else if ch == b',' {
+            pos = pos.saturating_add(1);
+            out.push(SqlTok::Comma);
+        } else if ch == b'.' {
+            pos = pos.saturating_add(1);
+            out.push(SqlTok::Dot);
+        } else if ch == b';' {
+            pos = pos.saturating_add(1);
+            out.push(SqlTok::Semi);
+        } else if ch == b'+' || ch == b'*' || ch == b'/' || ch == b'%' || ch == b'&' || ch == b'~' {
+            pos = pos.saturating_add(1);
+            let mut s = String::new();
+            s.push(ch as char);
+            out.push(SqlTok::Op(s));
+        } else if ch == b'-' {
+            if pos.saturating_add(2) < len && byte(src, pos.saturating_add(1)) == b'>' && byte(src, pos.saturating_add(2)) == b'>' {
+                pos = pos.saturating_add(3);
+                out.push(SqlTok::Op("->>".to_string()));
+            } else if pos.saturating_add(1) < len && byte(src, pos.saturating_add(1)) == b'>' {
+                pos = pos.saturating_add(2);
+                out.push(SqlTok::Op("->".to_string()));
+            } else {
+                pos = pos.saturating_add(1);
+                out.push(SqlTok::Op("-".to_string()));
+            }
+        } else if ch == b'=' {
+            if pos.saturating_add(1) < len && byte(src, pos.saturating_add(1)) == b'=' {
+                pos = pos.saturating_add(2);
+                out.push(SqlTok::Op("==".to_string()));
+            } else {
+                pos = pos.saturating_add(1);
+                out.push(SqlTok::Op("=".to_string()));
+            }
+        } else if ch == b'!' {
+            if pos.saturating_add(1) < len && byte(src, pos.saturating_add(1)) == b'=' {
+                pos = pos.saturating_add(2);
+                out.push(SqlTok::Op("!=".to_string()));
+            } else {
+                pos = pos.saturating_add(1);
+                out.push(SqlTok::Err);
+            }
+        } else if ch == b'<' {
+            if pos.saturating_add(1) < len && byte(src, pos.saturating_add(1)) == b'=' {
+                pos = pos.saturating_add(2);
+                out.push(SqlTok::Op("<=".to_string()));
+            } else if pos.saturating_add(1) < len && byte(src, pos.saturating_add(1)) == b'>' {
+                pos = pos.saturating_add(2);
+                out.push(SqlTok::Op("<>".to_string()));
+            } else if pos.saturating_add(1) < len && byte(src, pos.saturating_add(1)) == b'<' {
+                pos = pos.saturating_add(2);
+                out.push(SqlTok::Op("<<".to_string()));
+            } else {
+                pos = pos.saturating_add(1);
+                out.push(SqlTok::Op("<".to_string()));
+            }
+        } else if ch == b'>' {
+            if pos.saturating_add(1) < len && byte(src, pos.saturating_add(1)) == b'=' {
+                pos = pos.saturating_add(2);
+                out.push(SqlTok::Op(">=".to_string()));
+            } else if pos.saturating_add(1) < len && byte(src, pos.saturating_add(1)) == b'>' {
+                pos = pos.saturating_add(2);
+                out.push(SqlTok::Op(">>".to_string()));
+            } else {
+                pos = pos.saturating_add(1);
+                out.push(SqlTok::Op(">".to_string()));
+            }
+        } else if ch == b'|' {
+            if pos.saturating_add(1) < len && byte(src, pos.saturating_add(1)) == b'|' {
+                pos = pos.saturating_add(2);
+                out.push(SqlTok::Op("||".to_string()));
+            } else {
+                pos = pos.saturating_add(1);
+                out.push(SqlTok::Op("|".to_string()));
+            }
+        } else {
+            pos = pos.saturating_add(1);
+            out.push(SqlTok::Err);
+        }
+    }
+    out
+}
+
+#[derive(Drop)]
+struct SqlCursor<'a> {
+    toks: &'a [SqlTok],
+    pos: usize,
+}
+
+impl<'a> SqlCursor<'a> {
+    #[unconfined]
+    #[partial]
+    fn peek(&self) -> Option<&'a SqlTok> {
+        self.toks.get(self.pos)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn advance(&mut self) -> Option<&'a SqlTok> {
+        let t = self.toks.get(self.pos)?;
+        self.pos = self.pos.saturating_add(1);
+        Some(t)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn is_kw(&self, kw: &str) -> bool {
+        match self.peek() {
+            Some(SqlTok::Kw(k)) => k == kw,
+            _ => false,
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn eat_kw(&mut self, kw: &str) -> bool {
+        if self.is_kw(kw) {
+            self.pos = self.pos.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn eat(&mut self, want: &SqlTok) -> bool {
+        match self.peek() {
+            Some(t) if t == want => {
+                self.pos = self.pos.saturating_add(1);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn parse_ident(&mut self) -> Option<String> {
+        match self.peek()? {
+            SqlTok::Id(s) | SqlTok::QuotedId(s) | SqlTok::Str(s) => {
+                let res = s.clone();
+                self.pos = self.pos.saturating_add(1);
+                Some(res)
+            }
+            SqlTok::Kw(k) if is_post_dot_ident_kw(k) => {
+                let res = k.clone();
+                self.pos = self.pos.saturating_add(1);
+                Some(res)
+            }
+            _ => None,
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn parse_qualified_name(&mut self) -> Option<(Option<String>, String)> {
+        let first = self.parse_ident()?;
+        if self.eat(&SqlTok::Dot) {
+            let second = self.parse_ident()?;
+            Some((Some(first), second))
+        } else {
+            Some((None, first))
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn skip_balanced_parens(&mut self) -> bool {
+        if !self.eat(&SqlTok::LParen) {
+            return false;
+        }
+        let mut depth = 1usize;
+        while depth > 0 {
+            match self.advance() {
+                Some(SqlTok::LParen) => depth = depth.saturating_add(1),
+                Some(SqlTok::RParen) => depth = depth.saturating_sub(1),
+                Some(SqlTok::Err) | None => return false,
+                Some(_) => {}
+            }
+        }
+        true
+    }
+}
+
+/// Parses a SQL expression (matching `fsqlite-parser-0.4.10/src/expr.rs` for index terms & WHERE predicates),
+/// collecting referenced column names into `col_refs`. Returns `Some(is_single_string_literal_value)` on success.
+#[unconfined]
+#[partial]
+fn parse_sql_expr(cur: &mut SqlCursor<'_>, col_refs: &mut Vec<String>, depth: usize) -> Option<Option<String>> {
+    if depth > 64 {
+        return None;
+    }
+    let start_pos = cur.pos;
+    parse_expr_or(cur, col_refs, depth.saturating_add(1))?;
+    // Check if the entire expression was a single bare string literal (for SQLite legacy ON t('col'))
+    if cur.pos == start_pos.saturating_add(1) {
+        if let Some(SqlTok::Str(s)) = cur.toks.get(start_pos) {
+            return Some(Some(s.clone()));
+        }
+    }
+    Some(None)
+}
+
+#[unconfined]
+#[partial]
+fn parse_expr_or(cur: &mut SqlCursor<'_>, col_refs: &mut Vec<String>, depth: usize) -> Option<()> {
+    parse_expr_and(cur, col_refs, depth)?;
+    while cur.eat_kw("OR") {
+        parse_expr_and(cur, col_refs, depth)?;
+    }
+    Some(())
+}
+
+#[unconfined]
+#[partial]
+fn parse_expr_and(cur: &mut SqlCursor<'_>, col_refs: &mut Vec<String>, depth: usize) -> Option<()> {
+    parse_expr_not(cur, col_refs, depth)?;
+    while cur.eat_kw("AND") {
+        parse_expr_not(cur, col_refs, depth)?;
+    }
+    Some(())
+}
+
+#[unconfined]
+#[partial]
+fn parse_expr_not(cur: &mut SqlCursor<'_>, col_refs: &mut Vec<String>, depth: usize) -> Option<()> {
+    if cur.eat_kw("NOT") {
+        return parse_expr_not(cur, col_refs, depth);
+    }
+    parse_expr_cmp(cur, col_refs, depth)
+}
+
+#[unconfined]
+#[partial]
+fn parse_expr_cmp(cur: &mut SqlCursor<'_>, col_refs: &mut Vec<String>, depth: usize) -> Option<()> {
+    parse_expr_bit(cur, col_refs, depth)?;
+    loop {
+        if cur.eat_kw("ISNULL") || cur.eat_kw("NOTNULL") {
+            continue;
+        }
+        if cur.eat_kw("IS") {
+            let _ = cur.eat_kw("NOT");
+            let _ = cur.eat_kw("DISTINCT") && cur.eat_kw("FROM");
+            parse_expr_bit(cur, col_refs, depth)?;
+            continue;
+        }
+        if cur.is_kw("NOT") {
+            let saved = cur.pos;
+            cur.pos = cur.pos.saturating_add(1);
+            if cur.eat_kw("NULL") {
+                continue;
+            }
+            if cur.eat_kw("IN") {
+                if !cur.eat(&SqlTok::LParen) {
+                    return None;
+                }
+                if !cur.eat(&SqlTok::RParen) {
+                    loop {
+                        parse_sql_expr(cur, col_refs, depth)?;
+                        if !cur.eat(&SqlTok::Comma) {
+                            break;
+                        }
+                    }
+                    if !cur.eat(&SqlTok::RParen) {
+                        return None;
+                    }
+                }
+                continue;
+            }
+            if cur.eat_kw("BETWEEN") {
+                parse_expr_bit(cur, col_refs, depth)?;
+                if !cur.eat_kw("AND") {
+                    return None;
+                }
+                parse_expr_bit(cur, col_refs, depth)?;
+                continue;
+            }
+            if cur.eat_kw("LIKE") || cur.eat_kw("GLOB") || cur.eat_kw("MATCH") || cur.eat_kw("REGEXP") {
+                parse_expr_bit(cur, col_refs, depth)?;
+                if cur.eat_kw("ESCAPE") {
+                    parse_expr_bit(cur, col_refs, depth)?;
+                }
+                continue;
+            }
+            cur.pos = saved;
+            break;
+        }
+        if cur.eat_kw("IN") {
+            if !cur.eat(&SqlTok::LParen) {
+                return None;
+            }
+            if !cur.eat(&SqlTok::RParen) {
+                loop {
+                    parse_sql_expr(cur, col_refs, depth)?;
+                    if !cur.eat(&SqlTok::Comma) {
+                        break;
+                    }
+                }
+                if !cur.eat(&SqlTok::RParen) {
+                    return None;
+                }
+            }
+            continue;
+        }
+        if cur.eat_kw("BETWEEN") {
+            parse_expr_bit(cur, col_refs, depth)?;
+            if !cur.eat_kw("AND") {
+                return None;
+            }
+            parse_expr_bit(cur, col_refs, depth)?;
+            continue;
+        }
+        if cur.eat_kw("LIKE") || cur.eat_kw("GLOB") || cur.eat_kw("MATCH") || cur.eat_kw("REGEXP") {
+            parse_expr_bit(cur, col_refs, depth)?;
+            if cur.eat_kw("ESCAPE") {
+                parse_expr_bit(cur, col_refs, depth)?;
+            }
+            continue;
+        }
+        let is_cmp_op = match cur.peek() {
+            Some(SqlTok::Op(op)) => matches!(op.as_str(), "=" | "==" | "!=" | "<>" | "<" | "<=" | ">" | ">="),
+            _ => false,
+        };
+        if is_cmp_op {
+            cur.pos = cur.pos.saturating_add(1);
+            parse_expr_bit(cur, col_refs, depth)?;
+            continue;
+        }
+        break;
+    }
+    Some(())
+}
+
+#[unconfined]
+#[partial]
+fn parse_expr_bit(cur: &mut SqlCursor<'_>, col_refs: &mut Vec<String>, depth: usize) -> Option<()> {
+    parse_expr_add(cur, col_refs, depth)?;
+    loop {
+        let is_op = match cur.peek() {
+            Some(SqlTok::Op(op)) => matches!(op.as_str(), "&" | "|" | "<<" | ">>"),
+            _ => false,
+        };
+        if !is_op {
+            break;
+        }
+        cur.pos = cur.pos.saturating_add(1);
+        parse_expr_add(cur, col_refs, depth)?;
+    }
+    Some(())
+}
+
+#[unconfined]
+#[partial]
+fn parse_expr_add(cur: &mut SqlCursor<'_>, col_refs: &mut Vec<String>, depth: usize) -> Option<()> {
+    parse_expr_mul(cur, col_refs, depth)?;
+    loop {
+        let is_op = match cur.peek() {
+            Some(SqlTok::Op(op)) => matches!(op.as_str(), "+" | "-"),
+            _ => false,
+        };
+        if !is_op {
+            break;
+        }
+        cur.pos = cur.pos.saturating_add(1);
+        parse_expr_mul(cur, col_refs, depth)?;
+    }
+    Some(())
+}
+
+#[unconfined]
+#[partial]
+fn parse_expr_mul(cur: &mut SqlCursor<'_>, col_refs: &mut Vec<String>, depth: usize) -> Option<()> {
+    parse_expr_concat(cur, col_refs, depth)?;
+    loop {
+        let is_op = match cur.peek() {
+            Some(SqlTok::Op(op)) => matches!(op.as_str(), "*" | "/" | "%"),
+            _ => false,
+        };
+        if !is_op {
+            break;
+        }
+        cur.pos = cur.pos.saturating_add(1);
+        parse_expr_concat(cur, col_refs, depth)?;
+    }
+    Some(())
+}
+
+#[unconfined]
+#[partial]
+fn parse_expr_concat(cur: &mut SqlCursor<'_>, col_refs: &mut Vec<String>, depth: usize) -> Option<()> {
+    parse_expr_collate(cur, col_refs, depth)?;
+    loop {
+        let is_op = match cur.peek() {
+            Some(SqlTok::Op(op)) => matches!(op.as_str(), "||" | "->" | "->>"),
+            _ => false,
+        };
+        if !is_op {
+            break;
+        }
+        cur.pos = cur.pos.saturating_add(1);
+        parse_expr_collate(cur, col_refs, depth)?;
+    }
+    Some(())
+}
+
+#[unconfined]
+#[partial]
+fn parse_expr_collate(cur: &mut SqlCursor<'_>, col_refs: &mut Vec<String>, depth: usize) -> Option<()> {
+    parse_expr_unary(cur, col_refs, depth)?;
+    while cur.eat_kw("COLLATE") {
+        let _ = cur.parse_ident()?;
+    }
+    Some(())
+}
+
+#[unconfined]
+#[partial]
+fn parse_expr_unary(cur: &mut SqlCursor<'_>, col_refs: &mut Vec<String>, depth: usize) -> Option<()> {
+    let is_unary = match cur.peek() {
+        Some(SqlTok::Op(op)) => matches!(op.as_str(), "+" | "-" | "~"),
+        _ => false,
+    };
+    if is_unary {
+        cur.pos = cur.pos.saturating_add(1);
+        return parse_expr_unary(cur, col_refs, depth);
+    }
+    parse_expr_primary(cur, col_refs, depth)
+}
+
+#[unconfined]
+#[partial]
+fn parse_expr_primary(cur: &mut SqlCursor<'_>, col_refs: &mut Vec<String>, depth: usize) -> Option<()> {
+    if depth > 64 {
+        return None;
+    }
+    match cur.peek()?.clone() {
+        SqlTok::Num | SqlTok::Str(_) | SqlTok::Blob | SqlTok::Param => {
+            cur.pos = cur.pos.saturating_add(1);
+            Some(())
+        }
+        SqlTok::Kw(k) if matches!(k.as_str(), "NULL" | "TRUE" | "FALSE" | "CURRENT_TIME" | "CURRENT_DATE" | "CURRENT_TIMESTAMP") => {
+            cur.pos = cur.pos.saturating_add(1);
+            Some(())
+        }
+        SqlTok::Kw(k) if k == "CAST" => {
+            cur.pos = cur.pos.saturating_add(1);
+            if !cur.eat(&SqlTok::LParen) {
+                return None;
+            }
+            parse_sql_expr(cur, col_refs, depth.saturating_add(1))?;
+            if !cur.eat_kw("AS") {
+                return None;
+            }
+            let _ = cur.parse_ident()?;
+            while cur.parse_ident().is_some() {}
+            if matches!(cur.peek(), Some(SqlTok::LParen)) && !cur.skip_balanced_parens() {
+                return None;
+            }
+            if !cur.eat(&SqlTok::RParen) {
+                return None;
+            }
+            Some(())
+        }
+        SqlTok::Kw(k) if k == "CASE" => {
+            cur.pos = cur.pos.saturating_add(1);
+            if !cur.is_kw("WHEN") {
+                parse_sql_expr(cur, col_refs, depth.saturating_add(1))?;
+            }
+            let mut had_when = false;
+            while cur.eat_kw("WHEN") {
+                had_when = true;
+                parse_sql_expr(cur, col_refs, depth.saturating_add(1))?;
+                if !cur.eat_kw("THEN") {
+                    return None;
+                }
+                parse_sql_expr(cur, col_refs, depth.saturating_add(1))?;
+            }
+            if !had_when {
+                return None;
+            }
+            if cur.eat_kw("ELSE") {
+                parse_sql_expr(cur, col_refs, depth.saturating_add(1))?;
+            }
+            if !cur.eat_kw("END") {
+                return None;
+            }
+            Some(())
+        }
+        SqlTok::LParen => {
+            cur.pos = cur.pos.saturating_add(1);
+            parse_sql_expr(cur, col_refs, depth.saturating_add(1))?;
+            while cur.eat(&SqlTok::Comma) {
+                parse_sql_expr(cur, col_refs, depth.saturating_add(1))?;
+            }
+            if !cur.eat(&SqlTok::RParen) {
+                return None;
+            }
+            Some(())
+        }
+        SqlTok::Id(name) | SqlTok::QuotedId(name) => {
+            cur.pos = cur.pos.saturating_add(1);
+            if cur.eat(&SqlTok::LParen) {
+                if !cur.eat(&SqlTok::RParen) {
+                    if !matches!(cur.peek(), Some(SqlTok::Op(op)) if op == "*") {
+                        let _ = cur.eat_kw("DISTINCT");
+                        loop {
+                            parse_sql_expr(cur, col_refs, depth.saturating_add(1))?;
+                            if !cur.eat(&SqlTok::Comma) {
+                                break;
+                            }
+                        }
+                    } else {
+                        cur.pos = cur.pos.saturating_add(1);
+                    }
+                    if !cur.eat(&SqlTok::RParen) {
+                        return None;
+                    }
+                }
+                return Some(());
+            }
+            if cur.eat(&SqlTok::Dot) {
+                let col = cur.parse_ident()?;
+                col_refs.push(col);
+                return Some(());
+            }
+            col_refs.push(name);
+            Some(())
+        }
+        SqlTok::Kw(k) if is_nonreserved_expr_kw(&k) => {
+            cur.pos = cur.pos.saturating_add(1);
+            if cur.eat(&SqlTok::LParen) {
+                if !cur.eat(&SqlTok::RParen) {
+                    if !matches!(cur.peek(), Some(SqlTok::Op(op)) if op == "*") {
+                        let _ = cur.eat_kw("DISTINCT");
+                        loop {
+                            parse_sql_expr(cur, col_refs, depth.saturating_add(1))?;
+                            if !cur.eat(&SqlTok::Comma) {
+                                break;
+                            }
+                        }
+                    } else {
+                        cur.pos = cur.pos.saturating_add(1);
+                    }
+                    if !cur.eat(&SqlTok::RParen) {
+                        return None;
+                    }
+                }
+                return Some(());
+            }
+            col_refs.push(k);
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Drop)]
+struct AutoindexSlot {
+    columns: Vec<String>,
+    collations: Vec<Option<String>>,
+    primary_key: bool,
+    hidden_without_rowid_pk: bool,
+}
+
+#[unconfined]
+#[partial]
+fn collations_match(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => eq_icase(x, y),
+        (Some(c), None) | (None, Some(c)) => eq_icase(c, "BINARY"),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn merge_autoindex_slot(slots: &mut Vec<AutoindexSlot>, mut cand: AutoindexSlot, without_rowid: bool) {
+    for existing in slots.iter_mut() {
+        if existing.columns.len() == cand.columns.len() && existing.collations.len() == cand.collations.len() {
+            let mut same = true;
+            let mut i = 0usize;
+            while i < existing.columns.len() {
+                let col_ok = match (existing.columns.get(i), cand.columns.get(i)) {
+                    (Some(ec), Some(cc)) => eq_icase(ec, cc),
+                    _ => false,
+                };
+                let coll_ok = match (existing.collations.get(i), cand.collations.get(i)) {
+                    (Some(el), Some(cl)) => collations_match(el.as_deref(), cl.as_deref()),
+                    _ => false,
+                };
+                if !col_ok || !coll_ok {
+                    same = false;
+                    break;
+                }
+                i = i.saturating_add(1);
+            }
+            if same {
+                if cand.primary_key {
+                    existing.primary_key = true;
+                    existing.hidden_without_rowid_pk = without_rowid;
+                }
+                return;
+            }
+        }
+    }
+    cand.hidden_without_rowid_pk = without_rowid && cand.primary_key;
+    slots.push(cand);
+}
+
+#[derive(Clone, Drop)]
+struct ParsedCreateTable {
+    temporary: bool,
+    schema: Option<String>,
+    name: String,
+    columns: Vec<String>,
+    slots: Vec<AutoindexSlot>,
+}
+
+#[unconfined]
+#[partial]
+fn is_col_constraint_kw(tok: &SqlTok) -> bool {
+    match tok {
+        SqlTok::Kw(k) => matches!(
+            k.as_str(),
+            "CONSTRAINT" | "PRIMARY" | "NOT" | "NULL" | "UNIQUE" | "CHECK" | "DEFAULT" | "COLLATE"
+                | "REFERENCES" | "GENERATED" | "AS"
+        ),
+        _ => false,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn parse_create_table_sql(sql: &str) -> Option<ParsedCreateTable> {
+    let toks = tokenize_sql(sql);
+    for t in toks.iter() {
+        if *t == SqlTok::Err {
+            return None;
+        }
+    }
+    let mut cur = SqlCursor { toks: &toks, pos: 0 };
+    if !cur.eat_kw("CREATE") {
+        return None;
+    }
+    let temporary = cur.eat_kw("TEMP") || cur.eat_kw("TEMPORARY");
+    if !cur.eat_kw("TABLE") {
+        return None;
+    }
+    if cur.eat_kw("IF") {
+        if !cur.eat_kw("NOT") || !cur.eat_kw("EXISTS") {
+            return None;
+        }
+    }
+    let (schema, name) = cur.parse_qualified_name()?;
+    if !cur.eat(&SqlTok::LParen) {
+        return None;
+    }
+    let mut columns: Vec<String> = Vec::new();
+    let mut col_exact_int: Vec<bool> = Vec::new();
+    let mut col_collations: Vec<Option<String>> = Vec::new();
+    // Each column constraint: (col_idx, is_pk, is_desc)
+    let mut col_uniques: Vec<(usize, bool, bool)> = Vec::new();
+    // Each table constraint: (is_pk, Vec<(col_name, Option<collation>, is_desc)>)
+    let mut tbl_uniques: Vec<(bool, Vec<(String, Option<String>, bool)>)> = Vec::new();
+
+    loop {
+        if cur.eat(&SqlTok::RParen) {
+            break;
+        }
+        let is_table_constraint = match cur.peek() {
+            Some(SqlTok::Kw(k)) => matches!(k.as_str(), "CONSTRAINT" | "PRIMARY" | "UNIQUE" | "CHECK" | "FOREIGN"),
+            _ => false,
+        };
+        if is_table_constraint {
+            if cur.eat_kw("CONSTRAINT") {
+                let _ = cur.parse_ident()?;
+            }
+            if cur.eat_kw("PRIMARY") {
+                if !cur.eat_kw("KEY") || !cur.eat(&SqlTok::LParen) {
+                    return None;
+                }
+                let mut terms: Vec<(String, Option<String>, bool)> = Vec::new();
+                loop {
+                    let cname = cur.parse_ident()?;
+                    let mut coll = None;
+                    if cur.eat_kw("COLLATE") {
+                        coll = Some(cur.parse_ident()?);
+                    }
+                    let is_desc = if cur.eat_kw("DESC") {
+                        true
+                    } else {
+                        let _ = cur.eat_kw("ASC");
+                        false
+                    };
+                    terms.push((cname, coll, is_desc));
+                    if !cur.eat(&SqlTok::Comma) {
+                        break;
+                    }
+                }
+                if !cur.eat(&SqlTok::RParen) {
+                    return None;
+                }
+                if cur.eat_kw("ON") && cur.eat_kw("CONFLICT") {
+                    let _ = cur.advance();
+                }
+                tbl_uniques.push((true, terms));
+            } else if cur.eat_kw("UNIQUE") {
+                if !cur.eat(&SqlTok::LParen) {
+                    return None;
+                }
+                let mut terms: Vec<(String, Option<String>, bool)> = Vec::new();
+                loop {
+                    let cname = cur.parse_ident()?;
+                    let mut coll = None;
+                    if cur.eat_kw("COLLATE") {
+                        coll = Some(cur.parse_ident()?);
+                    }
+                    let is_desc = if cur.eat_kw("DESC") {
+                        true
+                    } else {
+                        let _ = cur.eat_kw("ASC");
+                        false
+                    };
+                    terms.push((cname, coll, is_desc));
+                    if !cur.eat(&SqlTok::Comma) {
+                        break;
+                    }
+                }
+                if !cur.eat(&SqlTok::RParen) {
+                    return None;
+                }
+                if cur.eat_kw("ON") && cur.eat_kw("CONFLICT") {
+                    let _ = cur.advance();
+                }
+                tbl_uniques.push((false, terms));
+            } else {
+                // CHECK (...) or FOREIGN KEY (...) REFERENCES ...
+                let mut depth = 0usize;
+                while let Some(t) = cur.peek() {
+                    if depth == 0 && (*t == SqlTok::Comma || *t == SqlTok::RParen) {
+                        break;
+                    }
+                    if *t == SqlTok::LParen {
+                        depth = depth.saturating_add(1);
+                    } else if *t == SqlTok::RParen {
+                        depth = depth.saturating_sub(1);
+                    }
+                    cur.pos = cur.pos.saturating_add(1);
+                }
+            }
+        } else {
+            let cname = cur.parse_ident()?;
+            let cidx = columns.len();
+            columns.push(cname);
+            // Parse optional type name
+            let mut type_words: Vec<String> = Vec::new();
+            let mut has_type_args = false;
+            while let Some(t) = cur.peek() {
+                if *t == SqlTok::Comma || *t == SqlTok::RParen || is_col_constraint_kw(t) {
+                    break;
+                }
+                if *t == SqlTok::LParen {
+                    if !cur.skip_balanced_parens() {
+                        return None;
+                    }
+                    has_type_args = true;
+                    break;
+                }
+                if let Some(w) = cur.parse_ident() {
+                    type_words.push(w);
+                } else {
+                    break;
+                }
+            }
+            let exact_int = !has_type_args
+                && type_words.len() == 1
+                && match type_words.first() {
+                    Some(w) => eq_icase(w, "INTEGER"),
+                    None => false,
+                };
+            col_exact_int.push(exact_int);
+            let mut last_coll: Option<String> = None;
+            // Parse column constraints
+            while let Some(t) = cur.peek() {
+                if *t == SqlTok::Comma || *t == SqlTok::RParen {
+                    break;
+                }
+                if cur.eat_kw("CONSTRAINT") {
+                    let _ = cur.parse_ident()?;
+                } else if cur.eat_kw("PRIMARY") {
+                    if !cur.eat_kw("KEY") {
+                        return None;
+                    }
+                    let is_desc = if cur.eat_kw("DESC") {
+                        true
+                    } else {
+                        let _ = cur.eat_kw("ASC");
+                        false
+                    };
+                    if cur.eat_kw("ON") && cur.eat_kw("CONFLICT") {
+                        let _ = cur.advance();
+                    }
+                    let _ = cur.eat_kw("AUTOINCREMENT");
+                    col_uniques.push((cidx, true, is_desc));
+                } else if cur.eat_kw("UNIQUE") {
+                    if cur.eat_kw("ON") && cur.eat_kw("CONFLICT") {
+                        let _ = cur.advance();
+                    }
+                    col_uniques.push((cidx, false, false));
+                } else if cur.eat_kw("COLLATE") {
+                    last_coll = Some(cur.parse_ident()?);
+                } else if cur.eat_kw("CHECK") {
+                    if !cur.skip_balanced_parens() {
+                        return None;
+                    }
+                } else if cur.eat_kw("DEFAULT") {
+                    if matches!(cur.peek(), Some(SqlTok::LParen)) {
+                        if !cur.skip_balanced_parens() {
+                            return None;
+                        }
+                    } else {
+                        if matches!(cur.peek(), Some(SqlTok::Op(op)) if op == "+" || op == "-") {
+                            cur.pos = cur.pos.saturating_add(1);
+                        }
+                        let _ = cur.advance()?;
+                    }
+                } else if *t == SqlTok::LParen {
+                    if !cur.skip_balanced_parens() {
+                        return None;
+                    }
+                } else {
+                    cur.pos = cur.pos.saturating_add(1);
+                }
+            }
+            col_collations.push(last_coll);
+        }
+        if cur.eat(&SqlTok::Comma) {
+            continue;
+        }
+        if cur.eat(&SqlTok::RParen) {
+            break;
+        }
+        return None;
+    }
+
+    let mut without_rowid = false;
+    loop {
+        if cur.eat_kw("WITHOUT") {
+            let w = cur.parse_ident()?;
+            if eq_icase(&w, "ROWID") {
+                without_rowid = true;
+            }
+        } else if cur.eat_kw("STRICT") {
+            // ok
+        } else {
+            break;
+        }
+        let _ = cur.eat(&SqlTok::Comma);
+    }
+    let _ = cur.eat(&SqlTok::Semi);
+    if cur.pos != toks.len() {
+        return None;
+    }
+
+    // Exact port of `fsqlite-core-0.4.10/src/connection.rs::implicit_autoindex_layout`.
+    let mut slots: Vec<AutoindexSlot> = Vec::new();
+    let mut deferred_ipks: Vec<AutoindexSlot> = Vec::new();
+    for &(cidx, is_pk, is_desc) in col_uniques.iter() {
+        let cname = columns.get(cidx)?.clone();
+        let exact_int = *col_exact_int.get(cidx)?;
+        let coll = col_collations.get(cidx)?.clone();
+        let provisional_ipk = is_pk && exact_int && !is_desc;
+        let cand = AutoindexSlot {
+            columns: vec![cname],
+            collations: vec![coll],
+            primary_key: is_pk,
+            hidden_without_rowid_pk: false,
+        };
+        if provisional_ipk {
+            deferred_ipks.push(cand);
+        } else {
+            merge_autoindex_slot(&mut slots, cand, without_rowid);
+        }
+    }
+    for (is_pk, terms) in tbl_uniques.iter() {
+        if terms.is_empty() {
+            continue;
+        }
+        let mut names: Vec<String> = Vec::new();
+        let mut colls: Vec<Option<String>> = Vec::new();
+        let mut first_exact_int = false;
+        let mut first_col_coll: Option<String> = None;
+        for (idx, (tname, tcoll, _)) in terms.iter().enumerate() {
+            let mut found_idx: Option<usize> = None;
+            let mut ci = 0usize;
+            while ci < columns.len() {
+                if let Some(col_name) = columns.get(ci) {
+                    if eq_icase(col_name, tname) {
+                        found_idx = Some(ci);
+                        break;
+                    }
+                }
+                ci = ci.saturating_add(1);
+            }
+            let fi = found_idx?;
+            if idx == 0 {
+                first_exact_int = *col_exact_int.get(fi)?;
+                first_col_coll = col_collations.get(fi)?.clone();
+            }
+            names.push(tname.clone());
+            colls.push(match tcoll {
+                Some(c) => Some(c.clone()),
+                None => col_collations.get(fi)?.clone(),
+            });
+        }
+        let provisional_ipk = *is_pk && terms.len() == 1 && first_exact_int;
+        if provisional_ipk {
+            if let Some(first_c) = colls.get_mut(0) {
+                *first_c = first_col_coll;
+            }
+        }
+        let cand = AutoindexSlot {
+            columns: names,
+            collations: colls,
+            primary_key: *is_pk,
+            hidden_without_rowid_pk: false,
+        };
+        if provisional_ipk {
+            deferred_ipks.push(cand);
+        } else {
+            merge_autoindex_slot(&mut slots, cand, without_rowid);
+        }
+    }
+    if without_rowid {
+        for cand in deferred_ipks {
+            merge_autoindex_slot(&mut slots, cand, true);
+        }
+    }
+    Some(ParsedCreateTable { temporary, schema, name, columns, slots })
+}
+
+#[derive(Clone, Drop)]
+struct ParsedCreateIndex {
+    schema: Option<String>,
+    name: String,
+    table: String,
+    col_refs: Vec<String>,
+}
+
+/// Exact port of `fsqlite-parser-0.4.10/src/parser.rs::parse_create_index` + `parse_single_statement`.
+#[unconfined]
+#[partial]
+fn parse_create_index_sql(sql: &str) -> Option<ParsedCreateIndex> {
+    let toks = tokenize_sql(sql);
+    for t in toks.iter() {
+        if *t == SqlTok::Err {
+            return None;
+        }
+    }
+    let mut cur = SqlCursor { toks: &toks, pos: 0 };
+    if !cur.eat_kw("CREATE") {
+        return None;
+    }
+    let _ = cur.eat_kw("UNIQUE");
+    if !cur.eat_kw("INDEX") {
+        return None;
+    }
+    if cur.eat_kw("IF") {
+        if !cur.eat_kw("NOT") || !cur.eat_kw("EXISTS") {
+            return None;
+        }
+    }
+    let (schema, name) = cur.parse_qualified_name()?;
+    if !cur.eat_kw("ON") {
+        return None;
+    }
+    let table = cur.parse_ident()?;
+    if !cur.eat(&SqlTok::LParen) {
+        return None;
+    }
+    let mut col_refs: Vec<String> = Vec::new();
+    let mut count = 0usize;
+    loop {
+        if let Some(bare_str) = parse_sql_expr(&mut cur, &mut col_refs, 0)? {
+            col_refs.push(bare_str);
+        }
+        if cur.eat_kw("COLLATE") {
+            let _ = cur.parse_ident()?;
+        }
+        if !cur.eat_kw("ASC") {
+            let _ = cur.eat_kw("DESC");
+        }
+        count = count.saturating_add(1);
+        if cur.eat(&SqlTok::Comma) {
+            continue;
+        }
+        break;
+    }
+    if count == 0 || !cur.eat(&SqlTok::RParen) {
+        return None;
+    }
+    if cur.eat_kw("WHERE") {
+        let _ = parse_sql_expr(&mut cur, &mut col_refs, 0)?;
+    }
+    let _ = cur.eat(&SqlTok::Semi);
+    if cur.pos != toks.len() {
+        return None;
+    }
+    Some(ParsedCreateIndex { schema, name, table, col_refs })
+}
+
+#[unconfined]
+#[partial]
+fn parse_autoindex_ordinal(index_name: &str, table_name: &str) -> Option<usize> {
+    let idx_low = ascii_lower_str(index_name);
+    let prefix = format!("sqlite_autoindex_{}_", ascii_lower_str(table_name));
+    let suffix = idx_low.strip_prefix(&prefix)?;
+    if suffix.is_empty() || suffix.starts_with('0') {
+        return None;
+    }
+    for &b in suffix.as_bytes().iter() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+    }
+    let ord = suffix.parse::<usize>().ok()?;
+    if ord.to_string() == suffix { Some(ord) } else { None }
+}
+
+#[unconfined]
+#[partial]
+fn is_virtual_table_sql_str(sql: &str) -> bool {
+    let toks = tokenize_sql(sql);
+    match (toks.get(0), toks.get(1), toks.get(2)) {
+        (Some(SqlTok::Kw(a)), Some(SqlTok::Kw(b)), Some(SqlTok::Kw(c))) => a == "CREATE" && b == "VIRTUAL" && c == "TABLE",
+        _ => false,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn qualified_targets_main(schema: Option<&str>) -> bool {
+    match schema {
+        None => true,
+        Some(s) => eq_icase(s, "main"),
+    }
+}
+
+#[derive(Clone, Drop)]
+struct DecodedMasterRow {
+    entry_type: String,
+    name: String,
+    table_name: String,
+    root_page: i64,
+    sql: Option<String>,
+}
+
+#[derive(Clone, Drop)]
+struct ReloadedTable {
+    name: String,
+    root_page: i32,
+    columns: Vec<String>,
+    /// `(index_name, root_page)` in exact `fsqlite-core-0.4.10` attachment order (implicit first, then explicit).
+    indexes: Vec<(String, i32)>,
+}
+
+#[unconfined]
+#[partial]
+fn claim_master_root(
+    entry_kind: &str,
+    entry_name: &str,
+    root_page: i64,
+    max_root_page: u32,
+    page_size: u32,
+    usable_size: u32,
+    largest_root_page: u32,
+    free_pages: &HashSet<u32>,
+    root_owners: &mut HashMap<i32, String>,
+) -> Result<i32, String> {
+    if root_page <= 0 {
+        return Err(format!("sqlite_master entry `{entry_name}` has invalid rootpage {root_page}"));
+    }
+    let Ok(root_u32) = u32::try_from(root_page) else {
+        return Err(format!("sqlite_master entry `{entry_name}` has invalid rootpage {root_page}"));
+    };
+    let Ok(root_i32) = i32::try_from(root_u32) else {
+        return Err(format!("sqlite_master {entry_kind} `{entry_name}` has unsupported rootpage {root_page}"));
+    };
+    if root_i32 >= i32::MAX - 1 {
+        return Err(format!(
+            "sqlite_master {entry_kind} `{entry_name}` has terminal rootpage {root_page}, which leaves no safe MemDatabase allocation sentinel"
+        ));
+    }
+    if root_u32 > max_root_page {
+        return Err(format!(
+            "sqlite_master {entry_kind} `{entry_name}` has rootpage {root_page}, which exceeds the visible database page count {max_root_page}"
+        ));
+    }
+    if root_u32 == lock_byte_page(page_size) {
+        return Err(format!("sqlite_master {entry_kind} `{entry_name}` uses reserved lock-byte rootpage {root_page}"));
+    }
+    if largest_root_page != 0 && is_ptrmap_page(root_u32, usable_size, page_size) {
+        return Err(format!(
+            "sqlite_master {entry_kind} `{entry_name}` uses auto-vacuum pointer-map rootpage {root_page}"
+        ));
+    }
+    if free_pages.contains(&root_u32) {
+        return Err(format!("sqlite_master {entry_kind} `{entry_name}` uses free rootpage {root_page}"));
+    }
+    let owner = format!("{entry_kind} `{entry_name}`");
+    if let Some(existing_owner) = root_owners.insert(root_i32, owner.clone()) {
+        return Err(format!("sqlite_master rootpage {root_i32} is shared by {existing_owner} and {owner}"));
+    }
+    Ok(root_i32)
+}
+
+#[unconfined]
+#[partial]
+fn claim_schema_name(
+    name: &str,
+    kind_label: &'static str,
+    schema_names: &mut HashMap<String, (&'static str, String)>,
+) -> Result<(), String> {
+    let key = ascii_lower_str(name);
+    if let Some((existing_label, existing_name)) = schema_names.get(&key) {
+        return Err(format!(
+            "sqlite_master schema name `{name}` is shared by {existing_label} `{existing_name}` and {kind_label} `{name}`"
+        ));
+    }
+    schema_names.insert(key, (kind_label, name.to_string()));
+    Ok(())
+}
+
+#[derive(Drop)]
+struct CatalogBindState {
+    root_owners: HashMap<i32, String>,
+    schema_names: HashMap<String, (&'static str, String)>,
+    trigger_names: HashMap<String, String>,
+    logical_autoindex_names: HashMap<String, String>,
+    table_order: Vec<String>,
+    table_names: HashMap<String, String>,
+    table_roots: HashMap<String, i32>,
+    table_cols: HashMap<String, Vec<String>>,
+    table_slots: HashMap<String, Vec<AutoindexSlot>>,
+    table_slot_roots: HashMap<String, Vec<Option<i32>>>,
+}
+
+#[unconfined]
+#[partial]
+fn decode_master_rows(raw_rows: &[(i64, Vec<MasterVal>)]) -> Result<Vec<DecodedMasterRow>, String> {
+    let mut decoded: Vec<DecodedMasterRow> = Vec::new();
+    let mut row_index = 0usize;
+    while row_index < raw_rows.len() {
+        let Some((_, vals)) = raw_rows.get(row_index) else {
+            break;
+        };
+        let rnum = row_index.saturating_add(1);
+        if vals.len() != 5 {
+            return Err(format!("sqlite_master row {rnum} has {} columns instead of 5", vals.len()));
+        }
+        let entry_type = match vals.get(0) {
+            Some(MasterVal::Text(s)) => s.clone(),
+            _ => return Err(format!("sqlite_master row {rnum} column `type` must be TEXT")),
+        };
+        let name = match vals.get(1) {
+            Some(MasterVal::Text(s)) => s.clone(),
+            _ => return Err(format!("sqlite_master row {rnum} column `name` must be TEXT")),
+        };
+        let table_name = match vals.get(2) {
+            Some(MasterVal::Text(s)) => s.clone(),
+            _ => return Err(format!("sqlite_master row {rnum} column `tbl_name` must be TEXT")),
+        };
+        let root_page = match vals.get(3) {
+            Some(MasterVal::Int(v)) => *v,
+            _ => return Err(format!("sqlite_master row {rnum} column `rootpage` must be INTEGER")),
+        };
+        let sql = match vals.get(4) {
+            Some(MasterVal::Text(s)) => Some(s.clone()),
+            Some(MasterVal::Null) => None,
+            _ => return Err(format!("sqlite_master row {rnum} column `sql` must be TEXT or NULL")),
+        };
+        decoded.push(DecodedMasterRow { entry_type, name, table_name, root_page, sql });
+        row_index = row_index.saturating_add(1);
+    }
+    Ok(decoded)
+}
+
+#[unconfined]
+#[partial]
+fn bind_pass1_tables(
+    decoded: &[DecodedMasterRow],
+    max_root_page: u32,
+    page_size: u32,
+    usable_size: u32,
+    largest_root_page: u32,
+    free_pages: &HashSet<u32>,
+    st: &mut CatalogBindState,
+) -> Result<(), String> {
+    for entry in decoded.iter() {
+        if eq_icase(&entry.entry_type, "view") {
+            if entry.root_page != 0 || entry.sql.is_none() {
+                return Err(format!("sqlite_master view `{}` must have rootpage 0 and non-NULL sql", entry.name));
+            }
+            if !eq_icase(&entry.name, &entry.table_name) {
+                return Err(format!("sqlite_master view `{}` has mismatched tbl_name `{}`", entry.name, entry.table_name));
+            }
+            claim_schema_name(&entry.name, "view", &mut st.schema_names)?;
+            continue;
+        }
+        if eq_icase(&entry.entry_type, "trigger") {
+            if entry.root_page != 0 || entry.sql.is_none() {
+                return Err(format!("sqlite_master trigger `{}` must have rootpage 0 and non-NULL sql", entry.name));
+            }
+            let tkey = ascii_lower_str(&entry.name);
+            if let Some(existing) = st.trigger_names.insert(tkey, entry.name.clone()) {
+                return Err(format!(
+                    "sqlite_master contains duplicate trigger entries for `{existing}` and `{}`",
+                    entry.name
+                ));
+            }
+            continue;
+        }
+        if eq_icase(&entry.entry_type, "index") {
+            continue;
+        }
+        if !eq_icase(&entry.entry_type, "table") {
+            return Err(format!(
+                "sqlite_master entry `{}` has unsupported type `{}`",
+                entry.name, entry.entry_type
+            ));
+        }
+        let Some(ref create_sql) = entry.sql else {
+            return Err(format!("sqlite_master table `{}` has NULL sql", entry.name));
+        };
+        if !eq_icase(&entry.name, &entry.table_name) {
+            return Err(format!(
+                "sqlite_master table `{}` has mismatched tbl_name `{}`",
+                entry.name, entry.table_name
+            ));
+        }
+        if is_virtual_table_sql_str(create_sql) {
+            if entry.root_page < 0 {
+                return Err(format!(
+                    "sqlite_master virtual table `{}` has invalid rootpage {}",
+                    entry.name, entry.root_page
+                ));
+            }
+            if entry.root_page > 0 {
+                let _ = claim_master_root(
+                    "virtual table",
+                    &entry.name,
+                    entry.root_page,
+                    max_root_page,
+                    page_size,
+                    usable_size,
+                    largest_root_page,
+                    free_pages,
+                    &mut st.root_owners,
+                )?;
+            }
+            let _ = claim_schema_name(&entry.name, "virtual table", &mut st.schema_names);
+            continue;
+        }
+        let root_i32 = claim_master_root(
+            "table",
+            &entry.name,
+            entry.root_page,
+            max_root_page,
+            page_size,
+            usable_size,
+            largest_root_page,
+            free_pages,
+            &mut st.root_owners,
+        )?;
+        let Some(parsed) = parse_create_table_sql(create_sql) else {
+            return Err(format!("could not parse CREATE TABLE SQL for `{}`", entry.name));
+        };
+        if parsed.temporary
+            || !qualified_targets_main(parsed.schema.as_deref())
+            || !eq_icase(&parsed.name, &entry.name)
+            || !eq_icase(&parsed.name, &entry.table_name)
+        {
+            return Err(format!(
+                "CREATE TABLE SQL for `{}` declares a temporary, non-main, or differently named table `{}`",
+                entry.name, parsed.name
+            ));
+        }
+        let slot_count = parsed.slots.len();
+        let mut idx = 0usize;
+        while idx < slot_count {
+            let ord = idx.saturating_add(1);
+            let logical = format!("sqlite_autoindex_{}_{ord}", entry.name);
+            st.logical_autoindex_names.insert(ascii_lower_str(&logical), logical);
+            idx = idx.saturating_add(1);
+        }
+        let tkey = ascii_lower_str(&entry.name);
+        if let Some(existing) = st.table_names.insert(tkey.clone(), entry.name.clone()) {
+            return Err(format!(
+                "sqlite_master contains duplicate table entries for `{existing}` and `{}`",
+                entry.name
+            ));
+        }
+        claim_schema_name(&entry.name, "table", &mut st.schema_names)?;
+        let mut phys_roots: Vec<Option<i32>> = Vec::new();
+        while phys_roots.len() < slot_count {
+            phys_roots.push(None);
+        }
+        st.table_order.push(tkey.clone());
+        st.table_roots.insert(tkey.clone(), root_i32);
+        st.table_cols.insert(tkey.clone(), parsed.columns);
+        st.table_slots.insert(tkey.clone(), parsed.slots);
+        st.table_slot_roots.insert(tkey, phys_roots);
+    }
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn bind_pass2_indexes(
+    decoded: &[DecodedMasterRow],
+    max_root_page: u32,
+    page_size: u32,
+    usable_size: u32,
+    largest_root_page: u32,
+    free_pages: &HashSet<u32>,
+    st: &mut CatalogBindState,
+) -> Result<Vec<(String, String, i32, ParsedCreateIndex)>, String> {
+    let mut index_names: HashMap<String, String> = HashMap::new();
+    let mut pending_indexes: Vec<(String, String, i32, ParsedCreateIndex)> = Vec::new();
+    for entry in decoded.iter() {
+        if !eq_icase(&entry.entry_type, "index") {
+            continue;
+        }
+        let index_key = ascii_lower_str(&entry.name);
+        let logical_autoindex_name = match st.logical_autoindex_names.get(&index_key) {
+            Some(s) => Some(s.clone()),
+            None => None,
+        };
+        if let Some(existing_name) = index_names.insert(index_key, entry.name.clone()) {
+            return Err(format!(
+                "sqlite_master contains duplicate index entries for `{existing_name}` and `{}`",
+                entry.name
+            ));
+        }
+        claim_schema_name(&entry.name, "index", &mut st.schema_names)?;
+        let root_page = claim_master_root(
+            "index",
+            &entry.name,
+            entry.root_page,
+            max_root_page,
+            page_size,
+            usable_size,
+            largest_root_page,
+            free_pages,
+            &mut st.root_owners,
+        )?;
+        let tkey = ascii_lower_str(&entry.table_name);
+        if !st.table_names.contains_key(&tkey) {
+            return Err(format!(
+                "index `{}` refers to missing ordinary table `{}`",
+                entry.name, entry.table_name
+            ));
+        }
+        if let Some(ref create_sql) = entry.sql {
+            if let Some(logical_name) = logical_autoindex_name {
+                return Err(format!(
+                    "explicit index `{}` collides with logical implicit index `{logical_name}`",
+                    entry.name
+                ));
+            }
+            let Some(create) = parse_create_index_sql(create_sql) else {
+                return Err(format!("could not parse CREATE INDEX SQL for `{}`", entry.name));
+            };
+            if !eq_icase(&create.name, &entry.name)
+                || !eq_icase(&create.table, &entry.table_name)
+                || !qualified_targets_main(create.schema.as_deref())
+            {
+                return Err(format!(
+                    "CREATE INDEX SQL for `{}` declares index `{}` on table `{}` instead of `{}`",
+                    entry.name, create.name, create.table, entry.table_name
+                ));
+            }
+            pending_indexes.push((entry.name.clone(), entry.table_name.clone(), root_page, create));
+            continue;
+        }
+        let Some(ordinal) = parse_autoindex_ordinal(&entry.name, &entry.table_name) else {
+            return Err(format!(
+                "implicit index `{}` does not have a canonical autoindex name for table `{}`",
+                entry.name, entry.table_name
+            ));
+        };
+        if ordinal == 0 {
+            return Err(format!("implicit index `{}` has invalid ordinal {ordinal}", entry.name));
+        }
+        let slot_index = ordinal.wrapping_sub(1);
+        let tname = match st.table_names.get(&tkey) {
+            Some(n) => n.clone(),
+            None => entry.table_name.clone(),
+        };
+        let Some(slots) = st.table_slots.get(&tkey) else {
+            return Err(format!("index `{}` refers to missing ordinary table `{}`", entry.name, entry.table_name));
+        };
+        let Some(slot) = slots.get(slot_index) else {
+            return Err(format!(
+                "implicit index `{}` selects nonexistent declaration slot {ordinal} on table `{tname}`",
+                entry.name
+            ));
+        };
+        if slot.hidden_without_rowid_pk {
+            return Err(format!(
+                "implicit index `{}` illegally materializes hidden WITHOUT ROWID primary-key slot {ordinal}",
+                entry.name
+            ));
+        }
+        if let Some(roots) = st.table_slot_roots.get_mut(&tkey) {
+            if let Some(cell) = roots.get_mut(slot_index) {
+                if cell.is_some() {
+                    return Err(format!(
+                        "implicit autoindex slot {ordinal} on table `{tname}` is bound more than once"
+                    ));
+                }
+                *cell = Some(root_page);
+            }
+        }
+    }
+    Ok(pending_indexes)
+}
+
+#[unconfined]
+#[partial]
+fn bind_pass3_and_4(
+    st: &CatalogBindState,
+    pending_indexes: &[(String, String, i32, ParsedCreateIndex)],
+) -> Result<Vec<ReloadedTable>, String> {
+    let mut reloaded: Vec<ReloadedTable> = Vec::new();
+    for tkey in st.table_order.iter() {
+        let Some(tname) = st.table_names.get(tkey) else {
+            continue;
+        };
+        let Some(&troot) = st.table_roots.get(tkey) else {
+            continue;
+        };
+        let Some(cols) = st.table_cols.get(tkey) else {
+            continue;
+        };
+        let Some(slots) = st.table_slots.get(tkey) else {
+            continue;
+        };
+        let Some(phys_roots) = st.table_slot_roots.get(tkey) else {
+            continue;
+        };
+        let mut indexes: Vec<(String, i32)> = Vec::new();
+        let mut si = 0usize;
+        while si < slots.len() {
+            let ordinal = si.saturating_add(1);
+            let is_hidden = match slots.get(si) {
+                Some(slot) => slot.hidden_without_rowid_pk,
+                None => false,
+            };
+            if !is_hidden {
+                let bound = match phys_roots.get(si) {
+                    Some(&opt) => opt,
+                    None => None,
+                };
+                match bound {
+                    Some(rp) => indexes.push((format!("sqlite_autoindex_{tname}_{ordinal}"), rp)),
+                    None => {
+                        return Err(format!(
+                            "sqlite_master is missing implicit autoindex slot {ordinal} for table `{tname}`"
+                        ));
+                    }
+                }
+            }
+            si = si.saturating_add(1);
+        }
+        reloaded.push(ReloadedTable {
+            name: tname.clone(),
+            root_page: troot,
+            columns: cols.clone(),
+            indexes,
+        });
+    }
+
+    for (index_name, table_name, root_page, create) in pending_indexes.iter() {
+        if let Some(ref sname) = create.schema {
+            return Err(format!(
+                "explicit index `{index_name}` on table `{table_name}` has non-canonical schema-qualified CREATE INDEX SQL (`{sname}`) during schema reload"
+            ));
+        }
+        let mut tpos: Option<usize> = None;
+        let mut i = 0usize;
+        while i < reloaded.len() {
+            if let Some(tbl) = reloaded.get(i) {
+                if eq_icase(&tbl.name, table_name) {
+                    tpos = Some(i);
+                    break;
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        let Some(pos) = tpos else {
+            return Err(format!(
+                "validated explicit index `{index_name}` lost parent table `{table_name}` during schema reload"
+            ));
+        };
+        if let Some(tbl) = reloaded.get_mut(pos) {
+            for col in create.col_refs.iter() {
+                let mut found = false;
+                for tc in tbl.columns.iter() {
+                    if eq_icase(tc, col) {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    return Err(format!(
+                        "invalid explicit index `{index_name}` on table `{table_name}` during schema reload: column {col} not found in table {}",
+                        tbl.name
+                    ));
+                }
+            }
+            tbl.indexes.push((index_name.clone(), *root_page));
+        }
+    }
+    Ok(reloaded)
+}
+
+/// Exact port of `fsqlite-core-0.4.10` `reload_memdb_from_pager` + `bind_implicit_autoindex_catalog` + `bind_explicit_index`.
+/// Returns `None` if page 1 itself is not a valid B-tree (left to B-tree error paths),
+/// `Some(Err(detail))` on the first schema reload corruption, or `Some(Ok(tables))` when valid.
+#[unconfined]
+#[partial]
+fn reload_schema_diag(pages: &Pages) -> Option<Result<Vec<ReloadedTable>, String>> {
+    let first = page(pages, 1)?;
+    let page_size = u32::try_from(pages.size).ok()?;
+    let usable_size = u32::try_from(pages.usable).ok()?;
+    let max_root_page = u32::try_from(pages.count).ok()?;
+    let first_freelist = four(first, 32)?;
+    let freelist_count = four(first, 36)?;
+    let largest_root_page = four(first, 52)?;
+    let encoding = four(first, 56)?;
+
+    let raw_rows = match scan_table_raw_rows(pages, 1, encoding)? {
+        Ok(r) => r,
+        Err(rowid) => {
+            return Some(Err(format!("sqlite_master row {rowid} payload is not a valid SQLite record")));
+        }
+    };
+    let free_pages = collect_freelist_pages(pages, first_freelist, freelist_count);
+    let decoded = match decode_master_rows(&raw_rows) {
+        Ok(d) => d,
+        Err(e) => return Some(Err(e)),
+    };
+    let mut root_owners: HashMap<i32, String> = HashMap::new();
+    root_owners.insert(1, "sqlite_master".to_string());
+    let mut st = CatalogBindState {
+        root_owners,
+        schema_names: HashMap::new(),
+        trigger_names: HashMap::new(),
+        logical_autoindex_names: HashMap::new(),
+        table_order: Vec::new(),
+        table_names: HashMap::new(),
+        table_roots: HashMap::new(),
+        table_cols: HashMap::new(),
+        table_slots: HashMap::new(),
+        table_slot_roots: HashMap::new(),
+    };
+    if let Err(e) = bind_pass1_tables(&decoded, max_root_page, page_size, usable_size, largest_root_page, &free_pages, &mut st) {
+        return Some(Err(e));
+    }
+    let pending_indexes = match bind_pass2_indexes(&decoded, max_root_page, page_size, usable_size, largest_root_page, &free_pages, &mut st) {
+        Ok(p) => p,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(bind_pass3_and_4(&st, &pending_indexes))
+}
+
+/// Returns `fsqlite-core-0.4.10`'s exact `"database disk image is malformed: ..."` message when
+/// `sqlite_master` reload fails on `pages`, or `None` if schema reload succeeds (or page 1 itself isn't a B-tree).
+#[unconfined]
+#[partial]
+pub(crate) fn diagnose_sqlite_master_pages(pages: &Pages) -> Option<String> {
+    match reload_schema_diag(pages)? {
+        Ok(_) => None,
+        Err(detail) => Some(format!("database disk image is malformed: {detail}")),
+    }
+}
+
+/// Exact port of `fsqlite-core-0.4.10/src/connection.rs::validate_database_integrity` root-page header check
+/// for private-recovery integrity failures (`aged_unindexed_page_events_actor`, `aged_unindexed_page_issues_status`).
+#[unconfined]
+#[partial]
+pub(crate) fn diagnose_integrity_root_pages(pages: &Pages) -> Option<String> {
+    let Ok(tables) = reload_schema_diag(pages)? else {
+        return None;
+    };
+    for table in tables.iter() {
+        let Ok(tr) = usize::try_from(table.root_page) else {
+            continue;
+        };
+        if tr == 0 {
+            continue;
+        }
+        if tr != 1 {
+            if let Some(place) = page(pages, tr) {
+                let kind = byte(place, 0);
+                if kind != 0x02 && kind != 0x05 && kind != 0x0a && kind != 0x0d {
+                    return Some(format!(
+                        "database disk image is malformed: table `{}` root: page {} header invalid: invalid B-tree page type: {}",
+                        table.name,
+                        tr,
+                        hex_byte_0x(kind)
+                    ));
+                }
+            }
+        }
+        for (iname, iroot) in table.indexes.iter() {
+            let Ok(ir) = usize::try_from(*iroot) else {
+                continue;
+            };
+            if ir == 0 {
+                continue;
+            }
+            if let Some(place) = page(pages, ir) {
+                let kind = byte(place, if ir == 1 { 100 } else { 0 });
+                if kind != 0x02 && kind != 0x05 && kind != 0x0a && kind != 0x0d {
+                    return Some(format!(
+                        "database disk image is malformed: index `{iname}` root: page {ir} header invalid: invalid B-tree page type: {}",
+                        hex_byte_0x(kind)
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Exact port of `fsqlite-core-0.4.10/src/connection.rs::inflate_physical_row_values_from_payload_values`
+/// column-count check on ordinary tables (`add_db_schema_root_in_schema`).
+#[unconfined]
+#[partial]
+pub(crate) fn diagnose_table_payload_width_pages(pages: &Pages) -> Option<String> {
+    let Ok(tables) = reload_schema_diag(pages)? else {
+        return None;
+    };
+    let first = page(pages, 1)?;
+    let encoding = four(first, 56)?;
+    for table in tables.iter() {
+        let Ok(tr) = usize::try_from(table.root_page) else {
+            continue;
+        };
+        if tr == 0 {
+            continue;
+        }
+        if let Some(Ok(rows)) = scan_table_raw_rows(pages, tr, encoding) {
+            for (rowid, vals) in rows.iter() {
+                if vals.len() > table.columns.len() {
+                    return Some(format!(
+                        "database disk image is malformed: table `{}` rowid {rowid} stores {} payload columns but schema allows at most {}",
+                        table.name,
+                        vals.len(),
+                        table.columns.len()
+                    ));
+                }
+            }
+        }
+    }
+    None
+}

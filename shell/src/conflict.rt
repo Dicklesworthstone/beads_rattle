@@ -1,0 +1,1635 @@
+//! Structured `SYNC_CONFLICT` (exit status 6) diagnostics for slice `44-err-conflict` (S65).
+//!
+//! Invoked strictly at existing refusal sites (`SHUT`, `UNSURE`, `LOCKED`, or `show` divergence) so passing
+//! commands and filesystem/lock side effects remain completely unchanged.
+
+mod sqlite;
+
+use crate::brerror::{self, BrError};
+use crate::store::doctor::{find_table, read_doctor_db};
+use crate::{Asked, Command, fail, setup, store, toon, write};
+use beads_rattle::text::{is_same, lowered};
+use sqlite::{
+    LoadedSchema, byte_at, check_schema_page_alias, check_shm_stale_read_mark, diagnose_wal_cert_err,
+    find_root, format_utc_run_id, idx_metadata_has_pending_key, is_runtime_schema_incompatible,
+    issues_tree_out_of_order, load_and_validate_schema, read_index_btree, read_metadata_values,
+    read_table_btree, u16_be, u16_le, u32_be, u32_le, validate_freelist, validate_wal_frames_for_recovery,
+};
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, IsTerminal, Read, Write as _};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+const WAL_RECOVERY_REMEDIATION: &str =
+    "The WAL index (.beads/beads.db-shm) must be rebuilt before br can read the database. \
+     Run `br doctor migrate-schema recover`: it rebuilds the index, keeps the pre-recovery files \
+     under .beads/.br_recovery, and does not change issue data. If another br process is recovering \
+     the database right now, retry after it finishes.";
+
+const ENGINE_RECOVERY_REFUSED_MSG: &str =
+    "engine recovery refused before opening: WAL contains frames that may hold committed, \
+     uncheckpointed changes; close other database readers/writers and have the owning SQLite engine \
+     complete a truncating checkpoint before retrying; do not delete or replace the WAL or rebuild \
+     this database from JSONL";
+
+const WRITABLE_WAL_NO_HEADER_MSG: &str =
+    "Refusing writable database open because committed WAL frames exist without a stable readable main-database header";
+
+const PENDING_SCHEMA_MISSING_MSG: &str =
+    "Pending sync-merge state is unknown because the database schema is missing or unreadable";
+
+// ---- Format / Color / Path helpers
+
+#[unconfined]
+#[partial]
+fn is_json_mode(it: &Asked) -> bool {
+    if it.json || it.toon {
+        return true;
+    }
+    if it.quiet {
+        return false;
+    }
+    toon::env_format() == Some(toon::Format::Json)
+}
+
+#[unconfined]
+#[partial]
+fn is_color_mode() -> bool {
+    if env::var_os("NO_COLOR").is_some() {
+        return false;
+    }
+    if let Ok(term) = env::var("TERM") {
+        if term == "dumb" {
+            return false;
+        }
+    }
+    io::stderr().is_terminal()
+}
+
+#[unconfined]
+#[partial]
+fn canonical_db_path(name: &str) -> PathBuf {
+    let raw = PathBuf::from(store::db_file(name));
+    let parent = match raw.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let canon_parent = match fs::canonicalize(&parent) {
+        Ok(p) => p,
+        Err(_) => parent,
+    };
+    match raw.file_name() {
+        Some(fname) => canon_parent.join(fname),
+        None => canon_parent,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn sidecar_of(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut s = db_path.to_string_lossy().into_owned();
+    s.push_str(suffix);
+    PathBuf::from(s)
+}
+
+#[unconfined]
+#[partial]
+fn recovery_dir_of(db_path: &Path) -> PathBuf {
+    match db_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(".br_recovery"),
+        _ => PathBuf::from(".br_recovery"),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn is_regular_file_path(path: &Path) -> bool {
+    match fs::metadata(path) {
+        Ok(m) => m.is_file(),
+        Err(_) => false,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn has_sqlite_magic(b: &[u8]) -> bool {
+    match b.get(..16) {
+        Some(prefix) => prefix == b"SQLite format 3\0".as_slice(),
+        None => false,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn read_prefix(path: &Path, max_len: usize) -> io::Result<Vec<u8>> {
+    if let Ok(m) = fs::metadata(path) {
+        if !m.file_type().is_file() {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "not a regular file"));
+        }
+    }
+    let mut f = File::open(path)?;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while out.len() < max_len {
+        let rem = max_len.saturating_sub(out.len());
+        let want = if rem < 4096 { rem } else { 4096 };
+        let Some(dst) = chunk.get_mut(..want) else {
+            break;
+        };
+        let n = f.read(dst)?;
+        if n == 0 {
+            break;
+        }
+        if let Some(got) = chunk.get(..n) {
+            out.extend_from_slice(got);
+        }
+    }
+    Ok(out)
+}
+
+#[unconfined]
+#[partial]
+fn wal_checksum(data: &[u8], mut s1: u32, mut s2: u32, big_endian: bool) -> (u32, u32) {
+    let mut at = 0usize;
+    while at.saturating_add(8) <= data.len() {
+        let w0 = if big_endian { u32_be(data, at) } else { u32_le(data, at) };
+        let w1 = if big_endian {
+            u32_be(data, at.saturating_add(4))
+        } else {
+            u32_le(data, at.saturating_add(4))
+        };
+        s1 = s1.wrapping_add(w0).wrapping_add(s2);
+        s2 = s2.wrapping_add(w1).wrapping_add(s1);
+        at = at.saturating_add(8);
+    }
+    (s1, s2)
+}
+
+// ---- Message wrappers
+
+#[unconfined]
+#[partial]
+fn emit_inspection_warning(inspection_error: &str, json_mode: bool) {
+    if json_mode {
+        let mut out = Vec::new();
+        out.extend_from_slice(
+            b"{\"level\":\"warning\",\"code\":\"sync_merge_pending_unknown\",\"message\":\"Read-only command is proceeding with automatic sync disabled because pending merge state could not be inspected\",\"inspection_error\":",
+        );
+        out.extend_from_slice(&brerror::jtext(inspection_error.as_bytes()));
+        out.extend_from_slice(
+            b",\"remediation\":\"Run `br doctor --json` and restore read-only database-family access before mutating.\"}\n",
+        );
+        let _ = io::stderr().write_all(&out);
+    } else {
+        let line = format!(
+            "warning: could not prove that no sync merge is pending ({inspection_error}). \
+             Read-only command will proceed with automatic sync disabled; do not mutate until `br doctor` succeeds.\n"
+        );
+        let _ = io::stderr().write_all(line.as_bytes());
+    }
+}
+
+#[unconfined]
+#[partial]
+fn wrap_pending_inspection(no_db: bool, inner: &str) -> BrError {
+    let msg = if no_db {
+        format!(
+            "Refusing no-DB mutation because pending sync-merge state could not be inspected under database-family authority: {inner}"
+        )
+    } else {
+        format!(
+            "Refusing storage open because pending sync-merge state could not be inspected under database-family authority: {inner}"
+        )
+    };
+    brerror::sync_conflict(msg.as_bytes())
+}
+
+#[unconfined]
+#[partial]
+fn auto_recovery_refused(db_path: &Path, warning_line: &str) -> BrError {
+    let rec = recovery_dir_of(db_path);
+    let msg = format!(
+        "Automatic database recovery refused because unflushed-state preservation could not be established:\n\
+         - {warning_line}\n\
+         The database was not replaced. Keep the current database family at '{}' and any previously retained \
+         recovery files in '{}'. Run `br doctor` to inspect the damage, then use `br doctor --repair` for \
+         explicit best-effort repair and review its preservation warnings. A repair can only preserve state \
+         it can read; retained files are not proof that unreadable changes can be recovered.",
+        db_path.display(),
+        rec.display()
+    );
+    brerror::sync_conflict(msg.as_bytes())
+}
+
+#[unconfined]
+#[partial]
+fn auto_recovery_open_err(db_path: &Path, open_err: &str) -> BrError {
+    let w = format!(
+        "the original database could not be opened ({open_err}); unflushed tombstones, dirty issues, and their relationships could not be read"
+    );
+    auto_recovery_refused(db_path, &w)
+}
+
+#[unconfined]
+#[partial]
+fn private_recovery_wal_ps_err(db_path: &Path, now: Option<write::Moment>) -> BrError {
+    let rec = recovery_dir_of(db_path);
+    let run_id = format_utc_run_id(now);
+    let before = rec.join("schema-migrations").join(run_id).join("recovery-before");
+    let ctx = format!(
+        "engine recovery failed at private-recovery; complete pre-state retained at {}",
+        before.display()
+    );
+    let inner = brerror::sync_conflict(b"WAL page size disagrees with the database during index recovery");
+    brerror::with_context(ctx.as_bytes(), &inner)
+}
+
+// ---- Namespace sidecars
+
+#[unconfined]
+#[partial]
+fn unsafe_namespace_sidecar_msg(db_path: &Path) -> Option<String> {
+    let suffixes = ["-fsqlite-ns-gate", "-fsqlite-ns-use"];
+    let mut i = 0usize;
+    while i < 2 {
+        let Some(&suf) = suffixes.get(i) else {
+            break;
+        };
+        i = i.saturating_add(1);
+        let p = sidecar_of(db_path, suf);
+        match fs::symlink_metadata(&p) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Some(format!(
+                    "Refusing unsafe fsqlite namespace sidecar {}: expected a regular file, not a symlink or special file",
+                    p.display()
+                ));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn namespace_cannot_open_path(db_path: &Path) -> Option<PathBuf> {
+    if store::is_shared() {
+        return Some(db_path.to_path_buf());
+    }
+    if let Ok(meta) = fs::symlink_metadata(db_path) {
+        if meta.nlink() != 1 {
+            return Some(db_path.to_path_buf());
+        }
+    }
+    let self_uid = match fs::metadata("/proc/self") {
+        Ok(m) => Some(m.uid()),
+        Err(_) => None,
+    };
+    let suffixes = ["-fsqlite-ns-gate", "-fsqlite-ns-use"];
+    let mut i = 0usize;
+    while i < 2 {
+        let Some(&suf) = suffixes.get(i) else {
+            break;
+        };
+        i = i.saturating_add(1);
+        let p = sidecar_of(db_path, suf);
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if meta.file_type().is_file() {
+                if let Err(e) = File::open(&p) {
+                    if e.kind() == ErrorKind::PermissionDenied {
+                        return Some(p);
+                    }
+                }
+                if let Some(uid) = self_uid {
+                    if meta.uid() != uid {
+                        return Some(db_path.to_path_buf());
+                    }
+                }
+                if suf == "-fsqlite-ns-use" && meta.len() > 40 {
+                    return Some(db_path.to_path_buf());
+                }
+            }
+        }
+    }
+    None
+}
+
+// ---- WAL preflight & SHM classification
+
+#[derive(Drop)]
+enum WalPreflight {
+    Absent,
+    ShortOrEmpty,
+    IsDir,
+    PermDenied,
+    PermDeniedEmpty,
+    InvalidMagic(u32),
+    InvalidVersion(u32),
+    InvalidPageSize(u32),
+    InvalidChecksum,
+    Valid {
+        wal_len: u64,
+        page_size: u32,
+        big_endian: bool,
+        has_committed_frames: bool,
+        header: Vec<u8>,
+    },
+}
+
+#[unconfined]
+#[partial]
+fn wal_has_committed_frames(wal_path: &Path, page_size: u32, big_endian: bool, hdr: &[u8]) -> bool {
+    let Ok(mut f) = File::open(wal_path) else {
+        return false;
+    };
+    let mut skip = [0u8; 32];
+    if f.read_exact(&mut skip).is_err() {
+        return false;
+    }
+    let frame_len = 24usize.saturating_add(page_size as usize);
+    let mut frame = vec![0u8; frame_len];
+    let hdr_salt = hdr.get(16..24);
+    let mut running = (u32_be(hdr, 24), u32_be(hdr, 28));
+    loop {
+        if f.read_exact(&mut frame).is_err() {
+            return false;
+        }
+        if frame.get(8..16) != hdr_salt {
+            return false;
+        }
+        let h_sl = frame.get(..8).unwrap_or(&[]);
+        let p_sl = frame.get(24..).unwrap_or(&[]);
+        let mid = wal_checksum(h_sl, running.0, running.1, big_endian);
+        let exp = wal_checksum(p_sl, mid.0, mid.1, big_endian);
+        if exp != (u32_be(&frame, 16), u32_be(&frame, 20)) {
+            return false;
+        }
+        running = exp;
+        if u32_be(&frame, 4) != 0 {
+            return true;
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn scan_wal_preflight(db_path: &Path) -> WalPreflight {
+    let wal_path = sidecar_of(db_path, "-wal");
+    let meta = match fs::symlink_metadata(&wal_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return WalPreflight::Absent,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => return WalPreflight::PermDenied,
+        Err(_) => return WalPreflight::Absent,
+    };
+    if meta.is_dir() {
+        return WalPreflight::IsDir;
+    }
+    if !meta.file_type().is_file() {
+        return WalPreflight::Absent;
+    }
+    let wal_len = meta.len();
+    let bytes = match read_prefix(&wal_path, 32) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            return if wal_len < 32 { WalPreflight::PermDeniedEmpty } else { WalPreflight::PermDenied };
+        }
+        Err(_) => return WalPreflight::ShortOrEmpty,
+    };
+    if wal_len < 32 || bytes.len() < 32 {
+        return WalPreflight::ShortOrEmpty;
+    }
+    let magic = u32_be(&bytes, 0);
+    let version = u32_be(&bytes, 4);
+    let page_size = u32_be(&bytes, 8);
+    if magic != 0x377f_0682 && magic != 0x377f_0683 {
+        return WalPreflight::InvalidMagic(magic);
+    }
+    if version != 3_007_000 {
+        return WalPreflight::InvalidVersion(version);
+    }
+    if page_size < 512 || page_size > 65_536 || (page_size & page_size.wrapping_sub(1)) != 0 {
+        return WalPreflight::InvalidPageSize(page_size);
+    }
+    let big_endian = magic == 0x377f_0683;
+    let hdr_prefix = bytes.get(..24).unwrap_or(&[]);
+    if wal_checksum(hdr_prefix, 0, 0, big_endian) != (u32_be(&bytes, 24), u32_be(&bytes, 28)) {
+        return WalPreflight::InvalidChecksum;
+    }
+    let has_committed = if wal_len > 32 {
+        wal_has_committed_frames(&wal_path, page_size, big_endian, &bytes)
+    } else {
+        false
+    };
+    WalPreflight::Valid {
+        wal_len,
+        page_size,
+        big_endian,
+        has_committed_frames: has_committed,
+        header: bytes,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn wal_preflight_conflict_msg(wf: &WalPreflight) -> Option<String> {
+    match wf {
+        WalPreflight::InvalidMagic(m) => Some(format!(
+            "Refusing schema preflight because WAL magic 0x{m:08x} is invalid"
+        )),
+        WalPreflight::InvalidVersion(v) => Some(format!(
+            "Refusing schema preflight because WAL format version {v} is unsupported"
+        )),
+        WalPreflight::InvalidPageSize(ps) => Some(format!(
+            "Refusing schema preflight because WAL page size {ps} is invalid"
+        )),
+        WalPreflight::InvalidChecksum => Some(
+            "Refusing schema preflight because the WAL header checksum is invalid".to_string(),
+        ),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ShmKind {
+    Absent,
+    NotRegular,
+    PermDeniedRead,
+    PermDeniedWrite,
+    StaleIndex,
+    BusyRecovery,
+    Healthy,
+}
+
+#[unconfined]
+#[partial]
+fn is_unindexed_empty_shm(shm: &[u8]) -> bool {
+    if shm.len() < 96 || shm.get(..48) != shm.get(48..96) {
+        return false;
+    }
+    if u32_le(shm, 0) != 3_007_000 || byte_at(shm, 12) != 1 || byte_at(shm, 13) > 1 {
+        return false;
+    }
+    let mut i = 14usize;
+    while i < 24 {
+        if byte_at(shm, i) != 0 {
+            return false;
+        }
+        i = i.saturating_add(1);
+    }
+    let mut j = 32usize;
+    while j < 40 {
+        if byte_at(shm, j) != 0 {
+            return false;
+        }
+        j = j.saturating_add(1);
+    }
+    wal_checksum(shm.get(..40).unwrap_or(&[]), 0, 0, false) == (u32_le(shm, 40), u32_le(shm, 44))
+}
+
+#[unconfined]
+#[partial]
+fn is_stale_shm_headers(shm: &[u8], wal_hdr: &[u8], wal_len: u64, page_size: u32, big_endian: bool) -> bool {
+    if shm.len() < 96 || shm.get(..48) != shm.get(48..96) {
+        return false;
+    }
+    let init = byte_at(shm, 12);
+    if init == 0 {
+        return true;
+    }
+    if init != 1 {
+        return false;
+    }
+    if wal_len == 32 && is_unindexed_empty_shm(shm) {
+        return false;
+    }
+    let raw_ps = u16_le(shm, 14) as u32;
+    let shm_ps = if raw_ps == 1 { 65_536 } else { raw_ps };
+    let be_byte: u8 = if big_endian { 1 } else { 0 };
+    let mx_frame = u32_le(shm, 16) as u64;
+    let frame_len = 24u64.saturating_add(page_size as u64);
+    let wal_frames = if wal_len > 32 && frame_len > 0 { wal_len.saturating_sub(32) / frame_len } else { 0 };
+    shm_ps != page_size
+        || byte_at(shm, 13) != be_byte
+        || shm.get(32..40) != wal_hdr.get(16..24)
+        || mx_frame > wal_frames
+}
+
+#[unconfined]
+#[partial]
+fn classify_shm(db_path: &Path, wf: &WalPreflight) -> ShmKind {
+    let shm_path = sidecar_of(db_path, "-shm");
+    let meta = match fs::symlink_metadata(&shm_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return ShmKind::Absent,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => return ShmKind::PermDeniedRead,
+        Err(_) => return ShmKind::Absent,
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return ShmKind::NotRegular;
+    }
+    let bytes = match read_prefix(&shm_path, 136) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => return ShmKind::PermDeniedRead,
+        Err(_) => return ShmKind::BusyRecovery,
+    };
+    if let Err(e) = OpenOptions::new().read(true).write(true).open(&shm_path) {
+        if e.kind() == ErrorKind::PermissionDenied {
+            return ShmKind::PermDeniedWrite;
+        }
+    }
+    if bytes.len() < 136 || meta.len() < 32_768 {
+        return ShmKind::BusyRecovery;
+    }
+    if let WalPreflight::Valid { wal_len, page_size, big_endian, header, .. } = wf {
+        if is_stale_shm_headers(&bytes, header, *wal_len, *page_size, *big_endian) {
+            return ShmKind::StaleIndex;
+        }
+    }
+    if bytes.get(..48) != bytes.get(48..96) {
+        return ShmKind::BusyRecovery;
+    }
+    if u32_le(&bytes, 0) != 3_007_000 || byte_at(&bytes, 12) != 1 {
+        return ShmKind::BusyRecovery;
+    }
+    if wal_checksum(bytes.get(..40).unwrap_or(&[]), 0, 0, false) != (u32_le(&bytes, 40), u32_le(&bytes, 44)) {
+        return ShmKind::BusyRecovery;
+    }
+    let mx_frame = u32_le(&bytes, 16);
+    let n_backfill = u32_le(&bytes, 96);
+    if n_backfill > mx_frame {
+        return ShmKind::BusyRecovery;
+    }
+    ShmKind::Healthy
+}
+
+// ---- Orphaned sidecar, Journal, SQLite header, Pending merge receipts
+
+#[unconfined]
+#[partial]
+fn diagnose_orphaned_sidecar(db_path: &Path) -> Option<BrError> {
+    if fs::symlink_metadata(db_path).is_ok() {
+        return None;
+    }
+    let checks: [(&str, u64); 2] = [("-wal", 32), ("-journal", 0)];
+    let mut i = 0usize;
+    while i < 2 {
+        let Some(&(suffix, limit)) = checks.get(i) else {
+            break;
+        };
+        i = i.saturating_add(1);
+        let sidecar = sidecar_of(db_path, suffix);
+        match fs::symlink_metadata(&sidecar) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() && meta.len() <= limit => {}
+            Ok(_) => {
+                let w = format!(
+                    "the main database is missing, but orphaned sidecar '{}' holds more than an empty header or is not a regular file; its unflushed state cannot be read",
+                    sidecar.display()
+                );
+                return Some(auto_recovery_refused(db_path, &w));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                let w = format!(
+                    "the main database is missing and orphaned sidecar '{}' could not be inspected ({e}); preservation of unflushed state could not be established",
+                    sidecar.display()
+                );
+                return Some(auto_recovery_refused(db_path, &w));
+            }
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_journal_inner(db_path: &Path) -> Option<String> {
+    let jpath = sidecar_of(db_path, "-journal");
+    let meta = match fs::symlink_metadata(&jpath) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return None,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            return Some("Database error: I/O error: Permission denied (os error 13)".to_string());
+        }
+        Err(_) => return None,
+    };
+    if meta.is_dir() {
+        return Some("Database error: I/O error: Is a directory (os error 21)".to_string());
+    }
+    if let Ok(tm) = fs::metadata(&jpath) {
+        if !tm.file_type().is_file() {
+            return None;
+        }
+    }
+    let Ok(bytes) = read_prefix(&jpath, 16) else {
+        return Some("Database error: I/O error: Permission denied (os error 13)".to_string());
+    };
+    if bytes.is_empty() || bytes.len() >= 8 {
+        return None;
+    }
+    let mut has_nz = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if byte_at(&bytes, i) != 0 {
+            has_nz = true;
+            break;
+        }
+        i = i.saturating_add(1);
+    }
+    if has_nz {
+        return Some(format!(
+            "Database error: database disk image is malformed: rollback journal has a nonzero truncated magic: {} bytes",
+            bytes.len()
+        ));
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_sqlite_header_inner(head: &[u8]) -> Option<String> {
+    if head.len() < 100 || !has_sqlite_magic(head) {
+        return None;
+    }
+    let enc_ps = u16_be(head, 16);
+    let ps: u32 = if enc_ps == 1 { 65_536 } else { enc_ps as u32 };
+    if ps < 512 || ps > 65_536 || (ps & ps.wrapping_sub(1)) != 0 {
+        return Some(format!(
+            "Database error: database disk image is malformed: invalid database header: invalid page size encoding: {enc_ps}"
+        ));
+    }
+    let read_ver = byte_at(head, 19);
+    if read_ver > 2 {
+        return Some(format!(
+            "Database error: database disk image is malformed: invalid database header: unsupported read format version: read_version={read_ver} max_supported=2"
+        ));
+    }
+    let (f_max, f_min, f_leaf) = (byte_at(head, 21), byte_at(head, 22), byte_at(head, 23));
+    if f_max != 64 || f_min != 32 || f_leaf != 32 {
+        return Some(format!(
+            "Database error: database disk image is malformed: invalid database header: invalid payload fractions: max={f_max} min={f_min} leaf={f_leaf}"
+        ));
+    }
+    let sf = u32_be(head, 44);
+    if sf != 0 && sf != 4 {
+        return Some(format!(
+            "Database error: database disk image is malformed: invalid database header: invalid schema format: {sf}"
+        ));
+    }
+    let enc = u32_be(head, 56);
+    if enc > 3 {
+        return Some(format!(
+            "Database error: database disk image is malformed: invalid database header: invalid text encoding: {enc}"
+        ));
+    }
+    let eng_ver = u32_be(head, 72);
+    if eng_ver > 1 {
+        return Some(format!(
+            "Database error: this database was written by a newer fsqlite (1 vs {eng_ver}); refusing to open to prevent corruption. Either upgrade fsqlite or restore from a pre-upgrade backup"
+        ));
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_pending_rows(rows: &[(String, Option<String>)], no_db: bool) -> Option<BrError> {
+    let mut current: Vec<Option<String>> = Vec::new();
+    let mut legacy: Vec<Option<String>> = Vec::new();
+    let mut i = 0usize;
+    while i < rows.len() {
+        if let Some((k, v)) = rows.get(i) {
+            if k == "sync_merge_pending_v2" {
+                current.push(v.clone());
+            } else if k == "sync_merge_pending_v1" {
+                legacy.push(v.clone());
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    if current.is_empty() && legacy.is_empty() {
+        return None;
+    }
+    let (cond_name, diag) = if current.is_empty() {
+        let first_empty = match legacy.first() {
+            Some(Some(s)) => s.trim().is_empty(),
+            _ => true,
+        };
+        if first_empty {
+            ("malformed", "Legacy pending sync-merge metadata is NULL or empty; automatic mutation is disabled".to_string())
+        } else {
+            ("legacy", "Legacy pending sync-merge state requires explicit `br sync --merge` reconciliation (1 metadata row(s))".to_string())
+        }
+    } else if current.len() > 1 {
+        (
+            "malformed",
+            format!("Found {} current pending sync-merge metadata rows; duplicate receipts are ambiguous and automatic mutation is disabled", current.len()),
+        )
+    } else {
+        let first = match current.first() {
+            Some(Some(s)) => s.trim(),
+            _ => "",
+        };
+        if first.is_empty() {
+            ("malformed", "Current pending sync-merge metadata is NULL or empty; automatic mutation is disabled".to_string())
+        } else if first == "{}" {
+            ("malformed", "Current pending sync-merge receipt is not valid JSON for schema v2: missing field `schema_version` at line 1 column 2".to_string())
+        } else {
+            return None;
+        }
+    };
+    let msg = if no_db {
+        format!(
+            "Refusing no-DB JSONL mutation while pending sync-merge state is {cond_name}: {diag}. \
+             The database saga owns this JSONL generation; rerun `br sync --merge` without `--no-db` to reconcile it first"
+        )
+    } else {
+        format!(
+            "Refusing non-merge mutation while pending sync-merge state is {cond_name} (phase=unknown, receipt=unvalidated): {diag}. \
+             Run `br sync --merge` to resume and verify artifact reconciliation first"
+        )
+    };
+    Some(brerror::sync_conflict(msg.as_bytes()))
+}
+
+// ---- Modular write conflict stages (short functions for fast Rattle proofs)
+
+#[unconfined]
+#[partial]
+fn diagnose_write_missing(db_path: &Path, no_db: bool) -> Option<BrError> {
+    if no_db {
+        return None;
+    }
+    if let Some(err) = diagnose_orphaned_sidecar(db_path) {
+        return Some(err);
+    }
+    if let Some(ns_msg) = unsafe_namespace_sidecar_msg(db_path) {
+        return Some(brerror::sync_conflict(ns_msg.as_bytes()));
+    }
+    let wf = scan_wal_preflight(db_path);
+    if let Some(msg) = wal_preflight_conflict_msg(&wf) {
+        return Some(brerror::sync_conflict(msg.as_bytes()));
+    }
+    if matches!(wf, WalPreflight::Valid { has_committed_frames: true, .. }) {
+        return Some(brerror::sync_conflict(WRITABLE_WAL_NO_HEADER_MSG.as_bytes()));
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_write_non_sqlite(db_path: &Path, db_len: u64, no_db: bool, has_jsonl: bool) -> Option<BrError> {
+    if no_db {
+        return None;
+    }
+    if let Some(ns_msg) = unsafe_namespace_sidecar_msg(db_path) {
+        return Some(brerror::sync_conflict(ns_msg.as_bytes()));
+    }
+    let wf = scan_wal_preflight(db_path);
+    if let Some(msg) = wal_preflight_conflict_msg(&wf) {
+        return Some(brerror::sync_conflict(msg.as_bytes()));
+    }
+    let shm = classify_shm(db_path, &wf);
+    if let WalPreflight::Valid { wal_len, has_committed_frames, .. } = &wf {
+        if *wal_len > 32 && shm == ShmKind::StaleIndex {
+            return Some(brerror::sync_conflict(ENGINE_RECOVERY_REFUSED_MSG.as_bytes()));
+        }
+        if *has_committed_frames {
+            return Some(brerror::sync_conflict(WRITABLE_WAL_NO_HEADER_MSG.as_bytes()));
+        }
+    }
+    if !has_jsonl {
+        return None;
+    }
+    if db_len < 100 {
+        let open_err = format!(
+            "Database error: database disk image is malformed: database file too small for header: {db_len} bytes (< 100)"
+        );
+        return Some(auto_recovery_open_err(db_path, &open_err));
+    }
+    Some(auto_recovery_open_err(
+        db_path,
+        "Database error: database disk image is malformed: invalid database header: invalid database header magic",
+    ))
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_write_wal_shm(
+    db_path: &Path,
+    name: &str,
+    head: &[u8],
+    no_db: bool,
+    has_jsonl: bool,
+    wf: &WalPreflight,
+    shm: ShmKind,
+    now: Option<write::Moment>,
+) -> Option<BrError> {
+    match wf {
+        WalPreflight::IsDir => {
+            return Some(wrap_pending_inspection(no_db, "Database error: I/O error: Is a directory (os error 21)"));
+        }
+        WalPreflight::PermDenied => {
+            return Some(wrap_pending_inspection(no_db, "Database error: I/O error: Permission denied (os error 13)"));
+        }
+        WalPreflight::PermDeniedEmpty if no_db => {
+            return Some(wrap_pending_inspection(true, "Database error: I/O error: Permission denied (os error 13)"));
+        }
+        _ => {}
+    }
+    match shm {
+        ShmKind::NotRegular => {
+            return Some(wrap_pending_inspection(no_db, "Sync conflict: Refusing schema preflight because the SHM path is not a regular file"));
+        }
+        ShmKind::PermDeniedRead => {
+            return Some(wrap_pending_inspection(no_db, "Sync conflict: SHM changed before its no-follow schema-preflight handle could be opened: Permission denied (os error 13)"));
+        }
+        ShmKind::PermDeniedWrite => {
+            return Some(wrap_pending_inspection(no_db, "Database error: I/O error: Permission denied (os error 13)"));
+        }
+        _ => {}
+    }
+    let write_ver = byte_at(head, 18);
+    let read_ver = byte_at(head, 19);
+    if !no_db && has_jsonl && !((write_ver == 1 && read_ver == 1) || (write_ver == 2 && read_ver == 2)) {
+        let open_err = format!(
+            "Database error: database disk image is malformed: database header has incompatible file-format versions: write={write_ver}, read={read_ver}"
+        );
+        return Some(auto_recovery_open_err(db_path, &open_err));
+    }
+    if let WalPreflight::InvalidVersion(v) = wf {
+        let wal_path = sidecar_of(db_path, "-wal");
+        if let Ok(wb) = read_prefix(&wal_path, 32) {
+            if wb.len() == 32 {
+                let be = u32_be(&wb, 0) == 0x377f_0683;
+                if wal_checksum(wb.get(..24).unwrap_or(&[]), 0, 0, be) == (u32_be(&wb, 24), u32_be(&wb, 28)) {
+                    let inner = format!("Database error: WAL file is corrupt: unsupported WAL format version: {v} (expected 3007000)");
+                    return Some(wrap_pending_inspection(no_db, &inner));
+                }
+            }
+        }
+        if !no_db {
+            if let Some(msg) = wal_preflight_conflict_msg(wf) {
+                return Some(brerror::sync_conflict(msg.as_bytes()));
+            }
+        }
+        return None;
+    }
+    if !no_db {
+        if let Some(msg) = wal_preflight_conflict_msg(wf) {
+            return Some(brerror::sync_conflict(msg.as_bytes()));
+        }
+    }
+    diagnose_write_valid_wal(db_path, name, head, no_db, wf, shm, now)
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_write_valid_wal(
+    db_path: &Path,
+    _name: &str,
+    head: &[u8],
+    no_db: bool,
+    wf: &WalPreflight,
+    shm: ShmKind,
+    now: Option<write::Moment>,
+) -> Option<BrError> {
+    let WalPreflight::Valid { wal_len, page_size: wal_ps, big_endian, header, .. } = wf else {
+        return None;
+    };
+    let enc_ps = u16_be(head, 16);
+    let db_ps = if enc_ps == 1 { 65_536u32 } else { enc_ps as u32 };
+    let header_user_ver = u32_be(head, 60);
+    if *wal_ps != db_ps {
+        if !no_db && *wal_len == 32 && matches!(shm, ShmKind::Absent | ShmKind::StaleIndex) {
+            return Some(private_recovery_wal_ps_err(db_path, now));
+        }
+        if no_db || !matches!(shm, ShmKind::Absent | ShmKind::StaleIndex) {
+            let inner = format!("Database error: WAL file is corrupt: WAL page size {wal_ps} does not match database page size {db_ps}");
+            return Some(wrap_pending_inspection(no_db, &inner));
+        }
+    }
+    if shm == ShmKind::Absent && *wal_len >= 32 {
+        if no_db {
+            let inner = format!("Database error: unable to open database file: '{}'", db_path.display());
+            return Some(wrap_pending_inspection(true, &inner));
+        }
+        if *wal_len > 32 && header_user_ver == 19 {
+            return Some(brerror::sync_conflict(ENGINE_RECOVERY_REFUSED_MSG.as_bytes()));
+        }
+    }
+    if shm == ShmKind::StaleIndex {
+        if no_db {
+            if *wal_len > 32 {
+                let wal_path = sidecar_of(db_path, "-wal");
+                if let Some(err) = validate_wal_frames_for_recovery(&wal_path, *wal_ps, *big_endian, header) {
+                    return Some(wrap_pending_inspection(true, &err));
+                }
+            }
+            let inner = format!("Database error: database is busy (recovery in progress). {WAL_RECOVERY_REMEDIATION}");
+            return Some(wrap_pending_inspection(true, &inner));
+        }
+        if *wal_len > 32 {
+            return Some(brerror::sync_conflict(ENGINE_RECOVERY_REFUSED_MSG.as_bytes()));
+        }
+    }
+    if shm == ShmKind::BusyRecovery {
+        let inner = format!("Database error: database is busy (recovery in progress). {WAL_RECOVERY_REMEDIATION}");
+        return Some(wrap_pending_inspection(no_db, &inner));
+    }
+    if shm == ShmKind::Healthy && *wal_len > 32 && check_shm_stale_read_mark(db_path) {
+        return Some(wrap_pending_inspection(no_db, "Database error: attempt to write a readonly database"));
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn jsonl_matches_metadata_hash(loaded: &LoadedSchema, jpath: &str) -> bool {
+    let Ok(bytes) = fs::read(jpath) else {
+        return false;
+    };
+    let disk_hash = store::file_hash(&bytes);
+    let Ok(rows) = read_metadata_values(loaded) else {
+        return false;
+    };
+    for (k, v) in rows.iter() {
+        if k == "jsonl_content_hash" {
+            if let Some(val) = v {
+                return val.as_bytes() == disk_hash.as_slice();
+            }
+            return false;
+        }
+    }
+    false
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_write_stage2_pages(
+    db_path: &Path,
+    jpath: &str,
+    loaded: &LoadedSchema,
+    has_jsonl: bool,
+    wal_len: u64,
+    add_issue_id: Option<&str>,
+) -> Option<BrError> {
+    if !has_jsonl {
+        return None;
+    }
+    // 2a. WAL cert checks
+    let cert_path = sidecar_of(db_path, "-wal-cert");
+    if let Some(cert_err) = diagnose_wal_cert_err(&cert_path, wal_len) {
+        return Some(auto_recovery_open_err(db_path, &cert_err));
+    }
+    // 2b. Freelist checks
+    if let Some(free_err) = validate_freelist(&loaded.db, &loaded.items) {
+        return Some(auto_recovery_open_err(db_path, &free_err));
+    }
+    // 2c. `metadata` table & `idx_metadata_key` B-tree checks
+    if let Some(mroot) = find_root(&loaded.items, "table", "metadata") {
+        if let Err(err) = read_table_btree(&loaded.db, mroot, false) {
+            return Some(auto_recovery_open_err(db_path, &err));
+        }
+    }
+    if let Some(ikroot) = find_root(&loaded.items, "index", "idx_metadata_key") {
+        if let Err(err) = read_index_btree(&loaded.db, ikroot) {
+            return Some(auto_recovery_open_err(db_path, &err));
+        }
+    }
+    // 2d. Runtime schema compatibility (extra index + stale witness)
+    if is_runtime_schema_incompatible(loaded) {
+        return Some(auto_recovery_open_err(
+            db_path,
+            "Configuration error: runtime schema remains incompatible after repair",
+        ));
+    }
+    // 2e. Table root pointing into sqlite_master leaf page (only when auto-import modifies `labels`)
+    if let Some(alias_err) = check_schema_page_alias(loaded) {
+        if !jsonl_matches_metadata_hash(loaded, jpath) {
+            return Some(auto_recovery_open_err(db_path, &alias_err));
+        }
+    }
+    // 2f. Stage 3: Post-write dirty-issue index check for `comments add`
+    if let Some(issue_id) = add_issue_id {
+        if let Some(droot) = find_root(&loaded.items, "index", "idx_dirty_issues_marked_at") {
+            if let Err(err) = read_index_btree(&loaded.db, droot) {
+                let warn = format!(
+                    "the dirty-issue markers could not be read before the rebuild ({err}); preservation of unflushed local state could not be established"
+                );
+                let inner = auto_recovery_refused(db_path, &warn);
+                let ctx = format!(
+                    "automatic database recovery failed after comment add write for issue '{issue_id}'; original write error: {err}"
+                );
+                return Some(brerror::with_context(ctx.as_bytes(), &inner));
+            }
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_write_schema_and_pages(
+    db_path: &Path,
+    name: &str,
+    jpath: &str,
+    head: &[u8],
+    no_db: bool,
+    has_jsonl: bool,
+    wf: &WalPreflight,
+    shm: ShmKind,
+    add_issue_id: Option<&str>,
+) -> Option<BrError> {
+    let wal_len = match wf {
+        WalPreflight::Valid { wal_len, .. } => *wal_len,
+        _ => 0,
+    };
+    // Stage 1: schema reload & sqlite_sequence (applies to BOTH no_db and !no_db!)
+    let loaded = match load_and_validate_schema(db_path) {
+        Ok(Some(l)) => l,
+        Ok(None) => return None,
+        Err(err) => return Some(wrap_pending_inspection(no_db, &err)),
+    };
+    // Stage 1b: pending sync-merge check via idx_metadata_key -> metadata
+    if find_root(&loaded.items, "table", "metadata").is_none() {
+        if u32_be(head, 60) == 19 {
+            return Some(wrap_pending_inspection(no_db, "Database error: no such table: metadata"));
+        }
+    } else {
+        if let Some(mroot) = find_root(&loaded.items, "table", "metadata") {
+            if sqlite::root_page_first_byte(&loaded.db, mroot) == Some(0x00) {
+                let err = format!(
+                    "Database error: internal error: OpenRead failed: could not open storage cursor on root page {mroot}"
+                );
+                return Some(wrap_pending_inspection(no_db, &err));
+            }
+        }
+        if let Some(ikroot) = find_root(&loaded.items, "index", "idx_metadata_key") {
+            if sqlite::root_page_first_byte(&loaded.db, ikroot) == Some(0x00) {
+                let err = format!(
+                    "Database error: internal error: OpenRead failed: could not open storage cursor on root page {ikroot}"
+                );
+                return Some(wrap_pending_inspection(no_db, &err));
+            }
+        }
+        let idx_has = idx_metadata_has_pending_key(&loaded);
+        match read_metadata_values(&loaded) {
+            Ok(rows) => {
+                if let Some(err) = diagnose_pending_rows(&rows, no_db) {
+                    return Some(err);
+                }
+            }
+            Err(err) => {
+                if idx_has {
+                    return Some(wrap_pending_inspection(no_db, &err));
+                }
+            }
+        }
+    }
+    // Stage 2 & 3: writable open recovery checks (only when !no_db)
+    if !no_db {
+        if let Some(err) = diagnose_write_stage2_pages(db_path, jpath, &loaded, has_jsonl, wal_len, add_issue_id) {
+            return Some(err);
+        }
+    }
+    // Fallback BusyRecovery when WAL >= 32 and SHM exists and `store::opened` failed on index
+    if wal_len >= 32 && shm == ShmKind::Healthy && store::opened(name, true, false) == store::Opened::Shut {
+        let inner = format!("Database error: database is busy (recovery in progress). {WAL_RECOVERY_REMEDIATION}");
+        return Some(wrap_pending_inspection(no_db, &inner));
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_write_conflict(
+    name: &str,
+    jpath: &str,
+    no_db: bool,
+    add_issue_id: Option<&str>,
+    now: Option<write::Moment>,
+) -> Option<BrError> {
+    let db_path = canonical_db_path(name);
+    let has_jsonl = is_regular_file_path(Path::new(jpath));
+    let db_meta = match fs::symlink_metadata(&db_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return diagnose_write_missing(&db_path, no_db),
+        Err(_) => return None,
+    };
+    if db_meta.file_type().is_symlink() || !db_meta.is_file() {
+        return None;
+    }
+    let db_len = db_meta.len();
+    let head = read_prefix(&db_path, 100).unwrap_or_default();
+    if !has_sqlite_magic(&head) {
+        return diagnose_write_non_sqlite(&db_path, db_len, no_db, has_jsonl);
+    }
+    if let Some(ns_msg) = unsafe_namespace_sidecar_msg(&db_path) {
+        let inner = format!("Sync conflict: {ns_msg}");
+        return Some(wrap_pending_inspection(no_db, &inner));
+    }
+    if db_len < 100 {
+        let inner = format!("Sync conflict: {PENDING_SCHEMA_MISSING_MSG}");
+        return Some(wrap_pending_inspection(no_db, &inner));
+    }
+    if let Some(bad_path) = namespace_cannot_open_path(&db_path) {
+        let inner = format!("Database error: unable to open database file: '{}'", bad_path.display());
+        return Some(wrap_pending_inspection(no_db, &inner));
+    }
+    if head.len() < 100 {
+        return None;
+    }
+    if let Some(inner) = diagnose_sqlite_header_inner(&head) {
+        return Some(wrap_pending_inspection(no_db, &inner));
+    }
+    if let Some(inner) = diagnose_journal_inner(&db_path) {
+        return Some(wrap_pending_inspection(no_db, &inner));
+    }
+    let wf = scan_wal_preflight(&db_path);
+    let shm = classify_shm(&db_path, &wf);
+    if let Some(err) = diagnose_write_wal_shm(&db_path, name, &head, no_db, has_jsonl, &wf, shm, now) {
+        return Some(err);
+    }
+    diagnose_write_schema_and_pages(&db_path, name, jpath, &head, no_db, has_jsonl, &wf, shm, add_issue_id)
+}
+
+// ---- Read conflict diagnostics (short functions)
+
+#[unconfined]
+#[partial]
+fn diagnose_id_collision(db_path: &Path, file: Option<&[u8]>) -> Option<BrError> {
+    let bytes = file?;
+    let jsonl_issues = beads_rattle::fast::read(bytes).ok()?;
+    let doc = read_doctor_db(db_path)?;
+    let db_rows = find_table(&doc, "issues")?;
+    let mut ji = 0usize;
+    while ji < jsonl_issues.len() {
+        let Some(j_it) = jsonl_issues.get(ji) else {
+            break;
+        };
+        ji = ji.saturating_add(1);
+        if j_it.wisp {
+            continue;
+        }
+        let Ok(j_id) = std::str::from_utf8(&j_it.id) else {
+            continue;
+        };
+        let Ok(inc_shown) = std::str::from_utf8(&j_it.created.shown) else {
+            continue;
+        };
+        let inc_norm = match inc_shown.strip_suffix('Z') {
+            Some(prefix) => format!("{prefix}+00:00"),
+            None => inc_shown.to_string(),
+        };
+        let mut ri = 0usize;
+        while ri < db_rows.len() {
+            if let Some(row) = db_rows.get(ri) {
+                let row_id = match row.values.get(0) {
+                    Some(crate::store::doctor::RawVal::Text(b)) => std::str::from_utf8(b).ok(),
+                    _ => None,
+                };
+                if row_id == Some(j_id) {
+                    if let Some(crate::store::doctor::RawVal::Text(cb)) = row.values.get(13) {
+                        if let Ok(local_raw) = std::str::from_utf8(cb) {
+                            let loc_norm = match local_raw.strip_suffix('Z') {
+                                Some(prefix) => format!("{prefix}+00:00"),
+                                None => local_raw.to_string(),
+                            };
+                            if inc_norm != loc_norm {
+                                let msg = format!(
+                                    "ID collision: JSONL issue {j_id} (created {inc_norm}) is a different issue than local {j_id} (created {loc_norm}), \
+                                     and the JSONL does not contain the local one. Importing would discard one of them; run `br sync --merge` to keep both."
+                                );
+                                return Some(brerror::sync_conflict(msg.as_bytes()));
+                            }
+                        }
+                    }
+                }
+            }
+            ri = ri.saturating_add(1);
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_show_ooo_divergence(loaded: &LoadedSchema, show_ids: &[Vec<u8>], file: Option<&[u8]>) -> Option<BrError> {
+    let bytes = file?;
+    if !issues_tree_out_of_order(loaded) {
+        return None;
+    }
+    let jsonl_issues = beads_rattle::fast::read(bytes).ok()?;
+    let mut i = 0usize;
+    while i < show_ids.len() {
+        if let Some(id) = show_ids.get(i) {
+            let low = lowered(id);
+            let mut k = 0usize;
+            while k < jsonl_issues.len() {
+                if let Some(x) = jsonl_issues.get(k) {
+                    if !x.wisp && is_same(&lowered(&x.id), &low) {
+                        let id_str = String::from_utf8_lossy(id);
+                        let msg = format!(
+                            "Database/JSONL divergence: issue {id_str} exists in JSONL but is not addressable in SQLite; \
+                             refusing a false missing-issue result. Run `br doctor --repair` against a preserved workspace copy before trusting database-backed reads"
+                        );
+                        return Some(brerror::sync_conflict(msg.as_bytes()));
+                    }
+                }
+                k = k.saturating_add(1);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_read_non_sqlite(
+    db_path: &Path,
+    db_len: u64,
+    is_sqlite: bool,
+    has_jsonl: bool,
+    emit_warning: bool,
+    json_mode: bool,
+) -> Option<BrError> {
+    let wf = scan_wal_preflight(db_path);
+    let shm = classify_shm(db_path, &wf);
+    // Stale SHM with frames fails before advisory pending-merge warning!
+    if let WalPreflight::Valid { wal_len, .. } = &wf {
+        if *wal_len > 32 && shm == ShmKind::StaleIndex {
+            return Some(brerror::sync_conflict(ENGINE_RECOVERY_REFUSED_MSG.as_bytes()));
+        }
+    }
+    let warn_err = format!(
+        "Sync conflict: Pending sync-merge state is unknown because database '{}' does not have the current supported schema",
+        db_path.display()
+    );
+    if is_sqlite && db_len < 100 {
+        if emit_warning {
+            emit_inspection_warning(&warn_err, json_mode);
+        }
+        return Some(brerror::sync_conflict(PENDING_SCHEMA_MISSING_MSG.as_bytes()));
+    }
+    if let Some(msg) = wal_preflight_conflict_msg(&wf) {
+        if emit_warning {
+            emit_inspection_warning(&warn_err, json_mode);
+        }
+        return Some(brerror::sync_conflict(msg.as_bytes()));
+    }
+    if matches!(wf, WalPreflight::Valid { has_committed_frames: true, .. }) {
+        if emit_warning {
+            emit_inspection_warning(&warn_err, json_mode);
+        }
+        return Some(brerror::sync_conflict(WRITABLE_WAL_NO_HEADER_MSG.as_bytes()));
+    }
+    if !has_jsonl {
+        return None;
+    }
+    if emit_warning {
+        emit_inspection_warning(&warn_err, json_mode);
+    }
+    if db_len < 100 {
+        let open_err = format!(
+            "Database error: database disk image is malformed: database file too small for header: {db_len} bytes (< 100)"
+        );
+        return Some(auto_recovery_open_err(db_path, &open_err));
+    }
+    Some(auto_recovery_open_err(
+        db_path,
+        "Database error: database disk image is malformed: invalid database header: invalid database header magic",
+    ))
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_read_sqlite(
+    db_path: &Path,
+    head: &[u8],
+    file: Option<&[u8]>,
+    has_jsonl: bool,
+    read_only_open: bool,
+    show_ids: Option<&[Vec<u8>]>,
+    now: Option<write::Moment>,
+) -> Option<BrError> {
+    let write_ver = byte_at(head, 18);
+    let read_ver = byte_at(head, 19);
+    if has_jsonl && read_ver <= 2 && !((write_ver == 1 && read_ver == 1) || (write_ver == 2 && read_ver == 2)) {
+        let open_err = format!(
+            "Database error: database disk image is malformed: database header has incompatible file-format versions: write={write_ver}, read={read_ver}"
+        );
+        return Some(auto_recovery_open_err(db_path, &open_err));
+    }
+    let wf = scan_wal_preflight(db_path);
+    if let WalPreflight::InvalidVersion(_) = &wf {
+        let wal_path = sidecar_of(db_path, "-wal");
+        if let Ok(wb) = read_prefix(&wal_path, 32) {
+            if wb.len() == 32 {
+                let be = u32_be(&wb, 0) == 0x377f_0683;
+                if wal_checksum(wb.get(..24).unwrap_or(&[]), 0, 0, be) == (u32_be(&wb, 24), u32_be(&wb, 28)) {
+                    return None;
+                }
+            }
+        }
+    }
+    if let Some(msg) = wal_preflight_conflict_msg(&wf) {
+        return Some(brerror::sync_conflict(msg.as_bytes()));
+    }
+    let shm = classify_shm(db_path, &wf);
+    let mut wal_len = 0u64;
+    if let WalPreflight::Valid { wal_len: wl, page_size: wal_ps, .. } = &wf {
+        wal_len = *wl;
+        let enc_ps = u16_be(head, 16);
+        let db_ps = if enc_ps == 1 { 65_536u32 } else { enc_ps as u32 };
+        if !read_only_open && *wl == 32 && *wal_ps != db_ps && matches!(shm, ShmKind::Absent | ShmKind::StaleIndex) {
+            return Some(private_recovery_wal_ps_err(db_path, now));
+        }
+        if !read_only_open && *wl > 32 && matches!(shm, ShmKind::Absent | ShmKind::StaleIndex) {
+            return Some(brerror::sync_conflict(ENGINE_RECOVERY_REFUSED_MSG.as_bytes()));
+        }
+    }
+    if has_jsonl && !read_only_open {
+        let cert_path = sidecar_of(db_path, "-wal-cert");
+        if let Some(cert_err) = diagnose_wal_cert_err(&cert_path, wal_len) {
+            return Some(auto_recovery_open_err(db_path, &cert_err));
+        }
+    }
+    if let Ok(Some(loaded)) = load_and_validate_schema(db_path) {
+        if has_jsonl && !read_only_open {
+            if let Some(free_err) = validate_freelist(&loaded.db, &loaded.items) {
+                return Some(auto_recovery_open_err(db_path, &free_err));
+            }
+        }
+        if has_jsonl && is_runtime_schema_incompatible(&loaded) {
+            return Some(auto_recovery_open_err(
+                db_path,
+                "Configuration error: runtime schema remains incompatible after repair",
+            ));
+        }
+        if let Some(ids) = show_ids {
+            if let Some(err) = diagnose_show_ooo_divergence(&loaded, ids, file) {
+                return Some(err);
+            }
+        }
+    }
+    diagnose_id_collision(db_path, file)
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_read_conflict(
+    name: &str,
+    jsonl_path: &Path,
+    file: Option<&[u8]>,
+    emit_warning: bool,
+    json_mode: bool,
+    read_only_open: bool,
+    show_ids: Option<&[Vec<u8>]>,
+    now: Option<write::Moment>,
+) -> Option<BrError> {
+    let db_path = canonical_db_path(name);
+    let has_jsonl = file.is_some() || is_regular_file_path(jsonl_path);
+    let db_meta = match fs::symlink_metadata(&db_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return diagnose_write_missing(&db_path, false),
+        Err(_) => return None,
+    };
+    if db_meta.file_type().is_symlink() || !db_meta.is_file() {
+        return None;
+    }
+    let db_len = db_meta.len();
+    let head = read_prefix(&db_path, 100).unwrap_or_default();
+    let is_sqlite = has_sqlite_magic(&head);
+    if let Some(ns_msg) = unsafe_namespace_sidecar_msg(&db_path) {
+        if emit_warning {
+            let warn_err = format!("Sync conflict: {ns_msg}");
+            emit_inspection_warning(&warn_err, json_mode);
+        }
+        return Some(brerror::sync_conflict(ns_msg.as_bytes()));
+    }
+    if db_len < 100 || !is_sqlite {
+        return diagnose_read_non_sqlite(&db_path, db_len, is_sqlite, has_jsonl, emit_warning, json_mode);
+    }
+    if head.len() < 100 {
+        return None;
+    }
+    diagnose_read_sqlite(&db_path, &head, file, has_jsonl, read_only_open, show_ids, now)
+}
+
+// ---- Public entry points called by unified `doctordb` reporters & refusal sites
+
+#[unconfined]
+#[partial]
+pub(crate) fn try_write_conflict(
+    name: &str,
+    jpath: &str,
+    no_db: bool,
+    add_issue_id: Option<&str>,
+    now: Option<write::Moment>,
+) -> Option<BrError> {
+    diagnose_write_conflict(name, jpath, no_db, add_issue_id, now)
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn try_read_conflict_report(
+    db_name: &str,
+    jsonl_path: &Path,
+    file: Option<&[u8]>,
+    emit_warning: bool,
+    json_mode: bool,
+    read_only_open: bool,
+    show_ids: Option<&[Vec<u8>]>,
+    now: Option<write::Moment>,
+) -> Option<u8> {
+    if let Some(err) = diagnose_read_conflict(db_name, jsonl_path, file, emit_warning, json_mode, read_only_open, show_ids, now) {
+        return Some(brerror::report(&err, json_mode, is_color_mode()));
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn try_show_seek_divergence(
+    it: &Asked,
+    db_name: Option<&str>,
+    id: &[u8],
+    disk_file: Option<&[u8]>,
+) -> Option<u8> {
+    if it.no_db {
+        return None;
+    }
+    let name = db_name?;
+    let db_path = canonical_db_path(name);
+    let Ok(Some(loaded)) = load_and_validate_schema(&db_path) else {
+        return None;
+    };
+    let ids = vec![id.to_vec()];
+    if let Some(err) = diagnose_show_ooo_divergence(&loaded, &ids, disk_file) {
+        return Some(brerror::report(&err, it.err_json, is_color_mode()));
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn check_schema_alias_db_err(name: &str) -> Option<BrError> {
+    let db_path = canonical_db_path(name);
+    let Ok(Some(loaded)) = load_and_validate_schema(&db_path) else {
+        return None;
+    };
+    let msg = check_schema_page_alias(&loaded)?;
+    let trimmed = msg.strip_prefix("Database error: ").unwrap_or(msg.as_str());
+    Some(brerror::database(trimmed.as_bytes()))
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn report_comment_add_tombstone_recovery_err(
+    db_name: &str,
+    issue_id: &[u8],
+    orig_msg: &[u8],
+    json_mode: bool,
+) -> u8 {
+    let db_path = canonical_db_path(db_name);
+    let orig = String::from_utf8_lossy(orig_msg);
+    let warn = format!(
+        "the tombstone issue IDs could not be read before the rebuild ({orig}); preservation of unflushed local state could not be established"
+    );
+    let inner = auto_recovery_refused(&db_path, &warn);
+    let ctx = format!(
+        "automatic database recovery failed after comment add write for issue '{}'; original write error: {orig}",
+        String::from_utf8_lossy(issue_id)
+    );
+    let wrapped = brerror::with_context(ctx.as_bytes(), &inner);
+    brerror::report(&wrapped, json_mode, is_color_mode())
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn report_write_refusal(it: &Asked, jpath: &str, _is_flush: bool, fallback: &str) -> u8 {
+    let json_mode = is_json_mode(it);
+    let add_id_owned = if it.command == Some(Command::Add) {
+        match it.ids.first() {
+            Some(b) => Some(String::from_utf8_lossy(b).into_owned()),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let name = match setup::database_name() {
+        Some(n) => n,
+        None => "beads.db".to_string(),
+    };
+    if let Some(err) = diagnose_write_conflict(name.as_str(), jpath, it.no_db, add_id_owned.as_deref(), it.now) {
+        return brerror::report(&err, json_mode, is_color_mode());
+    }
+    fail(fallback, 7)
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn report_write_refusal_raw(
+    json_mode: bool,
+    no_db: bool,
+    _is_flush: bool,
+    jpath: &str,
+    now: Option<write::Moment>,
+    fallback: &str,
+) -> u8 {
+    let name = match setup::database_name() {
+        Some(n) => n,
+        None => "beads.db".to_string(),
+    };
+    if let Some(err) = diagnose_write_conflict(name.as_str(), jpath, no_db, None, now) {
+        return brerror::report(&err, json_mode, is_color_mode());
+    }
+    fail(fallback, 7)
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn report_read_refusal(
+    it: &Asked,
+    db_name: &str,
+    jsonl_path: &Path,
+    file: Option<&[u8]>,
+    emit_warning: bool,
+    fallback: &str,
+) -> u8 {
+    let json_mode = is_json_mode(it);
+    let read_only_open = (it.is_fixed && it.no_flush) || it.command == Some(Command::Standing);
+    let show_ids = if it.command == Some(Command::Show) { Some(it.ids.as_slice()) } else { None };
+    if let Some(err) = diagnose_read_conflict(db_name, jsonl_path, file, emit_warning, json_mode, read_only_open, show_ids, it.now) {
+        return brerror::report(&err, json_mode, is_color_mode());
+    }
+    fail(fallback, 7)
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn report_read_refusal_raw(
+    db_name: &str,
+    jsonl_path: &Path,
+    file: Option<&[u8]>,
+    json_mode: bool,
+    emit_warning: bool,
+    fallback: &str,
+) -> u8 {
+    if let Some(err) = diagnose_read_conflict(db_name, jsonl_path, file, emit_warning, json_mode, false, None, None) {
+        return brerror::report(&err, json_mode, is_color_mode());
+    }
+    fail(fallback, 7)
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn report_show_divergence(it: &Asked, ids: &[Vec<u8>], disk_file: Option<&[u8]>, db_text: &[u8]) -> Option<u8> {
+    if it.no_db {
+        return None;
+    }
+    let bytes = disk_file?;
+    let jsonl_issues = beads_rattle::fast::read(bytes).ok()?;
+    let db_issues = beads_rattle::fast::read(db_text).ok()?;
+    let mut i = 0usize;
+    while i < ids.len() {
+        if let Some(id) = ids.get(i) {
+            let low = lowered(id);
+            let mut in_jsonl = false;
+            let mut k = 0usize;
+            while k < jsonl_issues.len() {
+                if let Some(x) = jsonl_issues.get(k) {
+                    if is_same(&lowered(&x.id), &low) {
+                        in_jsonl = true;
+                        break;
+                    }
+                }
+                k = k.saturating_add(1);
+            }
+            let mut in_db = false;
+            let mut m = 0usize;
+            while m < db_issues.len() {
+                if let Some(x) = db_issues.get(m) {
+                    if !x.wisp && is_same(&lowered(&x.id), &low) {
+                        in_db = true;
+                        break;
+                    }
+                }
+                m = m.saturating_add(1);
+            }
+            if in_jsonl && !in_db {
+                let id_str = String::from_utf8_lossy(id);
+                let msg = format!(
+                    "Database/JSONL divergence: issue {id_str} exists in JSONL but is not addressable in SQLite; \
+                     refusing a false missing-issue result. Run `br doctor --repair` against a preserved workspace copy before trusting database-backed reads"
+                );
+                let err = brerror::sync_conflict(msg.as_bytes());
+                return Some(brerror::report(&err, is_json_mode(it), is_color_mode()));
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
