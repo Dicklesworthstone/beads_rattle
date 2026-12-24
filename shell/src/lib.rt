@@ -71,6 +71,8 @@ mod gitread;
 mod dbpath;
 // modules of slice 24: doctor-db
 pub mod doctordb;
+// modules of slice 40: db-made (round 2)
+mod dbmade;
 // modules of slice 32: tty-panels
 pub mod panels;
 // modules of slice 36: damaged-rest
@@ -254,6 +256,7 @@ pub(crate) struct Asked {
     file: Option<String>,
     author: Option<Vec<u8>>,
     actor: Option<Vec<u8>>,
+    harness: Option<Vec<u8>>,
     quiet: bool,
     no_color: bool,
     lock_timeout: Option<u64>,
@@ -315,6 +318,13 @@ pub(crate) struct Asked {
     has_ext_ref: bool,
     has_parent_update: bool,
     has_nonempty_ext_ref: bool,
+    /// Whether the command refuses an unusable configured `issue_prefix` (`issue_prefix: ''` in config.yaml) with a database it can
+    /// open: `br` checks it only where the command loads its merged configuration. `list` and `search` do so as text alone, `ready` and
+    /// `blocked` as text or CSV (and on what isn't ported here: `ready --assignee ""`, `--parent`, external dependencies), `show`,
+    /// `comments`, `dep`, `graph`, `epic`, `orphans` and `audit` always, and `count`, `stale`, `lint`, `query list`, `label list-all`,
+    /// `changelog` never; a module sets it false where `br` doesn't check (the 48 reads of `readmap.sh` on add_db_clean_no_prefix's
+    /// state, 2026-12-24).
+    prefix_checked: bool,
 }
 
 /// The parts of a list between commas.
@@ -399,6 +409,7 @@ fn asked(found: &Line) -> Result<Asked, u8> {
         file: None,
         author: None,
         actor: None,
+        harness: None,
         quiet: false,
         no_color: false,
         lock_timeout: None,
@@ -481,6 +492,7 @@ fn asked(found: &Line) -> Result<Asked, u8> {
         has_ext_ref: false,
         has_parent_update: false,
         has_nonempty_ext_ref: false,
+        prefix_checked: true,
     };
     let is_creation = command == Command::Create;
     let is_link = command == Command::Link || command == Command::Unlink;
@@ -512,6 +524,8 @@ fn asked(found: &Line) -> Result<Asked, u8> {
             Key::Shown => {
                 if opt.name == "--stats" {
                     it.stats = true;
+                } else if opt.name == "--harness" {
+                    it.harness = Some(value.into_bytes());
                 }
             }
             Key::Jsonl => it.path = Some(value),
@@ -711,6 +725,13 @@ fn asked(found: &Line) -> Result<Asked, u8> {
         }
         it.silent = !it.json && !it.toon && it.quiet;
     }
+    // `list` and `search` load their merged configuration (and so check the prefix) for text alone. The port's `ready` and `blocked`
+    // are br's with --no-db (the oracle's WITHOUT_DATABASE), which makes its database from the file and checks it in each format
+    // (setup_list_prefix_db_ready_json); br's own `ready --json` beside a database doesn't
+    let is_csv = !it.json && !it.toon && format.as_deref() == Some("csv");
+    if command == Command::List || command == Command::Search {
+        it.prefix_checked = !it.json && !it.toon && !is_csv;
+    }
     if command == Command::Flush {
         if flushes == stands || it.workers == Some(0) || (flushes && it.force) {
             // S15.1. `br` fails on the first two, and with --force it writes the file (DISC-027).
@@ -774,6 +795,7 @@ pub(crate) fn is_db_hidden() -> bool {
 #[partial]
 pub(crate) fn creation_config(
     state: Option<&store::State>,
+    kind_given: bool,
 ) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>, u8, u8, u128), (Option<brerror::BrError>, &'static str)> {
     let db_rows = match state {
         Some(st) if !(st.olds.is_some() || st.is_replaced || st.has_dup_config || st.is_empty_db) => {
@@ -797,7 +819,22 @@ pub(crate) fn creation_config(
     let def_type = match &cfg.default_type {
         Some(raw) => match beads_rattle::setup_more::validate_default_type(raw) {
             Some(valid) => Some(valid),
-            None => return Err((None, "error: invalid default_type in configuration\n")),
+            None => {
+                // A custom type longer than 50 characters, where the new issue takes it (no --type): br makes the issue, and its
+                // check of the issue refuses it (br-src src/validation/mod.rs `validate_custom_issue_type`; review_cfg_type_51_fail)
+                let t = write::trimmed(raw);
+                let long = match std::str::from_utf8(t) {
+                    Ok(s) => !s.contains('\0') && 50 < s.chars().count(),
+                    Err(_) => false,
+                };
+                if long && !kind_given {
+                    return Err((
+                        Some(brerror::validation(b"issue_type", b"custom issue type exceeds 50 characters")),
+                        "error: invalid default_type in configuration\n",
+                    ));
+                }
+                return Err((None, "error: invalid default_type in configuration\n"));
+            }
         },
         None => None,
     };
@@ -1107,6 +1144,8 @@ fn opened_from_inner(it: &mut Asked, start: &Path, wrong: Option<Wrong>, emit_he
             }
         }
     }
+    // The storage is open: br loaded the policy with it, and warns of the keys it ignores (link_policy, reopen_policy)
+    crate::examining::warn_policy_unknown_keys();
     Ok(Opened {
         locks,
         text,
@@ -1175,7 +1214,12 @@ fn commit_deferred_db(it: &Asked, opened: &Opened, target_jsonl: &[u8], id: &[u8
     }
     // Slice 69: the dependencies of a created issue keep the order of its command line
     let dep_order = created_dep_order(it, target_jsonl);
-    if !sqlwrite::apply_deferred_mutation_full(
+    // A comment this write added has br's CURRENT_TIMESTAMP form here too, as on the flushed path (add_db_collided)
+    let (own_above, rewritten) = match &opened.plan {
+        Some(plan) => (Some(plan.max_comment_id.max(plan.counter)), plan.rewritten.clone()),
+        None => comment_date_basis(it, opened),
+    };
+    if !sqlwrite::apply_deferred_mutation_full_ex(
         opened.locks.state.as_ref(),
         &opened.text,
         &opened.disk,
@@ -1189,6 +1233,8 @@ fn commit_deferred_db(it: &Asked, opened: &Opened, target_jsonl: &[u8], id: &[u8
         false,
         &now_db,
         cfg_prefix.as_deref(),
+        own_above,
+        &rewritten,
     ) {
         return Err(fail("error: could not write deferred mutation to .beads/beads.db\n", 7));
     }
@@ -1324,11 +1370,98 @@ fn created_dep_order(it: &Asked, db_jsonl: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
     order
 }
 
+/// The text a flushed write's database is made from: the new file, and each issue that only the database had, which neither the
+/// file before the write nor the new one has, as the database's rows give it. br's import keeps such an issue, its export leaves
+/// it out of the file, and the database it writes still has it, with its links (add_db_lived_agreed_less: a-5, a link of which
+/// gave a-1 a dependent in br's next `list`; the port's database had lost a-5). Ids that the file had before and lost
+/// (another prefix, a purge) aren't kept.
+#[unconfined]
+#[partial]
+fn with_db_only(state: &store::State, disk: &[u8], file: &[u8], no_import: bool) -> Vec<u8> {
+    let mut out = file.to_vec();
+    let Some(Source::Rows(merged, _)) = store::merge::source(state, Some(disk), store::Use::Write, no_import) else {
+        return out;
+    };
+    let mut known: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    for text in [disk, file].iter() {
+        if let Ok(all) = beads_rattle::fast::read(text) {
+            for one in all.iter() {
+                known.insert(one.id.clone());
+            }
+        }
+    }
+    for line in merged.split(|&b| b == 10) {
+        let Ok(rows) = beads_rattle::fast::read(line) else {
+            continue;
+        };
+        let Some(first) = rows.first() else {
+            continue;
+        };
+        if known.contains(&first.id) {
+            continue;
+        }
+        if !out.is_empty() && out.last().copied() != Some(10) {
+            out.push(10);
+        }
+        out.extend_from_slice(line);
+        out.push(10);
+    }
+    out
+}
+
+/// For the sync after a write that needed no write plan: the plan that the database and the file before the write give
+/// (`dbread::prepare_write`, with br's auto-import where it runs), whose count of comments and set of issues stored again say
+/// in which form br leaves each comment's date (`sqlwrite::apply_flushed_source_paths_ordered_ex`). Where none can be made,
+/// the dates stay as they were.
+#[unconfined]
+#[partial]
+fn comment_date_basis(it: &Asked, opened: &Opened) -> (Option<u64>, std::collections::HashSet<Vec<u8>>) {
+    let Some(state) = opened.locks.state.as_ref() else {
+        return (jsonl_comment_basis(&opened.text), std::collections::HashSet::new());
+    };
+    match dbread::prepare_write(state, &opened.disk, opened.had_file, it.no_import, &opened.clock, setup::retention_days()) {
+        Some(plan) => (Some(plan.max_comment_id.max(plan.counter)), plan.rewritten),
+        // A database br makes again from the file (a schema of another version: add_db_head_schema_0): its comments are the
+        // file's, and the write's come after them
+        None => (jsonl_comment_basis(&opened.text), std::collections::HashSet::new()),
+    }
+}
+
+/// The highest comment id in `text`, the file a write starts from: a comment above it is the write's. None where the file
+/// doesn't parse, or a comment has no id of its own (the import numbers it, and this doesn't follow that).
+#[unconfined]
+#[partial]
+fn jsonl_comment_basis(text: &[u8]) -> Option<u64> {
+    let issues = syncrest::parse_rich_jsonl(text)?;
+    let mut max = 0u64;
+    for issue in issues.values() {
+        for c in issue.comments.iter() {
+            let id = u64::try_from(c.id).ok().filter(|n| *n > 0)?;
+            max = max.max(id);
+        }
+    }
+    Some(max)
+}
+
 /// The last steps: the history and the file, if there is a new one, then `last-touched`, and the answer.
 #[unconfined]
 #[partial]
 fn finished(it: &Asked, opened: &mut Opened, file: Option<&[u8]>, id: &[u8], out: &[u8]) -> u8 {
+    finished_db(it, opened, file, id, out, None)
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn finished_db(
+    it: &Asked,
+    opened: &mut Opened,
+    file: Option<&[u8]>,
+    id: &[u8],
+    out: &[u8],
+    extra: Option<&dbmade::Extra>,
+) -> u8 {
     let mut final_out = out.to_vec();
+    let is_fresh_db = !it.no_db && opened.locks.state.is_none() && opened.plan.is_none();
     let is_dry_create = it.command == Some(Command::Create) && it.is_dry;
     let sync_shut = !it.no_db && !it.no_flush && file.is_some() && !write::open_sync_lock();
     if (it.no_flush || sync_shut) && !it.no_db {
@@ -1340,7 +1473,18 @@ fn finished(it: &Asked, opened: &mut Opened, file: Option<&[u8]>, id: &[u8], out
         } else {
             file.map(|bytes| bytes.to_vec())
         };
-        if !is_dry_create {
+        if is_fresh_db {
+            if !dbmade::persist_new_db(
+                it,
+                opened,
+                if is_dry_create { None } else { effective_file.as_deref() },
+                id,
+                if is_dry_create { None } else { extra },
+                false,
+            ) {
+                return fail("error: could not write deferred mutation to .beads/beads.db\n", 7);
+            }
+        } else if !is_dry_create {
             if let Some(raw_new_file) = effective_file.as_deref() {
                 let clean_new = dbread::strip_dummy(raw_new_file, opened.dummy_id.as_deref());
                 let new_file = clean_new.as_slice();
@@ -1364,6 +1508,10 @@ fn finished(it: &Asked, opened: &mut Opened, file: Option<&[u8]>, id: &[u8], out
     } else if opened.plan.is_some() {
         let is_add_json = it.command == Some(Command::Add) && (it.json || it.toon);
         let is_eph = it.command == Some(Command::Create) && it.is_ephemeral && !it.no_db;
+        let (plan_max_comment, plan_rewritten) = match &opened.plan {
+            Some(plan) => (plan.max_comment_id.max(plan.counter), plan.rewritten.clone()),
+            None => (0, std::collections::HashSet::new()),
+        };
         let (plan_has_disk, plan_null_orig, shifted_file, needs_lock, outcome) = {
             let Some(plan) = &opened.plan else {
                 return fail(AHEAD, 7);
@@ -1386,6 +1534,7 @@ fn finished(it: &Asked, opened: &mut Opened, file: Option<&[u8]>, id: &[u8], out
         };
         let mut deferred_db_wrote = false;
         let mut flushed_disk: Option<Vec<u8>> = None;
+        let export_declined = matches!(outcome, dbread::FlushOutcome::Skipped | dbread::FlushOutcome::BackupOnly);
         match outcome {
             dbread::FlushOutcome::Write(new_bytes) => {
                 let wait = it.lock_timeout.unwrap_or(30000);
@@ -1460,19 +1609,29 @@ fn finished(it: &Asked, opened: &mut Opened, file: Option<&[u8]>, id: &[u8], out
                 }
             }
         }
+        // br writes the database before it exports: an export that declines (a guard of the file, a stale database) leaves the
+        // write in the database with its rows dirty, as `--no-auto-flush` does (slice 89: `comments add --no-auto-import`
+        // beside a file the database is older than; br's warning, which names the guard, the port doesn't print yet)
+        if export_declined && !deferred_db_wrote && !it.no_db && !is_dry_create {
+            let target_jsonl = shifted_file.as_deref().unwrap_or(&opened.text);
+            if let Err(code) = commit_deferred_db(it, opened, target_jsonl, id) {
+                return code;
+            }
+            deferred_db_wrote = true;
+        }
         if !deferred_db_wrote && !it.no_db && !is_dry_create {
             if let (Some(raw_db_jsonl), Some(now_db)) = (shifted_file.as_deref(), write::stamp_of(opened.at)) {
                 let clean_db = dbread::strip_dummy(raw_db_jsonl, opened.dummy_id.as_deref());
                 let db_jsonl = clean_db.as_slice();
                 let (target_ids, path_update) = source_path_mutation(it, &opened.text, db_jsonl, id);
-                // Slice 68: a `reopen` that flushed syncs a live database too (its rows as the file says)
-                let live_reopen_sync = it.command == Some(Command::Reopen)
-                    && flushed_disk.is_some()
-                    && opened
-                        .locks
-                        .state
-                        .as_ref()
-                        .is_some_and(|s| !store::is_replaced(s) && s.olds.is_none() && !s.is_empty_db);
+                // A write that flushed syncs a live database too (its rows as the file says). Slice 68 did it for `reopen`; br
+                // writes the database before it exports, after every write, and the next read takes the database whenever its row
+                // is as new as the file's: 445 writes of dbafter read the row the write had left (slice 89)
+                // An empty database file too: br opens it as a new database, makes its schema and writes the issues there
+                // (add_db_nothing_wal_gone; the reads after import nothing more and find them). And one of an older schema, or
+                // replaced: br makes it new from the file (its backup in .br_recovery) before the write, and writes there
+                // (add_db_head_schema_0, add_db_aged_*: the next `show` had the database's own comment dates, from before)
+                let live_reopen_sync = flushed_disk.is_some() && opened.locks.state.is_some();
                 if path_update.is_some() || plan_null_orig || live_reopen_sync {
                     let disk_after = match flushed_disk.as_deref() {
                         Some(b) => b,
@@ -1485,7 +1644,9 @@ fn finished(it: &Asked, opened: &mut Opened, file: Option<&[u8]>, id: &[u8], out
                         db_jsonl,
                     );
                     let dep_order = created_dep_order(it, db_jsonl);
-                    let _ = sqlwrite::apply_flushed_source_paths_ordered(
+                    // The comments this write made (numbered above all the database had counted) have br's
+                    // `CURRENT_TIMESTAMP` form, and those of an issue the auto-import stored again the import's form
+                    let _ = sqlwrite::apply_flushed_source_paths_ordered_ex(
                         opened.locks.state.as_ref(),
                         db_jsonl,
                         disk_after,
@@ -1496,6 +1657,9 @@ fn finished(it: &Asked, opened: &mut Opened, file: Option<&[u8]>, id: &[u8], out
                         false,
                         &now_db,
                         cfg_prefix.as_deref(),
+                        Some(plan_max_comment),
+                        &plan_rewritten,
+                        Some(opened.disk.as_slice()),
                     );
                 }
             }
@@ -1503,63 +1667,86 @@ fn finished(it: &Asked, opened: &mut Opened, file: Option<&[u8]>, id: &[u8], out
     } else if let Some(file) = file {
         let wait = it.lock_timeout.unwrap_or(30000);
         let lock_ok = write::file_locked_at(&mut opened.locks, wait, &opened.disk, opened.jsonl.as_str());
-        let unchanged_on_disk = !it.no_db && opened.had_file && is_same(file, &opened.disk);
-        let mut write_ok = lock_ok;
-        if lock_ok && !unchanged_on_disk {
-            let backed = if opened.had_file { write::back_up_at(opened.at, &opened.disk, opened.jsonl.as_str()) } else { true };
-            write_ok = backed && write::replace_at(file, opened.jsonl.as_str());
-        }
-        let mut deferred_db_wrote = false;
-        if !write_ok {
-            if !it.no_db {
-                if let Err(code) = commit_deferred_db(it, opened, file, id) {
-                    return code;
-                }
-                let _ = io::stderr().write_all(b"Warning: Auto-flush failed; changes remain in database\n");
-                deferred_db_wrote = true;
-            } else if !lock_ok {
+        if is_fresh_db && dbmade::hard_delete_blocked_by_ephemeral(extra, &opened.disk) {
+            if !lock_ok {
                 let db_name = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
                 return doctordb::report_write_failure(LOCKED, db_name.as_str(), opened.jsonl.as_str(), it.no_db, false, it.err_json);
-            } else {
-                if let Some(hist_err) = doctordb::diagnose_history_dir_err() {
-                    return brerror::report(&hist_err, it.err_json, false);
-                }
-                return fail("error: the history or the new file can't be written, and nothing is changed\n", 7);
             }
-        }
-        if !deferred_db_wrote && !it.no_db && !is_dry_create {
-            if let Some(now_db) = write::stamp_of(opened.at) {
-                let (target_ids, path_update) = source_path_mutation(it, &opened.text, file, id);
-                let live_reopen_sync = it.command == Some(Command::Reopen)
-                    && !unchanged_on_disk
-                    && opened
-                        .locks
-                        .state
-                        .as_ref()
-                        .is_some_and(|s| !store::is_replaced(s) && s.olds.is_none() && !s.is_empty_db);
-                if path_update.is_some() || live_reopen_sync {
-                    let is_create = it.command == Some(Command::Create);
-                    let cfg_prefix = bootstrap_prefix_for(
-                        opened.locks.state.as_ref(),
-                        if is_create { bytes_of(&it.new.prefix) } else { None },
-                        file,
-                    );
-                    let dep_order = created_dep_order(it, file);
-                    let _ = sqlwrite::apply_flushed_source_paths_ordered(
-                        opened.locks.state.as_ref(),
-                        file,
-                        file,
-                        &target_ids,
-                        path_update,
-                        id,
-                        &dep_order,
-                        false,
-                        &now_db,
-                        cfg_prefix.as_deref(),
-                    );
+            if opened.had_file {
+                let _ = write::back_up_at(opened.at, &opened.disk, opened.jsonl.as_str());
+            }
+            let _ = dbmade::persist_new_db(it, opened, None, id, extra, false);
+        } else {
+            let unchanged_on_disk = !it.no_db && opened.had_file && is_same(file, &opened.disk);
+            let mut write_ok = lock_ok;
+            if lock_ok && !unchanged_on_disk {
+                let backed = if opened.had_file { write::back_up_at(opened.at, &opened.disk, opened.jsonl.as_str()) } else { true };
+                write_ok = backed && write::replace_at(file, opened.jsonl.as_str());
+            }
+            let mut deferred_db_wrote = false;
+            if !write_ok {
+                if !it.no_db {
+                    if is_fresh_db {
+                        if !dbmade::persist_new_db(it, opened, Some(file), id, extra, false) {
+                            return fail("error: could not write deferred mutation to .beads/beads.db\n", 7);
+                        }
+                    } else if let Err(code) = commit_deferred_db(it, opened, file, id) {
+                        return code;
+                    }
+                    let _ = io::stderr().write_all(b"Warning: Auto-flush failed; changes remain in database\n");
+                    deferred_db_wrote = true;
+                } else if !lock_ok {
+                    let db_name = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
+                    return doctordb::report_write_failure(LOCKED, db_name.as_str(), opened.jsonl.as_str(), it.no_db, false, it.err_json);
+                } else {
+                    if let Some(hist_err) = doctordb::diagnose_history_dir_err() {
+                        return brerror::report(&hist_err, it.err_json, false);
+                    }
+                    return fail("error: the history or the new file can't be written, and nothing is changed\n", 7);
                 }
             }
+            if !deferred_db_wrote && !it.no_db && !is_dry_create {
+                if is_fresh_db {
+                    let _ = dbmade::persist_new_db(it, opened, Some(file), id, extra, true);
+                } else if let Some(now_db) = write::stamp_of(opened.at) {
+                    let (target_ids, path_update) = source_path_mutation(it, &opened.text, file, id);
+                    // Every write that changed the file, as above (slice 89), also beside an empty, older or replaced database,
+                    // which br makes new from the file first
+                    let live_reopen_sync = !unchanged_on_disk && opened.locks.state.is_some();
+                    if path_update.is_some() || live_reopen_sync {
+                        let is_create = it.command == Some(Command::Create);
+                        let cfg_prefix = bootstrap_prefix_for(
+                            opened.locks.state.as_ref(),
+                            if is_create { bytes_of(&it.new.prefix) } else { None },
+                            file,
+                        );
+                        let dep_order = created_dep_order(it, file);
+                        let (own_above, rewritten) = comment_date_basis(it, opened);
+                        let db_jsonl = match opened.locks.state.as_ref() {
+                            Some(state) => with_db_only(state, &opened.disk, file, it.no_import),
+                            None => file.to_vec(),
+                        };
+                        let _ = sqlwrite::apply_flushed_source_paths_ordered_ex(
+                            opened.locks.state.as_ref(),
+                            &db_jsonl,
+                            file,
+                            &target_ids,
+                            path_update,
+                            id,
+                            &dep_order,
+                            false,
+                            &now_db,
+                            cfg_prefix.as_deref(),
+                            own_above,
+                            &rewritten,
+                            Some(opened.disk.as_slice()),
+                        );
+                    }
+                }
+            }
         }
+    } else if is_fresh_db {
+        let _ = dbmade::persist_new_db(it, opened, None, id, extra, true);
     }
     // `reopen` may have reopened nothing.
     if id.len() != 0 {
@@ -3764,6 +3951,10 @@ where
         Err(_) => std::collections::HashMap::new(),
     };
     let Ok(wf_cap) = dbwrite::load_workflow_capacity() else {
+        // br's words for the policy it refuses, where the port's diagnosis has them (as `capacity exempt`)
+        if let Some(err) = doctordb::diagnose_policy_err() {
+            return brerror::report(&err, it.err_json, false);
+        }
         return fail("error: invalid workflow.capacity in .beads/policy.yaml\n", 7);
     };
     let target_status_opt: Option<Vec<u8>> = if it.change.claim {
@@ -3785,14 +3976,18 @@ where
             }
         }
     }
+    // Slice 79's setup::evaluate_workflow_capacity, below before the write, gives br's verdict: its error is br's
+    // WORKFLOW_CAPACITY_EXCEEDED, and it counts the scopes, sessions and admission that this one refuses. So this one's
+    // refusal waits for it, and its warnings are used only where that one didn't run (join-44).
     let cap_warnings = if wf_cap.is_active() && !cap_transitions.is_empty() {
         match dbwrite::evaluate_capacity(&wf_cap, opened.locks.state.as_ref(), &opened.clock, &opened.text, &cap_transitions) {
             Ok(w) => w,
-            Err(()) => return fail("error: update exceeds workflow.capacity limit\n", 7),
+            Err(()) => Vec::new(),
         }
     } else {
         Vec::new()
     };
+    let mut policy_cap_ran = false;
     let departed_exemptions = match opened.locks.state.as_ref() {
         Some(st) if !it.no_db && !cap_transitions.is_empty() => dbwrite::collect_departed_exemptions(&wf_cap, st, &cap_transitions),
         _ => Vec::new(),
@@ -3848,6 +4043,114 @@ where
     };
     match res {
         Ok(mut updated) => {
+            if let Ok(pol) = setup::load_policy() {
+                if pol.capacity.active {
+                    let target_status: Option<Vec<u8>> = if it.change.claim {
+                        Some(b"in_progress".to_vec())
+                    } else if let Some(ref st) = it.change.status {
+                        let low = beads_rattle::edgetext::uni_lower(st);
+                        Some(if is_same(&low, b"inprogress") { b"in_progress".to_vec() } else { low })
+                    } else {
+                        None
+                    };
+                    if let Some(to_st) = target_status {
+                        policy_cap_ran = true;
+                        let mut asgn_override: Option<Option<Vec<u8>>> = None;
+                        let mut type_override: Option<Vec<u8>> = None;
+                        for n in it.change.texts.iter() {
+                            if is_same(&n.key, b"assignee") {
+                                asgn_override = Some(beads_rattle::setup_rest::cap_session_key(&n.text));
+                            } else if is_same(&n.key, b"issue_type") {
+                                type_override = Some(n.text.clone());
+                            }
+                        }
+                        if asgn_override.is_none() && it.change.claim {
+                            asgn_override = Some(beads_rattle::setup_rest::cap_session_key(&it.change.actor));
+                        }
+                        let mut cur_by_id: std::collections::HashMap<Vec<u8>, (Vec<u8>, Option<Vec<u8>>, Vec<u8>)> = std::collections::HashMap::new();
+                        for raw in opened.text.split(|&b| b == 10) {
+                            let line = write::trimmed(raw);
+                            if line.is_empty() {
+                                continue;
+                            }
+                            let parts = beads_rattle::record::parts_of_line(line);
+                            let iid = beads_rattle::fields::text_in(b"id", &parts);
+                            if iid.is_empty() {
+                                continue;
+                            }
+                            let st_r = beads_rattle::fields::text_in(b"status", &parts);
+                            let st_v = if st_r.is_empty() { b"open".to_vec() } else { st_r.to_vec() };
+                            let ty_r = beads_rattle::fields::text_in(b"issue_type", &parts);
+                            let ty_v = if ty_r.is_empty() { b"task".to_vec() } else { ty_r.to_vec() };
+                            let as_v = beads_rattle::setup_rest::cap_session_key(beads_rattle::fields::text_in(b"assignee", &parts));
+                            cur_by_id.insert(iid.to_vec(), (st_v, as_v, ty_v));
+                        }
+                        let mut cap_trs: Vec<setup::CapTransition> = Vec::new();
+                        for rid in resolved_ids.iter() {
+                            if let Some((cur_st, cur_asgn, cur_ty)) = cur_by_id.get(rid) {
+                                if !is_same(&lowered(cur_st), &lowered(&to_st)) {
+                                    let prosp_asgn = match &asgn_override {
+                                        Some(ov) => ov.clone(),
+                                        None => cur_asgn.clone(),
+                                    };
+                                    let prosp_ty = match &type_override {
+                                        Some(tv) => Some(tv.clone()),
+                                        None => Some(cur_ty.clone()),
+                                    };
+                                    cap_trs.push(setup::CapTransition {
+                                        issue_id: rid.clone(),
+                                        from: Some(cur_st.clone()),
+                                        to: to_st.clone(),
+                                        issue_type: prosp_ty,
+                                        current_assignee: cur_asgn.clone(),
+                                        prospective_assignee: prosp_asgn,
+                                    });
+                                }
+                            }
+                        }
+                        let env_harness = match env::var("BR_HARNESS") {
+                            Ok(s) => Some(s.into_bytes()),
+                            Err(_) => None,
+                        };
+                        let eff_harness: Option<&[u8]> = match &it.harness {
+                            Some(h) => Some(h.as_slice()),
+                            None => env_harness.as_deref(),
+                        };
+                        let env_session = match env::var("BR_SESSION") {
+                            Ok(s) => Some(s.into_bytes()),
+                            Err(_) => None,
+                        };
+                        match setup::evaluate_workflow_capacity(
+                            &pol.capacity,
+                            opened.locks.state.as_ref(),
+                            &opened.text,
+                            &cap_trs,
+                            &it.change.actor,
+                            eff_harness,
+                            env_session.as_deref(),
+                            opened.at.seconds,
+                        ) {
+                            Err(cap_err) => {
+                                return brerror::report(&cap_err, err_json, false);
+                            }
+                            Ok(warnings) => {
+                                if !warnings.is_empty() {
+                                    if structured {
+                                        updated.out = beads_rattle::setup_rest::wrap_updated_with_warnings(&updated.out, &warnings);
+                                    } else if !it.quiet {
+                                        for w in warnings.iter() {
+                                            let msg = beads_rattle::setup_rest::cap_warning_display(w);
+                                            let _ = io::stderr().write_all(b"Warning: ");
+                                            let _ = io::stderr().write_all(&msg);
+                                            let _ = io::stderr().write_all(b"\n");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if !structured && !it.quiet && setup::is_inherited_enabled() && beads_rattle::update::is_start(&it.change) {
                 if let Ok(suffix) = beads_rattle::envkeys::update_inherited_suffix(&it.ids, true, &opened.text) {
                     updated.out.extend_from_slice(&suffix);
@@ -3857,7 +4160,7 @@ where
                 return fail(USAGE, 2);
             };
             let touched = beads_rattle::edge_misc::resolve_in_text(last, &opened.text).unwrap_or_else(|| last.clone());
-            let out = if !cap_warnings.is_empty() && structured {
+            let out = if !policy_cap_ran && !cap_warnings.is_empty() && structured {
                 dbwrite::wrap_update_warnings_json(&updated.out, &cap_warnings)
             } else {
                 updated.out
@@ -3890,6 +4193,35 @@ where
             code
         }
         Err(line) => {
+            if line == 0 && !it.no_db && opened.locks.state.is_none() {
+                if let Some(without_parent) = dbmade::strip_tombstone_parent(&it, &opened) {
+                    if let Ok(partial) = update(&opened.clock, false, true, &without_parent, &it.ids, &opened.text) {
+                        if let Some(ref f) = partial.file {
+                            let _ = dbmade::persist_new_db(&it, &opened, Some(f.as_slice()), b"", None, false);
+                        }
+                    }
+                }
+                let mut best_label_file: Option<Vec<u8>> = None;
+                for partial_chg in dbmade::bulk_add_labels_prefix_changes(&it).iter() {
+                    if let Ok(partial) = update(&opened.clock, false, true, partial_chg, &it.ids, &opened.text) {
+                        if let Some(f) = partial.file {
+                            best_label_file = Some(f);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(ref f) = best_label_file {
+                    let _ = dbmade::persist_new_db(&it, &opened, Some(f.as_slice()), b"", None, false);
+                }
+                for named in it.change.texts.iter() {
+                    if is_same(&named.key, b"due_at") {
+                        dbmade::maybe_persist_out_of_range_date_db(&opened, it.no_db, &it.ids, Some(named.text.as_slice()), false);
+                    } else if is_same(&named.key, b"defer_until") {
+                        dbmade::maybe_persist_out_of_range_date_db(&opened, it.no_db, &it.ids, Some(named.text.as_slice()), true);
+                    }
+                }
+            }
             let wisp = line == 0 && core_no_db && update(&opened.clock, false, structured, &it.change, &it.ids, &opened.text).is_ok();
             if line == 0 && !wisp && !opened.had_file && opened.text.is_empty() {
                 if let Some(missing) = it.ids.first() {
@@ -3960,6 +4292,145 @@ fn closed_ids_from_partial_json(line: &[u8]) -> Vec<Vec<u8>> {
     ids
 }
 
+/// Close beside `workflow.capacity` (join-45): slice 79's check, as update runs it, on each move to `closed`. True when it finds
+/// neither a warning nor a refusal: then br closes as it does without the policy (`lastref_cap_close_ok`). A warning or a refusal br
+/// prints in close's own words, which the port doesn't have, so the port still refuses those.
+#[unconfined]
+#[partial]
+fn close_capacity_is_silent(pol: &setup::Policy, it: &Asked, opened: &Opened, ids: &[Vec<u8>]) -> bool {
+    let mut cap_trs: Vec<setup::CapTransition> = Vec::new();
+    for raw in opened.text.split(|&b| b == 10) {
+        let line = write::trimmed(raw);
+        if line.is_empty() {
+            continue;
+        }
+        let parts = beads_rattle::record::parts_of_line(line);
+        let iid = beads_rattle::fields::text_in(b"id", &parts);
+        if iid.is_empty() {
+            continue;
+        }
+        let mut asked = false;
+        for id in ids.iter() {
+            if id.as_slice() == iid {
+                asked = true;
+            }
+        }
+        if !asked {
+            continue;
+        }
+        let st_r = beads_rattle::fields::text_in(b"status", &parts);
+        let st_v = if st_r.is_empty() { b"open".to_vec() } else { st_r.to_vec() };
+        if is_same(&lowered(&st_v), b"closed") {
+            continue;
+        }
+        let ty_r = beads_rattle::fields::text_in(b"issue_type", &parts);
+        let ty_v = if ty_r.is_empty() { b"task".to_vec() } else { ty_r.to_vec() };
+        let as_v = beads_rattle::setup_rest::cap_session_key(beads_rattle::fields::text_in(b"assignee", &parts));
+        cap_trs.push(setup::CapTransition {
+            issue_id: iid.to_vec(),
+            from: Some(st_v),
+            to: b"closed".to_vec(),
+            issue_type: Some(ty_v),
+            current_assignee: as_v.clone(),
+            prospective_assignee: as_v,
+        });
+    }
+    let env_harness = match env::var("BR_HARNESS") {
+        Ok(s) => Some(s.into_bytes()),
+        Err(_) => None,
+    };
+    let eff_harness: Option<&[u8]> = match &it.harness {
+        Some(h) => Some(h.as_slice()),
+        None => env_harness.as_deref(),
+    };
+    let env_session = match env::var("BR_SESSION") {
+        Ok(s) => Some(s.into_bytes()),
+        Err(_) => None,
+    };
+    match setup::evaluate_workflow_capacity(
+        &pol.capacity,
+        opened.locks.state.as_ref(),
+        &opened.text,
+        &cap_trs,
+        &it.closing.actor,
+        eff_harness,
+        env_session.as_deref(),
+        opened.at.seconds,
+    ) {
+        Ok(warnings) => warnings.is_empty(),
+        Err(_) => false,
+    }
+}
+
+/// Create beside `workflow.capacity`, where the base's `dbwrite::evaluate_capacity` can't decide (scopes, admission) or refuses
+/// (join-45): slice 79's check on the new issue's move to its status. True when it finds neither a warning nor a refusal
+/// (`lastref_cap_create_ok`). A new issue under a parent is left to the refusal: slice 79's subtree scopes read parents from the file,
+/// where the new issue isn't yet.
+#[unconfined]
+#[partial]
+fn create_capacity_is_silent(it: &Asked, opened: &Opened, to_status: Vec<u8>) -> bool {
+    match create_capacity_verdict(it, opened, to_status, b"<new>") {
+        Some(Ok(warnings)) => warnings.is_empty(),
+        _ => false,
+    }
+}
+
+/// Slice 79's verdict on a new issue ISSUE_ID moving to TO_STATUS; None under a parent (see above) or where the policy doesn't load.
+/// After the core made the issue, its id gives br's error, which names it (review_cap_create_hard_limit_fail).
+#[unconfined]
+#[partial]
+fn create_capacity_verdict(
+    it: &Asked,
+    opened: &Opened,
+    to_status: Vec<u8>,
+    issue_id: &[u8],
+) -> Option<Result<Vec<beads_rattle::setup_rest::CapEvidence>, brerror::BrError>> {
+    if it.new.parent.is_some() {
+        return None;
+    }
+    let assignee = match field_last(&it.new.texts, b"assignee") {
+        Some(a) => beads_rattle::setup_rest::cap_session_key(a),
+        None => None,
+    };
+    let Ok(pol) = setup::load_policy() else {
+        return None;
+    };
+    let kind = match &it.new.kind {
+        Some(k) => k.clone(),
+        None => b"task".to_vec(),
+    };
+    let trs = vec![setup::CapTransition {
+        issue_id: issue_id.to_vec(),
+        from: None,
+        to: to_status,
+        issue_type: Some(kind),
+        current_assignee: None,
+        prospective_assignee: assignee,
+    }];
+    let env_harness = match env::var("BR_HARNESS") {
+        Ok(s) => Some(s.into_bytes()),
+        Err(_) => None,
+    };
+    let eff_harness: Option<&[u8]> = match &it.harness {
+        Some(h) => Some(h.as_slice()),
+        None => env_harness.as_deref(),
+    };
+    let env_session = match env::var("BR_SESSION") {
+        Ok(s) => Some(s.into_bytes()),
+        Err(_) => None,
+    };
+    Some(setup::evaluate_workflow_capacity(
+        &pol.capacity,
+        opened.locks.state.as_ref(),
+        &opened.text,
+        &trs,
+        &write::actor_of(bytes_of(&opened.actor)), // it.new.actor is set after this check
+        eff_harness,
+        env_session.as_deref(),
+        opened.at.seconds,
+    ))
+}
+
 /// `close` (S16).
 #[unconfined]
 #[partial]
@@ -4017,7 +4488,8 @@ where
                 false,
             );
         }
-        if pol.has_workflow_gates || pol.has_workflow_other || pol.has_workflow_capacity || (pol.require_close_reason && pol.has_close_reason_regex) {
+        let capacity_unruled = pol.has_workflow_capacity && !close_capacity_is_silent(&pol, &it, &opened, &resolved_ids);
+        if pol.has_workflow_gates || pol.has_workflow_other || capacity_unruled || (pol.require_close_reason && pol.has_close_reason_regex) {
             return fail(RULED, 7);
         }
         let any_gate = pol.require_close_reason
@@ -4252,6 +4724,19 @@ where
                                 }
                             }
                         }
+                    } else if !it.no_db && opened.locks.state.is_none() && opened.plan.is_none() {
+                        if let Ok(for_db) = beads_rattle::edge_misc::issues_close_partial(
+                            &opened.clock,
+                            true,
+                            structured,
+                            &it.closing,
+                            &it.ids,
+                            &waits,
+                            use_cache,
+                            effective,
+                        ) {
+                            let _ = dbmade::persist_new_db(&it, &opened, bytes_of(&for_db.file), &done.last_id, None, false);
+                        }
                     } else if !it.no_db && !done.last_id.is_empty() {
                         let summary_json = if partial_json {
                             Some(done.out.clone())
@@ -4377,6 +4862,24 @@ where
                                             cfg_prefix.as_deref(),
                                         );
                                     }
+                                }
+                            }
+                        }
+                    } else if !it.no_db {
+                        // `br` commits closed rows to `beads.db` (dirty) and skips auto-flush on CloseIncomplete (exit 3).
+                        if let Ok(closed_for_db) = beads_rattle::edge_misc::issues_close_partial(
+                            &opened.clock,
+                            true,
+                            false,
+                            &it.closing,
+                            &it.ids,
+                            &waits,
+                            use_cache,
+                            effective,
+                        ) {
+                            if let Some(ref db_file) = closed_for_db.file {
+                                if let Err(code) = commit_deferred_db(&it, &opened, db_file, &done.last_id) {
+                                    return code;
                                 }
                             }
                         }
@@ -4922,7 +5425,7 @@ where
         Ok(opened) => opened,
         Err(status) => return status,
     };
-    let (def_prio, def_type, min_len, max_len, prob_p12) = match creation_config(opened.locks.state.as_ref()) {
+    let (def_prio, def_type, min_len, max_len, prob_p12) = match creation_config(opened.locks.state.as_ref(), it.new.kind.is_some()) {
         Ok(cfg) => cfg,
         Err((Some(e), _)) => return report_opened(&it, &opened, &e),
         Err((None, why)) => return fail(why, 7),
@@ -4943,8 +5446,13 @@ where
         }
     }
     let Ok(wf_cap) = dbwrite::load_workflow_capacity() else {
+        // br's words for the policy it refuses, where the port's diagnosis has them (as `capacity exempt`)
+        if let Some(err) = doctordb::diagnose_policy_err() {
+            return brerror::report(&err, it.err_json, false);
+        }
         return fail("error: invalid workflow.capacity in .beads/policy.yaml\n", 7);
     };
+    let mut cap_deferred: Option<Vec<u8>> = None;
     if wf_cap.is_active() && !it.is_dry {
         let create_st = match &it.new.status {
             Some(st) => {
@@ -4953,9 +5461,15 @@ where
             }
             None => b"open".to_vec(),
         };
-        let trans = vec![(b"<new>".to_vec(), None, create_st)];
-        if dbwrite::evaluate_capacity(&wf_cap, opened.locks.state.as_ref(), &opened.clock, &opened.text, &trans).is_err() {
-            return fail("error: create exceeds workflow.capacity limit\n", 7);
+        let trans = vec![(b"<new>".to_vec(), None, create_st.clone())];
+        if dbwrite::evaluate_capacity(&wf_cap, opened.locks.state.as_ref(), &opened.clock, &opened.text, &trans).is_err()
+            && !create_capacity_is_silent(&it, &opened, create_st.clone())
+        {
+            if it.new.parent.is_some() {
+                return fail("error: create exceeds workflow.capacity limit\n", 7);
+            }
+            // Asked again once the core has made the issue: br's error names its id
+            cap_deferred = Some(create_st);
         }
     }
     if let Some(name) = it.unported {
@@ -5046,6 +5560,13 @@ where
     };
     match result {
         Ok(created) => {
+            if let Some(create_st) = cap_deferred {
+                match create_capacity_verdict(&it, &opened, create_st, &created.id) {
+                    Some(Err(e)) => return report_opened(&it, &opened, &e),
+                    Some(Ok(warnings)) if warnings.is_empty() => {}
+                    _ => return fail("error: create exceeds workflow.capacity limit\n", 7),
+                }
+            }
             if opened.plan.is_none() {
                 if let Some(state) = &opened.locks.state {
                     if it.new.parent.is_some() && !store::is_next_child(state, &created.id, it.no_import) {
@@ -5104,54 +5625,59 @@ where
                     };
                     jres.ok().map(|c| c.out)
                 };
-                if let (Some(jline), Some(now_db)) = (json_line, write::stamp_of(opened.at)) {
-                    let mut db_jsonl = opened.text.clone();
-                    if !db_jsonl.is_empty() && db_jsonl.last().copied() != Some(10) {
-                        db_jsonl.push(10);
-                    }
-                    db_jsonl.extend_from_slice(&jline);
-                    if db_jsonl.last().copied() != Some(10) {
-                        db_jsonl.push(10);
-                    }
-                    let cfg_prefix = bootstrap_prefix_for(
-                        opened.locks.state.as_ref(),
-                        bytes_of(&it.new.prefix),
-                        &db_jsonl,
-                    );
-                    let dep_order = created_dep_order(&it, &db_jsonl);
-                    let target_ids = vec![created.id.clone()];
-                    let path_upd = if it.new.place.is_empty() { None } else { Some(it.new.place.as_slice()) };
-                    let sync_shut = !it.no_flush && !write::open_sync_lock();
-                    if it.no_flush || sync_shut {
-                        let _ = sqlwrite::apply_deferred_mutation_with_paths_ordered(
+                if opened.locks.state.is_none() && opened.plan.is_none() {
+                    let extra = dbmade::Extra::EphemeralCreate(json_line.unwrap_or_default());
+                    finished_db(&it, &mut opened, None, &created.id, &out, Some(&extra))
+                } else {
+                    if let (Some(jline), Some(now_db)) = (json_line, write::stamp_of(opened.at)) {
+                        let mut db_jsonl = opened.text.clone();
+                        if !db_jsonl.is_empty() && db_jsonl.last().copied() != Some(10) {
+                            db_jsonl.push(10);
+                        }
+                        db_jsonl.extend_from_slice(&jline);
+                        if db_jsonl.last().copied() != Some(10) {
+                            db_jsonl.push(10);
+                        }
+                        let cfg_prefix = bootstrap_prefix_for(
                             opened.locks.state.as_ref(),
-                            &opened.disk,
+                            bytes_of(&it.new.prefix),
                             &db_jsonl,
-                            &target_ids,
-                            &target_ids,
-                            path_upd,
-                            &created.id,
-                            &dep_order,
-                            true,
-                            &now_db,
-                            cfg_prefix.as_deref(),
                         );
-                    } else {
-                        let _ = sqlwrite::apply_flushed_source_paths_ordered(
-                            opened.locks.state.as_ref(),
-                            &db_jsonl,
-                            &opened.disk,
-                            &target_ids,
-                            path_upd,
-                            &created.id,
-                            &dep_order,
-                            true,
-                            &now_db,
-                            cfg_prefix.as_deref(),
-                        );
+                        let dep_order = created_dep_order(&it, &db_jsonl);
+                        let target_ids = vec![created.id.clone()];
+                        let path_upd = if it.new.place.is_empty() { None } else { Some(it.new.place.as_slice()) };
+                        let sync_shut = !it.no_flush && !write::open_sync_lock();
+                        if it.no_flush || sync_shut {
+                            let _ = sqlwrite::apply_deferred_mutation_with_paths_ordered(
+                                opened.locks.state.as_ref(),
+                                &opened.disk,
+                                &db_jsonl,
+                                &target_ids,
+                                &target_ids,
+                                path_upd,
+                                &created.id,
+                                &dep_order,
+                                true,
+                                &now_db,
+                                cfg_prefix.as_deref(),
+                            );
+                        } else {
+                            let _ = sqlwrite::apply_flushed_source_paths_ordered(
+                                opened.locks.state.as_ref(),
+                                &db_jsonl,
+                                &opened.disk,
+                                &target_ids,
+                                path_upd,
+                                &created.id,
+                                &dep_order,
+                                true,
+                                &now_db,
+                                cfg_prefix.as_deref(),
+                            );
+                        }
                     }
+                    finished(&it, &mut opened, None, &created.id, &out)
                 }
-                finished(&it, &mut opened, None, &created.id, &out)
             } else {
                 finished(&it, &mut opened, Some(&created.file), &created.id, &out)
             }
@@ -5286,7 +5812,39 @@ fn are_beside_a_wisp(ids: &[Vec<u8>], text: &[u8]) -> bool {
     has_wisp && found == ids.len()
 }
 
+/// Validates that every `"labels"` array element across JSONL lines satisfies `beads_rattle::issues::is_label`.
+#[partial]
+fn jsonl_labels_valid(text: &[u8]) -> bool {
+    for raw_line in text.split(|&b| b == 10) {
+        if is_blank(raw_line) {
+            continue;
+        }
+        let Some(toks) = beads_rattle::fast::scan(raw_line) else {
+            return false;
+        };
+        if !beads_rattle::json::first_is(123, &toks) {
+            return false;
+        }
+        let parts = beads_rattle::json::parts_of(&toks);
+        let lbl_toks = beads_rattle::fields::find(b"labels", &parts);
+        if lbl_toks.is_empty() {
+            continue;
+        }
+        if !beads_rattle::json::first_is(91, lbl_toks) {
+            return false;
+        }
+        for item in beads_rattle::json::parts_of(lbl_toks).iter() {
+            match item.value.as_slice() {
+                [beads_rattle::Token::Text(s)] if beads_rattle::issues::is_label(s) => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
 /// The issues of the file that an import would keep: `None` if a line is refused.
+#[partial]
 fn outgoing_in(text: &[u8]) -> Option<(u64, bool)> {
     match beads_rattle::fast::read(text) {
         Ok(issues) => {
@@ -5301,6 +5859,9 @@ fn outgoing_in(text: &[u8]) -> Option<(u64, bool)> {
             Some((kept, is_whole))
         }
         Err(_) => {
+            if !beads_rattle::text::contains(b"external:", text) || !jsonl_labels_valid(text) {
+                return None;
+            }
             let info = beads_rattle::setup_more::sync_external_info(text)?;
             Some((info.outgoing, info.is_whole))
         }
@@ -5498,6 +6059,15 @@ where
             return doctordb::report_read_failure_ex(UNSURE, name.as_str(), jpath.as_str(), it.no_db, false, true, it.err_json, file.as_deref(), it.now, None);
         }
     };
+    // br opens an empty file as a new database and makes its schema there, under the locks taken above; the answer is the
+    // same, and the reads after find a database with no issues, and import the file (sync_status_state_empty)
+    if is_empty_db {
+        let mut fresh = sqlwrite::db_empty();
+        let _ = sqlwrite::db_save(&mut fresh, name.as_str());
+    }
+    // The storage is open, and with it the policy: br's warning of the keys it ignores (sync_status_setup_policy_unknown and
+    // its `--no-db` and lone-file forms)
+    crate::examining::warn_policy_unknown_keys();
     drop(empty_ws);
     drop(locks);
     let tty = panels::tty_info(it.no_color);
@@ -5607,7 +6177,7 @@ pub(crate) fn query_locks(it: &Asked) {
 /// Source text and saved_query config rows for `query list` and `query run` (S34.8, S34.9).
 #[unconfined]
 #[partial]
-pub(crate) fn query_source(it: &Asked, allow_unclosed_tomb: bool) -> Result<(Vec<u8>, Vec<Named>), u8> {
+pub(crate) fn query_source(it: &Asked, allow_unclosed_tomb: bool, list_only: bool) -> Result<(Vec<u8>, Vec<Named>), u8> {
     if it.path.is_some() {
         return Err(fail(USAGE, 2));
     }
@@ -5629,16 +6199,19 @@ pub(crate) fn query_source(it: &Asked, allow_unclosed_tomb: bool) -> Result<(Vec
             it.err_json,
         ));
     };
+    // `br query list` never loads its merged configuration, so never refuses an unusable configured prefix (add_db_clean_no_prefix's
+    // state: `query list` answered as text and JSON); `query run` is taken as `list`: as text alone
+    let prefix_checked = (!list_only && !it.json && !it.toon && it.prefix_checked) || dbpath::makes_db(&target, no_db);
     if !target.jsonl_valid
         || setup::is_set_up_otherwise_db(setup::Kind::Read, target.has_cli_db, target.derived_from_cli, Some(&target.jsonl_dir))
-        || setup::is_prefix_unusable()
+        || (prefix_checked && setup::is_prefix_unusable())
     {
         return Err(doctordb::report_setup_failure(
             setup::Kind::Read,
             &target.start,
             target.has_cli_db,
             no_db,
-            true,
+            prefix_checked,
             SET_UP_OTHERWISE,
             it.err_json,
         ));
@@ -5775,15 +6348,20 @@ pub(crate) fn query_source(it: &Asked, allow_unclosed_tomb: bool) -> Result<(Vec
         return Err(fail(UNSURE, 7));
     }
     let no_import = no_import || is_loose;
+    let mut importing = false;
     if let Some(bytes) = file.as_deref() {
         store::compare(&mut state, bytes);
-        if store::merge::is_importing(&state, no_import) && write::is_shut_to_an_import(name.as_str()) {
+        importing = store::merge::is_importing(&state, no_import);
+        if importing && write::is_shut_to_an_import(name.as_str()) {
             return Err(fail(SHUT, 7));
         }
     }
     let Some(rows) = store::saved_queries(&state) else {
         return Err(fail(UNSURE, 7));
     };
+    if list_only && !importing && !state.is_aged && !state.is_replaced && state.olds.is_none() {
+        return Ok((Vec::new(), rows));
+    }
     match store::merge::source_with_waits(&state, file.as_deref(), store::Use::Read, no_import, false, allow_unclosed_tomb, allow_unclosed_tomb) {
         Some((Source::File(_), _, _, _, _)) => Ok((file.unwrap_or(Vec::new()), rows)),
         Some((Source::Rows(text, _), _, _, _, _)) => Ok((text, rows)),
@@ -5821,15 +6399,23 @@ pub(crate) fn issues_with_damaged(
         match setup::switch_to_route(&it.ids) {
             Ok(true) => dbpath::refresh_jsonl(&mut target),
             Ok(false) => {}
-            Err(()) => return Err(doctordb::report_ruled_failure(true, RULED, it.err_json)),
+            Err(()) => return Err(doctordb::report_route_failure(&it.ids, RULED, it.err_json)),
         }
     }
+    target.prefix_checked = it.prefix_checked;
     dbpath::read_target_info(&target, kind, how, is_routed, it.no_db, it.no_import, it.is_fixed, it.no_flush, it.err_json)
 }
 
 #[unconfined]
 #[partial]
 fn issues_with_target(it: &Asked, kind: setup::Kind, how: store::Use, is_routed: bool) -> Result<(Vec<u8>, Vec<u64>, dbpath::Target), u8> {
+    let (text, own, target, _) = issues_with_target_src(it, kind, how, is_routed)?;
+    Ok((text, own, target))
+}
+
+#[unconfined]
+#[partial]
+fn issues_with_target_src(it: &Asked, kind: setup::Kind, how: store::Use, is_routed: bool) -> Result<(Vec<u8>, Vec<u64>, dbpath::Target, bool), u8> {
     if it.path.is_some() {
         return Err(fail(USAGE, 2));
     }
@@ -5840,11 +6426,12 @@ fn issues_with_target(it: &Asked, kind: setup::Kind, how: store::Use, is_routed:
         match setup::switch_to_route(&it.ids) {
             Ok(true) => dbpath::refresh_jsonl(&mut target),
             Ok(false) => {}
-            Err(()) => return Err(doctordb::report_ruled_failure(true, RULED, it.err_json)),
+            Err(()) => return Err(doctordb::report_route_failure(&it.ids, RULED, it.err_json)),
         }
     }
-    let (text, own) = dbpath::read_target_issues_err(&target, kind, how, is_routed, it.no_db, it.no_import, it.is_fixed, it.no_flush, it.err_json)?;
-    Ok((text, own, target))
+    target.prefix_checked = it.prefix_checked;
+    let (text, own, from_db) = dbpath::read_target_issues_src(&target, kind, how, is_routed, it.no_db, it.no_import, it.is_fixed, it.no_flush, it.err_json)?;
+    Ok((text, own, target, from_db))
 }
 
 #[unconfined]
@@ -5964,6 +6551,7 @@ where
                                 jsonl_path: PathBuf::from(setup::beads_path("issues.jsonl")),
                                 jsonl_dir: PathBuf::from(setup::beads_dir()),
                                 jsonl_valid: true,
+                                prefix_checked: true,
                             };
                             dbpath::refresh_jsonl(&mut sub_target);
                             let mut sub_no_db = it.no_db;
@@ -6119,7 +6707,7 @@ where
             match setup::switch_to_route(&it.ids) {
                 Ok(true) => dbpath::refresh_jsonl(&mut target),
                 Ok(false) => {}
-                Err(()) => return doctordb::report_ruled_failure(true, RULED, it.err_json),
+                Err(()) => return doctordb::report_route_failure(&it.ids, RULED, it.err_json),
             }
         }
         if kind != setup::Kind::Write && command != Command::Standing {
@@ -6148,7 +6736,12 @@ where
         setup::is_unloadable_db(kind, it.db.is_some(), it.derived_db, jsonl_dir)
     } else {
         setup::is_set_up_otherwise_db(kind, it.db.is_some(), it.derived_db, jsonl_dir)
-            || (command != Command::Standing && setup::is_prefix_unusable())
+            || (command != Command::Standing
+                && match &target_opt {
+                    Some(t) => it.prefix_checked || dbpath::makes_db(t, it.no_db),
+                    None => true,
+                }
+                && setup::is_prefix_unusable())
     };
     if it.path.is_none() && is_other {
         if command == Command::Flush || command == Command::Standing {
@@ -6285,6 +6878,38 @@ where
             Ok(f) => f,
             Err(code) => return code,
         };
+        if it.json || it.toon {
+            if let Some(ref name) = db_name {
+                if let Some(direct) = dbmade::try_read_from_db(
+                    command,
+                    name.as_str(),
+                    &target.jsonl_path,
+                    file.as_deref(),
+                    how,
+                    it.no_import,
+                    it.is_fixed && it.no_flush,
+                    &it.filter,
+                    it.limit.unwrap_or(0),
+                    &it.ids,
+                ) {
+                    return match direct {
+                        Ok(_) if silent => 0,
+                        Ok(out) if it.toon => {
+                            if command == Command::List && !it.stats {
+                                toon::print_list(&out)
+                            } else {
+                                toon::print(&out, it.stats)
+                            }
+                        }
+                        Ok(out) => match io::stdout().write_all(&out) {
+                            Ok(()) => 0,
+                            Err(_) => 1,
+                        },
+                        Err(why) => fail(why, 7),
+                    };
+                }
+            }
+        }
         let info = match &db_name {
             Some(name) => match dbpath::source_named_for(
                 name.as_str(),
@@ -6328,6 +6953,11 @@ where
         };
         (path, text, Vec::new(), None, false, false, false, Vec::new(), damaged_rest::DamagedRead::none(), None, None)
     };
+    // br's storage is open here, and opening it loaded the policy (`config/mod.rs` open_storage): its warning about the keys
+    // of `policy.yaml` that it ignores, with `--no-db` too (setup_list_policy_unknown, setup_ready_policy_unknown)
+    if target_opt.is_some() {
+        crate::examining::warn_policy_unknown_keys();
+    }
     let active_db_name = match &target_opt {
         Some(t) => dbpath::db_name_of(t).unwrap_or_else(|| "beads.db".to_string()),
         None => setup::database_name().unwrap_or_else(|| "beads.db".to_string()),

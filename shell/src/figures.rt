@@ -1,12 +1,21 @@
-//! `br stats` and `br status` (S27.1–S27.4).
+//! `br stats` and `br status` (S27.1–S27.4, S44.1, S94.2).
 
+use crate::dbpath;
 use crate::gitread;
 use crate::line::{Key, Level, Line, More};
+use crate::setup::YamlVal;
 use crate::toon::{self, Format};
-use crate::{amount, asked, fail, issues_with_target, setup, store, write};
-use beads_rattle::gitread::Activity;
-use beads_rattle::Date;
+use crate::{amount, asked, fail, issues_with_target_src, setup, store, write};
+use beads_rattle::auditing::Exemption;
+use beads_rattle::dates::{date, is_earlier};
+use beads_rattle::gitread::{Activity, CapStat};
+use beads_rattle::tasks::trimmed;
+use beads_rattle::text::{is_same, lowered, natural};
+use beads_rattle::{Date, Issue};
+use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io::{self, Write as _};
+use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq)]
 enum OutputMode {
@@ -17,18 +26,1061 @@ enum OutputMode {
     Rich,
 }
 
+#[derive(Drop)]
+struct CapStatusRule {
+    name: Vec<u8>,
+    soft: Option<u64>,
+    hard: Option<u64>,
+}
+
+#[derive(Drop)]
+struct CapGroupRule {
+    name: Vec<u8>,
+    statuses: Vec<Vec<u8>>,
+    soft: Option<u64>,
+    hard: Option<u64>,
+}
+
+#[derive(Drop)]
+struct CapWeightsCfg {
+    default_w: u64,
+    types: Vec<(Vec<u8>, u64)>,
+    issues: Vec<(Vec<u8>, u64)>,
+}
+
+#[derive(Drop)]
+pub struct CapPolicyCfg {
+    statuses: Vec<CapStatusRule>,
+    groups: Vec<CapGroupRule>,
+    hierarchy: Vec<u8>,
+    weights: CapWeightsCfg,
+    providers: Vec<Vec<u8>>,
+}
+
+#[partial]
+fn parse_yaml_u64_strict(val: &YamlVal) -> Result<u64, ()> {
+    match val {
+        YamlVal::Scalar(s) => {
+            let t = trimmed(s);
+            if t.is_empty() {
+                return Err(());
+            }
+            for &b in &t {
+                if b < 48 || 57 < b {
+                    return Err(());
+                }
+            }
+            let n = natural(&t);
+            if n == u64::MAX && !is_same(&t, b"18446744073709551615") {
+                return Err(());
+            }
+            Ok(n)
+        }
+        _ => Err(()),
+    }
+}
+
+#[partial]
+fn parse_yaml_u32_strict(val: &YamlVal) -> Result<u64, ()> {
+    let n = parse_yaml_u64_strict(val)?;
+    if 4294967295u64 < n {
+        return Err(());
+    }
+    Ok(n)
+}
+
+#[partial]
+fn parse_yaml_opt_u32(val: &YamlVal) -> Result<Option<u64>, ()> {
+    match val {
+        YamlVal::Null => Ok(None),
+        _ => Ok(Some(parse_yaml_u32_strict(val)?)),
+    }
+}
+
+#[partial]
+fn parse_yaml_opt_u64(val: &YamlVal) -> Result<Option<u64>, ()> {
+    match val {
+        YamlVal::Null => Ok(None),
+        _ => Ok(Some(parse_yaml_u64_strict(val)?)),
+    }
+}
+
+#[partial]
+fn parse_yaml_str_seq_strict(val: &YamlVal) -> Result<Vec<Vec<u8>>, ()> {
+    match val {
+        YamlVal::Null => Ok(Vec::new()),
+        YamlVal::Seq(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                match item {
+                    YamlVal::Scalar(s) => out.push(s.clone()),
+                    YamlVal::Bool(true) => out.push(b"true".to_vec()),
+                    YamlVal::Bool(false) => out.push(b"false".to_vec()),
+                    _ => return Err(()),
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(()),
+    }
+}
+
+#[partial]
+fn validate_cap_limit(soft: Option<u64>, hard: Option<u64>, require_threshold: bool) -> Result<(), ()> {
+    if require_threshold && soft.is_none() && hard.is_none() {
+        return Err(());
+    }
+    if soft == Some(0) || hard == Some(0) {
+        return Err(());
+    }
+    if let (Some(s), Some(h)) = (soft, hard) {
+        if h < s {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn parse_one_cap_status(
+    name: &[u8],
+    val: &YamlVal,
+    declared: &HashSet<Vec<u8>>,
+    seen: &mut HashSet<Vec<u8>>,
+) -> Result<CapStatusRule, ()> {
+    let cname = lowered(&trimmed(name));
+    if cname.is_empty() || !declared.contains(&cname) || !seen.insert(cname) {
+        return Err(());
+    }
+    let YamlVal::Map(lm) = val else {
+        return Err(());
+    };
+    let (mut soft, mut hard) = (None, None);
+    for (lk, lv) in lm {
+        if is_same(lk, b"soft") {
+            soft = parse_yaml_opt_u32(lv)?;
+        } else if is_same(lk, b"hard") {
+            hard = parse_yaml_opt_u32(lv)?;
+        } else {
+            return Err(());
+        }
+    }
+    validate_cap_limit(soft, hard, true)?;
+    Ok(CapStatusRule { name: name.to_vec(), soft, hard })
+}
+
+#[unconfined]
+#[partial]
+fn parse_cap_statuses(
+    st_map: &[(Vec<u8>, YamlVal)],
+    declared: &HashSet<Vec<u8>>,
+) -> Result<Vec<CapStatusRule>, ()> {
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    let mut statuses = Vec::new();
+    for (name, val) in st_map {
+        statuses.push(parse_one_cap_status(name, val, declared, &mut seen)?);
+    }
+    statuses.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(statuses)
+}
+
+#[unconfined]
+#[partial]
+fn parse_one_cap_group(
+    name: &[u8],
+    val: &YamlVal,
+    declared: &HashSet<Vec<u8>>,
+    seen: &mut HashSet<Vec<u8>>,
+) -> Result<CapGroupRule, ()> {
+    let cname = lowered(&trimmed(name));
+    if cname.is_empty() || !seen.insert(cname) {
+        return Err(());
+    }
+    let YamlVal::Map(gm) = val else {
+        return Err(());
+    };
+    let mut members: Vec<Vec<u8>> = Vec::new();
+    let (mut soft, mut hard) = (None, None);
+    for (gk, gv) in gm {
+        if is_same(gk, b"statuses") {
+            members = parse_yaml_str_seq_strict(gv)?;
+        } else if is_same(gk, b"soft") {
+            soft = parse_yaml_opt_u32(gv)?;
+        } else if is_same(gk, b"hard") {
+            hard = parse_yaml_opt_u32(gv)?;
+        } else {
+            return Err(());
+        }
+    }
+    if members.is_empty() {
+        return Err(());
+    }
+    let mut member_seen: HashSet<Vec<u8>> = HashSet::new();
+    for m in &members {
+        let cm = lowered(&trimmed(m));
+        if cm.is_empty() || !declared.contains(&cm) || !member_seen.insert(cm) {
+            return Err(());
+        }
+    }
+    validate_cap_limit(soft, hard, false)?;
+    Ok(CapGroupRule { name: name.to_vec(), statuses: members, soft, hard })
+}
+
+#[unconfined]
+#[partial]
+fn parse_cap_groups(
+    gr_map: &[(Vec<u8>, YamlVal)],
+    declared: &HashSet<Vec<u8>>,
+) -> Result<(Vec<CapGroupRule>, HashSet<Vec<u8>>), ()> {
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    let mut groups = Vec::new();
+    for (name, val) in gr_map {
+        groups.push(parse_one_cap_group(name, val, declared, &mut seen)?);
+    }
+    groups.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok((groups, seen))
+}
+
+#[partial]
+fn is_valid_scope_kind(s: &[u8]) -> bool {
+    is_same(s, b"repository")
+        || is_same(s, b"actor")
+        || is_same(s, b"assignee")
+        || is_same(s, b"harness")
+        || is_same(s, b"session")
+        || is_same(s, b"subtree")
+}
+
+#[unconfined]
+#[partial]
+fn check_declared_list(items: &[Vec<u8>], declared: &HashSet<Vec<u8>>) -> Result<(), ()> {
+    if items.is_empty() {
+        return Err(());
+    }
+    for s in items {
+        let cs = lowered(&trimmed(s));
+        if cs.is_empty() || !declared.contains(&cs) {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn parse_admission_transitions(val: &YamlVal, declared: &HashSet<Vec<u8>>) -> Result<(), ()> {
+    let YamlVal::Map(tm) = val else {
+        return Err(());
+    };
+    let mut from_list: Vec<Vec<u8>> = Vec::new();
+    let mut to_list: Vec<Vec<u8>> = Vec::new();
+    for (tk, tv) in tm {
+        if is_same(tk, b"from") {
+            from_list = parse_yaml_str_seq_strict(tv)?;
+        } else if is_same(tk, b"to") {
+            to_list = parse_yaml_str_seq_strict(tv)?;
+        } else {
+            return Err(());
+        }
+    }
+    check_declared_list(&from_list, declared)?;
+    check_declared_list(&to_list, declared)
+}
+
+#[unconfined]
+#[partial]
+fn parse_admission_req_map(val: &YamlVal, allowed: &HashSet<Vec<u8>>) -> Result<bool, ()> {
+    match val {
+        YamlVal::Null => Ok(false),
+        YamlVal::Map(m) => {
+            let mut seen: HashSet<Vec<u8>> = HashSet::new();
+            let mut any = false;
+            for (k, v) in m {
+                let ck = lowered(&trimmed(k));
+                let th = parse_yaml_u32_strict(v)?;
+                if ck.is_empty() || !allowed.contains(&ck) || !seen.insert(ck) || th == 0 {
+                    return Err(());
+                }
+                any = true;
+            }
+            Ok(any)
+        }
+        _ => Err(()),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn parse_admission_require_below(
+    val: &YamlVal,
+    declared: &HashSet<Vec<u8>>,
+    group_names: &HashSet<Vec<u8>>,
+) -> Result<(), ()> {
+    let YamlVal::Map(rb) = val else {
+        return Err(());
+    };
+    let mut has_any = false;
+    for (bk, bv) in rb {
+        if is_same(bk, b"statuses") {
+            if parse_admission_req_map(bv, declared)? {
+                has_any = true;
+            }
+        } else if is_same(bk, b"groups") {
+            if parse_admission_req_map(bv, group_names)? {
+                has_any = true;
+            }
+        } else {
+            return Err(());
+        }
+    }
+    if has_any { Ok(()) } else { Err(()) }
+}
+
+#[unconfined]
+#[partial]
+fn validate_one_admission(
+    item: &YamlVal,
+    declared: &HashSet<Vec<u8>>,
+    group_names: &HashSet<Vec<u8>>,
+    seen_rules: &mut HashSet<Vec<u8>>,
+) -> Result<(), ()> {
+    let YamlVal::Map(rm) = item else {
+        return Err(());
+    };
+    let (mut has_name, mut has_trans, mut has_req) = (false, false, false);
+    for (rk, rv) in rm {
+        if is_same(rk, b"name") {
+            let YamlVal::Scalar(s) = rv else {
+                return Err(());
+            };
+            let crn = lowered(&trimmed(s));
+            if crn.is_empty() || !seen_rules.insert(crn) {
+                return Err(());
+            }
+            has_name = true;
+        } else if is_same(rk, b"transitions") {
+            parse_admission_transitions(rv, declared)?;
+            has_trans = true;
+        } else if is_same(rk, b"require_below") {
+            parse_admission_require_below(rv, declared, group_names)?;
+            has_req = true;
+        } else {
+            return Err(());
+        }
+    }
+    if has_name && has_trans && has_req { Ok(()) } else { Err(()) }
+}
+
+#[unconfined]
+#[partial]
+fn validate_cap_admission(
+    items: &[YamlVal],
+    declared: &HashSet<Vec<u8>>,
+    group_names: &HashSet<Vec<u8>>,
+) -> Result<(), ()> {
+    let mut seen_rules: HashSet<Vec<u8>> = HashSet::new();
+    for item in items {
+        validate_one_admission(item, declared, group_names, &mut seen_rules)?;
+    }
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn validate_one_scope(
+    sname: &[u8],
+    sval: &YamlVal,
+    declared: &HashSet<Vec<u8>>,
+    seen_scopes: &mut HashSet<Vec<u8>>,
+) -> Result<(), ()> {
+    let cs = lowered(&trimmed(sname));
+    if !is_valid_scope_kind(&cs) || !seen_scopes.insert(cs) {
+        return Err(());
+    }
+    let YamlVal::Map(sm) = sval else {
+        return Err(());
+    };
+    let mut has_any = false;
+    for (sk, sv) in sm {
+        if is_same(sk, b"statuses") {
+            if let YamlVal::Map(stm) = sv {
+                if !stm.is_empty() {
+                    has_any = true;
+                    let _ = parse_cap_statuses(stm, declared)?;
+                }
+            } else if !matches!(sv, YamlVal::Null) {
+                return Err(());
+            }
+        } else if is_same(sk, b"groups") {
+            if let YamlVal::Map(grm) = sv {
+                if !grm.is_empty() {
+                    has_any = true;
+                    let _ = parse_cap_groups(grm, declared)?;
+                }
+            } else if !matches!(sv, YamlVal::Null) {
+                return Err(());
+            }
+        } else {
+            return Err(());
+        }
+    }
+    if has_any { Ok(()) } else { Err(()) }
+}
+
+#[unconfined]
+#[partial]
+fn validate_cap_scopes(
+    sc_map: &[(Vec<u8>, YamlVal)],
+    declared: &HashSet<Vec<u8>>,
+) -> Result<(), ()> {
+    let mut seen_scopes: HashSet<Vec<u8>> = HashSet::new();
+    for (sname, sval) in sc_map {
+        validate_one_scope(sname, sval, declared, &mut seen_scopes)?;
+    }
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn parse_weight_types(val: &YamlVal, out: &mut Vec<(Vec<u8>, u64)>) -> Result<bool, ()> {
+    match val {
+        YamlVal::Null => Ok(false),
+        YamlVal::Map(tm) => {
+            let mut seen_t: HashSet<Vec<u8>> = HashSet::new();
+            let mut any = false;
+            for (tk, tv) in tm {
+                let ct = lowered(&trimmed(tk));
+                if ct.is_empty() || !seen_t.insert(ct.clone()) {
+                    return Err(());
+                }
+                out.push((ct, parse_yaml_u32_strict(tv)?));
+                any = true;
+            }
+            Ok(any)
+        }
+        _ => Err(()),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn parse_weight_issues(val: &YamlVal, out: &mut Vec<(Vec<u8>, u64)>) -> Result<bool, ()> {
+    match val {
+        YamlVal::Null => Ok(false),
+        YamlVal::Map(im) => {
+            let mut any = false;
+            for (ik, iv) in im {
+                if trimmed(ik).is_empty() {
+                    return Err(());
+                }
+                out.push((ik.clone(), parse_yaml_u32_strict(iv)?));
+                any = true;
+            }
+            Ok(any)
+        }
+        _ => Err(()),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn parse_cap_weights(val: &YamlVal, weights: &mut CapWeightsCfg) -> Result<bool, ()> {
+    match val {
+        YamlVal::Null => Ok(false),
+        YamlVal::Map(wm) => {
+            let mut configured = false;
+            for (wk, wv) in wm {
+                if is_same(wk, b"default") {
+                    if let Some(d) = parse_yaml_opt_u32(wv)? {
+                        weights.default_w = d;
+                        configured = true;
+                    }
+                } else if is_same(wk, b"types") {
+                    if parse_weight_types(wv, &mut weights.types)? {
+                        configured = true;
+                    }
+                } else if is_same(wk, b"issues") {
+                    if parse_weight_issues(wv, &mut weights.issues)? {
+                        configured = true;
+                    }
+                } else {
+                    return Err(());
+                }
+            }
+            Ok(configured)
+        }
+        _ => Err(()),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn parse_cap_counting(
+    val: &YamlVal,
+    hierarchy: &mut Vec<u8>,
+    weights: &mut CapWeightsCfg,
+) -> Result<bool, ()> {
+    match val {
+        YamlVal::Null => Ok(false),
+        YamlVal::Map(cnt) => {
+            let mut configured = false;
+            for (k, v) in cnt {
+                if is_same(k, b"hierarchy") {
+                    match v {
+                        YamlVal::Null => {}
+                        YamlVal::Scalar(h) => {
+                            if is_same(h, b"all")
+                                || is_same(h, b"leaf_work")
+                                || is_same(h, b"roots")
+                                || is_same(h, b"weighted")
+                            {
+                                *hierarchy = h.clone();
+                            } else {
+                                return Err(());
+                            }
+                        }
+                        _ => return Err(()),
+                    }
+                } else if is_same(k, b"weights") {
+                    if parse_cap_weights(v, weights)? {
+                        configured = true;
+                    }
+                } else {
+                    return Err(());
+                }
+            }
+            Ok(configured)
+        }
+        _ => Err(()),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn parse_cap_exemptions(val: &YamlVal, providers: &mut Vec<Vec<u8>>) -> Result<(), ()> {
+    match val {
+        YamlVal::Null => Ok(()),
+        YamlVal::Map(exm) => {
+            for (ek, ev) in exm {
+                if is_same(ek, b"providers") {
+                    let raw_provs = parse_yaml_str_seq_strict(ev)?;
+                    let mut seen_p: HashSet<Vec<u8>> = HashSet::new();
+                    for p in raw_provs {
+                        let cp = lowered(&trimmed(&p));
+                        if cp.is_empty() || !seen_p.insert(cp.clone()) {
+                            return Err(());
+                        }
+                        providers.push(cp);
+                    }
+                } else if is_same(ek, b"require_expiry") {
+                    if !matches!(ev, YamlVal::Null | YamlVal::Bool(_)) {
+                        return Err(());
+                    }
+                } else if is_same(ek, b"max_ttl_seconds") {
+                    if parse_yaml_opt_u64(ev)? == Some(0) {
+                        return Err(());
+                    }
+                } else {
+                    return Err(());
+                }
+            }
+            Ok(())
+        }
+        _ => Err(()),
+    }
+}
+
+#[partial]
+fn opt_nonempty_map<'a>(val: &'a YamlVal) -> Result<Option<&'a [(Vec<u8>, YamlVal)]>, ()> {
+    match val {
+        YamlVal::Null => Ok(None),
+        YamlVal::Map(m) => Ok(if m.is_empty() { None } else { Some(m.as_slice()) }),
+        _ => Err(()),
+    }
+}
+
+#[partial]
+fn opt_nonempty_seq<'a>(val: &'a YamlVal) -> Result<Option<&'a [YamlVal]>, ()> {
+    match val {
+        YamlVal::Null => Ok(None),
+        YamlVal::Seq(s) => Ok(if s.is_empty() { None } else { Some(s.as_slice()) }),
+        _ => Err(()),
+    }
+}
+
+/// Parses and validates `.beads/policy.yaml` `workflow.capacity` (mirroring
+/// `br`'s `Workflow::validate_capacity` + `#[serde(deny_unknown_fields)]`).
+#[unconfined]
+#[partial]
+pub fn parse_validate_capacity(
+    declared_raw: &[Vec<u8>],
+    cap: &[(Vec<u8>, YamlVal)],
+) -> Result<Option<CapPolicyCfg>, ()> {
+    let mut hierarchy = b"all".to_vec();
+    let mut weights = CapWeightsCfg { default_w: 1, types: Vec::new(), issues: Vec::new() };
+    let mut weights_configured = false;
+    let mut providers = Vec::new();
+    let mut st_map_opt: Option<&[(Vec<u8>, YamlVal)]> = None;
+    let mut gr_map_opt: Option<&[(Vec<u8>, YamlVal)]> = None;
+    let mut adm_seq_opt: Option<&[YamlVal]> = None;
+    let mut sc_map_opt: Option<&[(Vec<u8>, YamlVal)]> = None;
+
+    for (ck, cv) in cap {
+        if is_same(ck, b"counting") {
+            if parse_cap_counting(cv, &mut hierarchy, &mut weights)? {
+                weights_configured = true;
+            }
+        } else if is_same(ck, b"exemptions") {
+            parse_cap_exemptions(cv, &mut providers)?;
+        } else if is_same(ck, b"statuses") {
+            st_map_opt = opt_nonempty_map(cv)?;
+        } else if is_same(ck, b"groups") {
+            gr_map_opt = opt_nonempty_map(cv)?;
+        } else if is_same(ck, b"admission") {
+            adm_seq_opt = opt_nonempty_seq(cv)?;
+        } else if is_same(ck, b"scopes") {
+            sc_map_opt = opt_nonempty_map(cv)?;
+        } else {
+            return Err(());
+        }
+    }
+
+    if weights_configured && !is_same(&hierarchy, b"weighted") {
+        return Err(());
+    }
+    if st_map_opt.is_none() && gr_map_opt.is_none() && adm_seq_opt.is_none() && sc_map_opt.is_none() {
+        return Ok(None);
+    }
+    if declared_raw.is_empty() {
+        return Err(());
+    }
+    let mut declared: HashSet<Vec<u8>> = HashSet::new();
+    for s in declared_raw {
+        let cs = lowered(&trimmed(s));
+        if cs.is_empty() || !declared.insert(cs) {
+            return Err(());
+        }
+    }
+    let statuses = match st_map_opt {
+        Some(m) => parse_cap_statuses(m, &declared)?,
+        None => Vec::new(),
+    };
+    let (groups, group_names) = match gr_map_opt {
+        Some(m) => parse_cap_groups(m, &declared)?,
+        None => (Vec::new(), HashSet::new()),
+    };
+    if let Some(adm) = adm_seq_opt {
+        validate_cap_admission(adm, &declared, &group_names)?;
+    }
+    if let Some(sc) = sc_map_opt {
+        validate_cap_scopes(sc, &declared)?;
+    }
+    if statuses.is_empty() && groups.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(CapPolicyCfg { statuses, groups, hierarchy, weights, providers }))
+}
+
+/// Validates `workflow.capacity` inside a `workflow:` YAML map (called by `setup::load_policy`).
+#[unconfined]
+#[partial]
+pub fn validate_workflow_capacity(
+    declared_raw: &[Vec<u8>],
+    wf: &[(Vec<u8>, YamlVal)],
+) -> Result<(), ()> {
+    for (wk, wv) in wf {
+        if is_same(wk, b"capacity") {
+            if let Some(cm) = opt_nonempty_map(wv)? {
+                let _ = parse_validate_capacity(declared_raw, cm)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn load_cap_policy(beads_dir: &Path) -> Result<Option<CapPolicyCfg>, ()> {
+    let path = beads_dir.join("policy.yaml");
+    let Ok(meta) = fs::metadata(&path) else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Err(());
+    }
+    let text = fs::read(&path).map_err(|_| ())?;
+    let Some(doc) = setup::parse_yaml_doc(&text) else {
+        return Err(());
+    };
+    let Some(root) = opt_nonempty_map(&doc)? else {
+        return Ok(None);
+    };
+    let mut wf_opt: Option<&[(Vec<u8>, YamlVal)]> = None;
+    for (k, v) in root {
+        if is_same(k, b"workflow") {
+            wf_opt = opt_nonempty_map(v)?;
+        }
+    }
+    let Some(wf) = wf_opt else {
+        return Ok(None);
+    };
+    let mut declared_raw: Vec<Vec<u8>> = Vec::new();
+    let mut cap_opt: Option<&[(Vec<u8>, YamlVal)]> = None;
+    for (wk, wv) in wf {
+        if is_same(wk, b"statuses") {
+            declared_raw = parse_yaml_str_seq_strict(wv)?;
+        } else if is_same(wk, b"capacity") {
+            cap_opt = opt_nonempty_map(wv)?;
+        }
+    }
+    let Some(cap) = cap_opt else {
+        return Ok(None);
+    };
+    parse_validate_capacity(&declared_raw, cap)
+}
+
+#[partial]
+fn provider_authorized(providers: &[Vec<u8>], provider: &[u8]) -> bool {
+    let target = lowered(&trimmed(provider));
+    if target.is_empty() {
+        return false;
+    }
+    for p in providers {
+        if is_same(p, &target) {
+            return true;
+        }
+    }
+    false
+}
+
+#[partial]
+fn is_exemption_expired(now: &Date, expires_at: &Option<Vec<u8>>) -> bool {
+    let Some(raw) = expires_at else {
+        return false;
+    };
+    let Some(exp) = date(raw) else {
+        return true;
+    };
+    !is_earlier(now, &exp)
+}
+
+#[unconfined]
+#[partial]
+fn load_active_exemptions(
+    no_db: bool,
+    target: &dbpath::Target,
+    now: &Date,
+    providers: &[Vec<u8>],
+) -> Vec<Exemption> {
+    if no_db || providers.is_empty() || dbpath::is_absent_non_utf8_db(target) {
+        return Vec::new();
+    }
+    let Some(name) = dbpath::db_name_of(target) else {
+        return Vec::new();
+    };
+    if !store::is_there(name.as_str()) {
+        return Vec::new();
+    }
+    let Some(state) = store::facts(name.as_str(), store::Use::Read) else {
+        return Vec::new();
+    };
+    let (exs, _) = store::capacity_tables(&state);
+    let mut active = Vec::new();
+    for e in exs {
+        if e.ended_at.is_none()
+            && !is_exemption_expired(now, &e.expires_at)
+            && provider_authorized(providers, &e.provider)
+        {
+            active.push(e);
+        }
+    }
+    active
+}
+
+#[partial]
+fn weight_for(weights: &CapWeightsCfg, issue_id: &[u8], kind: &[u8]) -> u64 {
+    for (id, w) in &weights.issues {
+        if is_same(id, issue_id) {
+            return *w;
+        }
+    }
+    let lk = lowered(&trimmed(kind));
+    for (t, w) in &weights.types {
+        if is_same(t, &lk) {
+            return *w;
+        }
+    }
+    weights.default_w
+}
+
+#[unconfined]
+#[partial]
+fn reachable_from(start: usize, adj: &[Vec<usize>]) -> Vec<bool> {
+    let mut seen = vec![false; adj.len()];
+    let mut stack = Vec::new();
+    if let Some(slot) = seen.get_mut(start) {
+        *slot = true;
+        stack.push(start);
+    }
+    while let Some(u) = stack.pop() {
+        if let Some(neighbors) = adj.get(u) {
+            for &v in neighbors {
+                if let Some(slot) = seen.get_mut(v) {
+                    if !*slot {
+                        *slot = true;
+                        stack.push(v);
+                    }
+                }
+            }
+        }
+    }
+    seen
+}
+
+#[partial]
+fn bool_at(rows: &[Vec<bool>], i: usize, j: usize) -> bool {
+    match rows.get(i) {
+        Some(row) => match row.get(j) {
+            Some(&b) => b,
+            None => false,
+        },
+        None => false,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn eval_capacity_entry(
+    pol: &CapPolicyCfg,
+    issues: &[Issue],
+    exemptions: &[Exemption],
+    kind: &[u8],
+    name: &[u8],
+    members: &[Vec<u8>],
+    soft: Option<u64>,
+    hard: Option<u64>,
+    policy_path: Vec<u8>,
+) -> CapStat {
+    let mut member_set: HashSet<Vec<u8>> = HashSet::new();
+    for m in members {
+        let cm = lowered(&trimmed(m));
+        if !cm.is_empty() {
+            member_set.insert(cm);
+        }
+    }
+    let cname = lowered(&trimmed(name));
+    let mut exempt_ids: HashSet<Vec<u8>> = HashSet::new();
+    for e in exemptions {
+        if is_same(&lowered(&trimmed(&e.kind)), kind) && is_same(&lowered(&trimmed(&e.name)), &cname) {
+            exempt_ids.insert(e.issue_id.clone());
+        }
+    }
+
+    if is_same(&pol.hierarchy, b"all") {
+        let (mut counted, mut exempt) = (0u64, 0u64);
+        for it in issues {
+            if member_set.contains(&it.status) {
+                if exempt_ids.contains(&it.id) {
+                    exempt = exempt.saturating_add(1);
+                } else {
+                    counted = counted.saturating_add(1);
+                }
+            }
+        }
+        return CapStat {
+            name: name.to_vec(),
+            kind: kind.to_vec(),
+            scope: b"repository".to_vec(),
+            scope_key: None,
+            counted,
+            agg_excluded: None,
+            exempt: if 0 < exempt { Some(exempt) } else { None },
+            soft,
+            hard,
+            counting_mode: pol.hierarchy.clone(),
+            policy_path,
+        };
+    }
+
+    if is_same(&pol.hierarchy, b"weighted") {
+        let (mut counted, mut exempt) = (0u64, 0u64);
+        for it in issues {
+            if member_set.contains(&it.status) {
+                let w = weight_for(&pol.weights, &it.id, &it.kind);
+                if exempt_ids.contains(&it.id) {
+                    exempt = exempt.saturating_add(w);
+                } else {
+                    counted = counted.saturating_add(w);
+                }
+            }
+        }
+        return CapStat {
+            name: name.to_vec(),
+            kind: kind.to_vec(),
+            scope: b"repository".to_vec(),
+            scope_key: None,
+            counted,
+            agg_excluded: None,
+            exempt: if 0 < exempt { Some(exempt) } else { None },
+            soft,
+            hard,
+            counting_mode: pol.hierarchy.clone(),
+            policy_path,
+        };
+    }
+
+    // `leaf_work` or `roots`: build parent -> child and child -> parent adjacency on all known nodes.
+    let mut idx_by_id: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut is_active: Vec<bool> = Vec::new();
+    let mut is_exempt: Vec<bool> = Vec::new();
+    for it in issues {
+        let idx = is_active.len();
+        idx_by_id.insert(it.id.clone(), idx);
+        let act = member_set.contains(&it.status);
+        is_active.push(act);
+        is_exempt.push(act && exempt_ids.contains(&it.id));
+    }
+    for it in issues {
+        for edge in &it.edges {
+            if edge.parent && !idx_by_id.contains_key(&edge.target) {
+                let idx = is_active.len();
+                idx_by_id.insert(edge.target.clone(), idx);
+                is_active.push(false);
+                is_exempt.push(false);
+            }
+        }
+    }
+    let n = is_active.len();
+    let mut down: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut up: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for it in issues {
+        if let Some(&child) = idx_by_id.get(&it.id) {
+            for edge in &it.edges {
+                if edge.parent {
+                    if let Some(&parent) = idx_by_id.get(&edge.target) {
+                        if let Some(list) = down.get_mut(parent) {
+                            list.push(child);
+                        }
+                        if let Some(list) = up.get_mut(child) {
+                            list.push(parent);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let is_leaf = is_same(&pol.hierarchy, b"leaf_work");
+    let mut reach_down: Vec<Vec<bool>> = Vec::new();
+    let mut reach_up: Vec<Vec<bool>> = Vec::new();
+    let mut u = 0usize;
+    while u < n {
+        reach_down.push(reachable_from(u, &down));
+        reach_up.push(reachable_from(u, &up));
+        u = u.saturating_add(1);
+    }
+    let (mut total_active, mut counted, mut exempt) = (0u64, 0u64, 0u64);
+    let mut i = 0usize;
+    while i < n {
+        if is_active.get(i) == Some(&true) {
+            total_active = total_active.saturating_add(1);
+            let mut blocked_by_other_scc = false;
+            let mut j = 0usize;
+            while j < n {
+                if is_active.get(j) == Some(&true) && j != i {
+                    let strictly = if is_leaf {
+                        bool_at(&reach_down, i, j) && !bool_at(&reach_down, j, i)
+                    } else {
+                        bool_at(&reach_up, i, j) && !bool_at(&reach_up, j, i)
+                    };
+                    if strictly {
+                        blocked_by_other_scc = true;
+                        break;
+                    }
+                }
+                j = j.saturating_add(1);
+            }
+            if !blocked_by_other_scc {
+                if is_exempt.get(i) == Some(&true) {
+                    exempt = exempt.saturating_add(1);
+                } else {
+                    counted = counted.saturating_add(1);
+                }
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    let excluded = total_active.saturating_sub(counted.saturating_add(exempt));
+    CapStat {
+        name: name.to_vec(),
+        kind: kind.to_vec(),
+        scope: b"repository".to_vec(),
+        scope_key: None,
+        counted,
+        agg_excluded: Some(excluded),
+        exempt: if 0 < exempt { Some(exempt) } else { None },
+        soft,
+        hard,
+        counting_mode: pol.hierarchy.clone(),
+        policy_path,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn compute_capacity_stats(
+    no_db: bool,
+    target: &dbpath::Target,
+    now: &Date,
+    from_db: bool,
+    text: &[u8],
+) -> Result<Vec<CapStat>, ()> {
+    let Some(pol) = load_cap_policy(&target.jsonl_dir)? else {
+        return Ok(Vec::new());
+    };
+    let issues = if from_db {
+        match beads_rattle::issues::issues_in_db(text) {
+            Ok(all) => all,
+            Err(_) => return Ok(Vec::new()),
+        }
+    } else {
+        match beads_rattle::fast::issues_in(text) {
+            Ok(all) => all,
+            Err(_) => return Ok(Vec::new()),
+        }
+    };
+    let exemptions = load_active_exemptions(no_db, target, now, &pol.providers);
+    let mut rows = Vec::new();
+    for st in &pol.statuses {
+        let mut ppath = b"workflow.capacity.statuses.".to_vec();
+        ppath.extend_from_slice(&st.name);
+        let members = vec![st.name.clone()];
+        rows.push(eval_capacity_entry(
+            &pol, &issues, &exemptions, b"status", &st.name, &members, st.soft, st.hard, ppath,
+        ));
+    }
+    for gr in &pol.groups {
+        let mut ppath = b"workflow.capacity.groups.".to_vec();
+        ppath.extend_from_slice(&gr.name);
+        rows.push(eval_capacity_entry(
+            &pol, &issues, &exemptions, b"group", &gr.name, &gr.statuses, gr.soft, gr.hard, ppath,
+        ));
+    }
+    Ok(rows)
+}
+
 /// `None` if the line asks for another command.
 #[unconfined]
 #[partial]
-pub fn run<A>(line: &Line, stats_git: A) -> Option<u8>
+pub fn run<A>(line: &Line, stats_full: A) -> Option<u8>
 where
-    A: Fn(&Date, bool, bool, bool, bool, bool, &Option<Activity>, &[u8]) -> Result<Vec<u8>, usize> + Drop,
-    requires stats_any { (arguments : _) → A-Fn.pre stats_git arguments }
+    A: Fn(&Date, bool, bool, bool, bool, bool, &Option<Activity>, &[CapStat], bool, &[u8]) -> Result<Vec<u8>, usize> + Drop,
+    requires stats_any { (arguments : _) → A-Fn.pre stats_full arguments }
 {
     if line.level != Level::More(More::Stats) && line.level != Level::More(More::Status) {
         return None;
     }
-    let it = match asked(line) {
+    let mut it = match asked(line) {
         Ok(it) => it,
         Err(status) => return Some(status),
     };
@@ -89,7 +1141,10 @@ where
     } else {
         OutputMode::Text
     };
-    let (text, _, target) = match issues_with_target(&it, setup::Kind::Read, store::Use::Ready, false) {
+    // `br stats` loads its merged configuration (and so refuses an unusable configured prefix) for text alone: `stats --json`
+    // answered on add_db_clean_no_prefix's state (Asked::prefix_checked)
+    it.prefix_checked = mode != OutputMode::Json && mode != OutputMode::Toon;
+    let (text, _, target, from_db) = match issues_with_target_src(&it, setup::Kind::Read, store::Use::Ready, false) {
         Ok(found) => found,
         Err(status) => return Some(status),
     };
@@ -111,6 +1166,10 @@ where
     } else {
         None
     };
+    let caps = match compute_capacity_stats(it.no_db, &target, &clock, from_db, &text) {
+        Ok(rows) => rows,
+        Err(()) => return Some(fail("error: invalid workflow.capacity in .beads/policy.yaml\n", 7)),
+    };
     let tty = if mode == OutputMode::Rich {
         crate::panels::tty_info_cfg(no_color, true)
     } else {
@@ -118,7 +1177,7 @@ where
     };
     let is_rich = mode == OutputMode::Rich && tty.is_rich;
     let is_json = mode == OutputMode::Json || mode == OutputMode::Toon || is_rich;
-    Some(match stats_git(&clock, is_json, by_type, by_priority, by_assignee, by_label, &activity, &text) {
+    Some(match stats_full(&clock, is_json, by_type, by_priority, by_assignee, by_label, &activity, &caps, from_db, &text) {
         Ok(_) if mode == OutputMode::Quiet => 0,
         Ok(out) if mode == OutputMode::Toon => toon::print(&out, has_stats),
         Ok(out) => {

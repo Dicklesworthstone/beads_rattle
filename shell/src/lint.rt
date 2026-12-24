@@ -226,8 +226,8 @@ fn report_changelog_git_err(line: &Line, is_tag: bool, raw: &[u8], err: Changelo
 
 #[unconfined]
 #[partial]
-fn configured_default_prefix() -> Vec<u8> {
-    if let Ok(cfg) = fs::read(".beads/config.yaml") {
+fn configured_default_prefix(beads_dir: &Path) -> Vec<u8> {
+    if let Ok(cfg) = fs::read(beads_dir.join("config.yaml")) {
         if let Ok(Some(p)) = setup::prefix_in(&cfg) {
             if p.len() > 0 {
                 return p;
@@ -463,13 +463,16 @@ where
     if more != More::Lint && more != More::Orphans && more != More::Changelog && more != More::VcsStatus {
         return None;
     }
-    let it = match asked(line) {
+    let mut it = match asked(line) {
         Ok(it) => it,
         Err(status) => return Some(status),
     };
     if it.path.is_some() {
         return Some(fail(USAGE, 2));
     }
+    // `br lint` and `br changelog` never load their merged configuration, so never refuse an unusable configured prefix, as text or
+    // JSON; `orphans` does (Asked::prefix_checked)
+    it.prefix_checked = more != More::Lint && more != More::Changelog;
 
     if more == More::Lint {
         let tty = crate::panels::tty_info(it.no_color);
@@ -568,15 +571,23 @@ where
             (text, PathBuf::from(".beads/issues.jsonl"), PathBuf::from(".beads"))
         };
         let details = own_flag(line, "--details");
-        let default_prefix = configured_default_prefix();
-        let commits = match gitread::collect_orphan_commits(&jsonl_path, &jsonl_dir) {
-            Ok(Some(c)) => c,
-            Ok(None) => Vec::new(),
-            Err(()) => {
-                return Some(fail(
-                    "error: br orphans needs git to scan commits in this unsupported git repository format (DISC-050)\n",
-                    7,
-                ));
+        let default_prefix = configured_default_prefix(&jsonl_dir);
+        let parsed_issues = match core_issues::read(&text) {
+            Ok(all) => core_issues::kept(all),
+            Err(at) => return Some(crate::jsonlerr::report_read_jsonl_err(line, jsonl_path.to_string_lossy().as_ref(), &text, it.no_db, true, at)),
+        };
+        let commits = if !beads_rattle::lint::has_active(&parsed_issues) {
+            Vec::new()
+        } else {
+            match gitread::collect_orphan_commits(&jsonl_path, &jsonl_dir) {
+                Ok(Some(c)) => c,
+                Ok(None) => Vec::new(),
+                Err(()) => {
+                    return Some(fail(
+                        "error: br orphans needs git to scan commits in this unsupported git repository format (DISC-050)\n",
+                        7,
+                    ));
+                }
             }
         };
         let out = match orphans_git(it.json || it.toon, it.quiet, details, &default_prefix, &commits, &text) {
@@ -656,7 +667,7 @@ where
             return Some(crate::doctordb::report_not_initialized_or_fail(it.db.as_deref(), it.no_db, it.err_json));
         };
         if setup::is_set_up_otherwise_db(setup::Kind::Read, target.has_cli_db, target.derived_from_cli, Some(&target.jsonl_dir))
-            || setup::is_prefix_unusable()
+            || ((it.prefix_checked || dbpath::makes_db(&target, it.no_db)) && setup::is_prefix_unusable())
             || store::is_no_file_path(&target.jsonl_path)
         {
             return Some(fail(SET_UP_OTHERWISE, 7));
@@ -718,6 +729,29 @@ where
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(_) => return Some(fail("error: cannot read issues.jsonl\n", 7)),
         };
+        // S94.5: when an existing DB is stale relative to issues.jsonl, br's auto_import_if_stale
+        // acquires the workspace + DB write lock (not the JSONL write lock).
+        if !is_alone && !it.no_import && !it.is_fixed {
+            if let (Some(name), Some(bytes)) = (&db_name, file.as_deref()) {
+                if let Some(mut st) = store::facts_fixed(name.as_str(), store::Use::Read, false) {
+                    if !store::is_loose(name.as_str()) && !st.merging {
+                        store::compare(&mut st, bytes);
+                        if store::merge::is_importing(&st, false)
+                            && target.is_standard
+                            && is_same(name.as_bytes(), b"beads.db")
+                        {
+                            let Some(workspace) = write::workspace_locked(wait) else {
+                                return Some(fail(LOCKED, 7));
+                            };
+                            locks = write::locked(workspace, wait, true, true, false, true);
+                            if locks.is_none() {
+                                return Some(fail(LOCKED, 7));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let found = match &db_name {
             Some(name) => dbpath::source_named(name.as_str(), &target.jsonl_path, file.as_deref(), store::Use::Read, it.no_import, it.is_fixed && it.no_flush),
             None => Ok(Source::File(Vec::new())),
@@ -739,9 +773,16 @@ where
             let Some(cutoff) = write::clock_of(write::Moment { seconds: ts, nanos: 0 }) else {
                 return Some(fail("error: git tag timestamp is outside 1970 to 9999\n", 7));
             };
-            return Some(match changelog_git(&clock, &cutoff, it.json || it.toon, it.quiet, &tag, &text) {
+            return Some(match changelog_git(&clock, &cutoff, it.json || it.toon || is_rich, it.quiet, &tag, &text) {
                 Ok(out) if it.toon => crate::toon::print_plain(&out),
-                Ok(out) => write_out(&out, 0),
+                Ok(out) => {
+                    if is_rich {
+                        let bytes = beads_rattle::panels::changelog_rich(tty.color_on, tty.width, &out);
+                        write_out(&bytes, 0)
+                    } else {
+                        write_out(&out, 0)
+                    }
+                }
                 Err(at) => crate::jsonlerr::report_read_jsonl_err(line, target.jsonl_path.to_string_lossy().as_ref(), &text, it.no_db, true, at),
             });
         }
@@ -754,9 +795,16 @@ where
                 return Some(fail("error: git commit timestamp is outside 1970 to 9999\n", 7));
             };
             let label = gitread::short_ref_label(&rev);
-            return Some(match changelog_git(&clock, &cutoff, it.json || it.toon, it.quiet, &label, &text) {
+            return Some(match changelog_git(&clock, &cutoff, it.json || it.toon || is_rich, it.quiet, &label, &text) {
                 Ok(out) if it.toon => crate::toon::print_plain(&out),
-                Ok(out) => write_out(&out, 0),
+                Ok(out) => {
+                    if is_rich {
+                        let bytes = beads_rattle::panels::changelog_rich(tty.color_on, tty.width, &out);
+                        write_out(&bytes, 0)
+                    } else {
+                        write_out(&out, 0)
+                    }
+                }
                 Err(at) => crate::jsonlerr::report_read_jsonl_err(line, target.jsonl_path.to_string_lossy().as_ref(), &text, it.no_db, true, at),
             });
         }

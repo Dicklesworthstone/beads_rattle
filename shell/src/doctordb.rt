@@ -3422,7 +3422,7 @@ fn check_db_write_authority_err(name: &str) -> Option<BrError> {
 
 #[unconfined]
 #[partial]
-fn check_jsonl_family_lock_err(jsonl: &str) -> Option<BrError> {
+pub(crate) fn check_jsonl_family_lock_err(jsonl: &str) -> Option<BrError> {
     let jp = canonical_jsonl_path(jsonl);
     let lock = lock_authority_abs(b"beads-rust-jsonl-write-authority-v1\0", &jp, ".br-jsonl-write-")?;
     check_lock_file_err(&lock, "JSONL-family write lock", Some("jsonl-authority"), true)
@@ -4149,6 +4149,17 @@ pub(crate) fn report_jsonl_failure(fallback: &str, jpath: &str, preflight_mode: 
     }
 }
 
+/// What `br` leaves when its recovery of a missing database stops at a sidecar it can't open to hash: `.br_recovery/` and an
+/// empty `beads.db` (0600), made before it looked. Its read and its write both leave them (add_setup_journal_none, _shm_none,
+/// _wal_cert_none, _wal_cert_head_none, _fsqlite_ns_gate_none, _fsqlite_ns_use_none: after `list` or `comments add`), and its next
+/// read finds a database without the schema (`sync_merge_pending_unknown`). Neither is made if it is there.
+#[unconfined]
+#[partial]
+fn leave_stopped_recovery(db: &Path, rec: &Path) {
+    let _ = fs::create_dir(rec);
+    let _ = OpenOptions::new().write(true).create_new(true).mode(0o600).open(db);
+}
+
 /// Checks unmakeable database creation errors (`.br_recovery` non-dir/unwritable, sidecar permissions/dirs/FIFOs).
 /// Returns `(optional_raw_stderr_prefix, BrError)`.
 #[unconfined]
@@ -4189,6 +4200,7 @@ fn check_unmakeable_err(name: &str, has_file: bool, db_exists: bool) -> Option<(
                 if meta.file_type().is_file() {
                     if let Err(err) = File::open(&p) {
                         if !db_exists {
+                            leave_stopped_recovery(&db, &rec);
                             let outer = format!(
                                 "Database recovery stopped after another canonical database generation appeared; left it untouched and retained recovery artifacts in '{}'",
                                 rec.display()
@@ -4750,6 +4762,15 @@ pub(crate) fn classify_read_failure(
             if let Some(jl_err) = diagnose_jsonl_err(jsonl, is_sync_status) {
                 return (None, None, Some(jl_err));
             }
+            // br's `sync --status` makes the database and imports the file: its preflight checks each record too
+            // (revtoon_cmd_sync_status_bad_label_toon: "json_valid: … labels: label at index 0: invalid characters")
+            if is_sync_status {
+                if let Ok(bytes) = fs::read(jsonl) {
+                    if let Some(jl_err) = crate::jsonlerr::diagnose_jsonl(&bytes, jsonl, true) {
+                        return (None, None, Some(jl_err));
+                    }
+                }
+            }
         }
         return (None, None, None);
     }
@@ -5233,6 +5254,40 @@ fn parse_u128_over_u64(raw: &[u8]) -> Option<u128> {
     }
 }
 
+/// A plain decimal integer below `i64::MIN` that `i128` holds: `serde_norway` reads it as `i128`, and a `Value` takes none
+/// ("invalid type: integer `N` as i128"; review_yaml_neg_int65_fail, review_yaml_neg_int128_min_fail). Below `i128::MIN` it is a float
+/// (review_yaml_neg_int129_ok), and a multi-digit decimal with a leading zero a string, so both are None. Decimals only: the other
+/// radixes with a sign have no case.
+#[unconfined]
+#[partial]
+fn parse_i128_below_i64(raw: &[u8]) -> Option<i128> {
+    let s = write::trimmed(raw);
+    if s.len() < 2 || byte_at(s, 0) != b'-' {
+        return None;
+    }
+    let digits = s.get(1..).unwrap_or(b"");
+    if digits.len() > 1 && byte_at(digits, 0) == b'0' {
+        return None;
+    }
+    let mut mag: u128 = 0;
+    for &b in digits.iter() {
+        if b < b'0' || b'9' < b {
+            return None;
+        }
+        mag = mag.checked_mul(10)?.checked_add(u128::from(b.saturating_sub(b'0')))?;
+    }
+    let i128_min_mag: u128 = 1u128 << 127;
+    let i64_min_mag: u128 = 1u128 << 63;
+    if mag <= i64_min_mag || i128_min_mag < mag {
+        return None;
+    }
+    if mag == i128_min_mag {
+        return Some(i128::MIN);
+    }
+    let m = i128::try_from(mag).ok()?;
+    Some(m.checked_neg()?)
+}
+
 #[unconfined]
 #[partial]
 fn find_yaml_colon_pos(s: &[u8]) -> Option<usize> {
@@ -5322,6 +5377,72 @@ fn unquote_yaml_key_str(raw: &[u8]) -> String {
     String::from_utf8_lossy(t).into_owned()
 }
 
+/// br's `follow_redirects(start, 10)` (`br-src/src/config/routing.rs`), as the error it ends with, in its words, or none when the chain
+/// ends in a `.beads` or `_beads` folder. Each step reads `redirect` (at most 4,096 bytes, then UTF-8, trimmed; empty ends the chain),
+/// then checks the depth, then ends at a step to itself, then refuses a loop. The end has to be a folder, with a beads name.
+#[unconfined]
+#[partial]
+fn redirect_chain_err(start_dir: &Path) -> Option<BrError> {
+    let mut current = fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
+    let mut visited: Vec<PathBuf> = vec![current.clone()];
+    let mut depth = 0usize;
+    loop {
+        let redir = current.join("redirect");
+        if !redir.is_file() {
+            break;
+        }
+        let Ok(meta) = fs::metadata(&redir) else {
+            break;
+        };
+        let oversized = format!("Redirect file exceeds maximum size of 4096 bytes: {}", redir.display());
+        if meta.len() > 4096 {
+            return Some(brerror::config(oversized.as_bytes()));
+        }
+        let Ok(content) = fs::read(&redir) else {
+            break;
+        };
+        if content.len() > 4096 {
+            return Some(brerror::config(oversized.as_bytes()));
+        }
+        let text = match String::from_utf8(content) {
+            Ok(t) => t,
+            Err(e) => {
+                return Some(brerror::config(format!("Redirect file must be valid UTF-8: {}: {e}", redir.display()).as_bytes()));
+            }
+        };
+        let target = text.trim();
+        if target.is_empty() {
+            break;
+        }
+        if depth >= 10 {
+            return Some(brerror::config(format!("Redirect chain exceeds max depth (10): {}", start_dir.display()).as_bytes()));
+        }
+        let tp = PathBuf::from(target);
+        let raw_next = if tp.is_absolute() { tp } else { current.join(tp) };
+        let next = fs::canonicalize(&raw_next).unwrap_or_else(|_| raw_next.clone());
+        if next == current {
+            break;
+        }
+        if visited.iter().any(|p| p == &next) {
+            return Some(brerror::config(
+                format!("Redirect loop detected: {} -> {}", current.display(), raw_next.display()).as_bytes(),
+            ));
+        }
+        visited.push(next.clone());
+        current = next;
+        depth = depth.saturating_add(1);
+    }
+    if !current.is_dir() {
+        return Some(brerror::config(format!("Redirect target not found: {}", current.display()).as_bytes()));
+    }
+    if !is_beads_dir_basename(&current) {
+        return Some(brerror::config(
+            format!("Redirect target must be a .beads or _beads directory: {}", current.display()).as_bytes(),
+        ));
+    }
+    None
+}
+
 #[unconfined]
 #[partial]
 fn diagnose_redirect_init_err(db_arg: Option<&Path>, has_env: bool, start: &Path) -> Option<BrError> {
@@ -5331,10 +5452,8 @@ fn diagnose_redirect_init_err(db_arg: Option<&Path>, has_env: bool, start: &Path
             let p = Path::new(trimmed);
             let cand = if p.is_absolute() { p.to_path_buf() } else { start.join(p) };
             if cand.is_dir() {
-                if let Some(bad_target) = invalid_redirect_target(&cand) {
-                    let inner = brerror::config(
-                        format!("Redirect target must be a .beads or _beads directory: {}", bad_target.display()).as_bytes(),
-                    );
+                // Every error of br's chain, not only a target without a beads name (slice 90)
+                if let Some(inner) = redirect_chain_err(&cand) {
                     return Some(brerror::with_context(b"BEADS_DIR is invalid", &inner));
                 }
             }
@@ -5355,11 +5474,8 @@ fn diagnose_redirect_init_err(db_arg: Option<&Path>, has_env: bool, start: &Path
             None
         };
         if let Some(cand) = found_cand {
-            if let Some(bad_target) = invalid_redirect_target(&cand) {
-                let msg = format!("Redirect target must be a .beads or _beads directory: {}", bad_target.display());
-                return Some(brerror::config(msg.as_bytes()));
-            }
-            return None;
+            // br's discovery follows the chain from the folder it found, and ends in its error, whichever (slice 90)
+            return redirect_chain_err(&cand);
         }
         if !here.pop() {
             return None;
@@ -5506,6 +5622,19 @@ fn yaml_check_mapping_line(
             "{pfx}invalid type: integer `{val}` as u128, expected any YAML value at line {line_no} column {val_col}"
         ));
     }
+    if let Some(val) = parse_i128_below_i64(val_tok) {
+        let pfx = if indent == 0 {
+            format!("{key_name}: ")
+        } else {
+            match top_key {
+                Some(tk) => format!("{tk}.{key_name}: "),
+                None => format!("{key_name}: "),
+            }
+        };
+        return Some(format!(
+            "{pfx}invalid type: integer `{val}` as i128, expected any YAML value at line {line_no} column {val_col}"
+        ));
+    }
     *prev_plain = Some((line_no, val_col));
     None
 }
@@ -5524,6 +5653,10 @@ pub(crate) fn diagnose_yaml_bytes(bytes: &[u8]) -> Option<String> {
     let mut top_key: Option<String> = None;
     let mut seq_idx: usize = 0;
     let mut line_no: usize = 0;
+    // Keys of the top mapping so far, for br's "duplicate entry with key" (review_yaml_dup_key_fail); off after a key that isn't a
+    // plain string, or a document marker
+    let mut seen_top: Vec<String> = Vec::new();
+    let mut dup_check = true;
     for raw_line in body.split(|&b| b == b'\n') {
         line_no = line_no.saturating_add(1);
         let line = match raw_line.last() {
@@ -5553,6 +5686,9 @@ pub(crate) fn diagnose_yaml_bytes(bytes: &[u8]) -> Option<String> {
             prev_plain = None;
             continue;
         }
+        if indent == 0 && (content.starts_with(b"---") || content.starts_with(b"...")) {
+            dup_check = false;
+        }
         let is_seq = content == b"-"
             || (content.len() >= 2 && byte_at(content, 0) == b'-' && (byte_at(content, 1) == b' ' || byte_at(content, 1) == b'\t'));
         if is_seq {
@@ -5567,11 +5703,41 @@ pub(crate) fn diagnose_yaml_bytes(bytes: &[u8]) -> Option<String> {
             if let Some(err) = yaml_check_mapping_line(content, c, indent, line_no, &mut top_key, &mut seq_idx, &mut prev_plain) {
                 return Some(err);
             }
+            // The mapping takes the value first, then refuses the key it has (serde_norway's `visit_map`)
+            if indent == 0 && dup_check {
+                match &top_key {
+                    Some(k) if is_plain_string_yaml_key(k) => {
+                        if seen_top.contains(k) {
+                            return Some(format!("duplicate entry with key \"{k}\""));
+                        }
+                        seen_top.push(k.clone());
+                    }
+                    _ => dup_check = false,
+                }
+            }
             continue;
         }
         prev_plain = None;
     }
     None
+}
+
+/// A key that YAML reads as a string and br prints as it is: a letter or `_`, then letters, digits, `_`, `-` or `.`, and not one of
+/// the words of YAML's booleans and null.
+#[unconfined]
+#[partial]
+fn is_plain_string_yaml_key(k: &str) -> bool {
+    let b = k.as_bytes();
+    if b.is_empty() || !(byte_at(b, 0).is_ascii_alphabetic() || byte_at(b, 0) == b'_') {
+        return false;
+    }
+    for &c in b.iter() {
+        if !(c.is_ascii_alphanumeric() || c == b'_' || c == b'-' || c == b'.') {
+            return false;
+        }
+    }
+    let low = k.to_ascii_lowercase();
+    !(low == "true" || low == "false" || low == "null")
 }
 
 #[unconfined]
@@ -5910,6 +6076,9 @@ pub(crate) fn diagnose_policy_err() -> Option<BrError> {
         if let Some(e) = check_policy_top_line(line, line_no, &policy_abs) {
             return Some(e);
         }
+    }
+    if let Some(e) = crate::setup::diagnose_policy_capacity_err(&bytes) {
+        return Some(e);
     }
     if let Some(e) = check_policy_workflow_gates(&bytes, &policy_abs) {
         return Some(e);
@@ -6613,6 +6782,20 @@ pub(crate) fn report_setup_failure(
         Some(e) => brerror::report(&e, json_mode, false),
         None => fail(fallback, 7),
     }
+}
+
+/// A routed command's refusal in br's order: the routes files' errors, then a route of one of `ids` whose target isn't there
+/// (`setup::route_target_err`), then the policy's, as `report_ruled_failure`.
+#[unconfined]
+#[partial]
+pub(crate) fn report_route_failure(ids: &[Vec<u8>], fallback: &str, json_mode: bool) -> u8 {
+    if let Some(e) = diagnose_routes_err() {
+        return brerror::report(&e, json_mode, false);
+    }
+    if let Some(e) = crate::setup::route_target_err(ids) {
+        return brerror::report(&e, json_mode, false);
+    }
+    report_ruled_failure(true, fallback, json_mode)
 }
 
 /// Reports a `routes.jsonl` / `policy.yaml` failure via `brerror::report`, falling back to `fallback`.

@@ -12,8 +12,8 @@ use beads_rattle::auditing::Exemption;
 use beads_rattle::dates::{date, is_earlier};
 use beads_rattle::dbwrite::{
     capacity_mutate, doctor_heal_answer, doctor_repair_indexes_text, doctor_undo_text, flush_export_answer, gate_report,
-    import_full_answer, import_full_answer_ex, import_recovery_answer, merge_answer, query_delete, query_save,
-    reconcile_apply_text, CapPolicy, GateRule, PrefixRename,
+    gate_report_policy, import_full_answer, import_full_answer_ex, import_recovery_answer, merge_answer, query_delete,
+    query_save, reconcile_apply_text, CapPolicy, GateRule, PrefixRename,
 };
 use beads_rattle::fields::{find, text_in};
 use beads_rattle::issues::kept;
@@ -35,6 +35,185 @@ fn write_out(out: &[u8]) -> u8 {
         Ok(()) => 0,
         Err(_) => 1,
     }
+}
+
+#[unconfined]
+#[partial]
+fn hydrate_db_with_import(
+    line: &Line,
+    state: Option<&mut store::State>,
+    file_opt: Option<&[u8]>,
+    no_import: bool,
+    now_db: &[u8],
+    cfg_prefix: Option<&[u8]>,
+) -> Result<Database, u8> {
+    match state {
+        Some(st) if !store::is_replaced(st) && st.olds.is_none() && !st.is_empty_db => {
+            let mut db = sqlwrite::db_from_state(st);
+            if let Some(src) = file_opt {
+                store::compare(st, src);
+                if store::merge::is_importing(st, no_import) {
+                    let merged = match store::merge::source(st, Some(src), store::Use::Write, no_import) {
+                        Some(store::merge::Source::File(_)) => src.to_vec(),
+                        Some(store::merge::Source::Rows(text, _)) => text,
+                        None => return Err(fail("error: cannot auto-import .beads/issues.jsonl\n", 7)),
+                    };
+                    if !sqlwrite::populate_from_jsonl(&mut db, &merged, now_db, cfg_prefix, false) {
+                        return Err(jsonlerr::report_jsonl_err(line, ".beads/issues.jsonl", src, false, 1));
+                    }
+                    sqlwrite::db_set_metadata(&mut db, b"jsonl_content_hash", &store::file_hash(src));
+                }
+            }
+            Ok(db)
+        }
+        _ => {
+            let mut fresh = sqlwrite::db_empty();
+            if let Some(src) = file_opt {
+                if !sqlwrite::populate_from_jsonl(&mut fresh, src, now_db, cfg_prefix, false) {
+                    return Err(jsonlerr::report_jsonl_err(line, ".beads/issues.jsonl", src, true, 1));
+                }
+            } else if let Some(p) = cfg_prefix {
+                sqlwrite::db_set_config(&mut fresh, b"issue_prefix", p);
+            }
+            Ok(fresh)
+        }
+    }
+}
+
+#[partial]
+fn split_last_dash(s: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut i = s.len();
+    while i > 0 {
+        i -= 1;
+        if s.get(i) == Some(&45) && 0 < i && i.saturating_add(1) < s.len() {
+            return Some((s.get(..i).unwrap_or(b""), s.get(i.saturating_add(1)..).unwrap_or(b"")));
+        }
+    }
+    None
+}
+
+#[partial]
+fn split_first_dot(s: &[u8]) -> (&[u8], Option<&[u8]>) {
+    let mut i = 0usize;
+    while i < s.len() {
+        if s.get(i) == Some(&46) {
+            return (s.get(..i).unwrap_or(b""), Some(s.get(i.saturating_add(1)..).unwrap_or(b"")));
+        }
+        i = i.saturating_add(1);
+    }
+    (s, None)
+}
+
+#[partial]
+fn resolve_db_issue_id(db: &Database, cfg_prefix: Option<&[u8]>, raw_id: &[u8]) -> Option<Vec<u8>> {
+    let trim = write::trimmed(raw_id);
+    if trim.is_empty() {
+        return None;
+    }
+    let norm = lowered(trim);
+    // 1. Exact case-insensitive match
+    for r in sqlwrite::db_rows(db, "issues").iter() {
+        if let Some(iid) = store::text_of(&r.values, 0) {
+            if is_same(&lowered(iid), &norm) {
+                return Some(iid.to_vec());
+            }
+        }
+    }
+    // 2. Prefix-expanded exact match when input has no '-'
+    if !norm.contains(&45) {
+        let mut eff_pfx: Option<Vec<u8>> = cfg_prefix.map(|p| lowered(write::trimmed(p)));
+        if eff_pfx.is_none() {
+            for r in sqlwrite::db_rows(db, "config").iter() {
+                if store::text_of(&r.values, 0) == Some(b"issue_prefix".as_slice()) {
+                    if let Some(v) = store::text_of(&r.values, 1) {
+                        eff_pfx = Some(lowered(write::trimmed(v)));
+                        break;
+                    }
+                }
+            }
+        }
+        if eff_pfx.is_none() {
+            if let Some(first) = sqlwrite::db_rows(db, "issues").first() {
+                if let Some(iid) = store::text_of(&first.values, 0) {
+                    let liid = lowered(iid);
+                    if let Some((p, _)) = split_last_dash(&liid) {
+                        eff_pfx = Some(p.to_vec());
+                    }
+                }
+            }
+        }
+        if let Some(p) = eff_pfx {
+            if !p.is_empty() {
+                let mut cand = p;
+                cand.push(45);
+                cand.extend_from_slice(&norm);
+                for r in sqlwrite::db_rows(db, "issues").iter() {
+                    if let Some(iid) = store::text_of(&r.values, 0) {
+                        if is_same(&lowered(iid), &cand) {
+                            return Some(iid.to_vec());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 3. Unique partial match (same semantics as Relations.resolve_partial)
+    let (pfx_opt, pat) = match split_last_dash(&norm) {
+        Some((p, rest)) => (Some(p), rest),
+        None => (None, norm.as_slice()),
+    };
+    if pat.is_empty() {
+        return None;
+    }
+    let (search_base, search_child) = split_first_dot(pat);
+    let mut matched: Option<Vec<u8>> = None;
+    for r in sqlwrite::db_rows(db, "issues").iter() {
+        let Some(iid) = store::text_of(&r.values, 0) else {
+            continue;
+        };
+        let liid = lowered(iid);
+        let (ipfx, irest) = match split_last_dash(&liid) {
+            Some((p, rest)) => (Some(p), rest),
+            None => (None, liid.as_slice()),
+        };
+        if let Some(want_p) = pfx_opt {
+            if ipfx != Some(want_p) {
+                continue;
+            }
+        }
+        let (ibase, ichild) = split_first_dot(irest);
+        let child_ok = match (search_child, ichild) {
+            (None, None) => true,
+            (Some(a), Some(b)) => is_same(a, b),
+            _ => false,
+        };
+        if starts(search_base, ibase) && child_ok {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(iid.to_vec());
+        }
+    }
+    matched
+}
+
+#[partial]
+fn db_status_revision(db: &Database, issue_id: &[u8]) -> u64 {
+    let mut rev = 0u64;
+    for r in sqlwrite::db_rows(db, "events").iter() {
+        if store::text_of(&r.values, 1) == Some(issue_id)
+            && store::text_of(&r.values, 2) == Some(b"status_changed".as_slice())
+        {
+            let id = match r.values.get(0) {
+                Some(store::Value::Number(v)) => *v,
+                _ => r.number,
+            };
+            if rev < id {
+                rev = id;
+            }
+        }
+    }
+    rev
 }
 
 // ---- Policy YAML readers (`workflow.gates` and `workflow.capacity`)
@@ -1350,73 +1529,6 @@ pub fn wrap_update_warnings_json(updated_out: &[u8], warnings: &[CapWarning]) ->
     out
 }
 
-/// Resolves an issue ID (exact, `<prefix>-<raw>`, or unique prefix/hash match) over `db`'s `issues` table.
-#[unconfined]
-#[partial]
-fn resolve_db_issue_id(db: &Database, raw_id: &[u8], cfg_prefix: Option<&[u8]>) -> Option<Vec<u8>> {
-    let want = lowered(write::trimmed(raw_id));
-    if want.is_empty() {
-        return None;
-    }
-    let mut all_ids: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    for r in sqlwrite::db_rows(db, "issues").iter() {
-        if let Some(iid) = store::text_of(&r.values, 0) {
-            all_ids.push((iid.to_vec(), lowered(iid)));
-        }
-    }
-    // 1. Exact case-insensitive match
-    for (orig, low) in &all_ids {
-        if is_same(low, &want) {
-            return Some(orig.clone());
-        }
-    }
-    // Determine effective prefix (configured or inferred from first issue)
-    let eff_prefix: Option<Vec<u8>> = match cfg_prefix {
-        Some(p) if !p.is_empty() => Some(lowered(p)),
-        _ => all_ids.first().and_then(|(_, low)| {
-            low.iter().rposition(|&b| b == 45).map(|pos| low[..pos].to_vec())
-        }),
-    };
-    let with_pref: Option<Vec<u8>> = eff_prefix.as_ref().map(|p| {
-        let mut s = p.clone();
-        s.push(45);
-        s.extend_from_slice(&want);
-        s
-    });
-    // 2. Exact match with `<prefix>-<raw>`
-    if let Some(ref wp) = with_pref {
-        for (orig, low) in &all_ids {
-            if is_same(low, wp) {
-                return Some(orig.clone());
-            }
-        }
-    }
-    // 3. Unique prefix match on `want` or `<prefix>-<want>`
-    let mut matches: Vec<Vec<u8>> = Vec::new();
-    for (orig, low) in &all_ids {
-        let hit = starts(&want, low) || with_pref.as_ref().is_some_and(|wp| starts(wp, low));
-        if hit {
-            matches.push(orig.clone());
-        }
-    }
-    if matches.len() == 1 {
-        return matches.into_iter().next();
-    }
-    // 4. Unique substring match on hash part (after last '-')
-    let mut sub_matches: Vec<Vec<u8>> = Vec::new();
-    for (orig, low) in &all_ids {
-        if let Some(pos) = low.iter().rposition(|&b| b == 45) {
-            if starts(&want, &low[pos + 1..]) {
-                sub_matches.push(orig.clone());
-            }
-        }
-    }
-    if sub_matches.len() == 1 {
-        return sub_matches.into_iter().next();
-    }
-    None
-}
-
 // ---- Flexible timestamp parser for `capacity --expires` delegates to `beads_rattle::changing::flexible_date`.
 
 /// Collects issue IDs that were added or changed between `old_text` and `new_text` (plus `fallback_id` if non-empty),
@@ -1540,6 +1652,12 @@ fn analyze_jsonl_ids(jsonl: &[u8]) -> Option<(u64, HashSet<Vec<u8>>)> {
 
 #[unconfined]
 #[partial]
+fn env_is_toon() -> bool {
+    crate::toon::env_format() == Some(crate::toon::Format::Toon)
+}
+
+#[unconfined]
+#[partial]
 fn emit_flush_export(
     json: bool,
     quiet: bool,
@@ -1556,7 +1674,7 @@ fn emit_flush_export(
         return fail("error: no such --error-policy\n", 7);
     };
     let tty = crate::panels::tty_info(no_color);
-    if !json && !quiet && tty.is_rich {
+    if !json && !quiet && !env_is_toon() && tty.is_rich {
         return write_out(&beads_rattle::panels::sync_flush_rich(
             tty.color_on,
             tty.width,
@@ -1607,7 +1725,8 @@ pub fn run_flush_only_ex(
     derived_db: bool,
     jpath: &str,
 ) -> u8 {
-    let rich_manifest_block = manifest && !json && !quiet && crate::panels::tty_info(no_color).is_rich;
+    // Slice 80: under BR_OUTPUT_FORMAT=toon the manifest takes the plain path, not the panel (join-44).
+    let rich_manifest_block = manifest && !json && !quiet && !env_is_toon() && crate::panels::tty_info(no_color).is_rich;
     let torn_wal = jsonlerr::detect_torn_wal(no_db);
     let err_json = json || matches!(crate::toon::env_format(), Some(crate::toon::Format::Json | crate::toon::Format::Toon));
     let db_name = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
@@ -1640,6 +1759,9 @@ pub fn run_flush_only_ex(
             }
         }
     }
+    // br's storage is open by now, and opening it loaded the policy: the warning of the keys it ignores
+    // (sync_flush_setup_policy_unknown, and its `--no-db` and lone-file forms)
+    crate::examining::warn_policy_unknown_keys();
     // Validate --error-policy before inspecting files (matches br's ordering).
     if let Some(err) = jsonlerr::validate_export_policy_err(policy_word) {
         return brerror::report(&err, err_json, false);
@@ -2282,7 +2404,7 @@ fn diagnose_gate_report_err(
     gate: &[u8],
     labels: &[Vec<u8>],
     priority: u64,
-    rules: &[GateRule],
+    trans: &[beads_rattle::gate::PolicyTrans],
 ) -> crate::brerror::BrError {
     let gate_str = String::from_utf8_lossy(gate);
     let from_str = String::from_utf8_lossy(from_s);
@@ -2297,12 +2419,24 @@ fn diagnose_gate_report_err(
         );
         return crate::brerror::validation(b"to", msg.as_bytes());
     }
+    let lf = lowered(from_s);
+    let lg = lowered(gate);
     let mut targets: std::collections::BTreeMap<Vec<u8>, String> = std::collections::BTreeMap::new();
-    for rule in rules.iter() {
-        if gate_rule_applies(rule, from_s, &rule.to_status, gate, labels, priority) {
-            let key = lowered(&rule.to_status);
-            if !targets.contains_key(&key) {
-                targets.insert(key, String::from_utf8_lossy(&rule.to_status).into_owned());
+    for t in trans.iter() {
+        if is_same(&lowered(&t.from_status), &lf) {
+            let reqs = beads_rattle::gate::required_gates_for(from_s, &t.to_status, labels, priority, trans);
+            let mut needed = false;
+            for s in reqs.iter() {
+                if is_same(&lowered(&beads_rattle::gate::spec_id(s)), &lg) {
+                    needed = true;
+                    break;
+                }
+            }
+            if needed {
+                let key = lowered(&t.to_status);
+                if !targets.contains_key(&key) {
+                    targets.insert(key, String::from_utf8_lossy(&t.to_status).into_owned());
+                }
             }
         }
     }
@@ -2364,9 +2498,6 @@ pub fn run_gate_report(line: &Line) -> u8 {
     } else {
         return fail("error: --status must be pass or fail\n", 2);
     };
-    if !it.json && !it.quiet && setup::is_in_another_format() {
-        return fail("error: br prints TOON here; add --json or --quiet\n", 7);
-    }
     let Some(raw_id) = it.ids.first() else {
         return fail(USAGE, 2);
     };
@@ -2390,7 +2521,7 @@ pub fn run_gate_report(line: &Line) -> u8 {
         return fail(SET_UP_OTHERWISE, 7);
     }
     // Notice: for `--no-db`, `br` takes `.write.lock` + `.br-db-write-*` (NOT `.br-jsonl-write-*` -> pass `is_wrong=true` when `no_db`!).
-    let Some(locks) = write::locked(workspace, wait, it.no_db, it.no_import, false, it.no_db) else {
+    let Some(mut locks) = write::locked(workspace, wait, it.no_db, it.no_import, false, it.no_db) else {
         return fail(LOCKED, 7);
     };
     let trimmed_gate = write::trimmed(&gate_arg);
@@ -2404,7 +2535,7 @@ pub fn run_gate_report(line: &Line) -> u8 {
     if store::is_no_file(".beads/issues.jsonl") || setup::is_prefix_unusable() {
         return fail(SET_UP_OTHERWISE, 7);
     }
-    let Ok(rules) = load_gate_rules() else {
+    let Ok(trans) = setup::load_gate_transitions() else {
         return fail(RULED, 7);
     };
     let at = write::now(it.now);
@@ -2427,44 +2558,38 @@ pub fn run_gate_report(line: &Line) -> u8 {
         Err(()) => None,
     };
 
-    // Hydrate DB state (from existing beads.db or freshly populated from issues.jsonl).
-    let (mut db, rev) = match locks.state.as_ref() {
-        Some(st) if !store::is_replaced(st) && st.olds.is_none() && !st.is_empty_db => {
-            let db = sqlwrite::db_from_state(st);
-            let r = store::status_revision(st, &lowered(raw_id));
-            (db, r)
-        }
-        _ => {
-            let mut db = sqlwrite::db_empty();
-            let src = file_opt.as_deref().unwrap_or(b"");
-            if !sqlwrite::populate_from_jsonl(&mut db, src, &now_db, cfg_prefix.as_deref(), false) {
-                return fail("error: cannot parse .beads/issues.jsonl\n", 7);
-            }
-            (db, 0u64)
-        }
+    // Hydrate DB state (auto-importing stale issues.jsonl when needed).
+    let mut db = match hydrate_db_with_import(
+        line,
+        locks.state.as_mut(),
+        file_opt.as_deref(),
+        it.no_import,
+        &now_db,
+        cfg_prefix.as_deref(),
+    ) {
+        Ok(d) => d,
+        Err(code) => return code,
     };
+    // br's `open_storage` loads the policy: its warning about unknown keys comes before the answer (revcoord_gate_rep_ambig_err)
+    crate::examining::warn_policy_unknown_keys();
 
-    // Find issue row (case-insensitive ID match).
-    let want_id = lowered(raw_id);
-    let mut found_id: Option<Vec<u8>> = None;
-    let mut found_status = Vec::new();
-    let mut found_priority = 2u64;
-    for r in sqlwrite::db_rows(&db, "issues").iter() {
-        if let Some(iid) = store::text_of(&r.values, 0) {
-            if is_same(&lowered(iid), &want_id) {
-                found_id = Some(iid.to_vec());
-                found_status = store::text_of(&r.values, 7).unwrap_or(b"open").to_vec();
-                found_priority = match r.values.get(8) {
-                    Some(store::Value::Number(p)) => *p,
-                    _ => 2,
-                };
-                break;
-            }
-        }
-    }
-    let Some(issue_id) = found_id else {
+    // Resolve issue ID (exact ci, prefix-expanded, or unique partial).
+    let Some(issue_id) = resolve_db_issue_id(&db, cfg_prefix.as_deref(), raw_id) else {
         return crate::report_for(line, &crate::brerror::issue_not_found(beads_rattle::tasks::trimmed(raw_id).as_slice()));
     };
+    let mut found_status = b"open".to_vec();
+    let mut found_priority = 2u64;
+    for r in sqlwrite::db_rows(&db, "issues").iter() {
+        if store::text_of(&r.values, 0) == Some(issue_id.as_slice()) {
+            found_status = store::text_of(&r.values, 7).unwrap_or(b"open").to_vec();
+            found_priority = match r.values.get(8) {
+                Some(store::Value::Number(p)) => *p,
+                _ => 2,
+            };
+            break;
+        }
+    }
+    let rev = db_status_revision(&db, &issue_id);
     let mut labels: Vec<Vec<u8>> = Vec::new();
     for r in sqlwrite::db_rows(&db, "labels").iter() {
         if store::text_of(&r.values, 0) == Some(issue_id.as_slice()) {
@@ -2474,13 +2599,13 @@ pub fn run_gate_report(line: &Line) -> u8 {
         }
     }
     let next_id = sqlwrite::db_next_autoincrement(&db, "gate_result_history");
-    let reported = match gate_report(
-        it.json, it.quiet, &issue_id, &found_status, &to_arg, &gate_arg, &prov_arg, passed, &note_arg, rev, next_id,
-        &labels, found_priority, &rules,
+    let reported = match gate_report_policy(
+        it.json || it.toon, it.quiet, &issue_id, &found_status, &to_arg, &gate_arg, &prov_arg, passed, &note_arg, rev,
+        next_id, &labels, found_priority, &trans,
     ) {
         Ok(r) => r,
         Err(_) => {
-            let err = diagnose_gate_report_err(&found_status, &to_arg, trimmed_gate, &labels, found_priority, &rules);
+            let err = diagnose_gate_report_err(&found_status, &to_arg, trimmed_gate, &labels, found_priority, &trans);
             return crate::report_for(line, &err);
         }
     };
@@ -2492,10 +2617,11 @@ pub fn run_gate_report(line: &Line) -> u8 {
         }
         None => None,
     };
+    let from_low = lowered(&found_status);
     let _ = sqlwrite::record_gate_verdict(
         &mut db,
         &issue_id,
-        &found_status,
+        &from_low,
         &reported.to_status,
         rev,
         write::trimmed(&gate_arg),
@@ -2513,6 +2639,12 @@ pub fn run_gate_report(line: &Line) -> u8 {
     if !it.json && !it.toon && !it.env_toon && !it.quiet && tty.is_rich {
         let rich = beads_rattle::panels::upgrade_semantic_plain(tty.color_on, &reported.out);
         return write_out(&rich);
+    }
+    if it.toon {
+        return crate::toon::print_plain(&reported.out);
+    }
+    if it.toon {
+        return crate::toon::print_plain(&reported.out);
     }
     write_out(&reported.out)
 }
@@ -2972,6 +3104,11 @@ pub(crate) fn run_capacity_mutate(
         }
     };
     let Ok(pol) = load_capacity_policy() else {
+        // br's words for the policy it refuses (review_cap_policy_*: a provider twice, a TTL of 0, soft above hard), where
+        // the port's diagnosis has them
+        if let Some(err) = crate::doctordb::diagnose_policy_err() {
+            return crate::report_for(line, &err);
+        }
         return fail("error: failed to parse .beads/policy.yaml\n", 7);
     };
     let Some(raw_id) = it.ids.first() else {
@@ -3004,7 +3141,7 @@ pub(crate) fn run_capacity_mutate(
                     let old_chist = sqlwrite::db_rows(&db, "capacity_exemption_history").to_vec();
                     let old_cocc = sqlwrite::db_rows(&db, "capacity_occupancy").to_vec();
                     if !sqlwrite::populate_from_jsonl(&mut db, &merged, &now_db, cfg_prefix.as_deref(), false) {
-                        return fail("error: cannot parse .beads/issues.jsonl\n", 7);
+                        return jsonlerr::report_jsonl_err(line, ".beads/issues.jsonl", src, false, 1);
                     }
                     sqlwrite::db_set_rows(&mut db, "capacity_exemptions", old_cexs);
                     sqlwrite::db_set_rows(&mut db, "capacity_exemption_history", old_chist);
@@ -3016,16 +3153,19 @@ pub(crate) fn run_capacity_mutate(
         }
         _ => {
             let mut fresh = sqlwrite::db_empty();
-            let src = file_opt.as_deref().unwrap_or(b"");
-            if !sqlwrite::populate_from_jsonl(&mut fresh, src, &now_db, cfg_prefix.as_deref(), false) {
-                return fail("error: cannot parse .beads/issues.jsonl\n", 7);
+            if let Some(src) = file_opt.as_deref() {
+                if !sqlwrite::populate_from_jsonl(&mut fresh, src, &now_db, cfg_prefix.as_deref(), false) {
+                    return jsonlerr::report_jsonl_err(line, ".beads/issues.jsonl", src, true, 1);
+                }
+            } else if let Some(p) = cfg_prefix.as_deref() {
+                sqlwrite::db_set_config(&mut fresh, b"issue_prefix", p);
             }
             fresh
         }
     };
 
-    // Resolve issue ID (exact, `<prefix>-<raw>`, or unique partial match)
-    let Some(issue_id) = resolve_db_issue_id(&db, raw_id, cfg_prefix.as_deref()) else {
+    // Resolve issue ID (exact ci, prefix-expanded, or unique partial match)
+    let Some(issue_id) = resolve_db_issue_id(&db, cfg_prefix.as_deref(), raw_id) else {
         return crate::report_for(line, &crate::brerror::issue_not_found(beads_rattle::tasks::trimmed(raw_id).as_slice()));
     };
 
@@ -3166,7 +3306,7 @@ pub(crate) fn run_capacity_mutate(
 #[partial]
 fn emit_import_recovery(json: bool, quiet: bool, no_color: bool, kept_count: u64) -> u8 {
     let tty = crate::panels::tty_info(no_color);
-    if !json && !quiet && tty.is_rich {
+    if !json && !quiet && !env_is_toon() && tty.is_rich {
         let imp_json = import_recovery_answer(true, false, kept_count);
         return write_out(&beads_rattle::panels::sync_import_rich(tty.color_on, tty.width, &imp_json));
     }
@@ -3186,7 +3326,7 @@ fn emit_import_full(
     renames: &[Named],
 ) -> u8 {
     let tty = crate::panels::tty_info(no_color);
-    if !json && !quiet && tty.is_rich {
+    if !json && !quiet && !env_is_toon() && tty.is_rich {
         let imp_json = import_full_answer(true, false, created, updated, skipped, tomb_skipped, renames);
         return write_out(&beads_rattle::panels::sync_import_rich(tty.color_on, tty.width, &imp_json));
     }
@@ -3207,7 +3347,9 @@ fn emit_import_full_ex(
     renames: &[PrefixRename],
 ) -> u8 {
     let tty = crate::panels::tty_info(no_color);
-    if !json && !quiet && tty.is_rich && dedup_comments == 0 {
+    // Under BR_OUTPUT_FORMAT=toon the plain lines, as slice 80 did in the two above; this one came later (join-45:
+    // revtoon_tty_sync_import_toon)
+    if !json && !quiet && !env_is_toon() && tty.is_rich && dedup_comments == 0 {
         let imp_json = import_full_answer_ex(true, false, created, updated, skipped, tomb_skipped, dedup_comments, renames);
         return write_out(&beads_rattle::panels::sync_import_rich(tty.color_on, tty.width, &imp_json));
     }
@@ -3527,7 +3669,7 @@ pub fn run_import_db_write(
             true,
         ) {
             Ok(res) => res,
-            Err(msg) => return fail(msg, 7),
+            Err(wrong) => return crate::syncrest::report_import_wrong(wrong, err_json),
         };
         let empty_dirty: HashSet<Vec<u8>> = HashSet::new();
         if !restore_preserved_into_db(
@@ -3572,7 +3714,7 @@ pub fn run_import_db_write(
         true,
     ) {
         Ok(res) => res,
-        Err(msg) => return fail(msg, 7),
+        Err(wrong) => return crate::syncrest::report_import_wrong(wrong, err_json),
     };
     if !sqlwrite::db_save(&mut db, "beads.db") {
         return fail("error: failed to write .beads/beads.db\n", 7);
@@ -3778,7 +3920,7 @@ pub fn run_reconcile_apply(
                 false,
             ) {
                 Ok(res) => res,
-                Err(msg) => return fail(msg, 7),
+                Err(wrong) => return crate::syncrest::report_import_wrong(wrong, err_json),
             };
             orphan_deps = imp.orphan_deps_cleaned;
             needs_flush = imp.uncertified_local_wins > 0 || db_only > 0;
@@ -4003,7 +4145,7 @@ pub fn run_merge(
         }
     }
     let tty = crate::panels::tty_info(no_color);
-    if !json && !quiet && tty.is_rich {
+    if !json && !quiet && !env_is_toon() && tty.is_rich {
         return write_out(&beads_rattle::panels::sync_merge_rich(
             tty.color_on,
             tty.width,

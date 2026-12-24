@@ -22,7 +22,6 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
-const DISC_041: &str = "error: br would print TOON or colored terminal output here, and the port doesn't (DISC-041): add --json or --no-color\n";
 const DISC_042: &str = "error: this command invokes an external process or network check, which the port refuses (DISC-042)\n";
 const DISC_104: &str = "error: the port refuses this non-plain YAML, database mutation, or unreadable database here (DISC-104)\n";
 
@@ -990,6 +989,26 @@ fn acquire_write_locks(line: &Line, beads_dir: &Path, db_path: &Path, wait_ms: u
     Ok((ws_file, db_lock))
 }
 
+/// Why br's read-only open of the database would fail on its opener lease (`br-src/src/sync/mod.rs::open_lock_sidecar`), in br's
+/// words, without creating it: a link or anything but a regular file is refused, and a file that can't be opened for reading and
+/// writing fails to open. A lease that isn't there is none: br creates it.
+#[unconfined]
+#[partial]
+fn opener_lease_unusable(db_path: &Path) -> Option<String> {
+    let lease = db_authority_lock_path(b"beads-rust-database-openers-v1\0", ".br-db-openers-", db_path)?;
+    let meta = fs::symlink_metadata(&lease).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Some(format!(
+            "Refusing unsafe database opener lease path {}: expected a regular file, not a symlink or special file",
+            lease.display()
+        ));
+    }
+    match OpenOptions::new().read(true).write(true).open(&lease) {
+        Ok(_) => None,
+        Err(e) => Some(format!("Failed to open database opener lease at {}: {e}", lease.display())),
+    }
+}
+
 #[unconfined]
 #[partial]
 fn touch_opener_lease(db_path: &Path) -> Result<(), u8> {
@@ -1304,10 +1323,27 @@ fn run_where(line: &Line, opts: &Opts) -> u8 {
         return crate::toon::print_plain(&out);
     }
     if mode == OutMode::Rich {
-        // Panel width depends on absolute workspace path length (`ORACLE_WS`), which differs across golden capture and runs (DISC-041).
-        return fail(DISC_041, 7);
+        let tty = crate::panels::tty_info(opts.no_color);
+        let toks = scan(&out).unwrap_or_default();
+        let parts = beads_rattle::json::parts_of(&toks);
+        let path = json_str_field(b"path", &parts).unwrap_or_default();
+        let redir = json_str_field(b"redirected_from", &parts);
+        let pfx = json_str_field(b"prefix", &parts);
+        let dbp = json_str_field(b"database_path", &parts);
+        let jlp = json_str_field(b"jsonl_path", &parts);
+        let rich = beads_rattle::panels::where_rich(tty.color_on, tty.width, &path, &redir, &pfx, &dbp, &jlp);
+        return write_stdout(&rich);
     }
     write_stdout(&out)
+}
+
+#[unconfined]
+#[partial]
+fn json_str_field(key: &[u8], parts: &[Part]) -> Option<Vec<u8>> {
+    match find(key, parts) {
+        [Token::Text(v)] => Some(v.clone()),
+        _ => None,
+    }
 }
 
 #[unconfined]
@@ -1444,8 +1480,11 @@ fn run_info(line: &Line, opts: &Opts) -> u8 {
         return crate::toon::print_plain(&out);
     }
     if mode == OutMode::Rich {
-        // Panel width depends on absolute workspace path length (`ORACLE_WS`), which differs across golden capture and runs (DISC-041).
-        return fail(DISC_041, 7);
+        let tty = crate::panels::tty_info(opts.no_color);
+        let info_json = setting::info_page(true, &info_data);
+        let pfx = setting::info_resolved_prefix(&info_data);
+        let rich = beads_rattle::panels::info_rich(tty.color_on, tty.width, &pfx, &info_json);
+        return write_stdout(&rich);
     }
     write_stdout(&out)
 }
@@ -1496,6 +1535,58 @@ fn run_config_schema(opts: &Opts) -> u8 {
     write_stdout(&setting::config_schema_page(false))
 }
 
+/// The warning that br prints where its startup probe can't open DB, as the read commands' diagnosis gives it
+/// (`doctordb::classify_read_failure`, whose first part is that warning); None where it opens, or where DB isn't in the tracker's
+/// folder, the one that diagnosis looks in.
+#[unconfined]
+#[partial]
+fn startup_probe_warning(db: &Path, jsonl: &Path) -> Option<brerror::BrError> {
+    let name = db.file_name()?.to_str()?;
+    let jsonl = jsonl.to_str()?;
+    let wanted = fs::canonicalize(db.parent()?).ok()?.join(name);
+    if crate::doctordb::canonical_db_path(name) != wanted {
+        return None;
+    }
+    // The inspection refuses an fsqlite namespace sidecar that isn't a regular file before it opens anything, as a read does
+    // (conflict::diagnose_read_conflict); the read commands' diagnosis below doesn't look at those files
+    if let Some(err) = crate::conflict::namespace_sidecar_err(&wanted) {
+        return Some(err);
+    }
+    let (warn, _, _) = crate::doctordb::classify_read_failure(name, jsonl, false, false, false);
+    warn
+}
+
+/// br's startup WAL-index recovery runs before every command that takes the write lock, `config list` and `config get` too
+/// (`main.rs`, `torn_wal_present`/`wal_index_needs_recovery`): a family file that isn't a regular file of its own refuses
+/// there, as for a write (`doctordb::check_hidden_err`), and so does a WAL with frames beside no usable SHM
+/// (`conflict::startup_engine_recovery_err`). None where DB isn't in the tracker's folder, where that check looks.
+#[unconfined]
+#[partial]
+fn startup_recovery_refusal(db: &Path) -> Option<brerror::BrError> {
+    let name = db.file_name()?.to_str()?;
+    let wanted = fs::canonicalize(db.parent()?).ok()?.join(name);
+    if crate::doctordb::canonical_db_path(name) != wanted {
+        return None;
+    }
+    crate::doctordb::check_hidden_err(name, true).or_else(|| crate::conflict::startup_engine_recovery_err(&wanted))
+}
+
+/// The healing of an older schema at startup opens the storage under the JSONL-family write lock too (`config/mod.rs`,
+/// `blocking_jsonl_family_write_lock_with_timeout`): one that can't be opened refuses `config list` with br's CONFIG_ERROR
+/// (add_db_version_0_lock_file_read_write, _link_write, and the same at versions 12 and 18: after the refused write br's
+/// `config list` refused, and the port answered).
+#[unconfined]
+#[partial]
+fn healing_jsonl_lock(line: &Line, jsonl: &Path) -> Result<(), u8> {
+    let Some(jsonl) = jsonl.to_str() else {
+        return Ok(());
+    };
+    match crate::doctordb::check_jsonl_family_lock_err(jsonl) {
+        Some(err) => Err(report_for(line, &err)),
+        None => Ok(()),
+    }
+}
+
 /// Startup stale-schema and pending-merge gate for read-only `config list` / `config get`
 /// (`br-src/src/main.rs:170-278`, S74).
 /// Returns `(locks, forced_no_auto_sync, rebuilt_stale)`.
@@ -1514,7 +1605,18 @@ fn startup_config_db_gate(
     if no_db {
         return Ok((None, false, false));
     }
+    // 0. The startup recovery's refusals of the family's files (slice 91: br refuses `config list` beside a WAL, SHM or main
+    // file that is a FIFO or a second hard link, and the port answered)
+    if let Some(err) = startup_recovery_refusal(startup_db) {
+        return Err(crate::brerror::report(&err, err_json, false));
+    }
     if fs::symlink_metadata(startup_db).is_err() {
+        // br's probe takes the opener lease where no database is there too (add_setup_lock_openers_link: after its refused write
+        // br's `config list` warns and goes read-only, slice 91)
+        if let Some(why) = opener_lease_unusable(startup_db) {
+            crate::doctordb::emit_pending_merge_warning(&brerror::config(why.as_bytes()), err_json);
+            return Ok((None, true, false));
+        }
         let locks = acquire_write_locks(line, dir, startup_db, lock_timeout)?;
         return Ok((Some(locks), false, false));
     }
@@ -1539,10 +1641,12 @@ fn startup_config_db_gate(
         }
         crate::doctor_writes::StaleHealCheck::RebuiltFromJsonl => {
             let locks = acquire_write_locks(line, dir, startup_db, lock_timeout)?;
+            healing_jsonl_lock(line, startup_jsonl)?;
             return Ok((Some(locks), false, true));
         }
         crate::doctor_writes::StaleHealCheck::MigratedInPlace => {
             let locks = acquire_write_locks(line, dir, startup_db, lock_timeout)?;
+            healing_jsonl_lock(line, startup_jsonl)?;
             return Ok((Some(locks), false, false));
         }
         crate::doctor_writes::StaleHealCheck::NotStaleOrUnreadable => {}
@@ -1554,14 +1658,31 @@ fn startup_config_db_gate(
     let forced = match fs::symlink_metadata(startup_db) {
         Ok(m) if !m.is_file() || m.file_type().is_symlink() => true,
         Err(_) => true,
-        Ok(_) => match inspect::inspect_db(startup_db, now_secs, false) {
-            InspectOutcome::Missing => false,
-            InspectOutcome::Unreadable => true,
-            InspectOutcome::Ok(info) => {
-                info.has_pending_merge
-                    || info.schema_version.as_slice() != b"19"
-                    || crate::doctor_writes::db_has_malformed_schema(startup_db)
+        // br's inspection opens the database read-only, and that open takes its opener lease first: a lease that can't be used
+        // fails the inspection, and br warns and goes on read-only, before it reads the schema or a pending merge (slice 91)
+        Ok(_) => match opener_lease_unusable(startup_db) {
+            Some(why) => {
+                crate::doctordb::emit_pending_merge_warning(&brerror::config(why.as_bytes()), err_json);
+                true
             }
+            None => match startup_probe_warning(startup_db, startup_jsonl) {
+                // Each other reason br's probe can't open the database (a second hard link, the fsqlite namespace files, a WAL
+                // or SHM that isn't a file, ...): the read commands' own diagnosis, whose warning br prints before it goes on
+                // read-only (slice 91: 67 of its `config list` reads after a write)
+                Some(warn) => {
+                    crate::doctordb::emit_pending_merge_warning(&warn, err_json);
+                    true
+                }
+                None => match inspect::inspect_db(startup_db, now_secs, false) {
+                    InspectOutcome::Missing => false,
+                    InspectOutcome::Unreadable => true,
+                    InspectOutcome::Ok(info) => {
+                        info.has_pending_merge
+                            || info.schema_version.as_slice() != b"19"
+                            || crate::doctor_writes::db_has_malformed_schema(startup_db)
+                    }
+                },
+            },
         },
     };
     if forced {
@@ -1584,16 +1705,16 @@ fn run_config_list(line: &Line, opts: &Opts) -> u8 {
         Err(st) => return st,
     };
     let legacy_yaml = match read_opt_file(get_legacy_user_config_path().as_deref()) {
-        Ok(y) => y,
+        Ok(y) => y.map(|b| crate::dbmade::normalize_block_scalars_yaml(&b).unwrap_or(b)),
         Err(st) => return st,
     };
     let user_yaml = match read_opt_file(get_user_config_path().as_deref()) {
-        Ok(y) => y,
+        Ok(y) => y.map(|b| crate::dbmade::normalize_block_scalars_yaml(&b).unwrap_or(b)),
         Err(st) => return st,
     };
     let project_yaml = match beads_dir.as_ref() {
         Some(dir) => match read_opt_file(Some(&dir.join("config.yaml"))) {
-            Ok(y) => y,
+            Ok(y) => y.map(|b| crate::dbmade::normalize_block_scalars_yaml(&b).unwrap_or(b)),
             Err(st) => return st,
         },
         None => None,
@@ -1783,16 +1904,16 @@ fn run_config_get(line: &Line, opts: &Opts, raw_key: &str) -> u8 {
         Err(st) => return st,
     };
     let legacy_yaml = match read_opt_file(get_legacy_user_config_path().as_deref()) {
-        Ok(y) => y,
+        Ok(y) => y.map(|b| crate::dbmade::normalize_block_scalars_yaml(&b).unwrap_or(b)),
         Err(st) => return st,
     };
     let user_yaml = match read_opt_file(get_user_config_path().as_deref()) {
-        Ok(y) => y,
+        Ok(y) => y.map(|b| crate::dbmade::normalize_block_scalars_yaml(&b).unwrap_or(b)),
         Err(st) => return st,
     };
     let project_yaml = match beads_dir.as_ref() {
         Some(dir) => match read_opt_file(Some(&dir.join("config.yaml"))) {
-            Ok(y) => y,
+            Ok(y) => y.map(|b| crate::dbmade::normalize_block_scalars_yaml(&b).unwrap_or(b)),
             Err(st) => return st,
         },
         None => None,
@@ -1894,12 +2015,56 @@ fn run_config_get(line: &Line, opts: &Opts, raw_key: &str) -> u8 {
 
 #[unconfined]
 #[partial]
+fn old_yaml_config_val(existing: &[u8], key: &str) -> Option<Vec<u8>> {
+    if existing.is_empty() {
+        return None;
+    }
+    let canon = setting::canonical_key(key.as_bytes());
+    if beads_rattle::text::starts(b"external_projects.", &canon) {
+        let Ok(layer) = edge_misc::build_startup_layer_ext(&None, &None, &Some(existing.to_vec()), &[]) else {
+            return None;
+        };
+        let mut found: Option<Vec<u8>> = None;
+        for e in layer.runtime.iter() {
+            if is_same(&e.key, &canon) {
+                found = Some(e.text.clone());
+            }
+        }
+        for e in layer.startup.iter() {
+            if is_same(&e.key, &canon) {
+                found = Some(e.text.clone());
+            }
+        }
+        return found;
+    }
+    let doc = crate::setup::parse_yaml_doc(existing)?;
+    let mut cur = &doc;
+    for part in key.split('.') {
+        let crate::setup::YamlVal::Map(entries) = cur else {
+            return None;
+        };
+        let mut next: Option<&crate::setup::YamlVal> = None;
+        for (k, v) in entries.iter() {
+            if k.as_slice() == part.as_bytes() {
+                next = Some(v);
+                break;
+            }
+        }
+        cur = next?;
+    }
+    match cur {
+        crate::setup::YamlVal::Null => Some(b"null".to_vec()),
+        crate::setup::YamlVal::Bool(true) => Some(b"true".to_vec()),
+        crate::setup::YamlVal::Bool(false) => Some(b"false".to_vec()),
+        crate::setup::YamlVal::Scalar(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+#[unconfined]
+#[partial]
 fn run_config_set(line: &Line, opts: &Opts, words: &[String]) -> u8 {
     let mode = detect_mode(opts);
-    if mode == OutMode::Rich {
-        // Panel width depends on absolute workspace path length (`ORACLE_WS`), which differs across golden capture and runs (DISC-041).
-        return fail(DISC_041, 7);
-    }
     let env_pairs = match collect_env_pairs() {
         Ok(p) => p,
         Err(st) => return st,
@@ -2017,6 +2182,20 @@ fn run_config_set(line: &Line, opts: &Opts, words: &[String]) -> u8 {
     if mode == OutMode::Quiet {
         return 0;
     }
+    if mode == OutMode::Rich {
+        let tty = crate::panels::tty_info(opts.no_color);
+        let old_val = old_yaml_config_val(&existing, key);
+        let rich = beads_rattle::panels::config_set_rich(
+            tty.color_on,
+            tty.width,
+            key.as_bytes(),
+            val.as_bytes(),
+            &old_val,
+            is_project,
+            target_path.as_os_str().as_bytes(),
+        );
+        return write_stdout(&rich);
+    }
     write_stdout(&out)
 }
 
@@ -2057,6 +2236,7 @@ fn run_config_delete(line: &Line, opts: &Opts, key: &str) -> u8 {
         Err(st) => return st,
     };
     let mut deleted_from_db = false;
+    let mut bootstrap_db_target: Option<(PathBuf, PathBuf, PathBuf)> = None;
     let mut _jsonl_lock: Option<File> = None;
 
     // Take write locks inside workspace (matches main.rs pending-merge gate even with --no-db)
@@ -2115,6 +2295,7 @@ fn run_config_delete(line: &Line, opts: &Opts, key: &str) -> u8 {
                                         }
                                     }
                                     deleted_from_db = is_same(&setting::canonical_key(key.as_bytes()), b"issue_prefix");
+                                    bootstrap_db_target = Some((dir.clone(), startup_db.clone(), startup_jsonl.clone()));
                                 }
                             }
                         }
@@ -2175,6 +2356,12 @@ fn run_config_delete(line: &Line, opts: &Opts, key: &str) -> u8 {
             return st;
         }
         from_user = true;
+    }
+
+    if let Some((bdir, dbp, jlp)) = bootstrap_db_target {
+        if let Some(now_db) = write::stamp_of(write::now(opts.now)) {
+            let _ = crate::dbmade::bootstrap_config_delete_db(&bdir, &dbp, &jlp, key.as_bytes(), &now_db);
+        }
     }
 
     if mode == OutMode::Quiet {

@@ -19,7 +19,7 @@ use beads_rattle::json::parts_of;
 use beads_rattle::record::{after_line, first_line, parts_of_line};
 use beads_rattle::text::{contains, is_same, lowered};
 use beads_rattle::Part;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -774,6 +774,13 @@ pub fn db_empty() -> Database {
     let mut db = Database { tables };
     db_stamp_witness(&mut db);
     db
+}
+
+/// Whether the database of `state` had a whole `config` table: a use that doesn't need it leaves a damaged one out.
+#[unconfined]
+#[partial]
+fn has_config_table(state: &State) -> bool {
+    store::tables_of(state).iter().any(|t| t.name.as_slice() == b"config")
 }
 
 pub fn db_from_state(state: &State) -> Database {
@@ -1920,6 +1927,94 @@ pub(crate) fn collect_existing_source_paths(db: &Database) -> HashMap<Vec<u8>, V
     map
 }
 
+/// The `source_repo_path` of each issue of `jsonl` that has one: what br's import keeps in a database that it makes new from the
+/// file, whose next export leaves the path out (add_db_rich_aged_12_open_write: br's next `list` had a-1's "/w").
+#[unconfined]
+#[partial]
+fn source_paths_in(jsonl: &[u8]) -> HashMap<Vec<u8>, Vec<u8>> {
+    let mut map: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    let Ok(all) = beads_rattle::fast::read(jsonl) else {
+        return map;
+    };
+    let (mut rest, mut line_no) = (jsonl, 1usize);
+    for it in all.iter() {
+        while line_no < it.line {
+            rest = after_line(rest);
+            line_no = line_no.wrapping_add(1);
+        }
+        let parts = parts_of_line(first_line(rest));
+        let path = text_in(b"source_repo_path", &parts);
+        if !path.is_empty() {
+            map.insert(it.id.clone(), path.to_vec());
+        }
+    }
+    map
+}
+
+/// Each issue of `db` with its `source_repo_path`: `None` where the column is NULL, also an empty text where it is one.
+#[unconfined]
+#[partial]
+fn collect_all_source_paths(db: &Database) -> HashMap<Vec<u8>, Option<Vec<u8>>> {
+    let mut map: HashMap<Vec<u8>, Option<Vec<u8>>> = HashMap::new();
+    for r in db_rows(db, "issues").iter() {
+        if let Some(id) = text_of(&r.values, 0) {
+            map.insert(id.to_vec(), text_of(&r.values, 36).map(|p| p.to_vec()));
+        }
+    }
+    map
+}
+
+/// The `source_repo_path` of each issue as br leaves it in a database that it doesn't make new. An issue that the database had
+/// keeps its own path, also an empty one. Where it had none, it takes the path of its line in the file before the write
+/// (`before`), but only if the auto-import stored it again (`rewritten`). The export leaves the path out of each line it
+/// writes, so the new file can't give it. An issue that the database didn't have keeps the path of its line, or else the
+/// file's. A write that sets the path (`path_update`) has the last word for its own issues. (add_db_lived_agreed_path: br's
+/// import skipped a-2, whose line differed only in its path, and a-2 kept none; _path_later: it stored a-1 again, with "/v")
+#[unconfined]
+#[partial]
+fn keep_unimported_paths(
+    db: &mut Database,
+    old: &HashMap<Vec<u8>, Option<Vec<u8>>>,
+    rewritten: &HashSet<Vec<u8>>,
+    before: &HashMap<Vec<u8>, Vec<u8>>,
+    target_ids: &[Vec<u8>],
+    path_update: Option<&[u8]>,
+) {
+    let mut updated: Vec<Row> = Vec::new();
+    for r in db_rows(db, "issues").iter() {
+        let mut vals = r.values.clone();
+        if vals.len() > 36 {
+            if let Some(id) = text_of(&r.values, 0) {
+                let id_vec = id.to_vec();
+                let id_low = lowered(id);
+                let is_target = path_update.is_some() && target_ids.iter().any(|t| lowered(t) == id_low);
+                if !is_target {
+                    let kept = match old.get(&id_vec) {
+                        Some(Some(path)) => Some(path.clone()),
+                        Some(None) => {
+                            if rewritten.contains(&id_vec) {
+                                before.get(&id_vec).cloned()
+                            } else {
+                                None
+                            }
+                        }
+                        None => match text_of(&r.values, 36) {
+                            Some(path) => Some(path.to_vec()),
+                            None => before.get(&id_vec).cloned(),
+                        },
+                    };
+                    vals[36] = match kept {
+                        Some(path) => Value::Text(path),
+                        None => Value::Null,
+                    };
+                }
+            }
+        }
+        updated.push(Row { number: r.number, values: vals });
+    }
+    db_set_rows(db, "issues", updated);
+}
+
 fn collect_null_orig_size_ids(db: &Database) -> HashMap<Vec<u8>, bool> {
     let mut map: HashMap<Vec<u8>, bool> = HashMap::new();
     for r in db_rows(db, "issues").iter() {
@@ -1979,6 +2074,34 @@ pub(crate) fn restore_own_comment_dates(db: &mut Database, saved: &HashMap<(u64,
         }
     }
     db_set_rows(db, "comments", rows);
+}
+
+/// Gives each comment numbered above `above` SQL's `CURRENT_TIMESTAMP` form of its date, as br's insert of a comment that a
+/// command makes stores it.
+pub(crate) fn mark_new_comment_dates(db: &mut Database, above: u64) {
+    let mut rows = db_rows(db, "comments").to_vec();
+    let mut changed = false;
+    for r in rows.iter_mut() {
+        if r.number <= above {
+            continue;
+        }
+        let Some(dt) = text_of(&r.values, 4) else {
+            continue;
+        };
+        if store::is_sqlite_date(dt) {
+            continue;
+        }
+        let own = db_current_timestamp(dt);
+        if store::is_sqlite_date(&own) {
+            if let Some(slot) = r.values.get_mut(4) {
+                *slot = Value::Text(own);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        db_set_rows(db, "comments", rows);
+    }
 }
 
 pub(crate) fn apply_source_repo_paths(
@@ -2249,13 +2372,45 @@ pub fn apply_deferred_mutation_full(
     now_db: &[u8],
     prefix: Option<&[u8]>,
 ) -> bool {
+    apply_deferred_mutation_full_ex(
+        state, old_jsonl, disk_jsonl, was_imported, new_jsonl, dirty_ids, target_ids, path_update, order_id, dep_order,
+        keep_wisps, now_db, prefix, None, &HashSet::new(),
+    )
+}
+
+/// `apply_deferred_mutation_full`, where the write may have added comments: those above `own_above` take br's
+/// `CURRENT_TIMESTAMP` form, as `apply_flushed_source_paths_ordered_ex` gives them (add_db_collided: an export that declines
+/// leaves the new comment in the database alone, and `show` orders comments by that text). `rewritten` names the issues
+/// the auto-import stored again, whose old dates of their own aren't kept.
+#[unconfined]
+#[partial]
+pub fn apply_deferred_mutation_full_ex(
+    state: Option<&State>,
+    old_jsonl: &[u8],
+    disk_jsonl: &[u8],
+    was_imported: bool,
+    new_jsonl: &[u8],
+    dirty_ids: &[Vec<u8>],
+    target_ids: &[Vec<u8>],
+    path_update: Option<&[u8]>,
+    order_id: &[u8],
+    dep_order: &[(Vec<u8>, Vec<u8>)],
+    keep_wisps: bool,
+    now_db: &[u8],
+    prefix: Option<&[u8]>,
+    own_above: Option<u64>,
+    rewritten: &HashSet<Vec<u8>>,
+) -> bool {
     let mut db = match state {
         Some(s) if !store::is_replaced(s) && s.olds.is_none() && !s.is_empty_db => db_from_state(s),
         _ => db_empty(),
     };
     let old_paths = collect_existing_source_paths(&db);
     let old_null_orig = collect_null_orig_size_ids(&db);
-    let old_own_comments = collect_own_comment_dates(&db);
+    let mut old_own_comments = collect_own_comment_dates(&db);
+    if !rewritten.is_empty() {
+        old_own_comments.retain(|key, _| !rewritten.contains(&key.1));
+    }
     let old_child_counters = collect_child_counters(&db);
     let fresh_hash = was_imported || db_get_metadata(&db, b"jsonl_content_hash").is_none();
     let old_hash = if fresh_hash {
@@ -2289,6 +2444,9 @@ pub fn apply_deferred_mutation_full(
     apply_source_repo_paths(&mut db, &old_paths, target_ids, path_update);
     restore_null_orig_size(&mut db, &old_null_orig);
     restore_own_comment_dates(&mut db, &old_own_comments);
+    if let Some(above) = own_above {
+        mark_new_comment_dates(&mut db, above);
+    }
     preserve_child_counters(&mut db, &old_child_counters);
     reorder_issue_deps(&mut db, order_id, dep_order);
     db_set_rows(&mut db, "events", old_events);
@@ -2391,13 +2549,66 @@ pub fn apply_flushed_source_paths_ordered(
     now_db: &[u8],
     prefix: Option<&[u8]>,
 ) -> bool {
-    let mut db = match state {
-        Some(s) if !store::is_replaced(s) && s.olds.is_none() && !s.is_empty_db => db_from_state(s),
-        _ => db_empty(),
+    apply_flushed_source_paths_ordered_ex(
+        state,
+        db_jsonl,
+        disk_jsonl,
+        target_ids,
+        path_update,
+        order_id,
+        dep_order,
+        keep_wisps,
+        now_db,
+        prefix,
+        None,
+        &HashSet::new(),
+        None,
+    )
+}
+
+/// Like `apply_flushed_source_paths_ordered`, with the comments' dates as br leaves them: a comment numbered above
+/// `own_above` is the write's own, which br inserts with SQL's `CURRENT_TIMESTAMP` (`insert_comment_row`); the comments
+/// of an issue in `rewritten`, which the auto-import before the write stored again, have the import's form
+/// (`to_rfc3339`), and not the one they had (slice 89: 114 `show` reads after `comments add`, whose order is the dates')
+#[unconfined]
+#[partial]
+pub fn apply_flushed_source_paths_ordered_ex(
+    state: Option<&State>,
+    db_jsonl: &[u8],
+    disk_jsonl: &[u8],
+    target_ids: &[Vec<u8>],
+    path_update: Option<&[u8]>,
+    order_id: &[u8],
+    dep_order: &[(Vec<u8>, Vec<u8>)],
+    keep_wisps: bool,
+    now_db: &[u8],
+    prefix: Option<&[u8]>,
+    own_above: Option<u64>,
+    rewritten: &HashSet<Vec<u8>>,
+    imported: Option<&[u8]>,
+) -> bool {
+    // A database with two rows of one setting is made new from the file too (S39), with the prefix of the file's issues
+    // (add_db_rich_prefix: br's next `config list` had `issue_prefix` "a", the port's both old rows). So is one whose `config`
+    // table is damaged, which a write tolerates as it reads (Use::Add): br's write can't load its settings there, and its
+    // automatic recovery makes the database new from the file, its old one in .br_recovery (add_db_page_config: br's next
+    // `show` had the file's comment in the import's form, before the write's own)
+    let (mut db, made_new) = match state {
+        Some(s) if !store::is_replaced(s) && s.olds.is_none() && !s.is_empty_db && !s.has_dup_config && has_config_table(s) => {
+            (db_from_state(s), false)
+        }
+        _ => (db_empty(), true),
     };
-    let old_paths = collect_existing_source_paths(&db);
+    // A database made new has the paths of the file that br imported into it, `imported`, the file before the write
+    let old_paths = match imported {
+        Some(text) if made_new => source_paths_in(text),
+        _ => collect_existing_source_paths(&db),
+    };
+    let old_all_paths = collect_all_source_paths(&db);
     let old_null_orig = collect_null_orig_size_ids(&db);
-    let old_own_comments = collect_own_comment_dates(&db);
+    let mut old_own_comments = collect_own_comment_dates(&db);
+    if !rewritten.is_empty() {
+        old_own_comments.retain(|key, _| !rewritten.contains(&key.1));
+    }
     let old_child_counters = collect_child_counters(&db);
     let old_events = db_rows(&db, "events").to_vec();
     let old_gates = db_rows(&db, "gate_results").to_vec();
@@ -2411,8 +2622,16 @@ pub fn apply_flushed_source_paths_ordered(
         return false;
     }
     apply_source_repo_paths(&mut db, &old_paths, target_ids, path_update);
+    if !made_new {
+        if let Some(text) = imported {
+            keep_unimported_paths(&mut db, &old_all_paths, rewritten, &source_paths_in(text), target_ids, path_update);
+        }
+    }
     restore_null_orig_size(&mut db, &old_null_orig);
     restore_own_comment_dates(&mut db, &old_own_comments);
+    if let Some(above) = own_above {
+        mark_new_comment_dates(&mut db, above);
+    }
     preserve_child_counters(&mut db, &old_child_counters);
     reorder_issue_deps(&mut db, order_id, dep_order);
     db_set_rows(&mut db, "events", old_events);

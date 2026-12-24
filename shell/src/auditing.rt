@@ -89,7 +89,7 @@ pub fn run<CE, EX, AL, AS, AR, ACS, ACA, ALE>(
 where
     CE: Fn(&Date, bool, bool, &Option<Vec<u8>>, &[Exemption], &[ExemptionHist], &[u8]) -> Result<Vec<u8>, usize> + Drop,
     EX: Fn(&Date, &Option<Vec<u8>>) -> u8 + Drop,
-    AL: Fn(bool, &[u8], &[Event], &[u8]) -> Result<Vec<u8>, usize> + Drop,
+    AL: Fn(&[u8], bool, &[u8], &[Event], &[u8]) -> Result<Vec<u8>, usize> + Drop,
     AS: Fn(&Date, bool, u64, &[Event]) -> Result<Vec<u8>, usize> + Drop,
     AR: Fn(&Date, bool, &[u8], &[u8], &[u8]) -> Result<Written, usize> + Drop,
     ACS: Fn(&[u8]) -> Option<Vec<u8>> + Drop,
@@ -215,9 +215,22 @@ where
 
 #[unconfined]
 #[partial]
+fn default_prefix_at(beads_dir: &std::path::Path) -> Vec<u8> {
+    if let Ok(cfg) = fs::read(beads_dir.join("config.yaml")) {
+        if let Ok(Some(p)) = setup::prefix_in(&cfg) {
+            if p.len() > 0 {
+                return p;
+            }
+        }
+    }
+    b"br".to_vec()
+}
+
+#[unconfined]
+#[partial]
 fn run_audit_log<AL>(line: &Line, audit_log: AL) -> u8
 where
-    AL: Fn(bool, &[u8], &[Event], &[u8]) -> Result<Vec<u8>, usize> + Drop,
+    AL: Fn(&[u8], bool, &[u8], &[Event], &[u8]) -> Result<Vec<u8>, usize> + Drop,
     requires al_any { (arguments : _) → AL-Fn.pre audit_log arguments }
 {
     let it = match asked(line) {
@@ -240,7 +253,8 @@ where
         Ok(None) => Vec::new(),
         Err(status) => return status,
     };
-    let out = match audit_log(is_json || is_toon || is_rich, id, &evs, &text) {
+    let default_prefix = default_prefix_at(&target.jsonl_dir);
+    let out = match audit_log(&default_prefix, is_json || is_toon || is_rich, id, &evs, &text) {
         Ok(out) => out,
         Err(0) => {
             if let Some(err) = crate::changing::diagnose_show_id_err(&[id.clone()], &text, false) {
@@ -329,6 +343,161 @@ where
     match io::stdout().write_all(&out) {
         Ok(()) => 0,
         Err(_) => 1,
+    }
+}
+
+/// serde's error for an `exit_code` that is a JSON integer outside i32 (br's `AuditEntry.exit_code: Option<i32>`):
+/// "invalid value: integer `N`, expected i32 at line L column C", C the byte of the number's last digit. `raw` is JSON that
+/// `validate_strict_json_err` took. None where that isn't the first error serde meets: a member before it that serde
+/// refuses or checks further (`created_at`, a field of br's whose value isn't a string or null, `extra` not an object), a
+/// fraction or exponent, or a number beyond i64 and u64, which serde reads as a float.
+#[unconfined]
+#[partial]
+fn exit_code_range_err(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut at = json_skip_ws(raw, 0);
+    if raw.get(at).copied() != Some(123) {
+        return None;
+    }
+    at = json_skip_ws(raw, at.wrapping_add(1));
+    let texts: [&[u8]; 12] = [
+        b"id", b"kind", b"actor", b"issue_id", b"model", b"prompt", b"response", b"error", b"tool_name", b"parent_id",
+        b"label", b"reason",
+    ];
+    // A field of br's twice is serde's "duplicate field" at the second one, before anything after it
+    let mut seen: Vec<&[u8]> = Vec::new();
+    loop {
+        if raw.get(at).copied() != Some(34) {
+            return None;
+        }
+        let key_end = json_string_end(raw, at)?;
+        let key = raw.get(at.wrapping_add(1)..key_end.wrapping_sub(1))?;
+        if key.contains(&92) {
+            return None;
+        }
+        let is_field = texts.iter().any(|t| *t == key) || key == b"created_at" || key == b"extra" || key == b"exit_code";
+        if is_field {
+            if seen.iter().any(|s| *s == key) {
+                return None;
+            }
+            seen.push(key);
+        }
+        at = json_skip_ws(raw, key_end);
+        if raw.get(at).copied() != Some(58) {
+            return None;
+        }
+        at = json_skip_ws(raw, at.wrapping_add(1));
+        let start = at;
+        let end = json_value_end(raw, start)?;
+        let first = raw.get(start).copied().unwrap_or(0);
+        if key == b"exit_code" {
+            if first != 45 && !(48..=57).contains(&first) {
+                return None;
+            }
+            let number = raw.get(start..end)?;
+            if number.iter().any(|b| *b == 46 || *b == 101 || *b == 69) {
+                return None;
+            }
+            let text = std::str::from_utf8(number).ok()?;
+            let last = end.wrapping_sub(1);
+            let before = raw.get(..last)?;
+            let line_no = before.iter().filter(|b| **b == 10).count().wrapping_add(1);
+            let line_start = before.iter().rposition(|b| *b == 10).map(|i| i.wrapping_add(1)).unwrap_or(0);
+            let column = last.wrapping_sub(line_start).wrapping_add(1);
+            // serde_json reads `-0` as the float -0.0 (revcnt_audit_rec_neg0_err)
+            if text == "-0" {
+                return Some(format!("invalid type: floating point `-0.0`, expected i32 at line {line_no} column {column}").into_bytes());
+            }
+            let fits = if first == 45 { text.parse::<i64>().ok().map(|n| i32::try_from(n).is_ok()) } else { text.parse::<u64>().ok().map(|n| i32::try_from(n).is_ok()) };
+            if fits? {
+                return None;
+            }
+            return Some(format!("invalid value: integer `{text}`, expected i32 at line {line_no} column {column}").into_bytes());
+        }
+        if key == b"created_at" {
+            if raw.get(start..end)? != b"null" {
+                return None;
+            }
+        } else if key == b"extra" {
+            if first != 123 && raw.get(start..end)? != b"null" {
+                return None;
+            }
+        } else if texts.iter().any(|t| *t == key) {
+            if first != 34 && !(key != b"kind" && raw.get(start..end)? == b"null") {
+                return None;
+            }
+        }
+        at = json_skip_ws(raw, end);
+        match raw.get(at).copied() {
+            Some(44) => at = json_skip_ws(raw, at.wrapping_add(1)),
+            _ => return None,
+        }
+    }
+}
+
+/// The first byte from `at` on that isn't JSON's white space.
+#[unconfined]
+#[partial]
+fn json_skip_ws(raw: &[u8], at: usize) -> usize {
+    let mut i = at;
+    while matches!(raw.get(i).copied(), Some(32) | Some(9) | Some(10) | Some(13)) {
+        i = i.wrapping_add(1);
+    }
+    i
+}
+
+/// Just past the JSON string that starts at `at` (its quote), or None where it doesn't end.
+#[unconfined]
+#[partial]
+fn json_string_end(raw: &[u8], at: usize) -> Option<usize> {
+    let mut i = at.wrapping_add(1);
+    while i < raw.len() {
+        match raw.get(i).copied()? {
+            92 => i = i.wrapping_add(2),
+            34 => return Some(i.wrapping_add(1)),
+            _ => i = i.wrapping_add(1),
+        }
+    }
+    None
+}
+
+/// Just past the JSON value that starts at `at`: a string, an object or array with all inside it, or a number or word.
+#[unconfined]
+#[partial]
+fn json_value_end(raw: &[u8], at: usize) -> Option<usize> {
+    match raw.get(at).copied()? {
+        34 => json_string_end(raw, at),
+        123 | 91 => {
+            let mut depth = 0usize;
+            let mut i = at;
+            while i < raw.len() {
+                match raw.get(i).copied()? {
+                    34 => {
+                        i = json_string_end(raw, i)?;
+                        continue;
+                    }
+                    123 | 91 => depth = depth.wrapping_add(1),
+                    125 | 93 => {
+                        depth = depth.wrapping_sub(1);
+                        if depth == 0 {
+                            return Some(i.wrapping_add(1));
+                        }
+                    }
+                    _ => {}
+                }
+                i = i.wrapping_add(1);
+            }
+            None
+        }
+        _ => {
+            let mut i = at;
+            while let Some(b) = raw.get(i).copied() {
+                if matches!(b, 44 | 125 | 93 | 32 | 9 | 10 | 13) {
+                    break;
+                }
+                i = i.wrapping_add(1);
+            }
+            Some(i)
+        }
     }
 }
 
@@ -607,6 +776,9 @@ where
         );
     }
     if let Some(jerr) = crate::jsonlerr::validate_strict_json_err(write::trimmed(&raw)) {
+        return report_for(line, &brerror::json_error(&jerr));
+    }
+    if let Some(jerr) = exit_code_range_err(&raw) {
         return report_for(line, &brerror::json_error(&jerr));
     }
     let Ok(layer) = write::layer_actor(bytes_of(&it.actor)) else {
