@@ -31,9 +31,25 @@ SHOWN = 40  # issues of each file
 BESIDE = ("config.yaml", "metadata.json", "policy.yaml", "routes.jsonl")
 
 
+def rows_of(path):
+    """The issues of a file that a question can name: its lines that are JSON objects with an id and a title. A line that isn't one
+    (a real tracker can have it, or be read while it is written) is left to the programs, which both get the file as it is."""
+    rows = []
+    for line in path.read_bytes().split(b"\n"):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and isinstance(row.get("id"), str) and isinstance(row.get("title"), str):
+            rows.append(row)
+    return rows
+
+
 def questions(path, rng):
     """Lists that people ask for, and then issues: some at random, and some of each kind that is worth a look."""
-    rows = [json.loads(line) for line in path.read_bytes().split(b"\n") if line.strip()]
+    rows = rows_of(path)
     labels = sorted({label for row in rows for label in row.get("labels") or []})
     yield ["ready", "--json"]
     yield ["blocked", "--json"]
@@ -73,7 +89,7 @@ def questions(path, rng):
 
 def text_questions(path, rng):
     """The same as people read them. Long lines, other scripts and old dates show here, which the printing decides."""
-    rows = [json.loads(line) for line in path.read_bytes().split(b"\n") if line.strip()]
+    rows = rows_of(path)
     for words in ([], ["--all", "--limit", "0"], ["--long", "--limit", "20"], ["--pretty", "--all"], ["--tree", "--all", "--limit", "0"], ["--status", "closed", "--limit", "5"],
                   ["--format", "csv", "--all", "--limit", "0"], ["--format", "csv", "--fields", "id,notes,closed_at,description"]):
         yield ["list", *words]
@@ -100,7 +116,7 @@ ASKED = {"json": questions, "text": text_questions}
 
 def few_questions(path, rng):
     """One of each command, for a folder with the files beside the issues."""
-    ids = [json.loads(line)["id"] for line in path.read_bytes().split(b"\n") if line.strip()]
+    ids = [row["id"] for row in rows_of(path)]
     yield ["ready", "--json"]
     yield ["blocked", "--json"]
     yield ["list", "--json"]
