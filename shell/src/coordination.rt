@@ -1,9 +1,13 @@
 //! `br coordination status` (S30.1 - S30.4).
 
+use crate::brerror::{self, BrError};
 use crate::line::{Key, Level, Line, More};
 use crate::toon::{self, Format};
-use crate::{amount, asked, fail, issues, setup, store, write};
-use beads_rattle::Date;
+use crate::{amount, asked, fail, issues, report_for, setup, store, write};
+use beads_rattle::fast::scan;
+use beads_rattle::fields::{find, has};
+use beads_rattle::json::{first_is, parts_of};
+use beads_rattle::{Date, Token};
 use std::env;
 use std::fs;
 use std::io::{self, Write as _};
@@ -53,12 +57,150 @@ pub fn format_mode(line: &Line, quiet: bool) -> (bool, bool, bool, bool) {
 
 #[unconfined]
 #[partial]
-fn read_relative(start: &Option<PathBuf>, raw: &str) -> Option<Vec<u8>> {
+fn read_relative(start: &Option<PathBuf>, raw: &str) -> Result<Vec<u8>, io::Error> {
     let path = match start {
         Some(base) => base.join(raw),
         None => PathBuf::from(raw),
     };
-    fs::read(path).ok()
+    fs::read(path)
+}
+
+#[unconfined]
+#[partial]
+fn split_array_elems<'a>(toks: &'a [Token]) -> Option<Vec<&'a [Token]>> {
+    if toks.len() < 2 {
+        return None;
+    }
+    if !matches!(toks.first(), Some(Token::Mark(91))) || !matches!(toks.last(), Some(Token::Mark(93))) {
+        return None;
+    }
+    let inner = toks.get(1..toks.len().saturating_sub(1))?;
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut items: Vec<&'a [Token]> = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < inner.len() {
+        match inner.get(i) {
+            Some(Token::Mark(91)) | Some(Token::Mark(123)) => depth = depth.saturating_add(1),
+            Some(Token::Mark(93)) | Some(Token::Mark(125)) => depth = depth.saturating_sub(1),
+            Some(Token::Mark(44)) if depth == 0 => {
+                if let Some(sub) = inner.get(start..i) {
+                    items.push(sub);
+                }
+                start = i.saturating_add(1);
+            }
+            _ => {}
+        }
+        i = i.saturating_add(1);
+    }
+    if start < inner.len() {
+        if let Some(sub) = inner.get(start..) {
+            items.push(sub);
+        }
+    }
+    Some(items)
+}
+
+#[unconfined]
+#[partial]
+fn check_snapshot_row_missing(obj_toks: &[Token], is_reservation: bool) -> Option<&'static str> {
+    if !first_is(123, obj_toks) {
+        return Some("object");
+    }
+    let parts = parts_of(obj_toks);
+    let required: [&str; 4] = if is_reservation {
+        ["holder", "path_pattern", "exclusive", "expires_ts"]
+    } else {
+        ["name", "task_description", "last_active_ts", "contact_policy"]
+    };
+    for &field in required.iter() {
+        if !has(field.as_bytes(), &parts) {
+            return Some(field);
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_snapshot_bytes(bytes: &[u8], raw_path: &str, is_reservation: bool) -> Option<BrError> {
+    let kind = if is_reservation { "reservation" } else { "agent" };
+    let array_key = if is_reservation { "reservations" } else { "agents" };
+    let t = write::trimmed(bytes);
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(jerr) = crate::jsonlerr::validate_strict_json_err(t) {
+        let jstr = String::from_utf8_lossy(&jerr);
+        let Ok(text) = std::str::from_utf8(t) else {
+            return None;
+        };
+        let mut idx = 0usize;
+        for line_str in text.lines() {
+            idx = idx.saturating_add(1);
+            let lt = line_str.trim();
+            if lt.is_empty() {
+                continue;
+            }
+            if let Some(lerr) = crate::jsonlerr::validate_strict_json_err(lt.as_bytes()) {
+                let lstr = String::from_utf8_lossy(&lerr);
+                let msg = format!(
+                    "failed to parse {kind} snapshot {raw_path} as JSON ({jstr}) or JSONL (line {idx} in {raw_path} is not a valid {kind} row: {lstr})"
+                );
+                return Some(brerror::validation(b"coordination_snapshot", msg.as_bytes()));
+            }
+            if let Some(toks) = scan(lt.as_bytes()) {
+                if let Some(missing) = check_snapshot_row_missing(&toks, is_reservation) {
+                    let msg = format!(
+                        "failed to parse {kind} snapshot {raw_path} as JSON ({jstr}) or JSONL (line {idx} in {raw_path} is not a valid {kind} row: missing field `{missing}`)"
+                    );
+                    return Some(brerror::validation(b"coordination_snapshot", msg.as_bytes()));
+                }
+            }
+        }
+        return None;
+    }
+    let Some(toks) = scan(t) else {
+        return None;
+    };
+    if first_is(91, &toks) {
+        if let Some(items) = split_array_elems(&toks) {
+            for item in items.iter() {
+                if let Some(missing) = check_snapshot_row_missing(item, is_reservation) {
+                    let msg = format!("invalid {kind} snapshot array {raw_path}: missing field `{missing}`");
+                    return Some(brerror::validation(b"coordination_snapshot", msg.as_bytes()));
+                }
+            }
+        }
+        return None;
+    }
+    if first_is(123, &toks) {
+        let parts = parts_of(&toks);
+        if has(array_key.as_bytes(), &parts) {
+            let sub = find(array_key.as_bytes(), &parts);
+            if let Some(items) = split_array_elems(sub) {
+                for item in items.iter() {
+                    if let Some(missing) = check_snapshot_row_missing(item, is_reservation) {
+                        let msg = format!(
+                            "invalid {kind} snapshot field `{array_key}` in {raw_path}: missing field `{missing}`"
+                        );
+                        return Some(brerror::validation(b"coordination_snapshot", msg.as_bytes()));
+                    }
+                }
+            }
+            return None;
+        }
+        if let Some(missing) = check_snapshot_row_missing(&toks, is_reservation) {
+            let msg = format!("invalid {kind} snapshot object {raw_path}: missing field `{missing}`");
+            return Some(brerror::validation(b"coordination_snapshot", msg.as_bytes()));
+        }
+        return None;
+    }
+    let msg = format!("{kind} snapshot {raw_path} must be a JSON object, JSON array, or JSONL stream");
+    Some(brerror::validation(b"coordination_snapshot", msg.as_bytes()))
 }
 
 /// `None` if the line asks for another command.
@@ -113,15 +255,21 @@ where
     };
     let res_bytes = match &res_path {
         Some(p) => match read_relative(&start, p.as_str()) {
-            Some(bytes) => Some(bytes),
-            None => return Some(fail("error: cannot read --reservations snapshot file\n", 7)),
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                let msg = format!("failed to read reservation snapshot {p}: {e}");
+                return Some(report_for(line, &brerror::validation(b"coordination_snapshot", msg.as_bytes())));
+            }
         },
         None => None,
     };
     let agents_bytes = match &agents_path {
         Some(p) => match read_relative(&start, p.as_str()) {
-            Some(bytes) => Some(bytes),
-            None => return Some(fail("error: cannot read --agents snapshot file\n", 7)),
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                let msg = format!("failed to read agent snapshot {p}: {e}");
+                return Some(report_for(line, &brerror::validation(b"coordination_snapshot", msg.as_bytes())));
+            }
         },
         None => None,
     };
@@ -142,6 +290,16 @@ where
     ) {
         Ok(out) => out,
         Err(0) => {
+            if let (Some(bytes), Some(p)) = (&res_bytes, &res_path) {
+                if let Some(err) = diagnose_snapshot_bytes(bytes, p.as_str(), true) {
+                    return Some(report_for(line, &err));
+                }
+            }
+            if let (Some(bytes), Some(p)) = (&agents_bytes, &agents_path) {
+                if let Some(err) = diagnose_snapshot_bytes(bytes, p.as_str(), false) {
+                    return Some(report_for(line, &err));
+                }
+            }
             return Some(fail(
                 "error: invalid coordination snapshot or unclassified non-ASCII truncation (DISC-110)\n",
                 7,

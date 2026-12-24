@@ -12,8 +12,10 @@ use beads_rattle::answer::{push_number, push_quoted};
 use beads_rattle::text::is_same;
 use beads_rattle::{Change, Creation, Date, Imported, Issue, Named};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::env;
 use std::fs;
-use std::path::Path;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
 
 const MAX_MARKDOWN_BYTES: usize = 10 * 1024 * 1024;
 const MAX_YAML_DEPTH: usize = 64;
@@ -92,8 +94,11 @@ fn is_printable_yaml(text: &[u8]) -> bool {
     true
 }
 
-/// Strips a trailing `# ...` comment outside quotes. Returns `None` if a quote is unclosed on the line.
-fn strip_yaml_comment(s: &[u8]) -> Option<&[u8]> {
+/// Strips a trailing `# ...` comment outside quotes.
+/// Returns `(content, had_comment, unclosed)`. When a single or double quote is unclosed on the line,
+/// returns the untrimmed slice with `unclosed = true` so multiline quoted scalars can span `raw_lines`.
+#[partial]
+fn strip_yaml_comment_info(s: &[u8]) -> (Vec<u8>, bool, bool) {
     let (mut in_single, mut in_double) = (false, false);
     let mut i = 0usize;
     while i < s.len() {
@@ -101,7 +106,7 @@ fn strip_yaml_comment(s: &[u8]) -> Option<&[u8]> {
         if in_single {
             if c == 39 {
                 if byte(s, i.wrapping_add(1)) == 39 {
-                    i += 2;
+                    i = i.wrapping_add(2);
                     continue;
                 }
                 in_single = false;
@@ -109,9 +114,9 @@ fn strip_yaml_comment(s: &[u8]) -> Option<&[u8]> {
         } else if in_double {
             if c == 92 {
                 if i.wrapping_add(1) >= s.len() {
-                    return None;
+                    return (s.to_vec(), false, true);
                 }
-                i += 2;
+                i = i.wrapping_add(2);
                 continue;
             }
             if c == 34 {
@@ -122,14 +127,22 @@ fn strip_yaml_comment(s: &[u8]) -> Option<&[u8]> {
         } else if c == 34 {
             in_double = true;
         } else if c == 35 && (i == 0 || byte(s, i - 1) == 32 || byte(s, i - 1) == 9) {
-            return Some(trim_ascii_spaces(s.get(..i).unwrap_or(b"")));
+            return (trim_ascii_spaces(s.get(..i).unwrap_or(b"")).to_vec(), true, false);
         }
-        i += 1;
+        i = i.wrapping_add(1);
     }
     if in_single || in_double {
-        return None;
+        return (s.to_vec(), false, true);
     }
-    Some(trim_ascii_spaces(s))
+    (trim_ascii_spaces(s).to_vec(), false, false)
+}
+
+fn trim_leading_ascii_spaces(s: &[u8]) -> &[u8] {
+    let mut left = s;
+    while byte(left, 0) == 32 || byte(left, 0) == 9 {
+        left = left.get(1..).unwrap_or(b"");
+    }
+    left
 }
 
 /// Position of a block mapping `:` outside quotes and flow brackets, followed by space/tab/end.
@@ -704,6 +717,361 @@ struct YLine {
     line_idx: usize,
     indent: usize,
     content: Vec<u8>,
+    had_comment: bool,
+    unclosed: bool,
+}
+
+fn push_utf8_code(out: &mut Vec<u8>, cp: u32) -> bool {
+    if cp > 0x10FFFF || (0xD800 <= cp && cp <= 0xDFFF) {
+        return false;
+    }
+    if cp < 0x80 {
+        out.push(cp as u8);
+    } else if cp < 0x800 {
+        out.push((192 + cp / 64) as u8);
+        out.push((128 + cp % 64) as u8);
+    } else if cp < 0x10000 {
+        out.push((224 + cp / 4096) as u8);
+        out.push((128 + (cp / 64) % 64) as u8);
+        out.push((128 + cp % 64) as u8);
+    } else {
+        out.push((240 + cp / 262144) as u8);
+        out.push((128 + (cp / 4096) % 64) as u8);
+        out.push((128 + (cp / 64) % 64) as u8);
+        out.push((128 + cp % 64) as u8);
+    }
+    true
+}
+
+#[partial]
+fn read_hex_u32(s: &[u8], start: usize, count: usize) -> Option<u32> {
+    if start.wrapping_add(count) > s.len() {
+        return None;
+    }
+    let mut val = 0u32;
+    let mut k = 0usize;
+    while k < count {
+        let d_u64 = hex_val(byte(s, start.wrapping_add(k)))?;
+        if d_u64 > 15 {
+            return None;
+        }
+        val = val.wrapping_mul(16).wrapping_add(d_u64 as u32);
+        k = k.wrapping_add(1);
+    }
+    Some(val)
+}
+
+#[partial]
+fn is_blank_raw_line(raw: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < raw.len() {
+        let c = byte(raw, i);
+        if c != 32 && c != 9 {
+            return false;
+        }
+        i = i.wrapping_add(1);
+    }
+    true
+}
+
+/// Parses a YAML 1.2 multiline double-quoted scalar starting at `first_rest` (whose byte 0 is `"`).
+#[partial]
+fn parse_multiline_double_quoted(
+    raw_lines: &[Vec<u8>], lines: &[YLine], pos: &mut usize, header_line: usize,
+    parent_indent: usize, min_cont_indent: usize, first_rest: &[u8],
+) -> Option<Vec<u8>> {
+    if byte(first_rest, 0) != 34 {
+        return None;
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut cur_r_idx = header_line;
+    let mut cur_slice: &[u8] = first_rest.get(1..).unwrap_or(b"");
+    loop {
+        let mut i = 0usize;
+        let mut trailing_ws = 0usize;
+        let mut escaped_break = false;
+        while i < cur_slice.len() {
+            let c = byte(cur_slice, i);
+            if c < 32 && c != 9 {
+                return None;
+            }
+            if c == 34 {
+                let tail = cur_slice.get(i.wrapping_add(1)..).unwrap_or(b"");
+                let (tail_clean, _, tail_unclosed) = strip_yaml_comment_info(tail);
+                if tail_unclosed || tail_clean.len() != 0 {
+                    return None;
+                }
+                while let Some(yl) = lines.get(*pos) {
+                    if yl.line_idx <= cur_r_idx {
+                        *pos = (*pos).wrapping_add(1);
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(next) = lines.get(*pos) {
+                    if parent_indent < next.indent {
+                        return None;
+                    }
+                }
+                let mut out = Vec::new();
+                push_quoted(&mut out, &buf);
+                return Some(out);
+            }
+            if c == 92 {
+                if i.wrapping_add(1) >= cur_slice.len() {
+                    escaped_break = true;
+                    break;
+                }
+                let esc = byte(cur_slice, i.wrapping_add(1));
+                trailing_ws = 0;
+                if esc == 34 {
+                    buf.push(34);
+                    i = i.wrapping_add(2);
+                } else if esc == 92 {
+                    buf.push(92);
+                    i = i.wrapping_add(2);
+                } else if esc == 47 {
+                    buf.push(47);
+                    i = i.wrapping_add(2);
+                } else if esc == 98 {
+                    buf.push(8);
+                    i = i.wrapping_add(2);
+                } else if esc == 102 {
+                    buf.push(12);
+                    i = i.wrapping_add(2);
+                } else if esc == 110 {
+                    buf.push(10);
+                    i = i.wrapping_add(2);
+                } else if esc == 114 {
+                    buf.push(13);
+                    i = i.wrapping_add(2);
+                } else if esc == 116 || esc == 9 {
+                    buf.push(9);
+                    i = i.wrapping_add(2);
+                } else if esc == 48 {
+                    buf.push(0);
+                    i = i.wrapping_add(2);
+                } else if esc == 97 {
+                    buf.push(7);
+                    i = i.wrapping_add(2);
+                } else if esc == 118 {
+                    buf.push(11);
+                    i = i.wrapping_add(2);
+                } else if esc == 101 {
+                    buf.push(27);
+                    i = i.wrapping_add(2);
+                } else if esc == 32 {
+                    buf.push(32);
+                    i = i.wrapping_add(2);
+                } else if esc == 78 {
+                    buf.push(194);
+                    buf.push(133);
+                    i = i.wrapping_add(2);
+                } else if esc == 95 {
+                    buf.push(194);
+                    buf.push(160);
+                    i = i.wrapping_add(2);
+                } else if esc == 76 {
+                    buf.push(226);
+                    buf.push(128);
+                    buf.push(168);
+                    i = i.wrapping_add(2);
+                } else if esc == 80 {
+                    buf.push(226);
+                    buf.push(128);
+                    buf.push(169);
+                    i = i.wrapping_add(2);
+                } else if esc == 120 {
+                    let cp = read_hex_u32(cur_slice, i.wrapping_add(2), 2)?;
+                    if !push_utf8_code(&mut buf, cp) {
+                        return None;
+                    }
+                    i = i.wrapping_add(4);
+                } else if esc == 117 {
+                    let cp = read_hex_u32(cur_slice, i.wrapping_add(2), 4)?;
+                    if !push_utf8_code(&mut buf, cp) {
+                        return None;
+                    }
+                    i = i.wrapping_add(6);
+                } else if esc == 85 {
+                    let cp = read_hex_u32(cur_slice, i.wrapping_add(2), 8)?;
+                    if !push_utf8_code(&mut buf, cp) {
+                        return None;
+                    }
+                    i = i.wrapping_add(10);
+                } else {
+                    return None;
+                }
+                continue;
+            }
+            buf.push(c);
+            if c == 32 || c == 9 {
+                trailing_ws = trailing_ws.wrapping_add(1);
+            } else {
+                trailing_ws = 0;
+            }
+            i = i.wrapping_add(1);
+        }
+        if escaped_break {
+            cur_r_idx = cur_r_idx.wrapping_add(1);
+            let next_raw = raw_lines.get(cur_r_idx)?;
+            let sp = line_spaces(next_raw);
+            let mut k = sp;
+            while k < next_raw.len() && (byte(next_raw, k) == 32 || byte(next_raw, k) == 9) {
+                k = k.wrapping_add(1);
+            }
+            if k < next_raw.len() {
+                if sp == 0 && (is_same(next_raw, b"---") || is_same(next_raw, b"...")) {
+                    return None;
+                }
+                if sp < min_cont_indent {
+                    return None;
+                }
+            }
+            cur_slice = next_raw.get(k..).unwrap_or(b"");
+        } else {
+            let keep_len = buf.len().saturating_sub(trailing_ws);
+            buf.truncate(keep_len);
+            let mut blanks = 0usize;
+            cur_r_idx = cur_r_idx.wrapping_add(1);
+            loop {
+                let next_raw = raw_lines.get(cur_r_idx)?;
+                let sp = line_spaces(next_raw);
+                let mut k = sp;
+                while k < next_raw.len() && (byte(next_raw, k) == 32 || byte(next_raw, k) == 9) {
+                    k = k.wrapping_add(1);
+                }
+                if k == next_raw.len() {
+                    blanks = blanks.wrapping_add(1);
+                    cur_r_idx = cur_r_idx.wrapping_add(1);
+                    continue;
+                }
+                if sp == 0 && (is_same(next_raw, b"---") || is_same(next_raw, b"...")) {
+                    return None;
+                }
+                if sp < min_cont_indent {
+                    return None;
+                }
+                if blanks == 0 {
+                    buf.push(32);
+                } else {
+                    let mut b = 0usize;
+                    while b < blanks {
+                        buf.push(10);
+                        b = b.wrapping_add(1);
+                    }
+                }
+                cur_slice = next_raw.get(k..).unwrap_or(b"");
+                break;
+            }
+        }
+    }
+}
+
+/// Parses a YAML 1.2 multiline single-quoted scalar starting at `first_rest` (whose byte 0 is `'`).
+#[partial]
+fn parse_multiline_single_quoted(
+    raw_lines: &[Vec<u8>], lines: &[YLine], pos: &mut usize, header_line: usize,
+    parent_indent: usize, min_cont_indent: usize, first_rest: &[u8],
+) -> Option<Vec<u8>> {
+    if byte(first_rest, 0) != 39 {
+        return None;
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut cur_r_idx = header_line;
+    let mut cur_slice: &[u8] = first_rest.get(1..).unwrap_or(b"");
+    loop {
+        let mut i = 0usize;
+        let mut trailing_ws = 0usize;
+        while i < cur_slice.len() {
+            let c = byte(cur_slice, i);
+            if c == 39 {
+                if byte(cur_slice, i.wrapping_add(1)) == 39 {
+                    buf.push(39);
+                    trailing_ws = 0;
+                    i = i.wrapping_add(2);
+                    continue;
+                }
+                let tail = cur_slice.get(i.wrapping_add(1)..).unwrap_or(b"");
+                let (tail_clean, _, tail_unclosed) = strip_yaml_comment_info(tail);
+                if tail_unclosed || tail_clean.len() != 0 {
+                    return None;
+                }
+                while let Some(yl) = lines.get(*pos) {
+                    if yl.line_idx <= cur_r_idx {
+                        *pos = (*pos).wrapping_add(1);
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(next) = lines.get(*pos) {
+                    if parent_indent < next.indent {
+                        return None;
+                    }
+                }
+                let mut out = Vec::new();
+                push_quoted(&mut out, &buf);
+                return Some(out);
+            }
+            buf.push(c);
+            if c == 32 || c == 9 {
+                trailing_ws = trailing_ws.wrapping_add(1);
+            } else {
+                trailing_ws = 0;
+            }
+            i = i.wrapping_add(1);
+        }
+        let keep_len = buf.len().saturating_sub(trailing_ws);
+        buf.truncate(keep_len);
+        let mut blanks = 0usize;
+        cur_r_idx = cur_r_idx.wrapping_add(1);
+        loop {
+            let next_raw = raw_lines.get(cur_r_idx)?;
+            let sp = line_spaces(next_raw);
+            let mut k = sp;
+            while k < next_raw.len() && (byte(next_raw, k) == 32 || byte(next_raw, k) == 9) {
+                k = k.wrapping_add(1);
+            }
+            if k == next_raw.len() {
+                blanks = blanks.wrapping_add(1);
+                cur_r_idx = cur_r_idx.wrapping_add(1);
+                continue;
+            }
+            if sp == 0 && (is_same(next_raw, b"---") || is_same(next_raw, b"...")) {
+                return None;
+            }
+            if sp < min_cont_indent {
+                return None;
+            }
+            if blanks == 0 {
+                buf.push(32);
+            } else {
+                let mut b = 0usize;
+                while b < blanks {
+                    buf.push(10);
+                    b = b.wrapping_add(1);
+                }
+            }
+            cur_slice = next_raw.get(k..).unwrap_or(b"");
+            break;
+        }
+    }
+}
+
+/// Whether all lines strictly between `prev_idx` and `next_idx` are blank (no comment-only lines).
+#[partial]
+fn only_blank_lines_between(raw_lines: &[Vec<u8>], prev_idx: usize, next_idx: usize) -> bool {
+    let mut k = prev_idx.wrapping_add(1);
+    while k < next_idx {
+        let Some(raw) = raw_lines.get(k) else {
+            return false;
+        };
+        if !is_blank_raw_line(raw) {
+            return false;
+        }
+        k = k.wrapping_add(1);
+    }
+    true
 }
 
 /// Parses a block scalar header (`|`, `>`, `|-`, `|+`, `>-`, `>+`, with optional explicit indent `1..=9`).
@@ -902,14 +1270,36 @@ fn parse_block_scalar(
 
 #[partial]
 fn parse_value_after_header(
-    raw_lines: &[Vec<u8>], lines: &[YLine], pos: &mut usize, header_line: usize, parent_indent: usize,
+    raw_lines: &[Vec<u8>], lines: &[YLine], pos: &mut usize, header_line: usize,
+    parent_indent: usize, min_cont_indent: usize, header_had_comment: bool, header_unclosed: bool,
     raw_val: &[u8], allow_same_indent_seq: bool, depth: usize, anchors: &mut HashMap<Vec<u8>, Vec<u8>>,
 ) -> Option<Vec<u8>> {
     if MAX_YAML_DEPTH < depth {
         return None;
     }
-    let (anchor, rest) = split_anchor(raw_val)?;
-    let val = if rest.len() == 0 {
+    let val_input = if header_unclosed { trim_leading_ascii_spaces(raw_val) } else { trim_ascii_spaces(raw_val) };
+    let (anchor, rest) = if header_unclosed {
+        if byte(val_input, 0) == 38 {
+            let mut i = 1usize;
+            while i < val_input.len() && is_anchor_char(byte(val_input, i)) {
+                i = i.wrapping_add(1);
+            }
+            if i == 1 {
+                return None;
+            }
+            let name = val_input.get(1..i)?.to_vec();
+            let after_a = val_input.get(i..).unwrap_or(b"");
+            if after_a.len() != 0 && byte(after_a, 0) != 32 && byte(after_a, 0) != 9 {
+                return None;
+            }
+            (Some(name), trim_leading_ascii_spaces(after_a))
+        } else {
+            (None, val_input)
+        }
+    } else {
+        split_anchor(val_input)?
+    };
+    let val = if !header_unclosed && rest.len() == 0 {
         if let Some(next) = lines.get(*pos) {
             if parent_indent < next.indent {
                 parse_block(raw_lines, lines, pos, parent_indent + 1, depth + 1, anchors)?
@@ -921,15 +1311,79 @@ fn parse_value_after_header(
         } else {
             b"null".to_vec()
         }
-    } else if let Some((is_folded, chomp, explicit)) = parse_block_scalar_header(rest) {
+    } else if !header_unclosed && parse_block_scalar_header(rest).is_some() {
+        let (is_folded, chomp, explicit) = parse_block_scalar_header(rest)?;
         parse_block_scalar(raw_lines, lines, pos, header_line, parent_indent, is_folded, chomp, explicit)?
+    } else if header_unclosed && byte(rest, 0) == 34 {
+        parse_multiline_double_quoted(raw_lines, lines, pos, header_line, parent_indent, min_cont_indent, rest)?
+    } else if header_unclosed && byte(rest, 0) == 39 {
+        parse_multiline_single_quoted(raw_lines, lines, pos, header_line, parent_indent, min_cont_indent, rest)?
+    } else if header_unclosed {
+        return None;
     } else {
-        if let Some(next) = lines.get(*pos) {
-            if parent_indent < next.indent {
-                return None;
+        let first = byte(rest, 0);
+        let can_continue_plain = first != 34 && first != 39 && first != 91 && first != 123 && first != 42;
+        if can_continue_plain && !header_had_comment {
+            let mut combined = trim_ascii_spaces(rest).to_vec();
+            let mut prev_line = header_line;
+            let mut continued = false;
+            while let Some(next) = lines.get(*pos) {
+                if next.indent < min_cont_indent
+                    || next.unclosed
+                    || is_seq_item(&next.content)
+                    || find_mapping_colon(&next.content).is_some()
+                    || !only_blank_lines_between(raw_lines, prev_line, next.line_idx)
+                {
+                    break;
+                }
+                let blanks = next.line_idx.saturating_sub(prev_line.wrapping_add(1));
+                if blanks == 0 {
+                    combined.push(32);
+                } else {
+                    let mut b = 0usize;
+                    while b < blanks {
+                        combined.push(10);
+                        b = b.wrapping_add(1);
+                    }
+                }
+                combined.extend_from_slice(trim_ascii_spaces(&next.content));
+                let stop_after = next.had_comment;
+                prev_line = next.line_idx;
+                *pos = (*pos).wrapping_add(1);
+                continued = true;
+                if stop_after {
+                    break;
+                }
             }
+            if let Some(next) = lines.get(*pos) {
+                if parent_indent < next.indent {
+                    return None;
+                }
+            }
+            if continued {
+                if is_yaml_indicator(first) && !(first == 45 && 2 <= combined.len() && (is_ascii_digit(byte(&combined, 1)) || byte(&combined, 1) == 46)) {
+                    return None;
+                }
+                if combined.contains(&44) || combined.contains(&91) || combined.contains(&93) || combined.contains(&123) || combined.contains(&125) {
+                    return None;
+                }
+                if find_mapping_colon(&combined).is_some() {
+                    return None;
+                }
+                let mut out = Vec::new();
+                push_quoted(&mut out, &combined);
+                out
+            } else {
+                parse_inline_value(rest, depth + 1, anchors)?
+            }
+        } else {
+            if let Some(next) = lines.get(*pos) {
+                if parent_indent < next.indent {
+                    return None;
+                }
+            }
+            parse_inline_value(rest, depth + 1, anchors)?
         }
-        parse_inline_value(rest, depth + 1, anchors)?
     };
     if let Some(name) = anchor {
         anchors.insert(name, val.clone());
@@ -940,7 +1394,7 @@ fn parse_value_after_header(
 #[partial]
 fn parse_block_map_with_first(
     raw_lines: &[Vec<u8>], lines: &[YLine], pos: &mut usize, base: usize, depth: usize,
-    first_entry: Option<(usize, &[u8])>, anchors: &mut HashMap<Vec<u8>, Vec<u8>>,
+    first_entry: Option<(usize, bool, bool, &[u8])>, anchors: &mut HashMap<Vec<u8>, Vec<u8>>,
 ) -> Option<Vec<u8>> {
     if MAX_YAML_DEPTH < depth {
         return None;
@@ -948,7 +1402,7 @@ fn parse_block_map_with_first(
     let mut out = vec![123];
     let mut seen: Vec<Vec<u8>> = Vec::new();
     let mut first = true;
-    if let Some((line_idx, content)) = first_entry {
+    if let Some((line_idx, had_comment, unclosed, content)) = first_entry {
         let colon_at = find_mapping_colon(content)?;
         let key_json = yaml_key_to_json(content.get(..colon_at).unwrap_or(b""))?;
         seen.push(key_json.clone());
@@ -956,8 +1410,10 @@ fn parse_block_map_with_first(
         if byte(after, 0) == 9 {
             return None;
         }
-        let raw_val = trim_ascii_spaces(after);
-        let val = parse_value_after_header(raw_lines, lines, pos, line_idx, base, raw_val, true, depth, anchors)?;
+        let raw_val = if unclosed { trim_leading_ascii_spaces(after) } else { trim_ascii_spaces(after) };
+        let val = parse_value_after_header(
+            raw_lines, lines, pos, line_idx, base, base.wrapping_add(1), had_comment, unclosed, raw_val, true, depth, anchors,
+        )?;
         first = false;
         out.extend_from_slice(&key_json);
         out.push(58);
@@ -977,7 +1433,13 @@ fn parse_block_map_with_first(
         if byte(after, 0) == 9 {
             return None;
         }
-        let raw_val = trim_ascii_spaces(after).to_vec();
+        let unclosed = line.unclosed;
+        let had_comment = line.had_comment;
+        let raw_val = if unclosed {
+            trim_leading_ascii_spaces(after).to_vec()
+        } else {
+            trim_ascii_spaces(after).to_vec()
+        };
         let line_idx = line.line_idx;
         *pos += 1;
         if !first {
@@ -986,7 +1448,9 @@ fn parse_block_map_with_first(
         first = false;
         out.extend_from_slice(&key_json);
         out.push(58);
-        let val = parse_value_after_header(raw_lines, lines, pos, line_idx, base, &raw_val, true, depth, anchors)?;
+        let val = parse_value_after_header(
+            raw_lines, lines, pos, line_idx, base, base.wrapping_add(1), had_comment, unclosed, &raw_val, true, depth, anchors,
+        )?;
         out.extend_from_slice(&val);
     }
     if let Some(next) = lines.get(*pos) {
@@ -1013,6 +1477,8 @@ fn parse_block_seq(
             break;
         }
         let line_idx = line.line_idx;
+        let had_comment = line.had_comment;
+        let unclosed = line.unclosed;
         let content = line.content.clone();
         *pos += 1;
         if !first {
@@ -1027,8 +1493,8 @@ fn parse_block_seq(
         while lead_sp < after.len() && byte(after, lead_sp) == 32 {
             lead_sp += 1;
         }
-        let rest = trim_ascii_spaces(after);
-        if rest.len() == 0 {
+        let rest = if unclosed { trim_leading_ascii_spaces(after) } else { trim_ascii_spaces(after) };
+        if !unclosed && rest.len() == 0 {
             if let Some(next) = lines.get(*pos) {
                 if base < next.indent {
                     let val = parse_block(raw_lines, lines, pos, base + 1, depth + 1, anchors)?;
@@ -1046,12 +1512,14 @@ fn parse_block_seq(
         if byte(rest, 0) != 123 && byte(rest, 0) != 91 && find_mapping_colon(rest).is_some() {
             let entry_indent = base.wrapping_add(1).wrapping_add(lead_sp);
             let val = parse_block_map_with_first(
-                raw_lines, lines, pos, entry_indent, depth + 1, Some((line_idx, rest)), anchors,
+                raw_lines, lines, pos, entry_indent, depth + 1, Some((line_idx, had_comment, unclosed, rest)), anchors,
             )?;
             out.extend_from_slice(&val);
             continue;
         }
-        let val = parse_value_after_header(raw_lines, lines, pos, line_idx, base, rest, false, depth, anchors)?;
+        let val = parse_value_after_header(
+            raw_lines, lines, pos, line_idx, base, base.wrapping_add(1), had_comment, unclosed, rest, false, depth, anchors,
+        )?;
         out.extend_from_slice(&val);
     }
     if let Some(next) = lines.get(*pos) {
@@ -1085,9 +1553,20 @@ fn parse_block(
         return parse_block_map_with_first(raw_lines, lines, pos, base, depth, None, anchors);
     }
     let line_idx = line.line_idx;
+    let had_comment = line.had_comment;
+    let unclosed = line.unclosed;
     let content = line.content.clone();
     *pos += 1;
-    parse_value_after_header(raw_lines, lines, pos, line_idx, base, &content, false, depth, anchors)
+    let parent_ind = min_indent.saturating_sub(1);
+    let val = parse_value_after_header(
+        raw_lines, lines, pos, line_idx, parent_ind, base, had_comment, unclosed, &content, false, depth, anchors,
+    )?;
+    if let Some(next) = lines.get(*pos) {
+        if base <= next.indent {
+            return None;
+        }
+    }
+    Some(val)
 }
 
 /// Parses a bounded YAML 1.2 document into JSON bytes. Returns `None` on invalid YAML or unsupported features (DISC-057).
@@ -1121,33 +1600,34 @@ pub fn yaml_to_json(text: &[u8]) -> Option<Vec<u8>> {
         if byte(after, 0) == 9 {
             return None;
         }
-        let clean = strip_yaml_comment(after)?;
-        if clean.len() == 0 {
+        let (clean, had_comment, unclosed) = strip_yaml_comment_info(after);
+        if !unclosed && clean.len() == 0 {
             continue;
         }
         if ended_doc {
             return None;
         }
-        if indent == 0 && is_same(clean, b"---") {
+        if !unclosed && indent == 0 && is_same(&clean, b"---") {
             if lines.len() == 0 && !seen_doc {
                 seen_doc = true;
                 continue;
             }
             return None;
         }
-        if indent == 0 && is_same(clean, b"...") {
+        if !unclosed && indent == 0 && is_same(&clean, b"...") {
             ended_doc = true;
             // Remove the `...` line from raw_lines so a preceding block scalar stops before it.
             raw_lines.pop();
             continue;
         }
-        if indent == 0
-            && ((4 <= clean.len() && is_same(clean.get(..3).unwrap_or(b""), b"---") && (byte(clean, 3) == 32 || byte(clean, 3) == 9))
-                || (4 <= clean.len() && is_same(clean.get(..3).unwrap_or(b""), b"...") && (byte(clean, 3) == 32 || byte(clean, 3) == 9)))
+        if !unclosed
+            && indent == 0
+            && ((4 <= clean.len() && is_same(clean.get(..3).unwrap_or(b""), b"---") && (byte(&clean, 3) == 32 || byte(&clean, 3) == 9))
+                || (4 <= clean.len() && is_same(clean.get(..3).unwrap_or(b""), b"...") && (byte(&clean, 3) == 32 || byte(&clean, 3) == 9)))
         {
             return None;
         }
-        lines.push(YLine { line_idx, indent, content: clean.to_vec() });
+        lines.push(YLine { line_idx, indent, content: clean, had_comment, unclosed });
     }
     if lines.len() == 0 {
         return Some(b"null".to_vec());
@@ -1241,21 +1721,625 @@ fn is_markdown_ext(path: &[u8]) -> bool {
 /// Validates and reads a markdown import file as `br` does (`parse_markdown_file`).
 #[unconfined]
 #[partial]
-fn read_markdown(start: &Path, path_str: &str) -> Option<Vec<u8>> {
+fn read_markdown_err(start: &Path, path_str: &str) -> Result<Vec<u8>, BrError> {
     let raw = path_str.as_bytes();
-    if !is_markdown_ext(raw) || has_parent_dir(raw) {
-        return None;
+    if !is_markdown_ext(raw) {
+        return Err(brerror::validation(b"file", b"must have .md or .markdown extension"));
+    }
+    if has_parent_dir(raw) {
+        return Err(brerror::validation(b"file", b"path must not contain '..'"));
     }
     let full = start.join(path_str);
-    let meta = fs::symlink_metadata(&full).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || (MAX_MARKDOWN_BYTES as u64) < meta.len() {
+    if !full.exists() {
+        return Err(brerror::validation(
+            b"file",
+            format!("file not found: {path_str}").as_bytes(),
+        ));
+    }
+    let meta = match fs::symlink_metadata(&full) {
+        Ok(m) => m,
+        Err(e) => {
+            return Err(brerror::validation(
+                b"file",
+                format!("cannot inspect file: {e}").as_bytes(),
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(brerror::validation(
+            b"file",
+            b"symlinked markdown imports are not allowed",
+        ));
+    }
+    if !meta.is_file() {
+        return Err(brerror::validation(b"file", b"must be a regular file"));
+    }
+    if (MAX_MARKDOWN_BYTES as u64) < meta.len() {
+        return Err(brerror::validation(
+            b"file",
+            format!("markdown import exceeds maximum size of {MAX_MARKDOWN_BYTES} bytes").as_bytes(),
+        ));
+    }
+    let content = match fs::read(&full) {
+        Ok(c) => c,
+        Err(e) => {
+            return Err(brerror::validation(
+                b"file",
+                format!("cannot read file: {e}").as_bytes(),
+            ));
+        }
+    };
+    if MAX_MARKDOWN_BYTES < content.len() {
+        return Err(brerror::validation(
+            b"file",
+            format!("markdown import exceeds maximum size of {MAX_MARKDOWN_BYTES} bytes").as_bytes(),
+        ));
+    }
+    if let Err(e) = std::str::from_utf8(&content) {
+        return Err(brerror::validation(
+            b"file",
+            format!("markdown must be valid UTF-8: {e}").as_bytes(),
+        ));
+    }
+    if beads_rattle::changing::parse_markdown(&content).is_none() {
+        return Err(brerror::validation(
+            b"file",
+            b"no issues found; expected '## Title' headers",
+        ));
+    }
+    Ok(content)
+}
+
+#[unconfined]
+#[partial]
+fn lookup_import_ref_map(
+    standins: &HashMap<Vec<u8>, Vec<Vec<u8>>>,
+    titles: &HashMap<Vec<u8>, Vec<Vec<u8>>>,
+    raw: &[u8],
+) -> Option<Result<Vec<u8>, Vec<Vec<u8>>>> {
+    let key = beads_rattle::edgetext::uni_lower(write::trimmed(raw));
+    if let Some(ids) = standins.get(&key) {
+        if ids.len() == 1 {
+            if let Some(one) = ids.first() {
+                return Some(Ok(one.clone()));
+            }
+        } else if ids.len() > 1 {
+            return Some(Err(ids.clone()));
+        }
+    }
+    if let Some(ids) = titles.get(&key) {
+        if ids.len() == 1 {
+            if let Some(one) = ids.first() {
+                return Some(Ok(one.clone()));
+            }
+        } else if ids.len() > 1 {
+            return Some(Err(ids.clone()));
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn parse_import_dep_raw(dep_str: &[u8]) -> (Vec<u8>, Vec<u8>, bool) {
+    let t = write::trimmed(dep_str);
+    if beads_rattle::text::is_external_exact(t) {
+        return (b"blocks".to_vec(), t.to_vec(), true);
+    }
+    let mut colon_idx: Option<usize> = None;
+    let mut i = 0usize;
+    while i < t.len() {
+        if byte(t, i) == 58 {
+            colon_idx = Some(i);
+            break;
+        }
+        i = i.saturating_add(1);
+    }
+    if let Some(c) = colon_idx {
+        let lhs = write::trimmed(t.get(..c).unwrap_or(b""));
+        let rhs = write::trimmed(t.get(c.saturating_add(1)..).unwrap_or(b""));
+        let low = beads_rattle::edgetext::uni_lower(lhs);
+        if is_same(&low, b"blocked-by") {
+            return (b"blocks".to_vec(), rhs.to_vec(), true);
+        }
+        if beads_rattle::issues::is_known_kind(&low) {
+            return (low, rhs.to_vec(), true);
+        }
+        if !lhs.is_empty() && !lhs.contains(&32) {
+            return (lhs.to_vec(), rhs.to_vec(), false);
+        }
+    }
+    (b"blocks".to_vec(), t.to_vec(), true)
+}
+
+#[unconfined]
+#[partial]
+fn insert_source_repo_path(line: &[u8], place: &[u8]) -> Vec<u8> {
+    if place.is_empty() {
+        return line.to_vec();
+    }
+    let needle = b"\"source_repo\":";
+    if line.len() < needle.len() {
+        return line.to_vec();
+    }
+    let mut i = 0usize;
+    let limit = line.len().saturating_sub(needle.len());
+    while i <= limit {
+        if let Some(win) = line.get(i..i.saturating_add(needle.len())) {
+            if is_same(win, needle) {
+                let mut pos = i.saturating_add(needle.len());
+                if byte(line, pos) == 34 {
+                    pos = pos.saturating_add(1);
+                    while pos < line.len() {
+                        let c = byte(line, pos);
+                        if c == 92 {
+                            pos = pos.saturating_add(2);
+                            continue;
+                        }
+                        if c == 34 {
+                            pos = pos.saturating_add(1);
+                            break;
+                        }
+                        pos = pos.saturating_add(1);
+                    }
+                    let mut out = Vec::with_capacity(line.len().saturating_add(place.len()).saturating_add(32));
+                    out.extend_from_slice(line.get(..pos).unwrap_or(b""));
+                    out.extend_from_slice(b",\"source_repo_path\":");
+                    push_quoted(&mut out, place);
+                    out.extend_from_slice(line.get(pos..).unwrap_or(b""));
+                    return out;
+                }
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    line.to_vec()
+}
+
+#[unconfined]
+#[partial]
+fn import_created_order(
+    parsed: &[beads_rattle::Parsed],
+    orig_kept: &[Issue],
+    new_file: &[u8],
+) -> Vec<(Vec<u8>, usize)> {
+    let mut orig_ids: HashSet<Vec<u8>> = HashSet::new();
+    for iss in orig_kept.iter() {
+        orig_ids.insert(iss.id.clone());
+    }
+    let new_all = match beads_rattle::issues::read(new_file) {
+        Ok(a) => a,
+        Err(_) => Vec::new(),
+    };
+    let mut new_only: Vec<Issue> = Vec::new();
+    for iss in new_all.into_iter() {
+        if !orig_ids.contains(&iss.id) {
+            new_only.push(iss);
+        }
+    }
+    let mut used: Vec<bool> = vec![false; new_only.len()];
+    let mut created_order: Vec<(Vec<u8>, usize)> = Vec::new();
+    let mut p_idx = 0usize;
+    while p_idx < parsed.len() {
+        if let Some(p) = parsed.get(p_idx) {
+            let mut n_idx = 0usize;
+            while n_idx < new_only.len() {
+                if !used.get(n_idx).copied().unwrap_or(true) {
+                    if let Some(iss) = new_only.get(n_idx) {
+                        if is_same(&iss.title, &p.title) {
+                            if let Some(slot) = used.get_mut(n_idx) {
+                                *slot = true;
+                            }
+                            created_order.push((iss.id.clone(), p_idx));
+                            break;
+                        }
+                    }
+                }
+                n_idx = n_idx.saturating_add(1);
+            }
+        }
+        p_idx = p_idx.saturating_add(1);
+    }
+    created_order
+}
+
+#[unconfined]
+#[partial]
+fn import_resolve_one_dep(
+    cid: &[u8],
+    dep_str: &[u8],
+    standin_to_ids: &HashMap<Vec<u8>, Vec<Vec<u8>>>,
+    title_to_ids: &HashMap<Vec<u8>, Vec<Vec<u8>>>,
+    all_ids_vec: &[Vec<u8>],
+    pfx: &[u8],
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    if let Some(found) = lookup_import_ref_map(standin_to_ids, title_to_ids, dep_str) {
+        return match found {
+            Ok(id) => Some((b"blocks".to_vec(), id)),
+            Err(_) => None,
+        };
+    }
+    let (dtype, dep_id, valid) = parse_import_dep_raw(dep_str);
+    if !valid {
+        let line_msg = format!(
+            "warning: skipping invalid dependency type '{}' for issue {}\n",
+            String::from_utf8_lossy(&dtype),
+            String::from_utf8_lossy(cid)
+        );
+        let _ = io::stderr().write_all(line_msg.as_bytes());
         return None;
     }
-    let content = fs::read(&full).ok()?;
-    if MAX_MARKDOWN_BYTES < content.len() || std::str::from_utf8(&content).is_err() {
-        return None;
+    if let Some(found) = lookup_import_ref_map(standin_to_ids, title_to_ids, &dep_id) {
+        return match found {
+            Ok(id) => Some((dtype, id)),
+            Err(_) => None,
+        };
     }
-    Some(content)
+    if beads_rattle::text::is_external_exact(&dep_id) {
+        return Some((dtype, dep_id));
+    }
+    match resolve_one_id_err(&dep_id, all_ids_vec, pfx) {
+        Ok(rid) => Some((dtype, rid)),
+        Err(err) => {
+            let line_msg = format!(
+                "warning: unresolved dependency '{}' for issue {}: {}\n",
+                String::from_utf8_lossy(&dep_id),
+                String::from_utf8_lossy(cid),
+                String::from_utf8_lossy(&err.message)
+            );
+            let _ = io::stderr().write_all(line_msg.as_bytes());
+            None
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn import_collect_resolved_deps(
+    it: &crate::Asked,
+    parsed: &[beads_rattle::Parsed],
+    orig_kept: &[Issue],
+    created_order: &[(Vec<u8>, usize)],
+) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let mut standin_to_ids: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
+    let mut title_to_ids: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
+    let mut all_ids_vec: Vec<Vec<u8>> = Vec::new();
+    for iss in orig_kept.iter() {
+        all_ids_vec.push(iss.id.clone());
+    }
+    for (cid, pidx) in created_order.iter() {
+        all_ids_vec.push(cid.clone());
+        if let Some(p) = parsed.get(*pidx) {
+            let tk = beads_rattle::edgetext::uni_lower(write::trimmed(&p.title));
+            if !tk.is_empty() {
+                title_to_ids.entry(tk).or_default().push(cid.clone());
+            }
+            if let Some(sid) = &p.stand_in {
+                let sk = beads_rattle::edgetext::uni_lower(write::trimmed(sid));
+                if !sk.is_empty() {
+                    standin_to_ids.entry(sk).or_default().push(cid.clone());
+                }
+            }
+        }
+    }
+    all_ids_vec.sort();
+    all_ids_vec.dedup();
+    let pfx = default_id_prefix();
+
+    let mut resolved_deps: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
+    for (cid, pidx) in created_order.iter() {
+        let Some(p) = parsed.get(*pidx) else {
+            continue;
+        };
+        let mut all_raw_deps: Vec<Vec<u8>> = p.deps.clone();
+        for cli_dep in it.new.needs.iter() {
+            all_raw_deps.push(cli_dep.clone());
+        }
+        for dep_str in all_raw_deps.iter() {
+            if let Some((dtype, target)) =
+                import_resolve_one_dep(cid, dep_str, &standin_to_ids, &title_to_ids, &all_ids_vec, &pfx)
+            {
+                if !is_same(&target, cid) {
+                    resolved_deps.push((cid.clone(), target, dtype));
+                }
+            }
+        }
+    }
+    resolved_deps
+}
+
+#[unconfined]
+#[partial]
+fn import_warn_cycles(opened_text: &[u8], resolved_deps: &[(Vec<u8>, Vec<u8>, Vec<u8>)]) {
+    if resolved_deps.is_empty() {
+        return;
+    }
+    let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for (from, to, dtype) in resolved_deps.iter() {
+        if is_same(dtype, b"parent-child") {
+            pairs.push((to.clone(), from.clone()));
+        } else if beads_rattle::issues::is_blocking(dtype) {
+            pairs.push((from.clone(), to.clone()));
+        }
+    }
+    let Some(cycle) = crate::links::find_cycle_witness_pairs(opened_text, &pairs) else {
+        return;
+    };
+    let bulk_msg = format!(
+        "warning: bulk dependency import failed (Cycle detected in dependencies: {}); retrying dependencies one by one\n",
+        cycle.join(" -> ")
+    );
+    let _ = io::stderr().write_all(bulk_msg.as_bytes());
+    let mut active_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for (from, to, dtype) in resolved_deps.iter() {
+        let blocking_pair = if is_same(dtype, b"parent-child") {
+            Some((to.clone(), from.clone()))
+        } else if beads_rattle::issues::is_blocking(dtype) {
+            Some((from.clone(), to.clone()))
+        } else {
+            None
+        };
+        if let Some(bp) = blocking_pair {
+            active_pairs.push(bp);
+            if crate::links::find_cycle_witness_pairs(opened_text, &active_pairs).is_some() {
+                active_pairs.pop();
+                let fail_msg = format!(
+                    "warning: failed to add dependency {} \u{2192} {}: Cycle detected in dependencies: Adding dependency {} -> {} would create a cycle\n",
+                    String::from_utf8_lossy(from),
+                    String::from_utf8_lossy(to),
+                    String::from_utf8_lossy(from),
+                    String::from_utf8_lossy(to)
+                );
+                let _ = io::stderr().write_all(fail_msg.as_bytes());
+            }
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn import_build_output(
+    it: &crate::Asked,
+    import_path: &str,
+    parsed: &[beads_rattle::Parsed],
+    created_order: &[(Vec<u8>, usize)],
+    new_file: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    if it.new.silent {
+        for (cid, _) in created_order.iter() {
+            out.extend_from_slice(cid);
+            out.push(10);
+        }
+        return out;
+    }
+    if it.json || it.toon {
+        let mut line_by_id: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+        for raw_line in new_file.split(|&b| b == 10) {
+            if raw_line.is_empty() {
+                continue;
+            }
+            let parts = beads_rattle::record::parts_of_line(raw_line);
+            let id = beads_rattle::fields::text_in(b"id", &parts);
+            if !id.is_empty() {
+                line_by_id.insert(id.to_vec(), raw_line.to_vec());
+            }
+        }
+        out.push(91);
+        let mut first = true;
+        for (cid, _) in created_order.iter() {
+            if let Some(raw_line) = line_by_id.get(cid) {
+                if !first {
+                    out.push(44);
+                }
+                first = false;
+                let with_path = insert_source_repo_path(raw_line, &it.new.place);
+                out.extend_from_slice(&with_path);
+            }
+        }
+        out.push(93);
+        out.push(10);
+        return out;
+    }
+    out.extend_from_slice(
+        format!("\u{2713} Created {} issues from {import_path}:\n", created_order.len()).as_bytes(),
+    );
+    for (cid, pidx) in created_order.iter() {
+        let title = parsed.get(*pidx).map(|p| p.title.as_slice()).unwrap_or(b"");
+        out.extend_from_slice(b"  ");
+        out.extend_from_slice(cid);
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(title);
+        out.push(10);
+    }
+    let tty = crate::panels::tty_info(it.no_color);
+    if !it.env_toon && !it.quiet && tty.is_rich {
+        out = beads_rattle::panels::upgrade_semantic_plain(tty.color_on, &out);
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn handle_import_failed_edges(
+    it: &crate::Asked,
+    opened: &mut crate::Opened,
+    import_path: &str,
+    md: &[u8],
+    imported: &Imported,
+) -> u8 {
+    let new_file = match &imported.file {
+        Some(f) => f.as_slice(),
+        None => b"",
+    };
+    let parsed = match beads_rattle::changing::parse_markdown(md) {
+        Some(p) => p,
+        None => Vec::new(),
+    };
+    let orig_all = match beads_rattle::issues::read(&opened.text) {
+        Ok(a) => a,
+        Err(_) => Vec::new(),
+    };
+    let orig_kept = beads_rattle::issues::kept(orig_all);
+    let created_order = import_created_order(&parsed, &orig_kept, new_file);
+    let resolved_deps = import_collect_resolved_deps(it, &parsed, &orig_kept, &created_order);
+    import_warn_cycles(&opened.text, &resolved_deps);
+    let out = import_build_output(it, import_path, &parsed, &created_order, new_file);
+    let status = finished(it, opened, bytes_of(&imported.file), &imported.id, &out);
+    if status != 0 {
+        return status;
+    }
+    5
+}
+
+#[unconfined]
+#[partial]
+fn wisp_export_error_with_db(disk: &[u8], sim_file: &[u8]) -> BrError {
+    let Ok(disk_all) = beads_rattle::issues::read(disk) else {
+        return wisp_export_error(disk);
+    };
+    let Ok(sim_all) = beads_rattle::issues::read(sim_file) else {
+        return wisp_export_error(disk);
+    };
+    let mut jsonl_ids: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for it in disk_all.iter() {
+        jsonl_ids.insert(it.id.clone());
+    }
+    let mut db_ids: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for it in sim_all.iter() {
+        if !it.wisp {
+            db_ids.insert(it.id.clone());
+        }
+    }
+    let mut missing: Vec<Vec<u8>> = Vec::new();
+    for id in jsonl_ids.iter() {
+        if !db_ids.contains(id) {
+            missing.push(id.clone());
+        }
+    }
+    let display_count = if missing.len() < 10 { missing.len() } else { 10 };
+    let mut preview = Vec::new();
+    let mut i = 0usize;
+    while i < display_count {
+        if let Some(m) = missing.get(i) {
+            if i > 0 {
+                preview.extend_from_slice(b", ");
+            }
+            preview.extend_from_slice(m);
+        }
+        i = i.saturating_add(1);
+    }
+    let mut more = Vec::new();
+    if missing.len() > 10 {
+        more = format!(" ... and {} more", missing.len().saturating_sub(10)).into_bytes();
+    }
+    let msg = brerror::cat(&[
+        b"Refusing to export stale database that would lose issues.\nDatabase has ",
+        format!("{}", db_ids.len()).as_bytes(),
+        b" issues, JSONL has ",
+        format!("{}", jsonl_ids.len()).as_bytes(),
+        b" unique issues.\nExport would lose ",
+        format!("{}", missing.len()).as_bytes(),
+        b" issue(s): ",
+        &preview,
+        &more,
+        b"\nHint: Run import first, or use --force to override.",
+    ]);
+    brerror::config(&msg)
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_import_one_item(
+    it: &crate::Asked,
+    p: &beads_rattle::Parsed,
+    sorted: &[Vec<u8>],
+    pfx: &[u8],
+) {
+    let title = write::trimmed(&p.title);
+    if title.is_empty() {
+        let _ = io::stderr().write_all(b"\xe2\x9c\x97 Failed to create issue: title cannot be empty\n");
+        return;
+    }
+    let title_str = String::from_utf8_lossy(title);
+    if let Some(parent_raw) = p.parent.as_ref().or(it.new.parent.as_ref()) {
+        if let Err(err) = resolve_one_id_err(parent_raw, sorted, pfx) {
+            let line = format!(
+                "\u{2717} Failed to resolve parent for {title_str}: {}\n",
+                String::from_utf8_lossy(&err.message)
+            );
+            let _ = io::stderr().write_all(line.as_bytes());
+            return;
+        }
+    }
+    if let Some(prio_raw) = &p.priority {
+        if let Err(err) = parse_priority_err(prio_raw) {
+            let line = format!(
+                "\u{2717} Failed to create {title_str}: {}\n",
+                String::from_utf8_lossy(&err.message)
+            );
+            let _ = io::stderr().write_all(line.as_bytes());
+            return;
+        }
+    }
+    if let Some(kind_raw) = &p.kind {
+        let tk = write::trimmed(kind_raw);
+        if tk.len() > 50 {
+            let line = format!(
+                "\u{2717} Failed to create {title_str}: Validation failed: issue_type: custom issue type exceeds 50 characters\n"
+            );
+            let _ = io::stderr().write_all(line.as_bytes());
+            return;
+        }
+    }
+    if title.len() > 500 {
+        let line = format!(
+            "\u{2717} Failed to create {title_str}: Validation failed: title: exceeds 500 characters\n"
+        );
+        let _ = io::stderr().write_all(line.as_bytes());
+    }
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_import_zero_created(
+    it: &crate::Asked,
+    opened: &crate::Opened,
+    import_path: &str,
+    md: &[u8],
+) -> Option<BrError> {
+    if let Some(due) = last_named_value(b"due_at", &it.new.texts) {
+        if !due.is_empty() {
+            if let Err(e) = check_flexible_date(&opened.clock, zone::is_utc(), &due, b"due") {
+                return Some(e);
+            }
+        }
+    }
+    if let Some(def) = last_named_value(b"defer_until", &it.new.texts) {
+        if !def.is_empty() {
+            if let Err(e) = check_flexible_date(&opened.clock, zone::is_utc(), &def, b"defer") {
+                return Some(e);
+            }
+        }
+    }
+    let Some(parsed) = beads_rattle::changing::parse_markdown(md) else {
+        return Some(brerror::validation(
+            b"file",
+            b"no issues found; expected '## Title' headers",
+        ));
+    };
+    let issues = match beads_rattle::issues::read(&opened.text) {
+        Ok(a) => beads_rattle::issues::kept(a),
+        Err(_) => Vec::new(),
+    };
+    let sorted = sorted_issue_ids(&issues);
+    let pfx = default_id_prefix();
+    for p in parsed.iter() {
+        diagnose_import_one_item(it, p, &sorted, &pfx);
+    }
+    Some(brerror::nothing_to_do(
+        format!("failed to create any issues from {import_path}").as_bytes(),
+    ))
 }
 
 fn has_import_file(line: &Line) -> bool {
@@ -1295,22 +2379,54 @@ where
         Err(status) => return Some(status),
     };
     if setup::is_unloadable_db(setup::Kind::Write, it.db.is_some(), it.derived_db, None) {
-        return Some(fail(SET_UP_OTHERWISE, 7));
+        return Some(crate::doctordb::report_setup_failure(
+            setup::Kind::Write,
+            &start,
+            it.db.is_some(),
+            it.no_db,
+            false,
+            SET_UP_OTHERWISE,
+            it.err_json,
+        ));
     }
     if !it.no_db && store::is_hidden("beads.db") {
         return Some(fail(SHUT, 7));
     }
-    if !it.json && !it.toon && !it.quiet && !it.new.silent && setup::is_in_colors() {
-        return Some(fail(
-            "error: br would print this as BR_OUTPUT_FORMAT or TOON_DEFAULT_FORMAT says, or in colors to a terminal, and the \
-             port prints plain text: add --json or --quiet\n",
-            7,
-        ));
-    }
-    let mut opened = match opened(&mut it, None) {
+    let (md, wrong) = if it.has_title {
+        (
+            Vec::new(),
+            Some(crate::Wrong::Br(brerror::validation(
+                b"file",
+                b"cannot be combined with title arguments",
+            ))),
+        )
+    } else if it.has_ext_ref {
+        (
+            Vec::new(),
+            Some(crate::Wrong::Br(brerror::validation(
+                b"external_ref",
+                b"--external-ref is not supported with --file",
+            ))),
+        )
+    } else {
+        match read_markdown_err(&start, import_path.as_str()) {
+            Ok(md) => (md, None),
+            Err(e) => (Vec::new(), Some(crate::Wrong::Br(e))),
+        }
+    };
+    let mut opened = match crate::opened_from_br(&mut it, &start, wrong) {
         Ok(opened) => opened,
         Err(status) => return Some(status),
     };
+    if let Ok(pol) = setup::load_policy() {
+        let status_check = match &it.new.status {
+            Some(st) => st.as_slice(),
+            None => b"open",
+        };
+        if let Some(e) = crate::asking::validate_policy_status_err(&pol, status_check) {
+            return Some(crate::report_opened(&it, &opened, &e));
+        }
+    }
     if setup::is_creation_set_otherwise() {
         return Some(fail(SET_UP_OTHERWISE, 7));
     }
@@ -1318,25 +2434,16 @@ where
         return Some(fail(&format!("error: the port doesn't take {name} of br create\n"), 7));
     }
     if it.is_minus {
-        return Some(fail("error: --estimate is below 0\n", 7));
-    }
-    if it.has_title {
-        return Some(fail("error: --file cannot be combined with title arguments\n", 7));
-    }
-    if it.has_ext_ref {
-        return Some(fail("error: --external-ref is not supported with --file\n", 7));
-    }
-    let Some(md) = read_markdown(&start, import_path.as_str()) else {
-        return Some(fail(
-            "error: the file of --file must have .md or .markdown extension, no '..', exist as a regular non-symlink file, \
-             be at most 10 MiB, and be valid UTF-8\n",
-            7,
+        return Some(crate::report_opened(
+            &it,
+            &opened,
+            &brerror::validation(b"estimated_minutes", b"cannot be negative"),
         ));
-    };
+    }
     let Ok(prefix) = write::prefix(opened.locks.state.as_ref()) else {
-        return Some(fail(
+        return Some(crate::doctordb::report_prefix_unusable(
             "error: the prefix of new ids is in a form that the port doesn't read, in .beads/config.yaml or in br's database\n",
-            7,
+            it.err_json,
         ));
     };
     let Some((name, path)) = folder_here() else {
@@ -1346,7 +2453,7 @@ where
     it.new.prefix = prefix;
     it.new.repo = name;
     it.new.place = path;
-    if !zone::is_utc() {
+    if !zone::resolve_texts_dates(opened.clock.at, &mut it.new.texts) {
         it.new.texts.push(Named { key: b"non_utc".to_vec(), text: Vec::new() });
     }
     let mut numbers: Vec<u64> = Vec::new();
@@ -1365,18 +2472,25 @@ where
     ) {
         Ok(imported) => {
             if imported.failed {
-                let status = finished(&it, &mut opened, bytes_of(&imported.file), &imported.id, &[]);
-                if status != 0 {
-                    return Some(status);
-                }
-                return Some(fail("error: br create --file dropped unresolved or cyclic dependencies\n", 7));
+                return Some(handle_import_failed_edges(
+                    &it,
+                    &mut opened,
+                    import_path.as_str(),
+                    &md,
+                    &imported,
+                ));
             }
-            finished(&it, &mut opened, bytes_of(&imported.file), &imported.id, &imported.out)
+            let tty = crate::panels::tty_info(it.no_color);
+            let out = if !it.json && !it.toon && !it.env_toon && !it.quiet && !it.new.silent && tty.is_rich {
+                beads_rattle::panels::upgrade_semantic_plain(tty.color_on, &imported.out)
+            } else {
+                imported.out
+            };
+            finished(&it, &mut opened, bytes_of(&imported.file), &imported.id, &out)
         }
-        Err(line) => {
-            let wisp = line == 0
-                && it.no_db
-                && import_create(
+        Err(line_no) => {
+            if line_no == 0 && it.no_db {
+                if let Ok(sim) = import_create(
                     &opened.clock,
                     false,
                     it.json || it.toon,
@@ -1385,12 +2499,26 @@ where
                     &md,
                     &numbers,
                     &opened.text,
-                )
-                .is_ok();
+                ) {
+                    if opened.had_file {
+                        let _ = write::back_up_at(opened.at, &opened.disk, opened.jsonl.as_str());
+                    }
+                    let err = match &sim.file {
+                        Some(f) => wisp_export_error_with_db(&opened.disk, f),
+                        None => wisp_export_error(&opened.disk),
+                    };
+                    return Some(crate::report_opened(&it, &opened, &err));
+                }
+            }
+            if line_no == 0 {
+                if let Some(err) = diagnose_import_zero_created(&it, &opened, import_path.as_str(), &md) {
+                    return Some(crate::report_opened(&it, &opened, &err));
+                }
+            }
             refused(
                 &opened,
-                line,
-                wisp,
+                line_no,
+                false,
                 "error: br create --file refuses this, or the port does: invalid date, non-UTC local date, tombstone status, \
                  external dependency, non-ASCII intra-file case fold, wisp under --no-db, or zero issues created\n",
             )
@@ -1455,23 +2583,176 @@ pub(crate) fn wisp_export_error(disk: &[u8]) -> BrError {
     brerror::config(&msg)
 }
 
+#[unconfined]
+#[partial]
+fn split_prefix_remainder_bytes(s: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut i = s.len();
+    while i > 0 {
+        i = i.saturating_sub(1);
+        if byte(s, i) == b'-' {
+            if i == 0 || i.saturating_add(1) >= s.len() {
+                return None;
+            }
+            let p = s.get(..i)?;
+            let r = s.get(i.saturating_add(1)..)?;
+            return Some((p, r));
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn split_once_dot_bytes(s: &[u8]) -> (&[u8], Option<&[u8]>) {
+    let mut i = 0usize;
+    while i < s.len() {
+        if byte(s, i) == b'.' {
+            let base = s.get(..i).unwrap_or(b"");
+            let child = s.get(i.saturating_add(1)..).unwrap_or(b"");
+            return (base, Some(child));
+        }
+        i = i.saturating_add(1);
+    }
+    (s, None)
+}
+
+#[unconfined]
+#[partial]
+fn sorted_issue_ids(issues: &[Issue]) -> Vec<Vec<u8>> {
+    let mut ids: Vec<Vec<u8>> = Vec::with_capacity(issues.len());
+    for it in issues.iter() {
+        ids.push(it.id.clone());
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+#[unconfined]
+#[partial]
+fn default_id_prefix() -> Vec<u8> {
+    match write::prefix(None) {
+        Ok(Some(p)) if !p.is_empty() => beads_rattle::edgetext::uni_lower(&p),
+        _ => b"br".to_vec(),
+    }
+}
+
+/// Resolves a single input ID against `sorted_ids` matching `br`'s `IdResolver::resolve`:
+/// empty trimmed input -> `InvalidId("")`; exact / prefix-normalized / unique substring -> `Ok`;
+/// >=2 substring matches -> `AmbiguousId(trimmed, matches)`; 0 matches -> `IssueNotFound(trimmed)`.
+#[unconfined]
+#[partial]
+fn resolve_one_id_err(raw: &[u8], sorted_ids: &[Vec<u8>], default_prefix: &[u8]) -> Result<Vec<u8>, BrError> {
+    let t = beads_rattle::edgetext::trimmed_edge(raw);
+    if t.is_empty() {
+        return Err(brerror::invalid_id(b""));
+    }
+    let norm = beads_rattle::edgetext::uni_lower(t);
+    for id in sorted_ids.iter() {
+        if is_same(id, &norm) {
+            return Ok(norm);
+        }
+    }
+    if !norm.contains(&b'-') {
+        let with_prefix = brerror::cat(&[default_prefix, b"-", &norm]);
+        for id in sorted_ids.iter() {
+            if is_same(id, &with_prefix) {
+                return Ok(with_prefix);
+            }
+        }
+    }
+    let (prefix_opt, hash_pattern) = match split_prefix_remainder_bytes(&norm) {
+        Some((p, r)) => (Some(p), r),
+        None => (None, norm.as_slice()),
+    };
+    if !hash_pattern.is_empty() {
+        let (search_base, search_child) = split_once_dot_bytes(hash_pattern);
+        let expected_prefix = prefix_opt.map(|p| brerror::cat(&[p, b"-"]));
+        let mut matches: Vec<Vec<u8>> = Vec::new();
+        for cand in sorted_ids.iter() {
+            let Some((_, cand_rem)) = split_prefix_remainder_bytes(cand) else {
+                continue;
+            };
+            let (cand_base, cand_child) = split_once_dot_bytes(cand_rem);
+            if !beads_rattle::text::contains(search_base, cand_base) {
+                continue;
+            }
+            if let Some(sc) = search_child {
+                match cand_child {
+                    Some(cc) if is_same(cc, sc) => {}
+                    _ => continue,
+                }
+            }
+            if let Some(ref exp) = expected_prefix {
+                if !cand.starts_with(exp.as_slice()) {
+                    continue;
+                }
+            }
+            matches.push(cand.clone());
+        }
+        if matches.len() == 1 {
+            if let Some(only) = matches.into_iter().next() {
+                return Ok(only);
+            }
+        } else if matches.len() >= 2 {
+            return Err(brerror::ambiguous_id(t, &matches));
+        }
+    }
+    Err(brerror::issue_not_found(t))
+}
+
 /// Resolves each input ID against `issues` as `br`'s `resolve_issue_ids` does:
-/// empty trimmed input -> `InvalidId("")`; missing -> `IssueNotFound(trimmed)`.
+/// empty trimmed input -> `InvalidId("")`; ambiguous -> `AmbiguousId`; missing -> `IssueNotFound(trimmed)`.
 #[unconfined]
 #[partial]
 pub(crate) fn resolve_ids_err(ids: &[Vec<u8>], issues: &[Issue]) -> Result<Vec<Vec<u8>>, BrError> {
+    let sorted = sorted_issue_ids(issues);
+    let pfx = default_id_prefix();
     let mut out = Vec::new();
     for raw in ids.iter() {
-        let t = write::trimmed(raw);
-        if t.is_empty() {
-            return Err(brerror::invalid_id(b""));
-        }
-        match beads_rattle::relations::resolve_id(issues, raw) {
-            Some(resolved) => out.push(resolved),
-            None => return Err(brerror::issue_not_found(t)),
-        }
+        out.push(resolve_one_id_err(raw, &sorted, &pfx)?);
     }
     Ok(out)
+}
+
+/// Diagnoses an `InvalidId` / `AmbiguousId` / `IssueNotFound` error for `ids` against JSONL `text` (used by `show` and `comments`).
+#[unconfined]
+#[partial]
+pub(crate) fn diagnose_show_id_err(ids: &[Vec<u8>], text: &[u8], include_wisps: bool) -> Option<BrError> {
+    if ids.is_empty() {
+        return Some(brerror::validation(
+            b"ids",
+            b"no issue IDs provided and no last-touched issue",
+        ));
+    }
+    let Ok(all) = beads_rattle::issues::read(text) else {
+        return None;
+    };
+    let issues = if include_wisps { all } else { beads_rattle::issues::kept(all) };
+    match resolve_ids_err(ids, &issues) {
+        Ok(_) => None,
+        Err(e) => Some(e),
+    }
+}
+
+/// Diagnoses an `InvalidId` / `AmbiguousId` / `IssueNotFound` error for a single `raw` ID with an explicit `default_prefix`.
+#[unconfined]
+#[partial]
+pub(crate) fn diagnose_id_err_with_prefix(
+    raw: &[u8],
+    text: &[u8],
+    include_wisps: bool,
+    default_prefix: &[u8],
+) -> Option<BrError> {
+    let Ok(all) = beads_rattle::issues::read(text) else {
+        return None;
+    };
+    let issues = if include_wisps { all } else { beads_rattle::issues::kept(all) };
+    let sorted = sorted_issue_ids(&issues);
+    match resolve_one_id_err(raw, &sorted, default_prefix) {
+        Ok(_) => None,
+        Err(e) => Some(e),
+    }
 }
 
 /// ASCII uppercase (preserves non-ASCII UTF-8 bytes as-is).
@@ -1780,284 +3061,6 @@ fn check_label_error(label: &[u8]) -> Option<BrError> {
     None
 }
 
-// ---- Recursive-descent JSON validator producing serde_json-compatible error strings
-
-#[derive(Drop)]
-struct JsonScan<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    line: usize,
-    col: usize,
-}
-
-#[unconfined]
-#[partial]
-fn js_peek(sc: &JsonScan) -> Option<u8> {
-    sc.bytes.get(sc.pos).copied()
-}
-
-#[unconfined]
-#[partial]
-fn js_bump(sc: &mut JsonScan) -> Option<u8> {
-    let b = sc.bytes.get(sc.pos).copied()?;
-    sc.pos = sc.pos.saturating_add(1);
-    if b == 10 {
-        sc.line = sc.line.saturating_add(1);
-        sc.col = 0;
-    } else {
-        sc.col = sc.col.saturating_add(1);
-    }
-    Some(b)
-}
-
-#[unconfined]
-#[partial]
-fn js_skip_ws(sc: &mut JsonScan) {
-    while let Some(b) = js_peek(sc) {
-        if b == 32 || b == 9 || b == 10 || b == 13 {
-            let _ = js_bump(sc);
-        } else {
-            break;
-        }
-    }
-}
-
-#[unconfined]
-#[partial]
-fn js_err(sc: &JsonScan, msg: &str) -> Vec<u8> {
-    format!("{msg} at line {} column {}", sc.line, sc.col).into_bytes()
-}
-
-#[unconfined]
-#[partial]
-fn js_parse_string(sc: &mut JsonScan) -> Result<(), Vec<u8>> {
-    let _ = js_bump(sc); // opening '"'
-    loop {
-        let Some(b) = js_bump(sc) else {
-            return Err(js_err(sc, "EOF while parsing a string"));
-        };
-        if b == 34 {
-            return Ok(());
-        }
-        if b < 32 {
-            return Err(js_err(sc, "control character (\\u0000-\\u001F) found while parsing a string"));
-        }
-        if b == 92 {
-            let Some(esc) = js_bump(sc) else {
-                return Err(js_err(sc, "EOF while parsing a string"));
-            };
-            if esc == 34 || esc == 92 || esc == 47 || esc == 98 || esc == 102 || esc == 110 || esc == 114 || esc == 116 {
-                continue;
-            }
-            if esc == 117 {
-                let mut k = 0usize;
-                while k < 4 {
-                    let Some(h) = js_bump(sc) else {
-                        return Err(js_err(sc, "EOF while parsing a string"));
-                    };
-                    if !is_hex_digit(h) {
-                        return Err(js_err(sc, "invalid unicode escape"));
-                    }
-                    k = k.saturating_add(1);
-                }
-                continue;
-            }
-            return Err(js_err(sc, "invalid escape"));
-        }
-    }
-}
-
-#[unconfined]
-#[partial]
-fn js_parse_number(sc: &mut JsonScan) -> Result<(), Vec<u8>> {
-    let start = sc.pos;
-    if js_peek(sc) == Some(45) {
-        let _ = js_bump(sc);
-    }
-    match js_peek(sc) {
-        Some(48) => {
-            let _ = js_bump(sc);
-            if let Some(next) = js_peek(sc) {
-                if is_ascii_digit(next) {
-                    let _ = js_bump(sc);
-                    return Err(js_err(sc, "invalid number"));
-                }
-            }
-        }
-        Some(d) if 49 <= d && d <= 57 => {
-            while let Some(c) = js_peek(sc) {
-                if is_ascii_digit(c) {
-                    let _ = js_bump(sc);
-                } else {
-                    break;
-                }
-            }
-        }
-        Some(_) => {
-            let _ = js_bump(sc);
-            return Err(js_err(sc, "invalid number"));
-        }
-        None => return Err(js_err(sc, "EOF while parsing a value")),
-    }
-    if js_peek(sc) == Some(46) {
-        let _ = js_bump(sc);
-        match js_peek(sc) {
-            Some(c) if is_ascii_digit(c) => {
-                while let Some(d) = js_peek(sc) {
-                    if is_ascii_digit(d) {
-                        let _ = js_bump(sc);
-                    } else {
-                        break;
-                    }
-                }
-            }
-            Some(_) => {
-                let _ = js_bump(sc);
-                return Err(js_err(sc, "invalid number"));
-            }
-            None => return Err(js_err(sc, "EOF while parsing a value")),
-        }
-    }
-    if js_peek(sc) == Some(101) || js_peek(sc) == Some(69) {
-        let _ = js_bump(sc);
-        if js_peek(sc) == Some(43) || js_peek(sc) == Some(45) {
-            let _ = js_bump(sc);
-        }
-        match js_peek(sc) {
-            Some(c) if is_ascii_digit(c) => {
-                while let Some(d) = js_peek(sc) {
-                    if is_ascii_digit(d) {
-                        let _ = js_bump(sc);
-                    } else {
-                        break;
-                    }
-                }
-            }
-            Some(_) => {
-                let _ = js_bump(sc);
-                return Err(js_err(sc, "invalid number"));
-            }
-            None => return Err(js_err(sc, "EOF while parsing a value")),
-        }
-    }
-    let slice = sc.bytes.get(start..sc.pos).unwrap_or(b"");
-    if !beads_rattle::edge_num::is_f64_finite(slice) {
-        return Err(js_err(sc, "number out of range"));
-    }
-    Ok(())
-}
-
-#[unconfined]
-#[partial]
-fn js_expect_word(sc: &mut JsonScan, word: &[u8]) -> Result<(), Vec<u8>> {
-    for &want in word.iter() {
-        let Some(b) = js_bump(sc) else {
-            return Err(js_err(sc, "EOF while parsing a value"));
-        };
-        if b != want {
-            return Err(js_err(sc, "expected ident"));
-        }
-    }
-    Ok(())
-}
-
-#[unconfined]
-#[partial]
-fn js_parse_value(sc: &mut JsonScan, depth: usize) -> Result<(), Vec<u8>> {
-    js_skip_ws(sc);
-    let Some(b) = js_peek(sc) else {
-        return Err(js_err(sc, "EOF while parsing a value"));
-    };
-    if b == 34 {
-        return js_parse_string(sc);
-    }
-    if b == 116 {
-        return js_expect_word(sc, b"true");
-    }
-    if b == 102 {
-        return js_expect_word(sc, b"false");
-    }
-    if b == 110 {
-        return js_expect_word(sc, b"null");
-    }
-    if b == 45 || is_ascii_digit(b) {
-        return js_parse_number(sc);
-    }
-    if b == 91 {
-        let _ = js_bump(sc);
-        if depth.saturating_add(1) >= 128 {
-            return Err(js_err(sc, "recursion limit exceeded"));
-        }
-        js_skip_ws(sc);
-        if js_peek(sc) == Some(93) {
-            let _ = js_bump(sc);
-            return Ok(());
-        }
-        loop {
-            js_parse_value(sc, depth.saturating_add(1))?;
-            js_skip_ws(sc);
-            match js_bump(sc) {
-                Some(93) => return Ok(()),
-                Some(44) => continue,
-                Some(_) => return Err(js_err(sc, "expected `,` or `]`")),
-                None => return Err(js_err(sc, "EOF while parsing a list")),
-            }
-        }
-    }
-    if b == 123 {
-        let _ = js_bump(sc);
-        if depth.saturating_add(1) >= 128 {
-            return Err(js_err(sc, "recursion limit exceeded"));
-        }
-        js_skip_ws(sc);
-        if js_peek(sc) == Some(125) {
-            let _ = js_bump(sc);
-            return Ok(());
-        }
-        loop {
-            js_skip_ws(sc);
-            match js_peek(sc) {
-                Some(34) => js_parse_string(sc)?,
-                Some(_) => {
-                    let _ = js_bump(sc);
-                    return Err(js_err(sc, "key must be a string"));
-                }
-                None => return Err(js_err(sc, "EOF while parsing an object")),
-            }
-            js_skip_ws(sc);
-            match js_bump(sc) {
-                Some(58) => {}
-                Some(_) => return Err(js_err(sc, "expected `:`")),
-                None => return Err(js_err(sc, "EOF while parsing an object")),
-            }
-            js_parse_value(sc, depth.saturating_add(1))?;
-            js_skip_ws(sc);
-            match js_bump(sc) {
-                Some(125) => return Ok(()),
-                Some(44) => continue,
-                Some(_) => return Err(js_err(sc, "expected `,` or `}`")),
-                None => return Err(js_err(sc, "EOF while parsing an object")),
-            }
-        }
-    }
-    let _ = js_bump(sc);
-    Err(js_err(sc, "expected value"))
-}
-
-#[unconfined]
-#[partial]
-pub(crate) fn validate_json_serde_err(raw: &[u8]) -> Option<Vec<u8>> {
-    let mut sc = JsonScan { bytes: raw, pos: 0, line: 1, col: 0 };
-    if let Err(e) = js_parse_value(&mut sc, 0) {
-        return Some(e);
-    }
-    js_skip_ws(&mut sc);
-    if js_bump(&mut sc).is_some() {
-        return Some(js_err(&sc, "trailing characters"));
-    }
-    None
-}
-
 /// Resolves `--agent-context` like `agent_context_update_from_arg` (`br-src/src/cli/commands/update.rs`),
 /// returning `BrError::Config` on read / YAML / JSON parse failure.
 #[unconfined]
@@ -2075,7 +3078,7 @@ pub(crate) fn agent_context_arg_checked(start: &Path, raw: &[u8]) -> Result<Name
                 return Err(brerror::config(b"agent-context: invalid UTF-8 path"));
             }
         };
-        let full = start.join(path_str);
+        let full = if path_str.is_empty() { PathBuf::new() } else { start.join(path_str) };
         let contents = match fs::read_to_string(&full) {
             Ok(s) => s,
             Err(e) => {
@@ -2095,7 +3098,7 @@ pub(crate) fn agent_context_arg_checked(start: &Path, raw: &[u8]) -> Result<Name
                 }
             }
         } else {
-            if let Some(jerr) = validate_json_serde_err(&bytes) {
+            if let Some(jerr) = crate::jsonlerr::validate_strict_json_err(&bytes) {
                 return Err(brerror::config(&brerror::cat(&[
                     b"agent-context: JSON parse failed for ",
                     path_bytes,
@@ -2107,7 +3110,7 @@ pub(crate) fn agent_context_arg_checked(start: &Path, raw: &[u8]) -> Result<Name
         };
         return Ok(Named { key: b"agent_context_file".to_vec(), text: body });
     }
-    if let Some(jerr) = validate_json_serde_err(trimmed) {
+    if let Some(jerr) = crate::jsonlerr::validate_strict_json_err(trimmed) {
         return Err(brerror::config(&brerror::cat(&[
             b"agent-context: inline argument is not valid JSON: ",
             &jerr,
@@ -2115,23 +3118,6 @@ pub(crate) fn agent_context_arg_checked(start: &Path, raw: &[u8]) -> Result<Name
         ])));
     }
     Ok(Named { key: b"agent_context".to_vec(), text: raw.to_vec() })
-}
-
-// ---- `chrono::DateTime::parse_from_rfc3339` error reason approximation
-
-#[unconfined]
-#[partial]
-fn rfc3339_err_reason(s: &[u8]) -> &'static [u8] {
-    if s.is_empty() || !is_ascii_digit(byte(s, 0)) {
-        return b"premature end of input";
-    }
-    if s.len() < 19 {
-        return b"premature end of input";
-    }
-    if byte(s, 4) != 45 || byte(s, 7) != 45 || byte(s, 13) != 58 || byte(s, 16) != 58 {
-        return b"input contains invalid characters";
-    }
-    b"input is out of range"
 }
 
 // ---- Acceptance checklist error diagnosis (`br-src/src/model/acceptance.rs`)
@@ -2595,8 +3581,8 @@ pub(crate) fn diagnose_update_error(
             match beads_rattle::dates::date_rfc3339(trimmed) {
                 Some(d) => Some(d),
                 None => {
-                    let quoted = brerror::jtext(trimmed);
-                    let why = rfc3339_err_reason(trimmed);
+                    let quoted = brerror::debug_quote(trimmed);
+                    let why = crate::jsonlerr::chrono_rfc3339_err(trimmed);
                     return Some(brerror::validation_with_hint(
                         b"if-unchanged",
                         &brerror::cat(&[
@@ -2773,12 +3759,11 @@ pub(crate) fn diagnose_update_error(
     let mut resolved_parent: Option<Vec<u8>> = None;
     if let Some(raw_p) = last_named_value(b"parent", &change.texts) {
         if !raw_p.is_empty() {
-            let t = write::trimmed(&raw_p);
-            if t.is_empty() {
-                return Some(brerror::invalid_id(b""));
-            }
-            let Some(pid) = beads_rattle::relations::resolve_id(&issues, &raw_p) else {
-                return Some(brerror::issue_not_found(t));
+            let sorted = sorted_issue_ids(&issues);
+            let pfx = default_id_prefix();
+            let pid = match resolve_one_id_err(&raw_p, &sorted, &pfx) {
+                Ok(p) => p,
+                Err(e) => return Some(e),
             };
             for id in resolved_ids.iter() {
                 if is_same(id, &pid) {
@@ -3434,6 +4419,8 @@ pub(crate) fn emit_close_error(
     at_moment: write::Moment,
     disk: &[u8],
     jsonl_path: &str,
+    structured: bool,
+    is_toon: bool,
     err_json: bool,
     quiet: bool,
 ) -> Option<u8> {
@@ -3704,7 +4691,7 @@ pub(crate) fn emit_close_error(
             b" issue(s) skipped \xe2\x80\x94 ",
             &summary,
         ]);
-        if err_json {
+        if structured {
             let mut out = b"{\"closed\":[],\"skipped\":[".to_vec();
             let mut i = 0usize;
             while i < skips.len() {
@@ -3725,8 +4712,12 @@ pub(crate) fn emit_close_error(
             } else {
                 out.extend_from_slice(b"]}\n");
             }
-            let _ = std::io::Write::write_all(&mut std::io::stdout(), &out);
-            let _ = std::io::Write::flush(&mut std::io::stdout());
+            if is_toon {
+                let _ = crate::toon::print_plain(&out);
+            } else {
+                let _ = std::io::Write::write_all(&mut std::io::stdout(), &out);
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+            }
         } else if !quiet {
             let mut warn = Vec::new();
             for (sid, swhy) in skips.iter() {
@@ -3978,23 +4969,6 @@ pub(crate) fn diagnose_undefer_error(
                 ));
             }
         }
-        if comment.is_some() {
-            for id in planned.iter() {
-                let at = beads_rattle::graph::position(id, &issues);
-                if let Some(it) = issues.get(at) {
-                    if !is_same(&it.status, b"deferred") {
-                        return Some(brerror::validation(
-                            b"status",
-                            &brerror::cat(&[
-                                b"issue ",
-                                id,
-                                b": transition comments and workflow-policy bypasses cannot be attached to a same-status update",
-                            ]),
-                        ));
-                    }
-                }
-            }
-        }
         let given = beads_rattle::comments::all_given(&issues);
         let mut comments_added = 0usize;
         for id in planned.iter() {
@@ -4086,6 +5060,850 @@ pub(crate) fn diagnose_epic_close_error(
     }
     if wisp_export {
         return Some(wisp_export_error(disk));
+    }
+    None
+}
+
+// ---- `br delete` and `br label` error diagnosis (`br-src/src/cli/commands/{delete,label}.rs`)
+
+/// Exact `crate::util::id::parse_id` validity check (`br-src/src/util/id.rs:479`).
+#[unconfined]
+#[partial]
+pub(crate) fn is_valid_br_id(raw: &[u8]) -> bool {
+    let Some((prefix, remainder)) = split_prefix_remainder_bytes(raw) else {
+        return false;
+    };
+    if prefix.is_empty() || prefix.len() > 64 {
+        return false;
+    }
+    for &b in prefix.iter() {
+        let ok = (97 <= b && b <= 122)
+            || (48 <= b && b <= 57)
+            || b == 95
+            || b == 45
+            || b == 46
+            || b == 58
+            || b == 35;
+        if !ok {
+            return false;
+        }
+    }
+    let mut part_idx = 0usize;
+    for part in remainder.split(|&b| b == 46) {
+        if part_idx == 0 {
+            if part.is_empty() || part.len() > 40 {
+                return false;
+            }
+            for &b in part.iter() {
+                if !((97 <= b && b <= 122) || (48 <= b && b <= 57)) {
+                    return false;
+                }
+            }
+        } else {
+            if part.is_empty() {
+                return false;
+            }
+            let mut acc: u64 = 0;
+            for &b in part.iter() {
+                if !(48 <= b && b <= 57) {
+                    return false;
+                }
+                acc = acc.saturating_mul(10).saturating_add(u64::from(b.saturating_sub(48)));
+                if acc > u64::from(u32::MAX) {
+                    return false;
+                }
+            }
+        }
+        part_idx = part_idx.saturating_add(1);
+    }
+    true
+}
+
+#[unconfined]
+#[partial]
+fn wisp_delete_export_error(disk: &[u8], sim_file: Option<&[u8]>) -> BrError {
+    if let Some(sim) = sim_file {
+        if let Ok(sim_all) = beads_rattle::issues::read(sim) {
+            let mut db_count = 0usize;
+            for it in sim_all.iter() {
+                if !it.wisp {
+                    db_count = db_count.saturating_add(1);
+                }
+            }
+            if db_count == 0 {
+                let mut jsonl_lines = 0usize;
+                for raw in disk.split(|&b| b == 10) {
+                    if !write::trimmed(raw).is_empty() {
+                        jsonl_lines = jsonl_lines.saturating_add(1);
+                    }
+                }
+                if jsonl_lines > 0 {
+                    let msg = format!(
+                        "Refusing to export empty database over non-empty JSONL file.\nDatabase has 0 issues, JSONL has {jsonl_lines} lines.\nThis would result in data loss!\nHint: Use --force to override this safety check."
+                    );
+                    return brerror::config(msg.as_bytes());
+                }
+            }
+        }
+    }
+    wisp_export_error(disk)
+}
+
+/// Diagnoses `br delete` errors (`br-src/src/cli/commands/delete.rs`):
+/// sorts & deduplicates input IDs before resolution (`InvalidId`, `AmbiguousId`, `IssueNotFound`), or `--no-db` wisp refusal.
+#[unconfined]
+#[partial]
+pub(crate) fn diagnose_delete_error(
+    raw_ids: &[Vec<u8>],
+    text: &[u8],
+    wisp_export: bool,
+    disk: &[u8],
+    sim_file: Option<&[u8]>,
+) -> Option<BrError> {
+    if !raw_ids.is_empty() {
+        let Ok(all) = beads_rattle::issues::read(text) else {
+            return None;
+        };
+        let issues = beads_rattle::issues::kept(all);
+        let mut sorted_inputs: Vec<Vec<u8>> = raw_ids.to_vec();
+        sorted_inputs.sort();
+        sorted_inputs.dedup();
+        if let Err(e) = resolve_ids_err(&sorted_inputs, &issues) {
+            return Some(e);
+        }
+    }
+    if wisp_export {
+        return Some(wisp_delete_export_error(disk, sim_file));
+    }
+    None
+}
+
+/// `parse_issues_and_labels` (`br-src/src/cli/commands/label.rs:181`).
+#[unconfined]
+#[partial]
+fn parse_label_issues_and_labels(
+    words: &[Vec<u8>],
+    flags: &[Vec<u8>],
+) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>), BrError> {
+    if !flags.is_empty() {
+        if words.is_empty() {
+            return Err(brerror::validation(b"issues", b"at least one issue ID required"));
+        }
+        let mut labels: Vec<Vec<u8>> = Vec::new();
+        for flag in flags.iter() {
+            for part in flag.split(|&b| b == 44) {
+                let short = beads_rattle::edgetext::trimmed_edge(part);
+                if !short.is_empty() {
+                    labels.push(short.to_vec());
+                }
+            }
+        }
+        if labels.is_empty() {
+            return Err(brerror::validation(b"label", b"at least one label required"));
+        }
+        return Ok((words.to_vec(), labels));
+    }
+    if words.len() < 2 {
+        return Err(brerror::validation(
+            b"arguments",
+            b"usage: label add <issue...> <label...> or label add <issue...> -l <label>[,<label>]",
+        ));
+    }
+    let mut split = words.len().saturating_sub(1);
+    while split > 1 {
+        let prev = match words.get(split.saturating_sub(1)) {
+            Some(v) => v.as_slice(),
+            None => break,
+        };
+        if is_valid_br_id(prev) {
+            break;
+        }
+        split = split.saturating_sub(1);
+    }
+    let issue_ids = words.get(..split).unwrap_or(&[]).to_vec();
+    let labels = words.get(split..).unwrap_or(&[]).to_vec();
+    Ok((issue_ids, labels))
+}
+
+/// Early validation for `br label add` / `br label remove` before opening storage.
+#[unconfined]
+#[partial]
+pub(crate) fn early_label_change_error(words: &[Vec<u8>], flags: &[Vec<u8>]) -> Option<BrError> {
+    let (_, labels) = match parse_label_issues_and_labels(words, flags) {
+        Ok(pair) => pair,
+        Err(e) => return Some(e),
+    };
+    for label in labels.iter() {
+        if let Some(e) = check_label_error(label) {
+            return Some(e);
+        }
+    }
+    None
+}
+
+/// Diagnoses `br label rename` errors (`validate_rename_labels`, `--no-db` wisp refusal).
+#[unconfined]
+#[partial]
+pub(crate) fn diagnose_label_rename_error(
+    old_name: &[u8],
+    new_name: &[u8],
+    wisp_export: bool,
+    disk: &[u8],
+) -> Option<BrError> {
+    if let Some(e) = check_label_error(old_name) {
+        return Some(e);
+    }
+    if let Some(e) = check_label_error(new_name) {
+        return Some(e);
+    }
+    if wisp_export {
+        return Some(wisp_export_error(disk));
+    }
+    None
+}
+
+/// Diagnoses `br label add` / `br label remove` post-open errors (`br-src/src/cli/commands/label.rs`).
+#[unconfined]
+#[partial]
+pub(crate) fn diagnose_label_change_error(
+    is_add: bool,
+    words: &[Vec<u8>],
+    flags: &[Vec<u8>],
+    text: &[u8],
+    wisp_export: bool,
+    disk: &[u8],
+) -> Option<BrError> {
+    let (issue_inputs, labels) = match parse_label_issues_and_labels(words, flags) {
+        Ok(pair) => pair,
+        Err(e) => return Some(e),
+    };
+    for label in labels.iter() {
+        if let Some(e) = check_label_error(label) {
+            return Some(e);
+        }
+    }
+    let Ok(all) = beads_rattle::issues::read(text) else {
+        return None;
+    };
+    let issues = beads_rattle::issues::kept(all);
+    let sorted = sorted_issue_ids(&issues);
+    let pfx = default_id_prefix();
+    let subcmd: &[u8] = if is_add { b"add" } else { b"remove" };
+    let mut resolved_ids: Vec<Vec<u8>> = Vec::new();
+    for input in issue_inputs.iter() {
+        match resolve_one_id_err(input, &sorted, &pfx) {
+            Ok(id) => resolved_ids.push(id),
+            Err(e) => {
+                if is_same(&e.code, b"ISSUE_NOT_FOUND") && !is_valid_br_id(input) {
+                    return Some(brerror::validation_with_hint(
+                        b"issues",
+                        &brerror::cat(&[
+                            b"'",
+                            input,
+                            b"' is not an issue ID and does not match any issue",
+                        ]),
+                        &brerror::cat(&[
+                            b"Labels go after all issue IDs: br label ",
+                            subcmd,
+                            b" <issue...> ",
+                            input,
+                            b"; or pass -l ",
+                            input,
+                            b" to name the label explicitly.",
+                        ]),
+                    ));
+                }
+                return Some(e);
+            }
+        }
+    }
+    let mut tracked: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
+    for label in labels.iter() {
+        for id in resolved_ids.iter() {
+            let at = beads_rattle::graph::position(id, &issues);
+            let Some(it) = issues.get(at) else {
+                return Some(brerror::issue_not_found(id));
+            };
+            if is_same(&it.status, b"tombstone") {
+                let msg = if is_add {
+                    brerror::cat(&[b"cannot add label to tombstone issue: ", id])
+                } else {
+                    brerror::cat(&[b"cannot remove label from tombstone issue: ", id])
+                };
+                return Some(brerror::validation(b"issue_id", &msg));
+            }
+            if is_add {
+                let cur = tracked.entry(id.clone()).or_insert_with(|| it.labels.clone());
+                if !beads_rattle::issues::is_among(label, cur) {
+                    if cur.len() >= 64 {
+                        return Some(brerror::validation(b"labels", b"exceeds 64 labels"));
+                    }
+                    cur.push(label.clone());
+                }
+            }
+        }
+    }
+    if wisp_export {
+        return Some(wisp_export_error(disk));
+    }
+    None
+}
+
+// ---- `br close` policy violation diagnosis (`br-src/src/close_policy.rs`, S87)
+
+#[unconfined]
+#[partial]
+fn policy_update_fence(line: &str, fence: &mut Option<char>) -> bool {
+    let trimmed = line.trim_start();
+    let Some(marker) = trimmed.chars().next() else {
+        return false;
+    };
+    if marker != '`' && marker != '~' {
+        return false;
+    }
+    let mut marker_len = 0usize;
+    for ch in trimmed.chars() {
+        if ch == marker {
+            marker_len = marker_len.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    if marker_len < 3 {
+        return false;
+    }
+    if *fence == Some(marker) {
+        *fence = None;
+    } else if fence.is_none() {
+        *fence = Some(marker);
+    }
+    true
+}
+
+#[unconfined]
+#[partial]
+fn policy_heading_text(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let mut level = 0usize;
+    for &b in trimmed.as_bytes().iter() {
+        if b == 35 {
+            level = level.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    if level < 1 || level > 6 {
+        return None;
+    }
+    let rest = trimmed.get(level..)?;
+    if let Some(ch) = rest.chars().next() {
+        if !ch.is_whitespace() {
+            return None;
+        }
+    }
+    Some(rest.trim())
+}
+
+#[unconfined]
+#[partial]
+fn policy_parse_unchecked_box(line: &str) -> Option<String> {
+    let bytes = line.as_bytes();
+    let b0 = byte(bytes, 0);
+    if b0 != 45 && b0 != 42 && b0 != 43 {
+        return None;
+    }
+    let after_bullet = line.get(1..)?.trim_start();
+    let ab = after_bullet.as_bytes();
+    if byte(ab, 0) != 91 {
+        return None;
+    }
+    let inside = after_bullet.get(1..)?;
+    let mut it = inside.chars();
+    let inner = it.next()?;
+    if !inner.is_whitespace() && inner != ' ' {
+        return None;
+    }
+    if it.next()? != ']' {
+        return None;
+    }
+    Some(it.as_str().trim().to_string())
+}
+
+#[unconfined]
+#[partial]
+fn policy_find_unchecked_ac(body: &str) -> Vec<String> {
+    let body = body.trim();
+    if body.is_empty() {
+        return Vec::new();
+    }
+    let mut has_header = false;
+    let mut fence: Option<char> = None;
+    for line in body.lines() {
+        if policy_update_fence(line, &mut fence) || fence.is_some() {
+            continue;
+        }
+        if policy_heading_text(line).is_some() {
+            has_header = true;
+            break;
+        }
+    }
+    let mut in_section = !has_header;
+    let mut found_header = false;
+    let mut out: Vec<String> = Vec::new();
+    let mut scan_fence: Option<char> = None;
+    for line in body.lines() {
+        if policy_update_fence(line, &mut scan_fence) || scan_fence.is_some() {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if let Some(header_text) = policy_heading_text(trimmed) {
+            if header_text.to_ascii_lowercase().contains("acceptance criteria") {
+                in_section = true;
+                found_header = true;
+            } else if found_header {
+                in_section = false;
+            }
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some(item) = policy_parse_unchecked_box(trimmed) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn policy_extract_typed_ref_kinds(text: &[u8]) -> Vec<Vec<u8>> {
+    let mut kinds: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut i = 0usize;
+    while i < text.len() {
+        let prev_ok = i == 0
+            || matches!(
+                byte(text, i.saturating_sub(1)),
+                32 | 10 | 9 | 40 | 91 | 44
+            );
+        if !prev_ok {
+            i = i.saturating_add(1);
+            continue;
+        }
+        let b0 = byte(text, i);
+        if !(97 <= b0 && b0 <= 122) {
+            i = i.saturating_add(1);
+            continue;
+        }
+        let kind_start = i;
+        while i < text.len() {
+            let b = byte(text, i);
+            if (97 <= b && b <= 122) || b == 45 || (48 <= b && b <= 57) {
+                i = i.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        if i == kind_start || i >= text.len() || byte(text, i) != 58 {
+            i = i.saturating_add(1);
+            continue;
+        }
+        let kind = text.get(kind_start..i).unwrap_or(b"");
+        i = i.saturating_add(1);
+        let val_start = i;
+        while i < text.len() {
+            let b = byte(text, i);
+            let is_ws = b == 9 || b == 10 || b == 12 || b == 13 || b == 32;
+            if !is_ws && b != 44 {
+                i = i.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        if i > val_start && kind.len() >= 2 {
+            kinds.insert(kind.to_vec());
+        }
+    }
+    kinds.into_iter().collect()
+}
+
+#[unconfined]
+#[partial]
+fn policy_is_builtin_ref_kind(k: &[u8]) -> bool {
+    is_same(k, b"commit")
+        || is_same(k, b"pr")
+        || is_same(k, b"reviewer")
+        || is_same(k, b"investigation")
+        || is_same(k, b"agent-mail")
+        || is_same(k, b"dashboard")
+}
+
+#[unconfined]
+#[partial]
+fn policy_join_csv(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < items.len() {
+        if let Some(it) = items.get(i) {
+            if i > 0 {
+                out.extend_from_slice(b", ");
+            }
+            out.extend_from_slice(it);
+        }
+        i = i.saturating_add(1);
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn check_policy_close_reason(
+    pol: &setup::Policy,
+    reason: &Option<Vec<u8>>,
+    issue_id: &[u8],
+    messages: &mut Vec<Vec<u8>>,
+    viol_objs: &mut Vec<Vec<u8>>,
+) {
+    if !pol.require_close_reason || pol.min_close_reason_len == 0 {
+        return;
+    }
+    let trimmed_reason = match reason {
+        Some(r) => write::trimmed(r),
+        None => b"",
+    };
+    let actual_len = beads_rattle::setup_more::utf8_char_count(trimmed_reason) as usize;
+    if actual_len >= pol.min_close_reason_len {
+        return;
+    }
+    let msg = format!(
+        "close_reason fails policy: minimum length is {} chars (got {})",
+        pol.min_close_reason_len, actual_len
+    )
+    .into_bytes();
+    let min_num = format!("{}", pol.min_close_reason_len).into_bytes();
+    let act_num = format!("{}", actual_len).into_bytes();
+    let detail = brerror::object(&[
+        ("min_length", &min_num),
+        ("actual_length", &act_num),
+        ("issue_id", &brerror::jtext(issue_id)),
+    ]);
+    let obj = brerror::object(&[
+        ("gate", &brerror::jtext(b"close_reason_min_length")),
+        ("message", &brerror::jtext(&msg)),
+        ("detail", &detail),
+    ]);
+    messages.push(msg);
+    viol_objs.push(obj);
+}
+
+#[unconfined]
+#[partial]
+fn check_policy_acceptance(
+    pol: &setup::Policy,
+    parts: &[beads_rattle::Part],
+    issue_id: &[u8],
+    messages: &mut Vec<Vec<u8>>,
+    viol_objs: &mut Vec<Vec<u8>>,
+) {
+    if !pol.require_acceptance {
+        return;
+    }
+    let fields: [&[u8]; 4] = [
+        beads_rattle::fields::text_in(b"acceptance_criteria", parts),
+        beads_rattle::fields::text_in(b"description", parts),
+        beads_rattle::fields::text_in(b"design", parts),
+        beads_rattle::fields::text_in(b"notes", parts),
+    ];
+    let mut unchecked: Vec<String> = Vec::new();
+    for body_bytes in fields.iter() {
+        if let Ok(s) = std::str::from_utf8(body_bytes) {
+            unchecked.extend(policy_find_unchecked_ac(s));
+        }
+    }
+    unchecked.sort();
+    unchecked.dedup();
+    if unchecked.is_empty() {
+        return;
+    }
+    let preview_n = if unchecked.len() < 3 { unchecked.len() } else { 3 };
+    let mut preview = String::new();
+    let mut pi = 0usize;
+    while pi < preview_n {
+        if let Some(item) = unchecked.get(pi) {
+            if pi > 0 {
+                preview.push_str("; ");
+            }
+            preview.push_str(item.as_str());
+        }
+        pi = pi.saturating_add(1);
+    }
+    let suffix = if unchecked.len() > preview_n {
+        format!(" (+{} more)", unchecked.len().saturating_sub(preview_n))
+    } else {
+        String::new()
+    };
+    let msg = format!(
+        "acceptance criteria policy: {} unchecked criteria remain: {}{}",
+        unchecked.len(),
+        preview,
+        suffix
+    )
+    .into_bytes();
+    let mut item_bytes: Vec<Vec<u8>> = Vec::new();
+    for s in unchecked.iter() {
+        item_bytes.push(s.as_bytes().to_vec());
+    }
+    let unc_num = format!("{}", unchecked.len()).into_bytes();
+    let detail = brerror::object(&[
+        ("unchecked_count", &unc_num),
+        ("unchecked_items", &brerror::jtexts(&item_bytes)),
+        ("issue_id", &brerror::jtext(issue_id)),
+    ]);
+    let obj = brerror::object(&[
+        ("gate", &brerror::jtext(b"acceptance_criteria_unchecked")),
+        ("message", &brerror::jtext(&msg)),
+        ("detail", &detail),
+    ]);
+    messages.push(msg);
+    viol_objs.push(obj);
+}
+
+#[unconfined]
+#[partial]
+fn check_policy_self_close(
+    pol: &setup::Policy,
+    close_actor: &[u8],
+    ip_actor_opt: Option<&Option<Vec<u8>>>,
+    issue_id: &[u8],
+    messages: &mut Vec<Vec<u8>>,
+    viol_objs: &mut Vec<Vec<u8>>,
+) {
+    if !pol.forbid_self_close {
+        return;
+    }
+    let Some(Some(ip_actor)) = ip_actor_opt else {
+        return;
+    };
+    if ip_actor.is_empty() || close_actor.is_empty() || !is_same(ip_actor, close_actor) {
+        return;
+    }
+    let msg = brerror::cat(&[
+        b"actor policy: close.actor '",
+        close_actor,
+        b"' matches the actor who set in_progress; cross-validation required",
+    ]);
+    let detail = brerror::object(&[
+        ("close_actor", &brerror::jtext(close_actor)),
+        ("in_progress_actor", &brerror::jtext(ip_actor)),
+        ("issue_id", &brerror::jtext(issue_id)),
+    ]);
+    let obj = brerror::object(&[
+        ("gate", &brerror::jtext(b"forbid_self_close_after_in_progress")),
+        ("message", &brerror::jtext(&msg)),
+        ("detail", &detail),
+    ]);
+    messages.push(msg);
+    viol_objs.push(obj);
+}
+
+#[unconfined]
+#[partial]
+fn check_policy_typed_refs(
+    pol: &setup::Policy,
+    reason: &Option<Vec<u8>>,
+    issue_id: &[u8],
+    messages: &mut Vec<Vec<u8>>,
+    viol_objs: &mut Vec<Vec<u8>>,
+) {
+    if !pol.require_typed_refs {
+        return;
+    }
+    let reason_bytes = match reason {
+        Some(r) => r.as_slice(),
+        None => b"",
+    };
+    let found_kinds = policy_extract_typed_ref_kinds(reason_bytes);
+    let req_desc = if pol.required_ref_kinds.is_empty() {
+        b"commit, pr, reviewer, investigation, agent-mail, dashboard".to_vec()
+    } else {
+        policy_join_csv(&pol.required_ref_kinds)
+    };
+    if found_kinds.is_empty() {
+        let msg = brerror::cat(&[
+            b"close_reason has no typed references; policy requires at least one of: ",
+            &req_desc,
+        ]);
+        let detail = brerror::object(&[
+            ("required_kinds", &brerror::jtexts(&pol.required_ref_kinds)),
+            ("issue_id", &brerror::jtext(issue_id)),
+        ]);
+        let obj = brerror::object(&[
+            ("gate", &brerror::jtext(b"typed_references_required")),
+            ("message", &brerror::jtext(&msg)),
+            ("detail", &detail),
+        ]);
+        messages.push(msg);
+        viol_objs.push(obj);
+        return;
+    }
+    let mut satisfied = false;
+    for fk in found_kinds.iter() {
+        if pol.required_ref_kinds.is_empty() {
+            if policy_is_builtin_ref_kind(fk) {
+                satisfied = true;
+                break;
+            }
+        } else if beads_rattle::issues::is_among(fk, &pol.required_ref_kinds) {
+            satisfied = true;
+            break;
+        }
+    }
+    if !satisfied {
+        let found_csv = policy_join_csv(&found_kinds);
+        let msg = brerror::cat(&[
+            b"close_reason has typed refs (",
+            &found_csv,
+            b") but none satisfy the required kinds: ",
+            &req_desc,
+        ]);
+        let detail = brerror::object(&[
+            ("required_kinds", &brerror::jtexts(&pol.required_ref_kinds)),
+            ("found_kinds", &brerror::jtexts(&found_kinds)),
+            ("issue_id", &brerror::jtext(issue_id)),
+        ]);
+        let obj = brerror::object(&[
+            ("gate", &brerror::jtext(b"typed_references_required_kind_missing")),
+            ("message", &brerror::jtext(&msg)),
+            ("detail", &detail),
+        ]);
+        messages.push(msg);
+        viol_objs.push(obj);
+    }
+}
+
+#[unconfined]
+#[partial]
+fn check_policy_deferred_deps(
+    pol: &setup::Policy,
+    issues: &[Issue],
+    gate_text: &[u8],
+    issue_id: &[u8],
+    messages: &mut Vec<Vec<u8>>,
+    viol_objs: &mut Vec<Vec<u8>>,
+) {
+    if !pol.forbid_deferred_dependents {
+        return;
+    }
+    let mut def_deps: Vec<Vec<u8>> = Vec::new();
+    for cand in issues.iter() {
+        if !is_same(&cand.status, b"deferred") {
+            continue;
+        }
+        let cparts = beads_rattle::record::parts_of_line(beads_rattle::record::line_at(cand.line, gate_text));
+        let dparts = beads_rattle::json::parts_of(beads_rattle::fields::find(b"dependencies", &cparts));
+        for dp in dparts.iter() {
+            let dfields = beads_rattle::json::parts_of(&dp.value);
+            let dtype = beads_rattle::text::lowered(beads_rattle::fields::text_in(b"type", &dfields));
+            let target = beads_rattle::text::lowered(beads_rattle::fields::text_in(b"depends_on_id", &dfields));
+            if is_same(&dtype, b"blocks") && is_same(&target, issue_id) {
+                def_deps.push(cand.id.clone());
+                break;
+            }
+        }
+    }
+    def_deps.sort();
+    def_deps.dedup();
+    if def_deps.is_empty() {
+        return;
+    }
+    let id_list = policy_join_csv(&def_deps);
+    let count_str = format!("{}", def_deps.len());
+    let msg = brerror::cat(&[
+        b"deferred-dependents policy: cannot close ",
+        issue_id,
+        b": it has ",
+        count_str.as_bytes(),
+        b" deferred dependent(s): ",
+        &id_list,
+        b". Reopen each (`br update <dep> --status=open`) or close-as-superseded with a duplicate_of edge before closing ",
+        issue_id,
+        b".",
+    ]);
+    let def_num = format!("{}", def_deps.len()).into_bytes();
+    let detail = brerror::object(&[
+        ("issue_id", &brerror::jtext(issue_id)),
+        ("deferred_dependents", &brerror::jtexts(&def_deps)),
+        ("deferred_dependent_count", &def_num),
+    ]);
+    let obj = brerror::object(&[
+        ("gate", &brerror::jtext(b"forbid_close_with_deferred_dependents")),
+        ("message", &brerror::jtext(&msg)),
+        ("detail", &detail),
+    ]);
+    messages.push(msg);
+    viol_objs.push(obj);
+}
+
+#[unconfined]
+#[partial]
+fn format_policy_summary(messages: &[Vec<u8>]) -> Vec<u8> {
+    if messages.len() == 1 {
+        return messages.first().cloned().unwrap_or_default();
+    }
+    let mut buf = format!("{} gates fired:\n", messages.len()).into_bytes();
+    let mut mi = 0usize;
+    while mi < messages.len() {
+        if let Some(m) = messages.get(mi) {
+            if mi > 0 {
+                buf.push(10);
+            }
+            buf.extend_from_slice(b"- ");
+            buf.extend_from_slice(m);
+        }
+        mi = mi.saturating_add(1);
+    }
+    buf
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn diagnose_close_policy_violation(
+    pol: &setup::Policy,
+    reason: &Option<Vec<u8>>,
+    close_actor: &[u8],
+    resolved_ids: &[Vec<u8>],
+    ip_actors: &[Option<Vec<u8>>],
+    gate_text: &[u8],
+) -> Option<BrError> {
+    let Ok(all) = beads_rattle::issues::read(gate_text) else {
+        return None;
+    };
+    let issues = beads_rattle::issues::kept(all);
+
+    let mut idx = 0usize;
+    while idx < resolved_ids.len() {
+        let Some(raw_id) = resolved_ids.get(idx) else {
+            break;
+        };
+        let low_id = beads_rattle::text::lowered(raw_id);
+        let at = beads_rattle::graph::position(&low_id, &issues);
+        if let Some(it) = issues.get(at) {
+            let issue_id = &it.id;
+            let parts = beads_rattle::record::parts_of_line(beads_rattle::record::line_at(it.line, gate_text));
+            let mut messages: Vec<Vec<u8>> = Vec::new();
+            let mut viol_objs: Vec<Vec<u8>> = Vec::new();
+            check_policy_close_reason(pol, reason, issue_id, &mut messages, &mut viol_objs);
+            check_policy_acceptance(pol, &parts, issue_id, &mut messages, &mut viol_objs);
+            check_policy_self_close(pol, close_actor, ip_actors.get(idx), issue_id, &mut messages, &mut viol_objs);
+            check_policy_typed_refs(pol, reason, issue_id, &mut messages, &mut viol_objs);
+            check_policy_deferred_deps(pol, &issues, gate_text, issue_id, &mut messages, &mut viol_objs);
+            if !viol_objs.is_empty() {
+                let summary = format_policy_summary(&messages);
+                let viol_list = brerror::jlist(&viol_objs);
+                return Some(brerror::policy_violation(issue_id, &summary, &viol_list));
+            }
+        }
+        idx = idx.saturating_add(1);
     }
     None
 }

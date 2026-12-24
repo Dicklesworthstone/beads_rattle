@@ -2447,8 +2447,15 @@ fn has_sqlite3_on_path() -> bool {
     let Some(path_var) = env::var_os("PATH") else {
         return false;
     };
+    if path_var.is_empty() {
+        return false;
+    }
     for dir in env::split_paths(&path_var) {
-        let cand = dir.join("sqlite3");
+        let cand = if dir.as_os_str().is_empty() {
+            PathBuf::from("sqlite3")
+        } else {
+            dir.join("sqlite3")
+        };
         if let Ok(meta) = fs::metadata(&cand) {
             if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
                 return true;
@@ -3057,19 +3064,37 @@ fn raw_component_witness(db_path: &Path, suffix: &str) -> Result<RawComp, ()> {
 
 #[unconfined]
 #[partial]
-pub fn run_migrate_plan(is_json: bool, asked_now: Option<write::Moment>, cli_db: Option<&Path>) -> u8 {
+pub fn run_migrate_plan(
+    err_json: bool,
+    is_json: bool,
+    asked_now: Option<write::Moment>,
+    cli_db: Option<&Path>,
+) -> u8 {
     let Some((beads_dir, db_name, db_path, _ws_lock, _db_lock)) =
         crate::examining::prepare_for_migrate_plan(asked_now, cli_db)
     else {
+        if !crate::examining::has_workspace_with_db(cli_db) {
+            return report_not_initialized_or_fail(cli_db, false, err_json);
+        }
         return fail(DISC_069, 7);
     };
     let _ = (beads_dir, db_name);
     if !db_path.is_file() {
-        return fail(DISC_069, 7);
+        return brerror::report(&brerror::database_not_found(path_str(&db_path).as_bytes()), err_json, false);
     }
     let Some(db) = read_doctor_db(&db_path) else {
         return fail(DISC_069, 7);
     };
+    let v = db.effective_user_version;
+    if v < 13 || v > 19 {
+        return brerror::report(&crate::doctor_writes::unsupported_migration_version_err(v), err_json, false);
+    }
+    if v < 19 {
+        if let Some(reason) = crate::doctor_writes::check_v13_18_migration_refusal(&db) {
+            return crate::doctor_writes::report_migration_refusal(&reason, err_json);
+        }
+        return fail(DISC_069, 7);
+    }
     let Some(lw) = compute_logical_witness(&db) else {
         return fail(DISC_069, 7);
     };
@@ -3285,4 +3310,3019 @@ pub fn run_explain_in_workspace(
         Ok(()) => 0,
         Err(_) => 1,
     }
+}
+
+// ---- Slice 48 (48-err-db): br's database, lock, schema, and I/O errors
+
+use crate::brerror::{self, BrError};
+use crate::setup;
+use std::fs::OpenOptions;
+use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+
+const WAL_INDEX_RECOVERY_REMEDIATION: &[u8] = b"The WAL index (.beads/beads.db-shm) must be rebuilt before br can read the database. Run `br doctor migrate-schema recover`: it rebuilds the index, keeps the pre-recovery files under .beads/.br_recovery, and does not change issue data. If another br process is recovering the database right now, retry after it finishes.";
+
+const NO_UPGRADE_CONTEXT: &[u8] = b"this command does not upgrade the tracker database; run `br doctor migrate-schema heal` (backs up the database, then migrates or rebuilds it from issues.jsonl, keeping database-only issues), or review `br doctor migrate-schema plan` first";
+
+const WAL_CHECKPOINT_SKIPPED_MSG: &[u8] = b"WAL checkpoint skipped: another br process has the database open (FrankenSQLite checkpoints are only safe for a sole opener)";
+
+const ERR_O_NONBLOCK: i32 = 0o4000;
+
+/// Canonical absolute path to `.beads` (or `_beads`).
+#[unconfined]
+#[partial]
+fn canonical_beads_dir() -> PathBuf {
+    let bdir = setup::beads_dir();
+    if let Ok(c) = fs::canonicalize(bdir) {
+        return c;
+    }
+    match env::current_dir() {
+        Ok(cwd) => cwd.join(bdir),
+        Err(_) => PathBuf::from(bdir),
+    }
+}
+
+/// Canonical absolute path to database `name`.
+#[unconfined]
+#[partial]
+pub(crate) fn canonical_db_path(name: &str) -> PathBuf {
+    if name.starts_with('/') {
+        let p = PathBuf::from(name);
+        if let (Some(parent), Some(fname)) = (p.parent(), p.file_name()) {
+            if let Ok(cp) = fs::canonicalize(parent) {
+                return cp.join(fname);
+            }
+        }
+        p
+    } else {
+        canonical_beads_dir().join(name)
+    }
+}
+
+/// Canonical absolute path to a JSONL file path (matching `br`'s authority key).
+#[unconfined]
+#[partial]
+pub(crate) fn canonical_jsonl_path(jsonl: &str) -> PathBuf {
+    let p = Path::new(jsonl);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        match env::current_dir() {
+            Ok(cwd) => cwd.join(p),
+            Err(_) => p.to_path_buf(),
+        }
+    };
+    if let (Some(parent), Some(fname)) = (abs.parent(), abs.file_name()) {
+        if let Ok(cp) = fs::canonicalize(parent) {
+            return cp.join(fname);
+        }
+    }
+    abs
+}
+
+/// Exact `br` `additive_path_descriptor`: `<{role} sha256={hex}>`.
+#[unconfined]
+#[partial]
+pub(crate) fn path_descriptor(path: &Path, role: &str) -> String {
+    let raw = path.to_string_lossy();
+    let hex_bytes = write::sha256(raw.as_bytes());
+    let hex = String::from_utf8(hex_bytes).unwrap_or_default();
+    format!("<{role} sha256={hex}>")
+}
+
+/// Exact `br` authority lock path for `target`.
+#[unconfined]
+#[partial]
+fn lock_authority_abs(tag: &[u8], target: &Path, form: &str) -> Option<PathBuf> {
+    let parent = target.parent()?;
+    let fname = target.file_name()?;
+    let canon_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    let mut key = tag.to_vec();
+    key.extend_from_slice(canon_parent.as_os_str().as_bytes());
+    key.push(47);
+    key.extend_from_slice(fname.as_bytes());
+    let digest_bytes = write::sha256(&key);
+    let digest = std::str::from_utf8(digest_bytes.get(..24)?).ok()?;
+    Some(canon_parent.join(format!("{form}{digest}.lock")))
+}
+
+/// Emits `br`'s `emit_pending_sync_merge_inspection_warning` on stderr.
+#[unconfined]
+#[partial]
+pub(crate) fn emit_pending_merge_warning(err: &BrError, json_mode: bool) {
+    let is_busy = is_same(&err.message, b"Database error: database is busy (recovery in progress)");
+    if json_mode {
+        let rem: &[u8] = if is_busy {
+            WAL_INDEX_RECOVERY_REMEDIATION
+        } else {
+            b"Run `br doctor --json` and restore read-only database-family access before mutating."
+        };
+        let mut line = brerror::object(&[
+            ("level", &brerror::jtext(b"warning")),
+            ("code", &brerror::jtext(b"sync_merge_pending_unknown")),
+            ("message", &brerror::jtext(b"Read-only command is proceeding with automatic sync disabled because pending merge state could not be inspected")),
+            ("inspection_error", &brerror::jtext(&err.message)),
+            ("remediation", &brerror::jtext(rem)),
+        ]);
+        line.push(b'\n');
+        let _ = io::stderr().write_all(&line);
+    } else {
+        let mut line = b"warning: could not prove that no sync merge is pending (".to_vec();
+        line.extend_from_slice(&err.message);
+        line.extend_from_slice(b"). Read-only command will proceed with automatic sync disabled; do not mutate until `br doctor` succeeds.\n");
+        let _ = io::stderr().write_all(&line);
+    }
+}
+
+/// `BeadsError::reviewed_schema_migration_required(SchemaMismatch { expected: 19, found })`.
+#[unconfined]
+#[partial]
+pub(crate) fn reviewed_schema_migration_required(found: u32) -> BrError {
+    brerror::with_context(NO_UPGRADE_CONTEXT, &brerror::schema_mismatch(19, found as i64))
+}
+
+/// `schema application refused: persistent trigger "<name>" is outside the canonical schema contract`.
+#[unconfined]
+#[partial]
+fn persistent_trigger_err(trigger: &[u8]) -> BrError {
+    let mut quoted = Vec::new();
+    quoted.push(b'"');
+    for &b in trigger.iter() {
+        if b == b'"' || b == b'\\' {
+            quoted.push(b'\\');
+            quoted.push(b);
+        } else {
+            quoted.push(b);
+        }
+    }
+    quoted.push(b'"');
+    brerror::config(&brerror::cat(&[
+        b"schema application refused: persistent trigger ",
+        &quoted,
+        b" is outside the canonical schema contract",
+    ]))
+}
+
+/// Read-only check for why a lock sidecar file could not be opened or was refused as unsafe.
+/// Never creates files on disk.
+#[unconfined]
+#[partial]
+fn check_lock_file_err(path: &Path, role: &str, redact_role: Option<&str>, unsafe_has_path_word: bool) -> Option<BrError> {
+    let disp = match redact_role {
+        Some(r) => path_descriptor(path, r),
+        None => path.to_string_lossy().into_owned(),
+    };
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                let msg = if unsafe_has_path_word {
+                    format!("Refusing unsafe {role} path {disp}: expected a regular file, not a symlink or special file")
+                } else {
+                    format!("Refusing unsafe {role} {disp}: expected a regular file, not a symlink or special file")
+                };
+                return Some(brerror::config(msg.as_bytes()));
+            }
+            if let Err(err) = OpenOptions::new().read(true).write(true).open(path) {
+                return Some(brerror::config(format!("Failed to open {role} at {disp}: {err}").as_bytes()));
+            }
+            None
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                if store::is_folder_shut_path(parent) {
+                    return Some(brerror::config(
+                        format!("Failed to open {role} at {disp}: Permission denied (os error 13)").as_bytes(),
+                    ));
+                }
+            }
+            None
+        }
+        Err(err) => Some(brerror::config(format!("Failed to inspect {role} at {disp}: {err}").as_bytes())),
+    }
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn check_workspace_lock_err() -> Option<BrError> {
+    let p = canonical_beads_dir().join(".write.lock");
+    check_lock_file_err(&p, "workspace write lock", None, true)
+}
+
+#[unconfined]
+#[partial]
+fn check_db_family_lock_err(name: &str) -> Option<BrError> {
+    let db = canonical_db_path(name);
+    let lock = lock_authority_abs(b"beads-rust-database-write-authority-v1\0", &db, ".br-db-write-")?;
+    check_lock_file_err(&lock, "database-family write lock", Some("database-authority"), true)
+}
+
+#[unconfined]
+#[partial]
+fn check_db_write_authority_err(name: &str) -> Option<BrError> {
+    let db = canonical_db_path(name);
+    match fs::symlink_metadata(&db) {
+        Ok(_) => check_lock_file_err(&db, "database write authority", Some("database-authority"), false),
+        Err(_) => None,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn check_jsonl_family_lock_err(jsonl: &str) -> Option<BrError> {
+    let jp = canonical_jsonl_path(jsonl);
+    let lock = lock_authority_abs(b"beads-rust-jsonl-write-authority-v1\0", &jp, ".br-jsonl-write-")?;
+    check_lock_file_err(&lock, "JSONL-family write lock", Some("jsonl-authority"), true)
+}
+
+#[unconfined]
+#[partial]
+fn check_opener_lease_err(name: &str, makes: bool) -> Option<BrError> {
+    let db = canonical_db_path(name);
+    let opener = lock_authority_abs(b"beads-rust-database-openers-v1\0", &db, ".br-db-openers-")?;
+    if let Some(err) = check_lock_file_err(&opener, "database opener lease", None, true) {
+        return Some(err);
+    }
+    if makes {
+        let opener_s = opener.to_string_lossy().into_owned();
+        let trans = PathBuf::from(format!("{}.transition.lock", opener_s.strip_suffix(".lock").unwrap_or(&opener_s)));
+        let trans_bad = match fs::symlink_metadata(&trans) {
+            Ok(meta) => {
+                meta.file_type().is_symlink()
+                    || !meta.is_file()
+                    || OpenOptions::new().read(true).write(true).open(&trans).is_err()
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                trans.parent().is_some_and(store::is_folder_shut_path)
+            }
+            Err(_) => true,
+        };
+        if trans_bad {
+            return Some(brerror::config(WAL_CHECKPOINT_SKIPPED_MSG));
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn check_sync_lock_err() -> Option<BrError> {
+    let p = canonical_beads_dir().join(".sync.lock");
+    match fs::symlink_metadata(&p) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() && fs::metadata(&p).is_err() {
+                return None;
+            }
+            if let Err(err) = OpenOptions::new().read(true).write(true).open(&p) {
+                return Some(brerror::config(format!("Failed to open sync lock at {}: {err}", p.display()).as_bytes()));
+            }
+            None
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if let Some(parent) = p.parent() {
+                if store::is_folder_shut_path(parent) {
+                    return Some(brerror::config(
+                        format!("Failed to open sync lock at {}: Permission denied (os error 13)", p.display()).as_bytes(),
+                    ));
+                }
+            }
+            None
+        }
+        Err(err) => Some(brerror::config(format!("Failed to open sync lock at {}: {err}", p.display()).as_bytes())),
+    }
+}
+
+/// Exact replica of `br-src/src/storage/sqlite.rs:explain_engine_open_error` (FrankenSQLite 0.4.10).
+#[unconfined]
+#[partial]
+fn check_ns_sidecar_err(name: &str) -> Option<BrError> {
+    let db = canonical_db_path(name);
+    let Ok(me) = fs::metadata("/proc/self") else {
+        return None;
+    };
+    let db_meta_opt = fs::symlink_metadata(&db).ok();
+    for suffix in ["-fsqlite-ns-gate", "-fsqlite-ns-use"] {
+        let side = sidecar_path(&db, suffix);
+        let Ok(meta) = fs::symlink_metadata(&side) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        if meta.uid() != me.uid() {
+            return Some(brerror::config(
+                format!(
+                    "fsqlite refused its namespace sidecar {} because it is owned by uid {}, not the current user (uid {}). Database integrity remains unverified. Run br as the workspace owner, or have that owner correct the database-family ownership while no br process is using the workspace",
+                    side.display(),
+                    meta.uid(),
+                    me.uid()
+                )
+                .as_bytes(),
+            ));
+        }
+        if meta.nlink() != 1 {
+            return Some(brerror::config(
+                format!(
+                    "fsqlite refused its namespace sidecar {} because it has {} hard links and the engine requires exactly one. Database integrity remains unverified. Have the workspace owner resolve the extra links while no br process is using the workspace",
+                    side.display(),
+                    meta.nlink()
+                )
+                .as_bytes(),
+            ));
+        }
+        let mode = meta.permissions().mode();
+        let rw_err = OpenOptions::new().read(true).write(true).open(&side).is_err();
+        if rw_err {
+            if mode & 0o077 != 0 {
+                let db_regular = db_meta_opt.as_ref().is_some_and(|m| m.file_type().is_file());
+                if !db_regular {
+                    return Some(brerror::config(
+                        format!(
+                            "fsqlite refused its namespace sidecar {} because it has mode {:04o} and there is no regular database file beside it to bound that mode against. The sidecar is an orphaned, regenerable lock file; move it out of the way (or restore the database) and retry",
+                            side.display(),
+                            mode & 0o7777
+                        )
+                        .as_bytes(),
+                    ));
+                }
+                let Some(db_meta) = db_meta_opt.as_ref() else {
+                    continue;
+                };
+                let db_mode = db_meta.permissions().mode();
+                let (dg, do_) = ((db_mode >> 3) & 7, db_mode & 7);
+                let bound = if meta.gid() == db_meta.gid() { (dg << 3) | do_ } else { (dg & do_) * 9 };
+                let database_bounded = (mode & 0o077 & !bound) == 0;
+                let rule = "FrankenSQLite 0.4.10 (linked into this br) accepts a namespace lock sidecar only when it is owner-only (0600) or grants no group/other permission beyond the database file's";
+                let situation = if database_bounded {
+                    "The sidecar grants nothing beyond the database file itself, so this is either an older engine that still requires owner-only sidecars or a filesystem that will not hold the repaired mode".to_string()
+                } else {
+                    format!(
+                        "The sidecar is looser than the database file (mode {:04o}), which no engine version accepts",
+                        db_mode & 0o7777
+                    )
+                };
+                return Some(brerror::config(
+                    format!(
+                        "fsqlite refused its namespace sidecar {} because it has mode {:04o}. Database integrity remains unverified. {rule}. {situation}. br repairs the mode automatically when it opens the database under its database-family authority; otherwise run `br doctor --repair`, or have the workspace owner run `chmod 0600 {}` while no br process is using the workspace",
+                        side.display(),
+                        mode & 0o7777,
+                        side.display()
+                    )
+                    .as_bytes(),
+                ));
+            }
+            return Some(brerror::database(
+                format!("unable to open database file: '{}'", side.display()).as_bytes(),
+            ));
+        }
+    }
+    None
+}
+
+/// Checks non-regular / symlink / hard-link / unreadable database family files (`schema_migration` & `wal_index`).
+#[unconfined]
+#[partial]
+pub(crate) fn check_hidden_err(name: &str, check_main: bool) -> Option<BrError> {
+    let db = canonical_db_path(name);
+    let db_exists = fs::symlink_metadata(&db).is_ok();
+    if db_exists {
+        if check_main {
+            if let Ok(meta) = fs::symlink_metadata(&db) {
+                if meta.file_type().is_symlink() {
+                    return Some(brerror::internal(
+                        format!("refusing schema migration file-family symlink {}", db.display()).as_bytes(),
+                    ));
+                }
+                if !meta.file_type().is_file() {
+                    return Some(brerror::internal(
+                        format!("schema migration family member is not a regular file: {}", db.display()).as_bytes(),
+                    ));
+                }
+            }
+        }
+        for suffix in ["-wal", "-shm"] {
+            let p = sidecar_path(&db, suffix);
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                return Some(brerror::internal(
+                    format!("refusing schema migration file-family symlink {}", p.display()).as_bytes(),
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Some(brerror::internal(
+                    format!("schema migration family member is not a regular file: {}", p.display()).as_bytes(),
+                ));
+            }
+        }
+        for suffix in ["-wal", "-shm"] {
+            let p = sidecar_path(&db, suffix);
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.nlink() != 1 {
+                return Some(brerror::io_error(b"WAL-index recovery refuses hard-linked files"));
+            }
+            if let Err(err) = File::open(&p) {
+                return Some(brerror::io_error(format!("{err}").as_bytes()));
+            }
+        }
+    } else {
+        let wal = sidecar_path(&db, "-wal");
+        if let Ok(meta) = fs::symlink_metadata(&wal) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Some(brerror::io_error(b"WAL-index recovery refuses non-regular files"));
+            }
+            if meta.nlink() != 1 {
+                return Some(brerror::io_error(b"WAL-index recovery refuses hard-linked files"));
+            }
+            if let Err(err) = File::open(&wal) {
+                return Some(brerror::io_error(format!("{err}").as_bytes()));
+            }
+        }
+    }
+    None
+}
+
+/// Checks sidecar I/O errors on an existing DB (`-journal`, `-shm`, `-wal`, `-wal-cert`, `-wal-cert-head`).
+#[unconfined]
+#[partial]
+fn check_db_sidecar_io_err(name: &str, is_write: bool) -> Option<BrError> {
+    let db = canonical_db_path(name);
+    // -journal
+    let journal = sidecar_path(&db, "-journal");
+    if let Ok(meta) = fs::metadata(&journal) {
+        if meta.is_dir() {
+            return Some(brerror::database(b"I/O error: Is a directory (os error 21)"));
+        }
+        if meta.is_file() && meta.len() == 0 {
+            let res = if is_write {
+                OpenOptions::new().read(true).write(true).open(&journal)
+            } else {
+                OpenOptions::new().read(true).custom_flags(ERR_O_NONBLOCK).open(&journal)
+            };
+            if let Err(err) = res {
+                return Some(brerror::database(format!("I/O error: {err}").as_bytes()));
+            }
+        }
+    }
+    // -shm read-only or unreadable
+    let shm = sidecar_path(&db, "-shm");
+    if let Ok(meta) = fs::symlink_metadata(&shm) {
+        if meta.file_type().is_file() {
+            if let Err(err) = OpenOptions::new().read(true).write(true).open(&shm) {
+                return Some(brerror::database(format!("I/O error: {err}").as_bytes()));
+            }
+        }
+    }
+    if is_write {
+        // -wal read-only
+        let wal = sidecar_path(&db, "-wal");
+        if let Ok(meta) = fs::symlink_metadata(&wal) {
+            if meta.file_type().is_file() {
+                if let Err(err) = OpenOptions::new().read(true).write(true).open(&wal) {
+                    return Some(brerror::database(format!("I/O error: {err}").as_bytes()));
+                }
+            }
+        }
+        // -wal-cert & -wal-cert-head
+        for suffix in ["-wal-cert", "-wal-cert-head"] {
+            let p = sidecar_path(&db, suffix);
+            if let Ok(meta) = fs::metadata(&p) {
+                if meta.is_dir() {
+                    return Some(brerror::database(b"I/O error: Is a directory (os error 21)"));
+                }
+                if meta.is_file() {
+                    let res = if suffix == "-wal-cert" {
+                        OpenOptions::new().read(true).write(true).open(&p)
+                    } else {
+                        OpenOptions::new().read(true).custom_flags(ERR_O_NONBLOCK).open(&p)
+                    };
+                    if let Err(err) = res {
+                        return Some(brerror::database(format!("I/O error: {err}").as_bytes()));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+const CREATE_ISSUES_EXEC_ERR_PREFIX: &str = "execute_batch failed on statement: -- Issues table\n    -- Note: TEXT fields use DEFAULT '' for bd (Go) compatibility.\n    -- bd's sql.Scan doesn't handle NULL well when scanning into string fields.\n    -- Closed-at invariant is enforced by the CHECK clause below.\n    CREATE TABLE IF NOT EXISTS issues (\n        id TEXT PRIMARY KEY,\n        content_hash TEXT,\n        title TEXT NOT NULL CHECK(length(title) <= 500),\n        description TEXT NOT NULL DEFAULT '',\n        design TEXT NOT NULL DEFAULT '',\n        acceptance_criteria TEXT NOT NULL DEFAULT '',\n        notes TEXT NOT NULL DEFAULT '',\n        status TEXT NOT NULL DEFAULT 'open',\n        priority INTEGER NOT NULL DEFAULT 2 CHECK(priority >= 0 AND priority <= 4),\n        issue_type TEXT NOT NULL DEFAULT 'task',\n        assignee TEXT,\n        owner TEXT DEFAULT '',\n        estimated_minutes INTEGER,\n        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,\n        created_by TEXT DEFAULT '',\n        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,\n        closed_at DATETIME,\n        close_reason TEXT DEFAULT '',\n        closed_by_session TEXT DEFAULT '',\n        due_at DATETIME,\n        defer_until DATETIME,\n        external_ref TEXT,\n        source_system TEXT DEFAULT '',\n        source_repo TEXT NOT NULL DEFAULT '.',\n        deleted_at DATETIME,\n        deleted_by TEXT DEFAULT '',\n        delete_reason TEXT DEFAULT '',\n        original_type TEXT DEFAULT '',\n        compaction_level INTEGER DEFAULT 0,\n        compacted_at DATETIME,\n        compacted_at_commit TEXT,\n        original_size INTEGER,\n        sender TEXT DEFAULT '',\n        ephemeral INTEGER NOT NULL DEFAULT 0,\n        pinned INTEGER NOT NULL DEFAULT 0,\n        is_template INTEGER NOT NULL DEFAULT 0,\n        -- The repo-path column is appended at the end (after the template\n        -- flag) to match the position SQLite assigns to ALTER TABLE ADD\n        -- COLUMN on existing DBs. This keeps `EXPECTED_ISSUE_COLUMN_ORDER`\n        -- consistent for both freshly-created and migrated databases.\n        -- Column names are deliberately not repeated in these comments:\n        -- fsqlite 0.3+ stores the CREATE TABLE text faithfully (comments\n        -- included), and schema audits count declaration tokens. See #289.\n        source_repo_path TEXT,\n        -- agent_context (schema v11, #297) carries canonical-JSON governing\n        -- instructions inherited by descendants on br update --status\n        -- in_progress / --claim and br show. The on-disk shape is a JSON\n        -- string; serde_json validation happens at the CLI boundary so the\n        -- column itself stays a TEXT bag. NULL means no inherited context;\n        -- emission for descendants silently skips ancestors with NULL.\n        agent_context TEXT,\n        prerequisites TEXT NOT NULL DEFAULT '',\n        CHECK (\n            (status = 'closed' AND closed_at IS NOT NULL) OR\n            (status = 'tombstone') OR\n            (status NOT IN ('closed', 'tombstone') AND closed_at IS NULL)\n        )\n    )\n";
+
+/// Checks one trimmed non-empty JSONL line for `serde_json`-compatible `Issue` / `PartialId` parse errors.
+/// Returns `Ok(id_string)` if valid JSON with a string `"id"`, or `Err(serde_json_error_string)`.
+#[unconfined]
+#[partial]
+fn diagnose_jsonl_line(trimmed: &str) -> Result<String, String> {
+    let bytes = trimmed.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return Err("EOF while parsing a value at line 1 column 0".to_string());
+    };
+    if first == b'{' {
+        if trimmed == "{" {
+            return Err("EOF while parsing an object at line 1 column 1".to_string());
+        }
+        if trimmed == "{}" {
+            return Err("missing field `id` at line 1 column 2".to_string());
+        }
+        if let Some(pos) = trimmed.find("\"id\"") {
+            let start = pos.saturating_add(4);
+            if let Some(after_key) = trimmed.get(start..) {
+                let mut idx = start;
+                let mut rest = after_key;
+                while let Some(c) = rest.chars().next() {
+                    if c == ' ' || c == '\t' || c == ':' {
+                        let step = c.len_utf8();
+                        idx = idx.saturating_add(step);
+                        match rest.get(step..) {
+                            Some(next) => rest = next,
+                            None => break,
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(c) = rest.chars().next() {
+                    if c.is_ascii_digit() || c == '-' {
+                        let rbytes = rest.as_bytes();
+                        let mut end = if rbytes.first() == Some(&b'-') { 1usize } else { 0usize };
+                        while let Some(&b) = rbytes.get(end) {
+                            if b.is_ascii_digit() {
+                                end = end.saturating_add(1);
+                            } else {
+                                break;
+                            }
+                        }
+                        if let Some(num) = rest.get(..end) {
+                            let col = idx.saturating_add(1);
+                            return Err(format!("invalid type: integer `{num}`, expected a string at line 1 column {col}"));
+                        }
+                    }
+                }
+            }
+        }
+        if beads_rattle::fast::read(bytes).is_ok() {
+            let parts = beads_rattle::record::parts_of_line(bytes);
+            if !beads_rattle::fields::has(b"id", &parts) {
+                return Err(format!("missing field `id` at line 1 column {}", trimmed.len()));
+            }
+            let id_bytes = beads_rattle::fields::text_in(b"id", &parts);
+            return Ok(String::from_utf8_lossy(id_bytes).into_owned());
+        }
+        if trimmed.ends_with('}') {
+            let parts = beads_rattle::record::parts_of_line(bytes);
+            if !beads_rattle::fields::has(b"id", &parts) {
+                return Err(format!("missing field `id` at line 1 column {}", trimmed.len()));
+            }
+            let raw_id = beads_rattle::fields::find(b"id", &parts);
+            if let [Token::Text(id_bytes)] = raw_id {
+                return Ok(String::from_utf8_lossy(id_bytes).into_owned());
+            }
+        }
+        return Err(format!("EOF while parsing an object at line 1 column {}", trimmed.len()));
+    }
+    let starts_int = first.is_ascii_digit()
+        || (first == b'-' && matches!(bytes.get(1), Some(&b) if b.is_ascii_digit()));
+    if starts_int {
+        let mut end = if first == b'-' { 1usize } else { 0usize };
+        while let Some(&b) = bytes.get(end) {
+            if b.is_ascii_digit() {
+                end = end.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        if end == bytes.len() {
+            return Err(format!("invalid type: integer `{trimmed}`, expected struct Issue at line 1 column 1"));
+        }
+    }
+    Err("expected value at line 1 column 1".to_string())
+}
+
+/// Checks raw JSONL bytes for `schema_heal.rs:parse_jsonl` parse errors (returning `line N: ...`).
+#[unconfined]
+#[partial]
+pub(crate) fn diagnose_jsonl_heal_parse_err(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut line_num = 0usize;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let line = match rest.split_once('\n') {
+            Some((head, tail)) => {
+                rest = tail;
+                head.strip_suffix('\r').unwrap_or(head)
+            }
+            None => {
+                let head = rest.strip_suffix('\r').unwrap_or(rest);
+                rest = "";
+                head
+            }
+        };
+        line_num = line_num.saturating_add(1);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match diagnose_jsonl_line(trimmed) {
+            Err(e) => return Some(format!("line {line_num}: {e}")),
+            Ok(id) => {
+                if id.trim().is_empty() {
+                    return Some(format!("line {line_num}: empty issue id cannot certify a schema-heal source"));
+                }
+                if !seen.insert(id) {
+                    return Some(format!("line {line_num}: duplicate issue id cannot certify a schema-heal source"));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Detects a Git merge conflict marker on one line (`br-src/src/sync/mod.rs:detect_conflict_marker`).
+#[unconfined]
+#[partial]
+fn detect_conflict_marker_line(line: &str) -> Option<(&'static str, Option<String>)> {
+    if let Some(branch) = line.strip_prefix("<<<<<<<") {
+        return Some(("Start", Some(branch.trim().to_string())));
+    }
+    if line.starts_with("=======") {
+        return Some(("Separator", None));
+    }
+    if let Some(branch) = line.strip_prefix(">>>>>>>") {
+        return Some(("End", Some(branch.trim().to_string())));
+    }
+    None
+}
+
+/// Diagnoses JSONL UTF-8, conflict marker, preflight, invalid JSON, and duplicate ID errors (`br-src/src/sync/mod.rs`).
+#[unconfined]
+#[partial]
+pub(crate) fn diagnose_jsonl_err(jpath: &str, preflight_mode: bool) -> Option<BrError> {
+    let bytes = fs::read(jpath).ok()?;
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Some(brerror::io_error(b"stream did not contain valid UTF-8"));
+    };
+    let canon = canonical_jsonl_path(jpath);
+    let mut lines: Vec<&str> = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        match rest.split_once('\n') {
+            Some((head, tail)) => {
+                lines.push(head.strip_suffix('\r').unwrap_or(head));
+                rest = tail;
+            }
+            None => {
+                lines.push(rest.strip_suffix('\r').unwrap_or(rest));
+                break;
+            }
+        }
+    }
+    let mut markers: Vec<(usize, &'static str, Option<String>)> = Vec::new();
+    for (idx, &line) in lines.iter().enumerate() {
+        if let Some((kind, branch)) = detect_conflict_marker_line(line) {
+            markers.push((idx.saturating_add(1), kind, branch));
+        }
+    }
+    if preflight_mode {
+        let mut invalid: Vec<(usize, String)> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (idx, &line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lnum = idx.saturating_add(1);
+            match diagnose_jsonl_line(trimmed) {
+                Err(e) => invalid.push((lnum, e)),
+                Ok(id) => {
+                    if !seen.insert(id.clone()) {
+                        invalid.push((lnum, format!("Duplicate issue id '{id}'")));
+                    }
+                }
+            }
+        }
+        if markers.is_empty() && invalid.is_empty() {
+            return None;
+        }
+        let mut msg = String::from("Preflight checks failed:\n");
+        if !markers.is_empty() {
+            let mut prev: Vec<String> = Vec::new();
+            for (lnum, kind, branch) in markers.iter().take(3) {
+                let b = match branch {
+                    Some(b) => format!(" ({b})"),
+                    None => String::new(),
+                };
+                prev.push(format!("line {lnum}: {kind}{b}"));
+            }
+            let ell = if markers.len() > 3 { " ..." } else { "" };
+            msg.push_str(&format!(
+                "  - no_conflict_markers: Found {} conflict marker(s): {}{ell}\n    Hint: Resolve git merge conflicts before importing.\n",
+                markers.len(),
+                prev.join("; ")
+            ));
+        }
+        if !invalid.is_empty() {
+            let mut prev: Vec<String> = Vec::new();
+            for (lnum, e) in invalid.iter().take(10) {
+                prev.push(format!("line {lnum}: {e}"));
+            }
+            let ell = if invalid.len() > 10 { " ..." } else { "" };
+            msg.push_str(&format!(
+                "  - json_valid: Found {} invalid issue record(s): {}{ell}\n    Hint: Fix or remove malformed issue records before importing.\n",
+                invalid.len(),
+                prev.join("; ")
+            ));
+        }
+        return Some(brerror::config(msg.as_bytes()));
+    }
+    if !markers.is_empty() {
+        let mut preview = String::new();
+        for (lnum, kind, branch) in markers.iter().take(5) {
+            let b = match branch {
+                Some(b) => format!(" ({b})"),
+                None => String::new(),
+            };
+            preview.push_str(&format!("{}:{lnum} {kind}{b}\n", canon.display()));
+        }
+        return Some(brerror::config(
+            format!(
+                "Merge conflict markers detected in {}.\n{preview}Resolve conflicts before importing.",
+                canon.display()
+            )
+            .as_bytes(),
+        ));
+    }
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (idx, &line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lnum = idx.saturating_add(1);
+        match diagnose_jsonl_line(trimmed) {
+            Err(e) => {
+                return Some(brerror::config(format!("Invalid JSON at line {lnum}: {e}").as_bytes()));
+            }
+            Ok(id) => {
+                if !seen.insert(id.clone()) {
+                    return Some(brerror::config(
+                        format!("Duplicate issue id '{}' in {} at line {lnum}", id, canon.display()).as_bytes(),
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Diagnoses syntax/deserialization errors in `.beads/config.yaml` and `.beads/metadata.json`.
+#[unconfined]
+#[partial]
+pub(crate) fn diagnose_config_and_metadata_err() -> Option<BrError> {
+    let cfg_path = setup::beads_path("config.yaml");
+    if let Ok(bytes) = fs::read(cfg_path.as_str()) {
+        if let Some(msg) = crate::jsonlerr::diagnose_yaml_syntax_err(&bytes) {
+            return Some(brerror::yaml_error(msg.as_bytes()));
+        }
+    }
+    let meta_path = setup::beads_path("metadata.json");
+    if let Ok(bytes) = fs::read(meta_path.as_str()) {
+        if let Some(err) = crate::jsonlerr::diagnose_metadata_json_err(&bytes) {
+            return Some(err);
+        }
+    }
+    None
+}
+
+/// Diagnoses `.beads/policy.yaml` syntax errors (`br-src/src/policy/mod.rs`).
+#[unconfined]
+#[partial]
+pub(crate) fn diagnose_policy_yaml_err() -> Option<BrError> {
+    let pol_rel = setup::beads_path("policy.yaml");
+    let Ok(bytes) = fs::read(pol_rel.as_str()) else {
+        return None;
+    };
+    let msg = crate::jsonlerr::diagnose_yaml_syntax_err(&bytes)?;
+    let abs = canonical_jsonl_path(pol_rel.as_str());
+    let full = format!("failed to parse {}: {msg}", abs.display());
+    Some(brerror::config(full.as_bytes()))
+}
+
+/// Diagnoses non-regular/symlinked database leaf files for `sync` (`br-src/src/sync/mod.rs` & `schema_migration.rs`).
+#[unconfined]
+#[partial]
+pub(crate) fn diagnose_db_leaf_err(name: &str, no_db: bool) -> Option<BrError> {
+    let db = canonical_db_path(name);
+    let Ok(meta) = fs::symlink_metadata(&db) else {
+        return None;
+    };
+    if no_db {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            let desc = path_descriptor(&db, "database-authority");
+            let msg = format!(
+                "Refusing unsafe configured database leaf {desc}: expected a regular file, not a symlink or special file"
+            );
+            return Some(brerror::config(msg.as_bytes()));
+        }
+        return None;
+    }
+    if meta.file_type().is_symlink() {
+        let msg = format!("refusing schema migration file-family symlink {}", db.display());
+        return Some(brerror::internal(msg.as_bytes()));
+    }
+    if !meta.file_type().is_file() {
+        let msg = format!("schema migration family member is not a regular file: {}", db.display());
+        return Some(brerror::internal(msg.as_bytes()));
+    }
+    None
+}
+
+/// Diagnoses non-regular or symlinked JSONL paths (`br-src/src/sync/path.rs` & `cli/commands/sync.rs`).
+#[unconfined]
+#[partial]
+pub(crate) fn diagnose_jsonl_leaf_err(jpath: &str) -> Option<BrError> {
+    let abs = canonical_jsonl_path(jpath);
+    let Ok(meta) = fs::symlink_metadata(&abs) else {
+        return None;
+    };
+    if meta.file_type().is_symlink() {
+        match fs::canonicalize(&abs) {
+            Err(_) => {
+                let desc = path_descriptor(&abs, "jsonl-authority");
+                let msg = format!(
+                    "Refusing unsafe JSONL authority leaf {desc}: expected a regular file, not a symlink or special file"
+                );
+                return Some(brerror::config(msg.as_bytes()));
+            }
+            Ok(target) => {
+                let bdir = canonical_beads_dir();
+                if !target.starts_with(&bdir) {
+                    let msg = format!(
+                        "Refusing to use JSONL path through symlink escaping .beads: {} -> {}",
+                        abs.display(),
+                        target.display()
+                    );
+                    return Some(brerror::config(msg.as_bytes()));
+                }
+                let msg = format!("Path '{}' must be a regular file", abs.display());
+                return Some(brerror::config(msg.as_bytes()));
+            }
+        }
+    }
+    if !meta.file_type().is_file() {
+        let msg = format!("Path '{}' must be a regular file", abs.display());
+        return Some(brerror::config(msg.as_bytes()));
+    }
+    None
+}
+
+/// Diagnoses non-regular, symlinked, or unreadable `.beads/beads.base.jsonl`.
+#[unconfined]
+#[partial]
+pub(crate) fn diagnose_base_leaf_err(for_witness: bool) -> Option<BrError> {
+    let abs = canonical_jsonl_path(".beads/beads.base.jsonl");
+    let Ok(meta) = fs::symlink_metadata(&abs) else {
+        return None;
+    };
+    if for_witness {
+        if meta.file_type().is_symlink() {
+            let msg = format!("Base JSONL snapshot '{}' must not be a symlink", abs.display());
+            return Some(brerror::config(msg.as_bytes()));
+        }
+        if !meta.file_type().is_file() {
+            let msg = format!("Base JSONL snapshot '{}' must be a regular file", abs.display());
+            return Some(brerror::config(msg.as_bytes()));
+        }
+        return None;
+    }
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        let desc = path_descriptor(&abs, "jsonl-authority");
+        let msg = format!(
+            "Refusing unsafe JSONL authority leaf {desc}: expected a regular file, not a symlink or special file"
+        );
+        return Some(brerror::config(msg.as_bytes()));
+    }
+    if let Err(err) = fs::File::open(&abs) {
+        let desc = path_descriptor(&abs, "external-path");
+        let msg = format!("Could not open pinned JSONL leaf {desc}: {err}");
+        return Some(brerror::config(msg.as_bytes()));
+    }
+    None
+}
+
+/// Reports sync config/metadata/DB-leaf/JSONL-leaf/policy setup failures via `brerror::report`.
+#[unconfined]
+#[partial]
+pub(crate) fn report_sync_setup_err(fallback: &str, no_db: bool, jpath: &str, json_mode: bool) -> u8 {
+    if let Some(err) = diagnose_config_and_metadata_err() {
+        return brerror::report(&err, json_mode, false);
+    }
+    let db_name = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
+    if let Some(err) = diagnose_db_leaf_err(db_name.as_str(), no_db) {
+        return brerror::report(&err, json_mode, false);
+    }
+    if let Some(err) = diagnose_jsonl_leaf_err(jpath) {
+        return brerror::report(&err, json_mode, false);
+    }
+    if let Some(err) = diagnose_policy_yaml_err() {
+        return brerror::report(&err, json_mode, false);
+    }
+    fail(fallback, 7)
+}
+
+/// Reports an unusable `issue_prefix` error via `brerror::report`, falling back to `fallback`.
+#[unconfined]
+#[partial]
+pub(crate) fn report_prefix_unusable(fallback: &str, json_mode: bool) -> u8 {
+    match setup::unusable_prefix() {
+        Some(p) => {
+            let msg = format!("issue_prefix {:?} contains no usable ASCII letters, digits, or separators", p);
+            brerror::report(&brerror::config(msg.as_bytes()), json_mode, false)
+        }
+        None => fail(fallback, 7),
+    }
+}
+
+/// Reports a JSONL parse/conflict/duplicate/UTF-8 error via `brerror::report`, falling back to `fallback`.
+#[unconfined]
+#[partial]
+pub(crate) fn report_jsonl_failure(fallback: &str, jpath: &str, preflight_mode: bool, json_mode: bool) -> u8 {
+    match diagnose_jsonl_err(jpath, preflight_mode) {
+        Some(e) => brerror::report(&e, json_mode, false),
+        None => fail(fallback, 7),
+    }
+}
+
+/// Checks unmakeable database creation errors (`.br_recovery` non-dir/unwritable, sidecar permissions/dirs/FIFOs).
+/// Returns `(optional_raw_stderr_prefix, BrError)`.
+#[unconfined]
+#[partial]
+fn check_unmakeable_err(name: &str, has_file: bool, db_exists: bool) -> Option<(Option<String>, BrError)> {
+    let db = canonical_db_path(name);
+    let bdir = db.parent().map(|p| p.to_path_buf()).unwrap_or_else(canonical_beads_dir);
+    if has_file {
+        let rec = bdir.join(".br_recovery");
+        if let Ok(meta) = fs::symlink_metadata(&rec) {
+            if !meta.is_dir() {
+                return Some((None, brerror::io_error(b"File exists (os error 17)")));
+            }
+            if store::is_folder_shut_path(&rec) {
+                if !db_exists {
+                    let ctx = format!(
+                        "Automatic database recovery failed (I/O error: Permission denied (os error 13) at path \"{}/.vacuum-source-000000\"); original database restore from '{}' also failed",
+                        rec.display(),
+                        rec.display()
+                    );
+                    return Some((None, brerror::with_context(ctx.as_bytes(), &brerror::io_error(b"Permission denied (os error 13)"))));
+                }
+                return Some((None, brerror::io_error(b"Permission denied (os error 13)")));
+            }
+        }
+        for suffix in [
+            "-wal",
+            "-shm",
+            "-journal",
+            "-wal-cert",
+            "-wal-cert-head",
+            "-fsqlite-ns-gate",
+            "-fsqlite-ns-use",
+            ".fsqlite-migration-state",
+        ] {
+            let p = sidecar_path(&db, suffix);
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if meta.file_type().is_file() {
+                    if let Err(err) = File::open(&p) {
+                        if !db_exists {
+                            let outer = format!(
+                                "Database recovery stopped after another canonical database generation appeared; left it untouched and retained recovery artifacts in '{}'",
+                                rec.display()
+                            );
+                            let inner = format!("Failed to open recovery artifact '{}' for hashing: {err}", p.display());
+                            return Some((None, brerror::with_context_of("IO_ERROR", outer.as_bytes(), inner.as_bytes())));
+                        }
+                        return Some((None, brerror::io_error(format!("{err}").as_bytes())));
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    if let Some(err) = check_ns_sidecar_err(name) {
+        return Some((None, err));
+    }
+    for suffix in ["-journal", "-shm", "-wal-cert", "-wal-cert-head"] {
+        let p = sidecar_path(&db, suffix);
+        let is_cert = suffix == "-wal-cert" || suffix == "-wal-cert-head";
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if meta.is_dir() {
+                let raw = if is_cert {
+                    Some(format!(
+                        "{CREATE_ISSUES_EXEC_ERR_PREFIX}Error: Io(Os {{ code: 21, kind: IsADirectory, message: \"Is a directory\" }})\n"
+                    ))
+                } else {
+                    None
+                };
+                return Some((raw, brerror::database(b"I/O error: Is a directory (os error 21)")));
+            }
+            if suffix == "-shm" && meta.file_type().is_fifo() {
+                return Some((None, brerror::database(b"I/O error: Invalid argument (os error 22)")));
+            }
+            if suffix == "-wal-cert-head" && (meta.file_type().is_fifo() || (meta.file_type().is_symlink() && fs::metadata(&p).is_ok())) {
+                let raw = format!(
+                    "{CREATE_ISSUES_EXEC_ERR_PREFIX}Error: WalCorrupt {{ detail: \"parallel WAL checkpoint certificate handoff has invalid size 0\" }}\n"
+                );
+                return Some((
+                    Some(raw),
+                    brerror::database(b"WAL file is corrupt: parallel WAL checkpoint certificate handoff has invalid size 0"),
+                ));
+            }
+            if meta.file_type().is_file() {
+                if let Err(err) = OpenOptions::new().read(true).write(true).open(&p) {
+                    let raw = if is_cert && err.kind() == ErrorKind::PermissionDenied {
+                        Some(format!(
+                            "{CREATE_ISSUES_EXEC_ERR_PREFIX}Error: Io(Os {{ code: 13, kind: PermissionDenied, message: \"Permission denied\" }})\n"
+                        ))
+                    } else {
+                        None
+                    };
+                    return Some((raw, brerror::database(format!("I/O error: {err}").as_bytes())));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Reports `NOT_INITIALIZED` or explicit `--db` path errors when entering a tracker fails.
+#[unconfined]
+#[partial]
+pub(crate) fn report_not_initialized_or_fail(db_arg: Option<&Path>, no_db: bool, json_mode: bool) -> u8 {
+    let has_env = ["BEADS_DIR", "BD_DB", "BD_DATABASE", "BEADS_DB"]
+        .iter()
+        .any(|k| env::var_os(k).is_some_and(|v| !v.is_empty()));
+    let cwd = env::current_dir().ok();
+    if let Some(raw_db) = db_arg {
+        let raw_bytes = raw_db.as_os_str().as_bytes();
+        if let Some(derived) = beads_rattle::dbpath::beads_dir_of(raw_bytes) {
+            if !beads_rattle::dbpath::is_underscore_dir(&derived) {
+                let dp = PathBuf::from(String::from_utf8_lossy(&derived).into_owned());
+                let cand = if dp.is_absolute() {
+                    dp.clone()
+                } else {
+                    cwd.as_ref().map(|c| c.join(&dp)).unwrap_or_else(|| dp.clone())
+                };
+                if !cand.is_dir() {
+                    let msg = format!(
+                        "database override '{}' not found or not a .beads directory: {}",
+                        raw_db.display(),
+                        dp.display()
+                    );
+                    return brerror::report(&brerror::config(msg.as_bytes()), json_mode, false);
+                }
+                let redir = cand.join("redirect");
+                if redir.is_file() {
+                    if let Ok(rtext) = fs::read_to_string(&redir) {
+                        let target_rel = rtext.trim();
+                        if !target_rel.is_empty() {
+                            let canon_cand = fs::canonicalize(&cand).unwrap_or(cand.clone());
+                            let target_path = if Path::new(target_rel).is_absolute() {
+                                PathBuf::from(target_rel)
+                            } else {
+                                canon_cand.join(target_rel)
+                            };
+                            if !target_path.is_dir() {
+                                let ctx = format!("database override '{}' is invalid", raw_db.display());
+                                let inner = brerror::config(format!("Redirect target not found: {}", target_path.display()).as_bytes());
+                                return brerror::report(&brerror::with_context(ctx.as_bytes(), &inner), json_mode, false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Check if raw_db itself is a directory (e.g. `--db .beads`)
+        if let Some(start) = cwd.as_ref() {
+            let abs = if raw_db.is_absolute() { raw_db.to_path_buf() } else { start.join(raw_db) };
+            if fs::symlink_metadata(&abs).is_ok() && abs.is_dir() {
+                let canon_dir = fs::canonicalize(&abs).unwrap_or(abs.clone());
+                if no_db {
+                    let sib = canon_dir.parent().unwrap_or(start.as_path()).join("issues.jsonl");
+                    let desc = path_descriptor(&sib, "external-path");
+                    let msg = format!("{desc} is outside .beads; pass --allow-external-jsonl to authorize it");
+                    return brerror::report(&brerror::config(msg.as_bytes()), json_mode, false);
+                }
+                let msg = format!("schema migration family member is not a regular file: {}", canon_dir.display());
+                return brerror::report(&brerror::internal(msg.as_bytes()), json_mode, false);
+            }
+        }
+        // Check workspace existence vs missing parent directory for external `--db`
+        if !has_env && beads_rattle::dbpath::beads_dir_of(raw_bytes).is_none() {
+            let mut found_dir = false;
+            if let Some(mut here) = cwd.clone() {
+                loop {
+                    if here.join(".beads").is_dir() || here.join("_beads").is_dir() {
+                        found_dir = true;
+                        break;
+                    }
+                    if !here.pop() {
+                        break;
+                    }
+                }
+            }
+            if !found_dir {
+                let ctx = format!(
+                    "Cannot resolve the project .beads directory for database override '{}'; run from the target workspace or set BEADS_DIR",
+                    raw_db.display()
+                );
+                return brerror::report(&brerror::with_context(ctx.as_bytes(), &brerror::not_initialized()), json_mode, false);
+            }
+            if let Some(start) = cwd.as_ref() {
+                let abs = if raw_db.is_absolute() { raw_db.to_path_buf() } else { start.join(raw_db) };
+                if let Some(parent) = abs.parent() {
+                    if !parent.is_dir() {
+                        if no_db {
+                            let sib = parent.join("issues.jsonl");
+                            let desc = path_descriptor(&sib, "external-path");
+                            let msg = format!("Could not securely traverse JSONL source {desc}: No such file or directory (os error 2)");
+                            return brerror::report(&brerror::config(msg.as_bytes()), json_mode, false);
+                        }
+                        let desc = path_descriptor(&abs, "database-authority");
+                        let msg = format!("Could not canonicalize database lock authority parent for {desc}: No such file or directory (os error 2)");
+                        return brerror::report(&brerror::config(msg.as_bytes()), json_mode, false);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(start) = cwd.as_ref() {
+        if let Some(err) = diagnose_redirect_init_err(db_arg, has_env, start) {
+            return brerror::report(&err, json_mode, false);
+        }
+    }
+    let cli_names_beads = db_arg.is_some_and(|p| beads_rattle::dbpath::beads_dir_of(p.as_os_str().as_bytes()).is_some());
+    if !has_env && !cli_names_beads {
+        let mut found_dir = false;
+        if let Some(mut here) = cwd {
+            loop {
+                if here.join(".beads").is_dir() || here.join("_beads").is_dir() {
+                    found_dir = true;
+                    break;
+                }
+                if !here.pop() {
+                    break;
+                }
+            }
+        }
+        if !found_dir {
+            return brerror::report(&brerror::not_initialized(), json_mode, false);
+        }
+    }
+    fail("error: no .beads/ here or in a folder above\n", 7)
+}
+
+/// Reads `--now <val>` from process arguments (or falls back to the real clock), matching `write::now(it.now)`.
+#[unconfined]
+#[partial]
+fn cli_now_moment() -> write::Moment {
+    let mut prev_now = false;
+    for arg in env::args() {
+        if prev_now {
+            if let Some((seconds, nanos)) = crate::line::moment_in(&arg) {
+                return write::Moment { seconds, nanos };
+            }
+            prev_now = false;
+        } else if arg == "--now" {
+            prev_now = true;
+        } else if let Some(val) = arg.strip_prefix("--now=") {
+            if let Some((seconds, nanos)) = crate::line::moment_in(val) {
+                return write::Moment { seconds, nanos };
+            }
+        }
+    }
+    write::now(None)
+}
+
+#[unconfined]
+#[partial]
+fn pad6(n: u32) -> String {
+    let mut digits: Vec<u8> = Vec::new();
+    let mut v = n % 1_000_000;
+    let mut i = 0usize;
+    while i < 6 {
+        digits.push(b'0'.wrapping_add((v % 10) as u8));
+        v /= 10;
+        i = i.saturating_add(1);
+    }
+    digits.reverse();
+    match String::from_utf8(digits) {
+        Ok(s) => s,
+        Err(_) => "000000".to_string(),
+    }
+}
+
+/// Formats `br`'s `recovery-before` path (`br-src/src/cli/commands/doctor_subsystems/schema_migration.rs::allocate_run_id`).
+#[unconfined]
+#[partial]
+pub(crate) fn recovery_before_dir(db: &Path) -> String {
+    let bdir = db.parent().map(|p| p.to_path_buf()).unwrap_or_else(canonical_beads_dir);
+    let m = cli_now_moment();
+    let stamp = match write::clock_of(m) {
+        Some(d) => {
+            let mut out = String::new();
+            let mut i = 0usize;
+            while i < 19 && i < d.shown.len() {
+                let b = byte_at(&d.shown, i);
+                if b != b'-' && b != b':' {
+                    out.push(b as char);
+                }
+                i = i.saturating_add(1);
+            }
+            out.push('.');
+            out.push_str(&pad6(m.nanos / 1000));
+            out.push('Z');
+            out
+        }
+        None => "19700101T000000.000000Z".to_string(),
+    };
+    format!(
+        "{}/.br_recovery/schema-migrations/{}-{}-0/recovery-before",
+        bdir.display(),
+        stamp,
+        std::process::id()
+    )
+}
+
+/// Whether `br`'s non-observational startup invokes `recover_wal_index_for_startup` ->
+/// `recover_engine_admission_with_complete_backup` on `db_path` (frame-free 32-byte WAL with missing, poisoned, or stale `-shm`).
+#[unconfined]
+#[partial]
+fn wal_index_needs_recovery_diag(db_path: &Path) -> bool {
+    let wal_p = sidecar_path(db_path, "-wal");
+    let Ok(wm) = fs::symlink_metadata(&wal_p) else {
+        return false;
+    };
+    if !wm.file_type().is_file() || wm.file_type().is_symlink() || wm.len() != 32 {
+        return false;
+    }
+    let Some(hdr) = read_prefix_bytes(db_path, 100) else {
+        return false;
+    };
+    if hdr.get(..16) != Some(b"SQLite format 3\0".as_slice()) {
+        return false;
+    }
+    let raw_ps = u16_be(&hdr, 16);
+    let db_ps = if raw_ps == 1 { 65536u32 } else { u32::from(raw_ps) };
+    if db_ps < 512 || db_ps > 65536 || (db_ps & db_ps.wrapping_sub(1)) != 0 {
+        return false;
+    }
+    let Some(wal) = read_prefix_bytes(&wal_p, 32) else {
+        return false;
+    };
+    let Some((wal_ps, _)) = wal_layout_valid(&wal) else {
+        return false;
+    };
+    if wal_ps != db_ps {
+        return false;
+    }
+    let shm_p = sidecar_path(db_path, "-shm");
+    if fs::symlink_metadata(&shm_p).is_err() {
+        return true;
+    }
+    poisoned_index_present(db_path) || stale_index_present(db_path)
+}
+
+/// Classifies private startup WAL-index recovery failures (`schema_migration.rs::recover_engine_admission_with_complete_backup`),
+/// strictly read-only without creating `.br_recovery` files on disk.
+#[unconfined]
+#[partial]
+fn classify_private_recovery_failure(name: &str) -> Option<BrError> {
+    let db = canonical_db_path(name);
+    if !wal_index_needs_recovery_diag(&db) {
+        return None;
+    }
+    let before_dir = recovery_before_dir(&db);
+    let wrapper = format!("engine recovery failed at private-recovery; complete pre-state retained at {before_dir}");
+    let shm_p = sidecar_path(&db, "-shm");
+    if fs::symlink_metadata(&shm_p).is_ok() && !poisoned_index_present(&db) && store::is_shm_done_beyond(name) {
+        return Some(brerror::with_context(wrapper.as_bytes(), &brerror::database_busy_recovery()));
+    }
+    if let Some(detail) = store::diagnose_sqlite_master(name, false, true) {
+        return Some(brerror::with_context(wrapper.as_bytes(), &brerror::database(detail.as_bytes())));
+    }
+    if let Some(summary) = store::diagnose_integrity_root_pages(name) {
+        let inner_msg = format!(
+            "private engine recovery did not produce clean integrity ({summary}), and rebuilding every index on a private copy did not repair it, so the damage is not confined to indexes. The live database was not touched; run `br doctor` for diagnosis"
+        );
+        return Some(brerror::with_context(wrapper.as_bytes(), &brerror::internal(inner_msg.as_bytes())));
+    }
+    None
+}
+
+/// Classifies a write-path DB/lock/schema failure into `br`'s exact `BrError` (read-only: creates no files).
+#[unconfined]
+#[partial]
+pub(crate) fn classify_write_failure(name: &str, jsonl: &str, no_db: bool, is_flush: bool) -> Option<BrError> {
+    let db = canonical_db_path(name);
+    if store::is_shared() {
+        let msg = if no_db {
+            format!("unable to open database file: '/tmp/beads_mem_{}_7.db'", std::process::id())
+        } else {
+            format!("unable to open database file: '{}'", db.display())
+        };
+        return Some(brerror::database(msg.as_bytes()));
+    }
+    if !no_db {
+        if let Some(err) = check_hidden_err(name, true) {
+            return Some(err);
+        }
+    }
+    if let Some(err) = check_workspace_lock_err() {
+        return Some(err);
+    }
+    if let Some(err) = check_db_family_lock_err(name) {
+        return Some(err);
+    }
+    let db_exists = store::is_there(name);
+    if db_exists {
+        if let Some(err) = check_db_write_authority_err(name) {
+            return Some(err);
+        }
+        if no_db {
+            if let Some(err) = check_ns_sidecar_err(name) {
+                return Some(err);
+            }
+            if let Some(err) = check_opener_lease_err(name, false) {
+                return Some(err);
+            }
+            if let Some((_, eff_v)) = store::effective_schema_version(name, true, true) {
+                if eff_v != 19 {
+                    return Some(reviewed_schema_migration_required(eff_v));
+                }
+            }
+            if let Some(err) = check_jsonl_family_lock_err(jsonl) {
+                return Some(err);
+            }
+            return None;
+        }
+        if let Some(err) = check_ns_sidecar_err(name) {
+            return Some(err);
+        }
+        if let Ok(meta) = fs::symlink_metadata(&db) {
+            if meta.nlink() != 1 {
+                return Some(brerror::database(format!("unable to open database file: '{}'", db.display()).as_bytes()));
+            }
+        }
+        let ns_use = sidecar_path(&db, "-fsqlite-ns-use");
+        if let Ok(meta) = fs::symlink_metadata(&ns_use) {
+            if meta.file_type().is_file() && 40 < meta.len() {
+                return Some(brerror::database(format!("unable to open database file: '{}'", db.display()).as_bytes()));
+            }
+        }
+        if let Some(err) = check_opener_lease_err(name, false) {
+            return Some(err);
+        }
+        if let Some(err) = check_db_sidecar_io_err(name, true) {
+            return Some(err);
+        }
+        if let Some(hdr_err) = store::diagnose_db_header_or_engine(name, false) {
+            return Some(brerror::database(hdr_err.as_bytes()));
+        }
+        if store::wal_len_bytes(name) < 32 {
+            if let Some(cert_err) = store::diagnose_wal_cert_err(name, false) {
+                return Some(brerror::database(cert_err.as_bytes()));
+            }
+        }
+        if let Some(rec_err) = classify_private_recovery_failure(name) {
+            return Some(rec_err);
+        }
+        if store::is_shm_busy_recovery(name, false, false) {
+            return Some(brerror::database_busy_recovery());
+        }
+        if let Some(schema_err) = store::diagnose_sqlite_master(name, false, false) {
+            return Some(brerror::database(schema_err.as_bytes()));
+        }
+        if let Some(schema_err) = store::diagnose_btree_schema_open(name, false, false) {
+            return Some(brerror::database(schema_err.as_bytes()));
+        }
+        if let Some((main_v, eff_v)) = store::effective_schema_version(name, false, false) {
+            if eff_v > 19 || (eff_v < 19 && (store::is_loose(name) || main_v != eff_v)) {
+                return Some(reviewed_schema_migration_required(eff_v));
+            }
+            if eff_v < 19 {
+                let has_file = fs::metadata(jsonl).is_ok() && !store::is_no_file(jsonl);
+                if has_file {
+                    if let Some(err) = check_jsonl_family_lock_err(jsonl) {
+                        return Some(err);
+                    }
+                }
+                if let Some(err) = check_opener_lease_err(name, true) {
+                    return Some(err);
+                }
+                if let Some((_, err)) = check_unmakeable_err(name, has_file, true) {
+                    return Some(err);
+                }
+                if let Some(btree_err) = store::diagnose_btree_tables(name, false, false, false) {
+                    return Some(brerror::database(btree_err.as_bytes()));
+                }
+                if let Some(heal_err) = store::diagnose_stale_schema_heal(name, jsonl) {
+                    return Some(heal_err);
+                }
+            } else if let Some(width_err) = store::diagnose_table_payload_width(name) {
+                return Some(brerror::database(width_err.as_bytes()));
+            }
+        }
+        if let Some(trig) = store::first_trigger_name(name, false) {
+            return Some(persistent_trigger_err(&trig));
+        }
+        if !is_flush {
+            if let Some(bad_p) = store::unusable_db_prefix(name) {
+                let msg = format!("issue_prefix {:?} contains no usable ASCII letters, digits, or separators", bad_p);
+                return Some(brerror::config(msg.as_bytes()));
+            }
+            if let Some(err) = check_sync_lock_err() {
+                return Some(err);
+            }
+        }
+        if let Some(cert_err) = store::diagnose_wal_cert_err(name, !is_flush) {
+            return Some(brerror::database(cert_err.as_bytes()));
+        }
+        if let Some(err) = check_jsonl_family_lock_err(jsonl) {
+            return Some(err);
+        }
+        if let Some(btree_err) = store::diagnose_btree_tables(name, false, false, false) {
+            return Some(brerror::database(btree_err.as_bytes()));
+        }
+        if let Some(err) = check_opener_lease_err(name, true) {
+            return Some(err);
+        }
+        if let Some(jl_err) = diagnose_jsonl_err(jsonl, false) {
+            return Some(jl_err);
+        }
+        return None;
+    }
+    // DB does not exist yet
+    if no_db {
+        return check_jsonl_family_lock_err(jsonl);
+    }
+    let has_file = fs::metadata(jsonl).is_ok() && !store::is_no_file(jsonl);
+    if has_file {
+        if let Some(err) = check_jsonl_family_lock_err(jsonl) {
+            return Some(err);
+        }
+    }
+    if let Some(err) = check_opener_lease_err(name, has_file) {
+        return Some(err);
+    }
+    if let Some((_, err)) = check_unmakeable_err(name, has_file, false) {
+        return Some(err);
+    }
+    if store::is_folder_shut(setup::beads_dir()) {
+        return Some(brerror::io_error(b"Permission denied (os error 13)"));
+    }
+    None
+}
+
+/// Classifies a read-only command's DB/lock/schema failure into `(pending_merge_warning, raw_stderr_prefix, final_error)`.
+#[unconfined]
+#[partial]
+pub(crate) fn classify_read_failure(
+    name: &str,
+    jsonl: &str,
+    no_db: bool,
+    is_fixed: bool,
+    is_sync_status: bool,
+) -> (Option<BrError>, Option<String>, Option<BrError>) {
+    let db = canonical_db_path(name);
+    let db_exists = store::is_there(name);
+    if store::is_shared() {
+        if no_db {
+            let e = brerror::database(
+                format!("unable to open database file: '/tmp/beads_mem_{}_7.db'", std::process::id()).as_bytes(),
+            );
+            return (None, None, Some(e));
+        }
+        let e = brerror::database(format!("unable to open database file: '{}'", db.display()).as_bytes());
+        if db_exists {
+            return (Some(e.clone()), None, Some(e));
+        }
+        return (None, None, Some(e));
+    }
+    if no_db {
+        if is_sync_status {
+            return (None, None, diagnose_jsonl_err(jsonl, false));
+        }
+        return (None, None, None);
+    }
+    if !db_exists {
+        if let Some(err) = check_hidden_err(name, false) {
+            return (None, None, Some(err));
+        }
+        let has_file = fs::metadata(jsonl).is_ok() && !store::is_no_file(jsonl);
+        if let Some(err) = check_workspace_lock_err() {
+            return (None, None, Some(err));
+        }
+        if let Some(err) = check_db_family_lock_err(name) {
+            return (None, None, Some(err));
+        }
+        if has_file {
+            if let Some(err) = check_jsonl_family_lock_err(jsonl) {
+                return (None, None, Some(err));
+            }
+        }
+        if let Some(err) = check_opener_lease_err(name, has_file) {
+            return (None, None, Some(err));
+        }
+        if let Some((raw, err)) = check_unmakeable_err(name, has_file, false) {
+            return (None, raw, Some(err));
+        }
+        if store::is_folder_shut(setup::beads_dir()) {
+            return (None, None, Some(brerror::io_error(b"Permission denied (os error 13)")));
+        }
+        if has_file {
+            if let Some(jl_err) = diagnose_jsonl_err(jsonl, is_sync_status) {
+                return (None, None, Some(jl_err));
+            }
+        }
+        return (None, None, None);
+    }
+    // `beads.db` exists!
+    if is_sync_status {
+        if let Ok(meta) = fs::symlink_metadata(&db) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                let kind_msg = if meta.file_type().is_symlink() {
+                    format!("Cannot inspect pending sync-merge state because database path '{}' is a symlink", db.display())
+                } else {
+                    format!("Cannot inspect pending sync-merge state because database path '{}' is not a regular file", db.display())
+                };
+                let warn = brerror::sync_conflict(kind_msg.as_bytes());
+                let err = brerror::config(
+                    format!(
+                        "Refusing unsafe configured database leaf {}: expected a regular file, not a symlink or special file",
+                        path_descriptor(&db, "database-authority")
+                    )
+                    .as_bytes(),
+                );
+                return (Some(warn), None, Some(err));
+            }
+        }
+    }
+    if let Some(err) = check_hidden_err(name, !is_sync_status) {
+        return (None, None, Some(err));
+    }
+    // Unreadable `beads.db` (e.g. mode 0000)
+    if let Err(open_err) = File::open(&db) {
+        let warn = brerror::sync_conflict(
+            format!("database changed before its no-follow schema-preflight handle could be opened: {open_err}").as_bytes(),
+        );
+        let final_err = check_workspace_lock_err()
+            .or_else(|| check_db_family_lock_err(name))
+            .or_else(|| check_db_write_authority_err(name));
+        return (Some(warn), None, final_err);
+    }
+    // fsqlite namespace sidecars
+    if let Some(ns_err) = check_ns_sidecar_err(name) {
+        if OpenOptions::new().read(true).write(true).open(&db).is_err() {
+            let final_err = check_workspace_lock_err()
+                .or_else(|| check_db_family_lock_err(name))
+                .or_else(|| check_db_write_authority_err(name));
+            return (Some(ns_err), None, final_err);
+        }
+        return (Some(ns_err.clone()), None, Some(ns_err));
+    }
+    if let Ok(meta) = fs::symlink_metadata(&db) {
+        if meta.nlink() != 1 {
+            let e = brerror::database(format!("unable to open database file: '{}'", db.display()).as_bytes());
+            return (Some(e.clone()), None, Some(e));
+        }
+    }
+    let ns_use = sidecar_path(&db, "-fsqlite-ns-use");
+    if let Ok(meta) = fs::symlink_metadata(&ns_use) {
+        if meta.file_type().is_file() && 40 < meta.len() {
+            let e = brerror::database(format!("unable to open database file: '{}'", db.display()).as_bytes());
+            return (Some(e.clone()), None, Some(e));
+        }
+    }
+    if let Some(op_err) = check_opener_lease_err(name, false) {
+        if let Some(ws_err) = check_workspace_lock_err() {
+            return (Some(op_err), None, Some(ws_err));
+        }
+        return (Some(op_err.clone()), None, Some(op_err));
+    }
+    if let Some(io_err) = check_db_sidecar_io_err(name, false) {
+        return (Some(io_err.clone()), None, Some(io_err));
+    }
+    if let Some(hdr_err) = store::diagnose_db_header_or_engine(name, true) {
+        let e = brerror::database(hdr_err.as_bytes());
+        return (Some(e.clone()), None, Some(e));
+    }
+    if store::is_shm_reader_beyond(name) {
+        let e = brerror::database(b"attempt to write a readonly database");
+        return (Some(e.clone()), None, Some(e));
+    }
+    let schema_warn = brerror::sync_conflict(
+        format!("Pending sync-merge state is unknown because database '{}' does not have the current supported schema", db.display())
+            .as_bytes(),
+    );
+    let loose_warn = brerror::sync_conflict(
+        format!(
+            "Pending sync-merge state is unknown because an fsqlite namespace sidecar beside database '{}' is group/other accessible; the repair to owner-only (0600) runs once the database-family authority is held",
+            db.display()
+        )
+        .as_bytes(),
+    );
+    if store::wal_len_bytes(name) < 32 {
+        if let Some(cert_err) = store::diagnose_wal_cert_err(name, false) {
+            return (None, None, Some(brerror::database(cert_err.as_bytes())));
+        }
+    }
+    if !is_fixed && !is_sync_status {
+        if let Some(rec_err) = classify_private_recovery_failure(name) {
+            return (None, None, Some(rec_err));
+        }
+    }
+    if let Some(schema_err) = store::diagnose_sqlite_master(name, true, false) {
+        // A damaged page of the schema is found before a damaged row on it (store::diagnose_schema_pages)
+        let schema_err = store::diagnose_schema_pages(name, true, is_sync_status).unwrap_or(schema_err);
+        let e = brerror::database(schema_err.as_bytes());
+        return (Some(e.clone()), None, Some(e));
+    }
+    if store::is_shm_busy_recovery(name, true, false) {
+        let e = brerror::database_busy_recovery();
+        let main_v = store::main_header_version(name).unwrap_or(19);
+        let warn = if main_v < 19 && !store::is_shm_corrupt_header(name) {
+            Some(schema_warn)
+        } else if store::wal_len_bytes(name) < 32 {
+            None
+        } else {
+            Some(e.clone())
+        };
+        return (warn, None, Some(e));
+    }
+    if (is_fixed || is_sync_status) && store::is_unindexed(name) {
+        let e = brerror::database(format!("unable to open database file: '{}'", db.display()).as_bytes());
+        return (Some(e.clone()), None, Some(e));
+    }
+    if let Some(schema_err) = store::diagnose_btree_schema_open(name, true, is_sync_status) {
+        let e = brerror::database(schema_err.as_bytes());
+        return (Some(e.clone()), None, Some(e));
+    }
+    if let Some((main_v, eff_v)) = store::effective_schema_version(name, true, is_sync_status) {
+        if eff_v > 19 || (eff_v < 19 && (store::is_loose(name) || main_v != eff_v)) {
+            let warn = if store::is_loose(name) { loose_warn } else { schema_warn };
+            return (Some(warn), None, Some(reviewed_schema_migration_required(eff_v)));
+        }
+        if eff_v < 19 {
+            let final_err = check_workspace_lock_err()
+                .or_else(|| check_db_family_lock_err(name))
+                .or_else(|| check_db_write_authority_err(name))
+                .or_else(|| check_jsonl_family_lock_err(jsonl))
+                .or_else(|| check_opener_lease_err(name, true))
+                .or_else(|| check_unmakeable_err(name, true, true).map(|(_, e)| e));
+            return (None, None, final_err);
+        }
+    }
+    if !store::is_db_sqlite_header(name) {
+        if OpenOptions::new().read(true).write(true).open(&db).is_err() {
+            let final_err = check_workspace_lock_err()
+                .or_else(|| check_db_family_lock_err(name))
+                .or_else(|| check_db_write_authority_err(name));
+            return (Some(schema_warn), None, final_err);
+        }
+    }
+    if let Some(trig) = store::first_trigger_name(name, true) {
+        return (None, None, Some(persistent_trigger_err(&trig)));
+    }
+    if !is_sync_status {
+        if let Some(bad_p) = store::unusable_db_prefix(name) {
+            let msg = format!("issue_prefix {:?} contains no usable ASCII letters, digits, or separators", bad_p);
+            return (None, None, Some(brerror::config(msg.as_bytes())));
+        }
+    }
+    if let Some(cert_err) = store::diagnose_wal_cert_err(name, true) {
+        return (None, None, Some(brerror::database(cert_err.as_bytes())));
+    }
+    if let Some(write_lock_err) = check_workspace_lock_err()
+        .or_else(|| check_db_family_lock_err(name))
+        .or_else(|| check_db_write_authority_err(name))
+        .or_else(check_sync_lock_err)
+        .or_else(|| check_db_sidecar_io_err(name, true))
+    {
+        return (None, None, Some(write_lock_err));
+    }
+    if let Some(btree_err) = store::diagnose_btree_tables(name, true, is_sync_status, is_sync_status) {
+        return (None, None, Some(brerror::database(btree_err.as_bytes())));
+    }
+    if let Some(jl_err) = diagnose_jsonl_err(jsonl, false) {
+        return (None, None, Some(jl_err));
+    }
+    if let Ok(jbytes) = fs::read(jsonl) {
+        if store::is_sequence_full(name, &jbytes) {
+            return (None, None, Some(brerror::database(b"database is full")));
+        }
+    }
+    (None, None, None)
+}
+
+/// Reports a classified read failure for `show`, also checking FrankenSQLite interior B-tree rowid seek errors.
+#[unconfined]
+#[partial]
+pub(crate) fn report_show_read_failure(
+    fallback: &str,
+    name: &str,
+    jsonl: &str,
+    no_db: bool,
+    is_fixed: bool,
+    asked_ids: &[Vec<u8>],
+    json_mode: bool,
+) -> u8 {
+    let (warn, raw_err, err) = classify_read_failure(name, jsonl, no_db, is_fixed, false);
+    match err {
+        Some(e) => {
+            if let Some(w) = warn {
+                emit_pending_merge_warning(&w, json_mode);
+            }
+            if let Some(raw) = raw_err {
+                let _ = io::stderr().write_all(raw.as_bytes());
+            }
+            brerror::report(&e, json_mode, false)
+        }
+        None => {
+            if !no_db {
+                if let Some(wide_err) = store::diagnose_show_wide_btree(name, asked_ids) {
+                    return brerror::report(&wide_err, json_mode, false);
+                }
+                if let Some(alias_err) = crate::conflict::check_schema_alias_db_err(name) {
+                    return brerror::report(&alias_err, json_mode, false);
+                }
+            }
+            fail(fallback, 7)
+        }
+    }
+}
+
+/// Reports a classified write failure via `brerror::report`, composing slice 48 pre-checks,
+/// slice 44 `SYNC_CONFLICT` diagnostics, and slice 48 fallbacks in `br`'s exact order.
+#[unconfined]
+#[partial]
+pub(crate) fn report_write_failure(
+    fallback: &str,
+    name: &str,
+    jsonl: &str,
+    no_db: bool,
+    is_flush: bool,
+    json_mode: bool,
+) -> u8 {
+    report_write_failure_ex(fallback, name, jsonl, no_db, is_flush, json_mode, None, None)
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn report_write_failure_ex(
+    fallback: &str,
+    name: &str,
+    jsonl: &str,
+    no_db: bool,
+    is_flush: bool,
+    json_mode: bool,
+    now: Option<write::Moment>,
+    add_issue_id: Option<&str>,
+) -> u8 {
+    if !no_db {
+        if let Some(err) = check_hidden_err(name, true) {
+            return brerror::report(&err, json_mode, false);
+        }
+    }
+    if let Some(err) = check_workspace_lock_err() {
+        return brerror::report(&err, json_mode, false);
+    }
+    if let Some(err) = check_db_family_lock_err(name) {
+        return brerror::report(&err, json_mode, false);
+    }
+    if store::is_there(name) {
+        if let Some(err) = check_db_write_authority_err(name) {
+            return brerror::report(&err, json_mode, false);
+        }
+        if store::is_db_sqlite_header(name) {
+            if let Some(err) = check_opener_lease_err(name, false) {
+                return brerror::report(&err, json_mode, false);
+            }
+        }
+    }
+    // br's startup recovers the WAL index (recover_wal_index_for_startup, slice 55) before it opens storage, where slice 44's
+    // inspection of a pending sync merge runs: a failed engine recovery is reported first
+    if !no_db && store::is_there(name) && store::is_db_sqlite_header(name) {
+        if let Some(rec_err) = classify_private_recovery_failure(name) {
+            return brerror::report(&rec_err, json_mode, false);
+        }
+    }
+    if let Some(err) = crate::conflict::try_write_conflict(name, jsonl, no_db, add_issue_id, now) {
+        return brerror::report(&err, json_mode, false);
+    }
+    match classify_write_failure(name, jsonl, no_db, is_flush) {
+        Some(e) => brerror::report(&e, json_mode, false),
+        None => fail(fallback, 7),
+    }
+}
+
+/// Reports a classified read failure (emitting any pending-merge warning on stderr first), falling back to `fallback`.
+#[unconfined]
+#[partial]
+pub(crate) fn report_read_failure(
+    fallback: &str,
+    name: &str,
+    jsonl: &str,
+    no_db: bool,
+    is_fixed: bool,
+    is_sync_status: bool,
+    json_mode: bool,
+) -> u8 {
+    report_read_failure_ex(fallback, name, jsonl, no_db, is_fixed, is_sync_status, json_mode, None, None, None)
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn report_read_failure_ex(
+    fallback: &str,
+    name: &str,
+    jsonl: &str,
+    no_db: bool,
+    is_fixed: bool,
+    is_sync_status: bool,
+    json_mode: bool,
+    file: Option<&[u8]>,
+    now: Option<write::Moment>,
+    show_ids: Option<&[Vec<u8>]>,
+) -> u8 {
+    if !no_db {
+        let db = canonical_db_path(name);
+        let db_exists = store::is_there(name);
+        let allow_conflict = if !db_exists {
+            check_hidden_err(name, false).is_none()
+        } else if check_hidden_err(name, !is_sync_status).is_some() {
+            false
+        } else if let Ok(m) = fs::symlink_metadata(&db) {
+            if !m.file_type().is_file() {
+                false
+            } else if File::open(&db).is_err() {
+                false
+            } else {
+                store::is_db_sqlite_header(name)
+                    || OpenOptions::new().read(true).write(true).open(&db).is_ok()
+            }
+        } else {
+            false
+        };
+        if allow_conflict {
+            let read_only_open = is_fixed || is_sync_status;
+            if let Some(code) = crate::conflict::try_read_conflict_report(
+                name,
+                Path::new(jsonl),
+                file,
+                true,
+                json_mode,
+                read_only_open,
+                show_ids,
+                now,
+            ) {
+                return code;
+            }
+        }
+    }
+    let (warn, raw_err, err) = classify_read_failure(name, jsonl, no_db, is_fixed, is_sync_status);
+    match err {
+        Some(e) => {
+            if let Some(w) = warn {
+                emit_pending_merge_warning(&w, json_mode);
+            }
+            if let Some(raw) = raw_err {
+                let _ = io::stderr().write_all(raw.as_bytes());
+            }
+            brerror::report(&e, json_mode, false)
+        }
+        None => {
+            // `show`: as report_show_read_failure does (slice 54)
+            if let Some(ids) = show_ids {
+                if !no_db {
+                    if let Some(wide_err) = store::diagnose_show_wide_btree(name, ids) {
+                        return brerror::report(&wide_err, json_mode, false);
+                    }
+                }
+            }
+            fail(fallback, 7)
+        }
+    }
+}
+
+// ============================================================================
+// S87 (slice 67-err-issues): Setup / config / policy / metadata / routes /
+// JSONL-path / redirect / DB-leaf error diagnostics matching `br` 0.7.6.
+// ============================================================================
+
+#[unconfined]
+#[partial]
+fn is_beads_dir_basename(path: &Path) -> bool {
+    let Some(n) = path.file_name() else {
+        return false;
+    };
+    matches!(n.to_str(), Some(".beads") | Some("_beads"))
+}
+
+/// Follows symlinks and `.beads/redirect` chains starting at `start_dir`; returns `Some(bad_path)`
+/// when the resolved existing directory does not end in `.beads` or `_beads`.
+#[unconfined]
+#[partial]
+fn invalid_redirect_target(start_dir: &Path) -> Option<PathBuf> {
+    let mut current = fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
+    let mut visited: Vec<PathBuf> = vec![current.clone()];
+    let mut depth = 0usize;
+    while depth < 10 {
+        let redir = current.join("redirect");
+        if !redir.is_file() {
+            break;
+        }
+        let Ok(raw) = fs::read_to_string(&redir) else {
+            break;
+        };
+        let target = raw.trim();
+        if target.is_empty() {
+            break;
+        }
+        let tp = PathBuf::from(target);
+        let raw_next = if tp.is_absolute() { tp } else { current.join(tp) };
+        let next = fs::canonicalize(&raw_next).unwrap_or(raw_next);
+        if next == current || visited.iter().any(|p| p == &next) {
+            break;
+        }
+        visited.push(next.clone());
+        current = next;
+        depth = depth.saturating_add(1);
+    }
+    if current.is_dir() && !is_beads_dir_basename(&current) {
+        Some(current)
+    } else {
+        None
+    }
+}
+
+#[unconfined]
+#[partial]
+fn parse_u128_over_u64(raw: &[u8]) -> Option<u128> {
+    let s = write::trimmed(raw);
+    if s.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    if byte_at(s, 0) == b'+' {
+        i = 1;
+    }
+    let body = s.get(i..).unwrap_or(b"");
+    if body.is_empty() {
+        return None;
+    }
+    let (radix, digits): (u128, &[u8]) = if body.len() > 2 && byte_at(body, 0) == b'0' && byte_at(body, 1) == b'x' {
+        (16, body.get(2..).unwrap_or(b""))
+    } else if body.len() > 2 && byte_at(body, 0) == b'0' && byte_at(body, 1) == b'o' {
+        (8, body.get(2..).unwrap_or(b""))
+    } else if body.len() > 2 && byte_at(body, 0) == b'0' && byte_at(body, 1) == b'b' {
+        (2, body.get(2..).unwrap_or(b""))
+    } else {
+        // YAML 1.2 rejects leading zeros on multi-digit decimal integers (parsed as string).
+        if body.len() > 1 && byte_at(body, 0) == b'0' {
+            return None;
+        }
+        (10, body)
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut acc: u128 = 0;
+    for &b in digits.iter() {
+        let d: u128 = if b'0' <= b && b <= b'9' {
+            u128::from(b.saturating_sub(b'0'))
+        } else if b'a' <= b && b <= b'f' {
+            u128::from(b.saturating_sub(b'a')).saturating_add(10)
+        } else if b'A' <= b && b <= b'F' {
+            u128::from(b.saturating_sub(b'A')).saturating_add(10)
+        } else {
+            return None;
+        };
+        if d >= radix {
+            return None;
+        }
+        acc = acc.checked_mul(radix)?.checked_add(d)?;
+    }
+    if acc > u128::from(u64::MAX) {
+        Some(acc)
+    } else {
+        None
+    }
+}
+
+#[unconfined]
+#[partial]
+fn find_yaml_colon_pos(s: &[u8]) -> Option<usize> {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < s.len() {
+        let b = byte_at(s, i);
+        if in_single {
+            if b == b'\'' {
+                if byte_at(s, i.saturating_add(1)) == b'\'' {
+                    i = i.saturating_add(2);
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' {
+                i = i.saturating_add(2);
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'#' && (i == 0 || byte_at(s, i.saturating_sub(1)) == b' ' || byte_at(s, i.saturating_sub(1)) == b'\t') {
+            return None;
+        } else if b == b':' {
+            let next = byte_at(s, i.saturating_add(1));
+            if i.saturating_add(1) == s.len() || next == b' ' || next == b'\t' {
+                return Some(i);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn yaml_strip_comment_bytes(s: &[u8]) -> &[u8] {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < s.len() {
+        let b = byte_at(s, i);
+        if in_single {
+            if b == b'\'' {
+                if byte_at(s, i.saturating_add(1)) == b'\'' {
+                    i = i.saturating_add(2);
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' {
+                i = i.saturating_add(2);
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'#' && (i == 0 || byte_at(s, i.saturating_sub(1)) == b' ' || byte_at(s, i.saturating_sub(1)) == b'\t') {
+            return write::trimmed(s.get(..i).unwrap_or(b""));
+        }
+        i = i.saturating_add(1);
+    }
+    write::trimmed(s)
+}
+
+#[unconfined]
+#[partial]
+fn unquote_yaml_key_str(raw: &[u8]) -> String {
+    let t = write::trimmed(raw);
+    if t.len() >= 2 && ((byte_at(t, 0) == b'"' && byte_at(t, t.len().saturating_sub(1)) == b'"')
+        || (byte_at(t, 0) == b'\'' && byte_at(t, t.len().saturating_sub(1)) == b'\''))
+    {
+        return String::from_utf8_lossy(t.get(1..t.len().saturating_sub(1)).unwrap_or(b"")).into_owned();
+    }
+    String::from_utf8_lossy(t).into_owned()
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_redirect_init_err(db_arg: Option<&Path>, has_env: bool, start: &Path) -> Option<BrError> {
+    if let Ok(val) = env::var("BEADS_DIR") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            let p = Path::new(trimmed);
+            let cand = if p.is_absolute() { p.to_path_buf() } else { start.join(p) };
+            if cand.is_dir() {
+                if let Some(bad_target) = invalid_redirect_target(&cand) {
+                    let inner = brerror::config(
+                        format!("Redirect target must be a .beads or _beads directory: {}", bad_target.display()).as_bytes(),
+                    );
+                    return Some(brerror::with_context(b"BEADS_DIR is invalid", &inner));
+                }
+            }
+        }
+    }
+    if db_arg.is_some() || has_env {
+        return None;
+    }
+    let mut here = start.to_path_buf();
+    loop {
+        let cand_dot = here.join(".beads");
+        let cand_und = here.join("_beads");
+        let found_cand = if cand_dot.is_dir() {
+            Some(cand_dot)
+        } else if cand_und.is_dir() {
+            Some(cand_und)
+        } else {
+            None
+        };
+        if let Some(cand) = found_cand {
+            if let Some(bad_target) = invalid_redirect_target(&cand) {
+                let msg = format!("Redirect target must be a .beads or _beads directory: {}", bad_target.display());
+                return Some(brerror::config(msg.as_bytes()));
+            }
+            return None;
+        }
+        if !here.pop() {
+            return None;
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn yaml_check_seq_item(
+    content: &[u8],
+    indent: usize,
+    line_no: usize,
+    top_key: &Option<String>,
+    seq_idx: usize,
+) -> Option<String> {
+    let mut val_rel = 1usize;
+    while val_rel < content.len() && byte_at(content, val_rel) == b' ' {
+        val_rel = val_rel.saturating_add(1);
+    }
+    let item_tok = yaml_strip_comment_bytes(content.get(val_rel..).unwrap_or(b""));
+    let val = parse_u128_over_u64(item_tok)?;
+    let col = indent.saturating_add(val_rel).saturating_add(1);
+    let pfx = match top_key {
+        Some(k) => format!("{k}[{seq_idx}]: "),
+        None => format!("[{seq_idx}]: "),
+    };
+    Some(format!(
+        "{pfx}invalid type: integer `{val}` as u128, expected any YAML value at line {line_no} column {col}"
+    ))
+}
+
+#[unconfined]
+#[partial]
+fn yaml_check_flow_seq(
+    val_tok: &[u8],
+    val_col: usize,
+    indent: usize,
+    line_no: usize,
+    key_name: &str,
+    top_key: &Option<String>,
+) -> Option<String> {
+    let inner = val_tok.get(1..val_tok.len().saturating_sub(1)).unwrap_or(b"");
+    let mut elem_start = 0usize;
+    let mut eidx = 0usize;
+    let mut j = 0usize;
+    while j <= inner.len() {
+        if j == inner.len() || byte_at(inner, j) == b',' {
+            let raw_e = inner.get(elem_start..j).unwrap_or(b"");
+            let mut lead = 0usize;
+            while lead < raw_e.len() && byte_at(raw_e, lead) == b' ' {
+                lead = lead.saturating_add(1);
+            }
+            let trimmed_e = write::trimmed(raw_e);
+            if let Some(val) = parse_u128_over_u64(trimmed_e) {
+                let ecol = val_col.saturating_add(1).saturating_add(elem_start).saturating_add(lead);
+                let pfx = if indent == 0 {
+                    format!("{key_name}[{eidx}]: ")
+                } else {
+                    match top_key {
+                        Some(tk) => format!("{tk}.{key_name}[{eidx}]: "),
+                        None => format!("{key_name}[{eidx}]: "),
+                    }
+                };
+                return Some(format!(
+                    "{pfx}invalid type: integer `{val}` as u128, expected any YAML value at line {line_no} column {ecol}"
+                ));
+            }
+            eidx = eidx.saturating_add(1);
+            elem_start = j.saturating_add(1);
+        }
+        j = j.saturating_add(1);
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn yaml_check_mapping_line(
+    content: &[u8],
+    c: usize,
+    indent: usize,
+    line_no: usize,
+    top_key: &mut Option<String>,
+    seq_idx: &mut usize,
+    prev_plain: &mut Option<(usize, usize)>,
+) -> Option<String> {
+    let raw_k = write::trimmed(content.get(..c).unwrap_or(b""));
+    if let Some(val) = parse_u128_over_u64(raw_k) {
+        let col = indent.saturating_add(1);
+        let pfx = if indent == 0 {
+            String::new()
+        } else {
+            match top_key {
+                Some(k) => format!("{k}: "),
+                None => String::new(),
+            }
+        };
+        return Some(format!(
+            "{pfx}invalid type: integer `{val}` as u128, expected any YAML value at line {line_no} column {col}"
+        ));
+    }
+    let key_name = unquote_yaml_key_str(raw_k);
+    if indent == 0 {
+        *top_key = Some(key_name.clone());
+        *seq_idx = 0;
+    }
+    let after_colon = content.get(c.saturating_add(1)..).unwrap_or(b"");
+    let mut ws = 0usize;
+    while ws < after_colon.len() && byte_at(after_colon, ws) == b' ' {
+        ws = ws.saturating_add(1);
+    }
+    let val_col = indent.saturating_add(c).saturating_add(1).saturating_add(ws).saturating_add(1);
+    let val_tok = yaml_strip_comment_bytes(after_colon.get(ws..).unwrap_or(b""));
+    if val_tok.is_empty() {
+        *prev_plain = None;
+        return None;
+    }
+    let b0 = byte_at(val_tok, 0);
+    if b0 == b'[' && byte_at(val_tok, val_tok.len().saturating_sub(1)) == b']' {
+        *prev_plain = None;
+        return yaml_check_flow_seq(val_tok, val_col, indent, line_no, &key_name, top_key);
+    }
+    if b0 == b'"' || b0 == b'\'' || b0 == b'|' || b0 == b'>' || b0 == b'{' {
+        *prev_plain = None;
+        return None;
+    }
+    if let Some(c2) = find_yaml_colon_pos(val_tok) {
+        let col2 = val_col.saturating_add(c2);
+        return Some(format!(
+            "mapping values are not allowed in this context at line {line_no} column {col2}"
+        ));
+    }
+    if let Some(val) = parse_u128_over_u64(val_tok) {
+        let pfx = if indent == 0 {
+            format!("{key_name}: ")
+        } else {
+            match top_key {
+                Some(tk) => format!("{tk}.{key_name}: "),
+                None => format!("{key_name}: "),
+            }
+        };
+        return Some(format!(
+            "{pfx}invalid type: integer `{val}` as u128, expected any YAML value at line {line_no} column {val_col}"
+        ));
+    }
+    *prev_plain = Some((line_no, val_col));
+    None
+}
+
+/// Diagnoses `serde_yml` YAML syntax, tab indentation, and `u128` > `u64::MAX` integer errors
+/// matching `br` 0.7.6 line & column numbers.
+#[unconfined]
+#[partial]
+pub(crate) fn diagnose_yaml_bytes(bytes: &[u8]) -> Option<String> {
+    let body = if bytes.len() >= 3 && bytes.get(..3) == Some(&[0xef, 0xbb, 0xbf][..]) {
+        bytes.get(3..).unwrap_or(b"")
+    } else {
+        bytes
+    };
+    let mut prev_plain: Option<(usize, usize)> = None;
+    let mut top_key: Option<String> = None;
+    let mut seq_idx: usize = 0;
+    let mut line_no: usize = 0;
+    for raw_line in body.split(|&b| b == b'\n') {
+        line_no = line_no.saturating_add(1);
+        let line = match raw_line.last() {
+            Some(&b'\r') => raw_line.get(..raw_line.len().saturating_sub(1)).unwrap_or(raw_line),
+            _ => raw_line,
+        };
+        let mut indent = 0usize;
+        while indent < line.len() && byte_at(line, indent) == b' ' {
+            indent = indent.saturating_add(1);
+        }
+        if indent < line.len() && byte_at(line, indent) == b'\t' {
+            let col = indent.saturating_add(1);
+            if let Some((pl, pc)) = prev_plain {
+                return Some(format!(
+                    "found a tab character that violates indentation at line {line_no} column {col}, while scanning a plain scalar at line {pl} column {pc}"
+                ));
+            }
+            return Some(format!(
+                "found character that cannot start any token at line {line_no} column {col}, while scanning for the next token"
+            ));
+        }
+        let content = line.get(indent..).unwrap_or(b"");
+        if content.is_empty() {
+            continue;
+        }
+        if byte_at(content, 0) == b'#' {
+            prev_plain = None;
+            continue;
+        }
+        let is_seq = content == b"-"
+            || (content.len() >= 2 && byte_at(content, 0) == b'-' && (byte_at(content, 1) == b' ' || byte_at(content, 1) == b'\t'));
+        if is_seq {
+            prev_plain = None;
+            if let Some(err) = yaml_check_seq_item(content, indent, line_no, &top_key, seq_idx) {
+                return Some(err);
+            }
+            seq_idx = seq_idx.saturating_add(1);
+            continue;
+        }
+        if let Some(c) = find_yaml_colon_pos(content) {
+            if let Some(err) = yaml_check_mapping_line(content, c, indent, line_no, &mut top_key, &mut seq_idx, &mut prev_plain) {
+                return Some(err);
+            }
+            continue;
+        }
+        prev_plain = None;
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn json_line_col_at(bytes: &[u8], idx: usize) -> (usize, usize) {
+    let mut line = 1usize;
+    let mut col = 1usize;
+    let limit = if idx < bytes.len() { idx } else { bytes.len() };
+    let mut i = 0usize;
+    while i < limit {
+        if byte_at(bytes, i) == b'\n' {
+            line = line.saturating_add(1);
+            col = 1;
+        } else {
+            col = col.saturating_add(1);
+        }
+        i = i.saturating_add(1);
+    }
+    (line, col)
+}
+
+#[unconfined]
+#[partial]
+fn json_skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        let b = byte_at(bytes, i);
+        if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+            i = i.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+#[unconfined]
+#[partial]
+fn json_scan_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if byte_at(bytes, start) != b'"' {
+        return None;
+    }
+    let mut i = start.saturating_add(1);
+    while i < bytes.len() {
+        let b = byte_at(bytes, i);
+        if b == b'\\' {
+            i = i.saturating_add(2);
+            continue;
+        }
+        if b == b'"' {
+            return Some(i);
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn json_scan_value_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let b = byte_at(bytes, start);
+    if b == b'"' {
+        return json_scan_string_end(bytes, start);
+    }
+    if b == b'{' || b == b'[' {
+        let mut depth = 0usize;
+        let mut i = start;
+        while i < bytes.len() {
+            let c = byte_at(bytes, i);
+            if c == b'"' {
+                i = json_scan_string_end(bytes, i)?.saturating_add(1);
+                continue;
+            }
+            if c == b'{' || c == b'[' {
+                depth = depth.saturating_add(1);
+            } else if c == b'}' || c == b']' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        return None;
+    }
+    let mut i = start;
+    while i < bytes.len() {
+        let c = byte_at(bytes, i);
+        if c == b',' || c == b'}' || c == b']' || c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+            break;
+        }
+        i = i.saturating_add(1);
+    }
+    if i > start { Some(i.saturating_sub(1)) } else { None }
+}
+
+#[unconfined]
+#[partial]
+fn json_val_desc(raw: &[u8]) -> String {
+    let b = byte_at(raw, 0);
+    if b == b'"' {
+        return format!("string {}", String::from_utf8_lossy(raw));
+    }
+    if raw == b"null" {
+        return "null".to_string();
+    }
+    if raw == b"true" || raw == b"false" {
+        return format!("boolean `{}`", String::from_utf8_lossy(raw));
+    }
+    if b == b'[' {
+        return "sequence".to_string();
+    }
+    if b == b'{' {
+        return "map".to_string();
+    }
+    if raw.contains(&b'.') || raw.contains(&b'e') || raw.contains(&b'E') {
+        return format!("floating point `{}`", String::from_utf8_lossy(raw));
+    }
+    format!("integer `{}`", String::from_utf8_lossy(raw))
+}
+
+#[unconfined]
+#[partial]
+fn check_metadata_field_val(key_decoded: &[u8], val_raw: &[u8], vln: usize, vcol: usize) -> Option<BrError> {
+    let vb0 = byte_at(val_raw, 0);
+    if is_same(key_decoded, b"database") || is_same(key_decoded, b"jsonl_export") {
+        if vb0 != b'"' {
+            return Some(brerror::json_error(
+                format!("invalid type: {}, expected a string at line {vln} column {vcol}", json_val_desc(val_raw)).as_bytes(),
+            ));
+        }
+        return None;
+    }
+    if is_same(key_decoded, b"backend") {
+        if vb0 != b'"' && val_raw != b"null" {
+            return Some(brerror::json_error(
+                format!("invalid type: {}, expected a string at line {vln} column {vcol}", json_val_desc(val_raw)).as_bytes(),
+            ));
+        }
+        return None;
+    }
+    if is_same(key_decoded, b"deletions_retention_days") && val_raw != b"null" {
+        if vb0 == b'-' {
+            return Some(brerror::json_error(
+                format!("invalid value: {}, expected u64 at line {vln} column {vcol}", json_val_desc(val_raw)).as_bytes(),
+            ));
+        }
+        let all_digits = !val_raw.is_empty() && val_raw.iter().all(|&b| b'0' <= b && b <= b'9');
+        if !all_digits {
+            return Some(brerror::json_error(
+                format!("invalid type: {}, expected u64 at line {vln} column {vcol}", json_val_desc(val_raw)).as_bytes(),
+            ));
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn scan_metadata_entry(bytes: &[u8], i: &mut usize, seen: &mut HashSet<Vec<u8>>) -> Option<Option<BrError>> {
+    let key_start = *i;
+    let key_end = json_scan_string_end(bytes, key_start)?;
+    let key_raw = bytes.get(key_start..key_end.saturating_add(1)).unwrap_or(b"");
+    let key_decoded: Vec<u8> = match beads_rattle::json::scan(key_raw) {
+        Some(toks) => match toks.first() {
+            Some(Token::Text(t)) => t.clone(),
+            _ => bytes.get(key_start.saturating_add(1)..key_end).unwrap_or(b"").to_vec(),
+        },
+        None => bytes.get(key_start.saturating_add(1)..key_end).unwrap_or(b"").to_vec(),
+    };
+    let is_known = is_same(&key_decoded, b"database")
+        || is_same(&key_decoded, b"jsonl_export")
+        || is_same(&key_decoded, b"backend")
+        || is_same(&key_decoded, b"deletions_retention_days");
+    if is_known && !seen.insert(key_decoded.clone()) {
+        let (ln, col) = json_line_col_at(bytes, key_end);
+        let kstr = String::from_utf8_lossy(&key_decoded);
+        return Some(Some(brerror::json_error(
+            format!("duplicate field `{kstr}` at line {ln} column {col}").as_bytes(),
+        )));
+    }
+    let mut pos = json_skip_ws(bytes, key_end.saturating_add(1));
+    if byte_at(bytes, pos) != b':' {
+        return None;
+    }
+    pos = json_skip_ws(bytes, pos.saturating_add(1));
+    let val_start = pos;
+    let val_end = json_scan_value_end(bytes, val_start)?;
+    let val_raw = bytes.get(val_start..val_end.saturating_add(1)).unwrap_or(b"");
+    let (vln, vcol) = json_line_col_at(bytes, val_end);
+    if let Some(e) = check_metadata_field_val(&key_decoded, val_raw, vln, vcol) {
+        return Some(Some(e));
+    }
+    pos = json_skip_ws(bytes, val_end.saturating_add(1));
+    if byte_at(bytes, pos) == b',' {
+        pos = json_skip_ws(bytes, pos.saturating_add(1));
+    }
+    *i = pos;
+    Some(None)
+}
+
+/// Diagnoses `.beads/metadata.json` I/O, JSON syntax, duplicate field, and type errors matching `serde_json`.
+#[unconfined]
+#[partial]
+pub(crate) fn diagnose_metadata_err() -> Option<BrError> {
+    let path = canonical_beads_dir().join("metadata.json");
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(brerror::io_error(format!("{e}").as_bytes())),
+    };
+    if std::str::from_utf8(&bytes).is_err() {
+        return Some(brerror::io_error(b"stream did not contain valid UTF-8"));
+    }
+    if let Some(jerr) = crate::jsonlerr::validate_strict_json_err(&bytes) {
+        return Some(brerror::json_error(&jerr));
+    }
+    let mut i = json_skip_ws(&bytes, 0);
+    if byte_at(&bytes, i) != b'{' {
+        let (ln, col) = json_line_col_at(&bytes, i);
+        return Some(brerror::json_error(
+            format!("invalid type: {}, expected struct Metadata at line {ln} column {col}", json_val_desc(bytes.get(i..).unwrap_or(b""))).as_bytes(),
+        ));
+    }
+    i = json_skip_ws(&bytes, i.saturating_add(1));
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    while i < bytes.len() && byte_at(&bytes, i) != b'}' {
+        match scan_metadata_entry(&bytes, &mut i, &mut seen) {
+            Some(Some(e)) => return Some(e),
+            Some(None) => {}
+            None => break,
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn yaml_scalar_type_desc(tok: &[u8]) -> String {
+    let b0 = byte_at(tok, 0);
+    if b0 == b'[' {
+        return "sequence".to_string();
+    }
+    if b0 == b'{' {
+        return "map".to_string();
+    }
+    if tok == b"true" || tok == b"false" {
+        return format!("boolean `{}`", String::from_utf8_lossy(tok));
+    }
+    if b0 == b'"' || b0 == b'\'' {
+        let inner = unquote_yaml_key_str(tok);
+        return format!("string {inner:?}");
+    }
+    let is_int = {
+        let body = if b0 == b'-' || b0 == b'+' { tok.get(1..).unwrap_or(b"") } else { tok };
+        !body.is_empty() && body.iter().all(|&b| b'0' <= b && b <= b'9')
+    };
+    if is_int {
+        return format!("integer `{}`", String::from_utf8_lossy(tok));
+    }
+    format!("string {:?}", String::from_utf8_lossy(tok))
+}
+
+#[unconfined]
+#[partial]
+fn check_policy_top_line(line: &[u8], line_no: usize, policy_abs: &Path) -> Option<BrError> {
+    if line.is_empty() || byte_at(line, 0) == b' ' || byte_at(line, 0) == b'#' {
+        return None;
+    }
+    let c = find_yaml_colon_pos(line)?;
+    let key = write::trimmed(line.get(..c).unwrap_or(b""));
+    let after = line.get(c.saturating_add(1)..).unwrap_or(b"");
+    let mut ws = 0usize;
+    while ws < after.len() && byte_at(after, ws) == b' ' {
+        ws = ws.saturating_add(1);
+    }
+    let val_col = c.saturating_add(1).saturating_add(ws).saturating_add(1);
+    let val_tok = yaml_strip_comment_bytes(after.get(ws..).unwrap_or(b""));
+    if val_tok.is_empty() || val_tok == b"null" || val_tok == b"~" || byte_at(val_tok, 0) == b'{' {
+        return None;
+    }
+    if is_same(key, b"close_policy") {
+        let desc = yaml_scalar_type_desc(val_tok);
+        let msg = format!(
+            "failed to parse {}: close_policy: invalid type: {desc}, expected struct ClosePolicy at line {line_no} column {val_col}",
+            policy_abs.display()
+        );
+        return Some(brerror::config(msg.as_bytes()));
+    }
+    if is_same(key, b"workflow") {
+        let desc = yaml_scalar_type_desc(val_tok);
+        let msg = format!(
+            "failed to parse {}: workflow: invalid type: {desc}, expected struct Workflow at line {line_no} column {val_col}",
+            policy_abs.display()
+        );
+        return Some(brerror::config(msg.as_bytes()));
+    }
+    if is_same(key, b"allow_bypass") && val_tok != b"true" && val_tok != b"false" {
+        let desc = yaml_scalar_type_desc(val_tok);
+        let msg = format!(
+            "failed to parse {}: allow_bypass: invalid type: {desc}, expected a boolean at line {line_no} column {val_col}",
+            policy_abs.display()
+        );
+        return Some(brerror::config(msg.as_bytes()));
+    }
+    None
+}
+
+/// Diagnoses `.beads/policy.yaml` I/O, UTF-8, YAML syntax, and top-level schema errors matching `br` 0.7.6.
+#[unconfined]
+#[partial]
+pub(crate) fn diagnose_policy_err() -> Option<BrError> {
+    let policy_abs = canonical_beads_dir().join("policy.yaml");
+    if let Err(e) = fs::metadata(&policy_abs) {
+        if e.kind() == io::ErrorKind::NotFound {
+            return None;
+        }
+    }
+    let bytes = match fs::read(&policy_abs) {
+        Ok(b) => b,
+        Err(e) => return Some(brerror::io_error(format!("{e}").as_bytes())),
+    };
+    if std::str::from_utf8(&bytes).is_err() {
+        return Some(brerror::io_error(b"stream did not contain valid UTF-8"));
+    }
+    if let Some(yerr) = diagnose_yaml_bytes(&bytes) {
+        let msg = format!("failed to parse {}: {yerr}", policy_abs.display());
+        return Some(brerror::config(msg.as_bytes()));
+    }
+    let mut line_no = 0usize;
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        line_no = line_no.saturating_add(1);
+        let line = match raw_line.last() {
+            Some(&b'\r') => raw_line.get(..raw_line.len().saturating_sub(1)).unwrap_or(raw_line),
+            _ => raw_line,
+        };
+        if let Some(e) = check_policy_top_line(line, line_no, &policy_abs) {
+            return Some(e);
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_one_routes_file(routes_path: &Path) -> Option<BrError> {
+    if !routes_path.is_file() {
+        return None;
+    }
+    let bytes = match fs::read(routes_path) {
+        Ok(b) => b,
+        Err(e) => return Some(brerror::io_error(format!("{e}").as_bytes())),
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Some(brerror::io_error(b"stream did not contain valid UTF-8"));
+    };
+    let mut lnum = 0usize;
+    for raw_line in text.lines() {
+        lnum = lnum.saturating_add(1);
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(jerr) = crate::jsonlerr::validate_strict_json_err(raw_line.as_bytes()) {
+            let msg = format!(
+                "Invalid route at {}:{lnum}: {}",
+                routes_path.display(),
+                String::from_utf8_lossy(&jerr)
+            );
+            return Some(brerror::config(msg.as_bytes()));
+        }
+        let parts = beads_rattle::record::parts_of_line(raw_line.as_bytes());
+        if !beads_rattle::fields::has(b"prefix", &parts) {
+            let msg = format!(
+                "Invalid route at {}:{lnum}: missing field `prefix` at line 1 column {}",
+                routes_path.display(),
+                raw_line.len()
+            );
+            return Some(brerror::config(msg.as_bytes()));
+        }
+        if !beads_rattle::fields::has(b"path", &parts) {
+            let msg = format!(
+                "Invalid route at {}:{lnum}: missing field `path` at line 1 column {}",
+                routes_path.display(),
+                raw_line.len()
+            );
+            return Some(brerror::config(msg.as_bytes()));
+        }
+    }
+    None
+}
+
+/// Diagnoses local and town `.beads/routes.jsonl` I/O, UTF-8, and JSON route entry errors.
+#[unconfined]
+#[partial]
+pub(crate) fn diagnose_routes_err() -> Option<BrError> {
+    let local_beads = canonical_beads_dir();
+    if let Some(e) = diagnose_one_routes_file(&local_beads.join("routes.jsonl")) {
+        return Some(e);
+    }
+    if let Ok(mut cur) = env::current_dir() {
+        loop {
+            if cur.join("mayor").join("town.json").is_file() {
+                let tb = cur.join(".beads");
+                let tb_canon = fs::canonicalize(&tb).unwrap_or(tb);
+                if tb_canon != local_beads && tb_canon.is_dir() {
+                    if let Some(e) = diagnose_one_routes_file(&tb_canon.join("routes.jsonl")) {
+                        return Some(e);
+                    }
+                }
+                break;
+            }
+            if !cur.pop() {
+                break;
+            }
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_beads_jsonl_env_err(bdir_canon: &Path, start: &Path) -> Option<BrError> {
+    let raw = env::var("BEADS_JSONL").ok()?;
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(t);
+    let full = if p.is_absolute() { p } else { start.join(p) };
+    let check_target = if let Ok(c) = fs::canonicalize(&full) {
+        c
+    } else if let Some(parent) = full.parent() {
+        fs::canonicalize(parent)
+            .unwrap_or_else(|_| parent.to_path_buf())
+            .join(full.file_name().unwrap_or_default())
+    } else {
+        full.clone()
+    };
+    if !check_target.starts_with(bdir_canon) {
+        let msg = format!(
+            "{} is outside .beads; pass --allow-external-jsonl to authorize it",
+            path_descriptor(&full, "external-path")
+        );
+        return Some(brerror::config(msg.as_bytes()));
+    }
+    None
+}
+
+/// The leaf of a read's JSONL path (slice 67). Not `diagnose_jsonl_leaf_err` above: that one is sync's JSONL authority (slice 66), and
+/// says other words.
+#[unconfined]
+#[partial]
+fn diagnose_jsonl_path_leaf_err(bdir_canon: &Path, jpath: &str, is_plain: bool) -> Option<BrError> {
+    let abs_j = canonical_jsonl_path(jpath);
+    let sym = fs::symlink_metadata(&abs_j).ok()?;
+    if sym.file_type().is_symlink() {
+        if let Ok(canon_target) = fs::canonicalize(&abs_j) {
+            if !canon_target.starts_with(bdir_canon) {
+                let msg = format!(
+                    "Symlink '{}' points outside beads directory to '{}'",
+                    abs_j.display(),
+                    canon_target.display()
+                );
+                return Some(brerror::config(msg.as_bytes()));
+            }
+            let msg = format!("Path '{}' must be a regular file", abs_j.display());
+            return Some(brerror::config(msg.as_bytes()));
+        }
+        if is_plain {
+            let msg = format!(
+                "JSONL source leaf for {} must not be a symlink",
+                path_descriptor(&abs_j, "external-path")
+            );
+            return Some(brerror::config(msg.as_bytes()));
+        }
+    } else if !sym.file_type().is_file() {
+        let msg = format!("Path '{}' must be a regular file", abs_j.display());
+        return Some(brerror::config(msg.as_bytes()));
+    }
+    None
+}
+
+/// Diagnoses `BEADS_JSONL` external-path authorization and JSONL leaf path safety errors
+/// (`Path '...' must be a regular file`, `Symlink '...' points outside beads directory to '...'`,
+/// `JSONL source leaf for <external-path ...> must not be a symlink`).
+#[unconfined]
+#[partial]
+pub(crate) fn diagnose_jsonl_path_err(jpath: &str, start: &Path, is_plain: bool) -> Option<BrError> {
+    let bdir_canon = canonical_beads_dir();
+    if let Some(e) = diagnose_beads_jsonl_env_err(&bdir_canon, start) {
+        return Some(e);
+    }
+    diagnose_jsonl_path_leaf_err(&bdir_canon, jpath, is_plain)
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_config_files_err() -> Option<BrError> {
+    let mut cfg_paths: Vec<PathBuf> = Vec::new();
+    if let Some(home) = env::var_os("HOME") {
+        let hp = PathBuf::from(home);
+        cfg_paths.push(hp.join(".beads").join("config.yaml"));
+        let user_beads = hp.join(".config").join("beads").join("config.yaml");
+        if fs::metadata(&user_beads).is_ok() {
+            cfg_paths.push(user_beads);
+        } else {
+            cfg_paths.push(hp.join(".config").join("bd").join("config.yaml"));
+        }
+    }
+    cfg_paths.push(canonical_beads_dir().join("config.yaml"));
+    for cp in cfg_paths.iter() {
+        match fs::read(cp) {
+            Ok(bytes) => {
+                if std::str::from_utf8(&bytes).is_err() {
+                    return Some(brerror::io_error(b"stream did not contain valid UTF-8"));
+                }
+                if let Some(yerr) = diagnose_yaml_bytes(&bytes) {
+                    return Some(brerror::yaml_error(yerr.as_bytes()));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Some(brerror::io_error(format!("{e}").as_bytes())),
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_db_parent_err(start: &Path) -> Option<BrError> {
+    if let Ok(cache) = env::var("BEADS_CACHE_DIR") {
+        if !cache.is_empty() {
+            let cp = PathBuf::from(&cache);
+            let abs_dir = if cp.is_absolute() {
+                cp
+            } else {
+                env::current_dir().unwrap_or_else(|_| start.to_path_buf()).join(cp)
+            };
+            if !abs_dir.is_dir() {
+                let abs_db = abs_dir.join("beads.db");
+                let msg = format!(
+                    "Could not canonicalize database lock authority parent for {}: No such file or directory (os error 2)",
+                    path_descriptor(&abs_db, "database-authority")
+                );
+                return Some(brerror::config(msg.as_bytes()));
+            }
+        }
+    }
+    if let Ok(cfg) = setup::load_config(None) {
+        if let Some(raw_db) = cfg.db_override {
+            let p = PathBuf::from(&raw_db);
+            let abs_db = if p.is_absolute() { p } else { canonical_beads_dir().join(p) };
+            if let Some(parent) = abs_db.parent() {
+                if !parent.is_dir() {
+                    let msg = format!(
+                        "Could not canonicalize database lock authority parent for {}: No such file or directory (os error 2)",
+                        path_descriptor(&abs_db, "database-authority")
+                    );
+                    return Some(brerror::config(msg.as_bytes()));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_write_db_leaf_err(has_cli_db: bool, no_db: bool) -> Option<BrError> {
+    let db_name = if has_cli_db {
+        "beads.db".to_string()
+    } else {
+        setup::database_name().unwrap_or_else(|| "beads.db".to_string())
+    };
+    let db = canonical_db_path(&db_name);
+    let Ok(meta) = fs::symlink_metadata(&db) else {
+        return None;
+    };
+    if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+        return None;
+    }
+    if no_db {
+        let msg = format!(
+            "Refusing unsafe configured database leaf {}: expected a regular file, not a symlink or special file",
+            path_descriptor(&db, "database-authority")
+        );
+        return Some(brerror::config(msg.as_bytes()));
+    }
+    check_hidden_err(&db_name, true)
+}
+
+/// Centralized diagnosis for startup setup failures (`config.yaml` permissions/YAML, `metadata.json`,
+/// DB lock authority parent, non-regular `beads.db`, JSONL path safety, unusable `issue_prefix`).
+#[unconfined]
+#[partial]
+pub(crate) fn diagnose_setup_failure(
+    kind: setup::Kind,
+    start: &Path,
+    has_cli_db: bool,
+    no_db: bool,
+    check_prefix: bool,
+) -> Option<BrError> {
+    if let Some(e) = diagnose_config_files_err() {
+        return Some(e);
+    }
+    if let Some(e) = diagnose_metadata_err() {
+        return Some(e);
+    }
+    if !has_cli_db {
+        if let Some(e) = diagnose_db_parent_err(start) {
+            return Some(e);
+        }
+    }
+    if kind == setup::Kind::Write {
+        if let Some(e) = diagnose_write_db_leaf_err(has_cli_db, no_db) {
+            return Some(e);
+        }
+    }
+    let jpath = match setup::jsonl_path(start) {
+        Ok(p) => p,
+        Err(()) => setup::beads_path("issues.jsonl"),
+    };
+    if let Some(e) = diagnose_jsonl_path_err(&jpath, start, kind == setup::Kind::Plain) {
+        return Some(e);
+    }
+    if check_prefix {
+        if let Some(p) = setup::unusable_prefix() {
+            let msg = format!("issue_prefix {:?} contains no usable ASCII letters, digits, or separators", p);
+            return Some(brerror::config(msg.as_bytes()));
+        }
+    }
+    None
+}
+
+/// Reports a setup failure via `brerror::report`, falling back to `fallback`.
+#[unconfined]
+#[partial]
+pub(crate) fn report_setup_failure(
+    kind: setup::Kind,
+    start: &Path,
+    has_cli_db: bool,
+    no_db: bool,
+    check_prefix: bool,
+    fallback: &str,
+    json_mode: bool,
+) -> u8 {
+    match diagnose_setup_failure(kind, start, has_cli_db, no_db, check_prefix) {
+        Some(e) => brerror::report(&e, json_mode, false),
+        None => fail(fallback, 7),
+    }
+}
+
+/// Reports a `routes.jsonl` / `policy.yaml` failure via `brerror::report`, falling back to `fallback`.
+#[unconfined]
+#[partial]
+pub(crate) fn report_ruled_failure(by_id: bool, fallback: &str, json_mode: bool) -> u8 {
+    if by_id {
+        if let Some(e) = diagnose_routes_err() {
+            return brerror::report(&e, json_mode, false);
+        }
+    }
+    if let Some(e) = diagnose_policy_err() {
+        return brerror::report(&e, json_mode, false);
+    }
+    fail(fallback, 7)
 }

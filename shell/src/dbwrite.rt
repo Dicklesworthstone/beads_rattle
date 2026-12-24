@@ -550,15 +550,13 @@ pub fn dirty_ids_between(old_text: &[u8], new_text: &[u8], fallback_id: &[u8]) -
 
 // ---- 1. `sync --flush-only` (normal & --force, DISC-027 & DISC-059)
 
-fn has_expired_tombstone_in_jsonl(jsonl: &[u8], now_secs: u64, retention_days: Option<u64>) -> bool {
-    let Some(days) = retention_days else {
-        return false;
-    };
+fn first_expired_tombstone_id(jsonl: &[u8], now_secs: u64, retention_days: Option<u64>) -> Option<Vec<u8>> {
+    let days = retention_days?;
     if days == 0 {
-        return false;
+        return None;
     }
     let Ok(all) = beads_rattle::fast::read(jsonl) else {
-        return false;
+        return None;
     };
     let cutoff = now_secs.saturating_add(TO_1970).saturating_sub(days.saturating_mul(86400));
     let (mut rest, mut line_no) = (jsonl, 1usize);
@@ -572,12 +570,34 @@ fn has_expired_tombstone_in_jsonl(jsonl: &[u8], now_secs: u64, retention_days: O
             let del = text_in(b"deleted_at", &parts);
             if let Some(d) = date(del) {
                 if d.at < cutoff {
-                    return true;
+                    return Some(it.id.clone());
                 }
             }
         }
     }
-    false
+    None
+}
+
+#[unconfined]
+#[partial]
+fn report_base_write_err(fallback: &str, err_json: bool) -> u8 {
+    if let Some(err) = crate::doctordb::diagnose_base_leaf_err(false) {
+        return brerror::report(&err, err_json, false);
+    }
+    if store::is_folder_shut(setup::beads_dir()) {
+        return brerror::report(&brerror::io_error(b"Permission denied (os error 13)"), err_json, false);
+    }
+    fail(fallback, 7)
+}
+
+#[unconfined]
+#[partial]
+fn report_retention_conflict_err(id: &[u8], err_json: bool) -> u8 {
+    let msg = format!(
+        "Cannot apply retention during a clean flush: JSONL issue '{}' differs from the database; reconcile with `br sync --merge` before exporting",
+        String::from_utf8_lossy(id)
+    );
+    brerror::report(&brerror::sync_conflict(msg.as_bytes()), err_json, false)
 }
 
 /// Counts non-empty JSONL lines and collects their exact-case `"id"` values (matching `br`'s `analyze_jsonl_snapshot`).
@@ -604,12 +624,46 @@ fn analyze_jsonl_ids(jsonl: &[u8]) -> Option<(u64, HashSet<Vec<u8>>)> {
     Some((count, ids))
 }
 
+#[unconfined]
+#[partial]
+fn emit_flush_export(
+    json: bool,
+    quiet: bool,
+    no_color: bool,
+    policy_word: &[u8],
+    hash: &[u8],
+    issues: u64,
+    deps: u64,
+    labels: u64,
+    comments: u64,
+    cleared: u64,
+) -> u8 {
+    let Ok(out) = flush_export_answer(json, quiet, policy_word, hash, issues, deps, labels, comments, cleared) else {
+        return fail("error: no such --error-policy\n", 7);
+    };
+    let tty = crate::panels::tty_info(no_color);
+    if !json && !quiet && tty.is_rich {
+        return write_out(&beads_rattle::panels::sync_flush_rich(
+            tty.color_on,
+            tty.width,
+            hash,
+            issues,
+            deps,
+            labels,
+            comments,
+            cleared,
+        ));
+    }
+    write_out(&out)
+}
+
 /// Unified handler for `sync --flush-only` (both normal and `--force`).
 #[unconfined]
 #[partial]
 pub fn run_flush_only(
     json: bool,
     quiet: bool,
+    no_color: bool,
     no_db: bool,
     force: bool,
     wait: u64,
@@ -619,7 +673,7 @@ pub fn run_flush_only(
     derived_db: bool,
     jpath: &str,
 ) -> u8 {
-    run_flush_only_ex(json, quiet, no_db, force, false, wait, asked_now, policy_word, has_cli_db, derived_db, jpath)
+    run_flush_only_ex(json, quiet, no_color, no_db, force, false, wait, asked_now, policy_word, has_cli_db, derived_db, jpath)
 }
 
 /// Extended handler for `sync --flush-only` supporting `--manifest` (S59.3).
@@ -628,6 +682,7 @@ pub fn run_flush_only(
 pub fn run_flush_only_ex(
     json: bool,
     quiet: bool,
+    no_color: bool,
     no_db: bool,
     force: bool,
     manifest: bool,
@@ -638,26 +693,48 @@ pub fn run_flush_only_ex(
     derived_db: bool,
     jpath: &str,
 ) -> u8 {
+    if manifest && !json && !quiet && crate::panels::tty_info(no_color).is_rich {
+        return fail(
+            "error: br sync --flush-only --manifest prints a workspace path inside a rich panel (DISC-041): add --json or --no-color\n",
+            7,
+        );
+    }
     let torn_wal = jsonlerr::detect_torn_wal(no_db);
+    let err_json = json || matches!(crate::toon::env_format(), Some(crate::toon::Format::Json | crate::toon::Format::Toon));
+    let db_name = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
     let Some(workspace) = write::workspace_locked(wait) else {
-        return fail(LOCKED, 7);
+        return crate::doctordb::report_write_failure(LOCKED, db_name.as_str(), jpath, no_db, true, err_json);
     };
     if setup::is_set_up_otherwise_db(setup::Kind::Write, has_cli_db, derived_db, None) {
-        return fail(SET_UP_OTHERWISE, 7);
+        return crate::doctordb::report_sync_setup_err(SET_UP_OTHERWISE, no_db, jpath, err_json);
     }
     let Some(mut locks) = write::locked_at(workspace, wait, no_db, true, true, false, jpath) else {
-        return fail(LOCKED, 7);
+        return crate::doctordb::report_write_failure_ex(LOCKED, db_name.as_str(), jpath, no_db, true, err_json, asked_now, None);
     };
     if setup::is_link(jpath) || setup::is_jsonl_unusable(jpath) {
-        return fail(SET_UP_OTHERWISE, 7);
+        return crate::doctordb::report_sync_setup_err(SET_UP_OTHERWISE, no_db, jpath, err_json);
     }
     if setup::is_ruled(false) {
-        return fail(RULED, 7);
+        return crate::doctordb::report_sync_setup_err(RULED, no_db, jpath, err_json);
     }
     if locks.state.is_none() && setup::is_prefix_unusable() {
-        return fail(SET_UP_OTHERWISE, 7);
+        return crate::doctordb::report_prefix_unusable(SET_UP_OTHERWISE, err_json);
+    }
+    // Under --no-db, `br` hydrates the in-memory DB from issues.jsonl (checking conflict markers)
+    // before validating --error-policy.
+    if no_db {
+        if let Ok(Some(text)) = crate::file_there_at_io(jpath) {
+            if let Ok(markers) = jsonlerr::scan_conflict_markers(&text) {
+                if !markers.is_empty() {
+                    return brerror::report(&jsonlerr::conflict_markers_err(jpath, &markers), err_json, false);
+                }
+            }
+        }
     }
     // Validate --error-policy before inspecting files (matches br's ordering).
+    if let Some(err) = jsonlerr::validate_export_policy_err(policy_word) {
+        return brerror::report(&err, err_json, false);
+    }
     let Ok(noop_out) = beads_rattle::sync::flushed(json, quiet, policy_word) else {
         return fail("error: no such --error-policy\n", 7);
     };
@@ -672,7 +749,7 @@ pub fn run_flush_only_ex(
     };
     let file_opt = match crate::file_there_at_io(jpath) {
         Ok(f) => f,
-        Err(Some(io_err)) => return brerror::report(&jsonlerr::pinned_jsonl_open_err(jpath, &io_err), json, false),
+        Err(Some(io_err)) => return brerror::report(&jsonlerr::pinned_jsonl_open_err(jpath, &io_err), err_json, false),
         Err(None) => return fail(&format!("error: cannot read {jpath}\n"), 7),
     };
 
@@ -682,35 +759,49 @@ pub fn run_flush_only_ex(
         None => write::takes_file_at(&mut locks, wait, jpath),
     };
     if !file_lock_ok {
-        return fail(LOCKED, 7);
+        return crate::doctordb::report_write_failure(LOCKED, db_name.as_str(), jpath, no_db, true, err_json);
     }
 
     // Case A: Aged schema (v<13 or v13-18 with v19 deps PK) or duplicate-config rebuild — heal/rebuild v19 DB from JSONL!
     if let Some(state) = &locks.state {
         if state.olds.is_some() || state.is_replaced {
             let Some(text) = &file_opt else {
-                return fail("error: older schema or duplicate-config database cannot be healed without .beads/issues.jsonl\n", 7);
+                return crate::doctordb::report_write_failure(
+                    "error: older schema or duplicate-config database cannot be healed without .beads/issues.jsonl\n",
+                    db_name.as_str(),
+                    jpath,
+                    no_db,
+                    true,
+                    err_json,
+                );
             };
             if let Some(olds) = &state.olds {
                 if !store::old::is_carried(olds, text) {
-                    return fail("error: older schema database holds rows missing from .beads/issues.jsonl\n", 7);
+                    return crate::doctordb::report_write_failure(
+                        "error: older schema database holds rows missing from .beads/issues.jsonl\n",
+                        db_name.as_str(),
+                        jpath,
+                        no_db,
+                        true,
+                        err_json,
+                    );
                 }
             }
             if !force {
                 if let Some(err) = jsonlerr::diagnose_jsonl(text, jpath, false) {
                     if let Some((wl, has_shm)) = torn_wal {
-                        jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                        jsonlerr::emit_torn_wal_warning(wl, has_shm, at, err_json);
                     }
-                    return brerror::report(&err, json, false);
+                    return brerror::report(&err, err_json, false);
                 }
                 if let Some(err) = jsonlerr::ephemeral_stale_err(text) {
                     if let Some((wl, has_shm)) = torn_wal {
-                        jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                        jsonlerr::emit_torn_wal_warning(wl, has_shm, at, err_json);
                     }
-                    return brerror::report(&err, json, false);
+                    return brerror::report(&err, err_json, false);
                 }
-                if has_expired_tombstone_in_jsonl(text, at.seconds, retention) {
-                    return fail("error: cannot apply tombstone retention during a clean flush when JSONL differs from canonical DB\n", 7);
+                if let Some(bad_id) = first_expired_tombstone_id(text, at.seconds, retention) {
+                    return report_retention_conflict_err(&bad_id, err_json);
                 }
             }
             let mut fresh = sqlwrite::db_empty();
@@ -725,8 +816,11 @@ pub fn run_flush_only_ex(
                 let Some(exp) = sqlwrite::export_db_jsonl(&fresh, at.seconds, retention) else {
                     return fail("error: failed to export rebuilt database\n", 7);
                 };
-                if !write::back_up_at(at, text, jpath) || !write::replace_at(&exp.file, jpath) || !write::write_base(&exp.file, wait) {
+                if !write::back_up_at(at, text, jpath) || !write::replace_at(&exp.file, jpath) {
                     return fail("error: could not write exported files\n", 7);
+                }
+                if !write::write_base(&exp.file, wait) {
+                    return report_base_write_err("error: could not write exported files\n", err_json);
                 }
                 let _ = sqlwrite::finalize_flush(None, &exp.file, &now_db, cfg_prefix.as_deref());
                 if manifest {
@@ -735,15 +829,12 @@ pub fn run_flush_only_ex(
                     );
                 }
                 let hash = store::file_hash(&exp.file);
-                let Ok(out) = flush_export_answer(
-                    json, quiet, policy_word, &hash, exp.issues, exp.dependencies, exp.labels, exp.comments, 0,
-                ) else {
-                    return fail("error: no such --error-policy\n", 7);
-                };
-                return write_out(&out);
+                return emit_flush_export(
+                    json, quiet, no_color, policy_word, &hash, exp.issues, exp.dependencies, exp.labels, exp.comments, 0,
+                );
             }
             if !write::keep_base(text, wait) {
-                return fail("error: beads.base.jsonl can't be written\n", 7);
+                return report_base_write_err("error: beads.base.jsonl can't be written\n", err_json);
             }
             return write_out(&noop_out);
         }
@@ -767,16 +858,13 @@ pub fn run_flush_only_ex(
                 );
             }
             let hash = store::file_hash(b"");
-            let Ok(out) = flush_export_answer(json, quiet, policy_word, &hash, 0, 0, 0, 0, 0) else {
-                return fail("error: no such --error-policy\n", 7);
-            };
-            return write_out(&out);
+            return emit_flush_export(json, quiet, no_color, policy_word, &hash, 0, 0, 0, 0, 0);
         };
         if force {
             let exported = match beads_rattle::importing::export_file(text) {
                 Ok(e) => e,
                 Err(line_no) => {
-                    return jsonlerr::report_jsonl_err_mode(json, jpath, text, !no_db && locks.state.is_none(), line_no);
+                    return jsonlerr::report_jsonl_err_mode(err_json, jpath, text, !no_db && locks.state.is_none(), line_no);
                 }
             };
             if !write::back_up_at(at, text, jpath) || !write::replace_at(&exported.file, jpath) || !write::write_base(&exported.file, wait) {
@@ -792,22 +880,19 @@ pub fn run_flush_only_ex(
                 );
             }
             let hash = store::file_hash(&exported.file);
-            let Ok(out) = flush_export_answer(
-                json, quiet, policy_word, &hash, exported.issues, exported.dependencies, exported.labels, exported.comments, 0,
-            ) else {
-                return fail("error: no such --error-policy\n", 7);
-            };
-            return write_out(&out);
+            return emit_flush_export(
+                json, quiet, no_color, policy_word, &hash, exported.issues, exported.dependencies, exported.labels, exported.comments, 0,
+            );
         }
         // Non-force with existing issues.jsonl and no DB (or --no-db):
         if let Some(err) = jsonlerr::diagnose_jsonl(text, jpath, !no_db) {
-            return brerror::report(&err, json, false);
+            return brerror::report(&err, err_json, false);
         }
         if let Some(err) = jsonlerr::ephemeral_stale_err(text) {
-            return brerror::report(&err, json, false);
+            return brerror::report(&err, err_json, false);
         }
-        if has_expired_tombstone_in_jsonl(text, at.seconds, retention) {
-            return fail("error: cannot apply tombstone retention during a clean flush when JSONL differs from canonical DB\n", 7);
+        if let Some(bad_id) = first_expired_tombstone_id(text, at.seconds, retention) {
+            return report_retention_conflict_err(&bad_id, err_json);
         }
         if !no_db {
             let mut fresh = sqlwrite::db_empty();
@@ -816,14 +901,14 @@ pub fn run_flush_only_ex(
             }
         }
         if !write::keep_base(text, wait) {
-            return fail("error: beads.base.jsonl can't be written\n", 7);
+            return report_base_write_err("error: beads.base.jsonl can't be written\n", err_json);
         }
         return write_out(&noop_out);
     }
 
     // Case C: Existing schema-19 `beads.db`
     let Some(state) = locks.state.as_ref() else {
-        return fail(UNSURE, 7);
+        return crate::doctordb::report_write_failure(UNSURE, db_name.as_str(), jpath, no_db, true, err_json);
     };
     if store::is_strange(state) {
         return fail(UNSURE, 7);
@@ -833,16 +918,16 @@ pub fn run_flush_only_ex(
             match jsonlerr::scan_conflict_markers(text) {
                 Ok(markers) if !markers.is_empty() => {
                     if let Some((wl, has_shm)) = torn_wal {
-                        jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                        jsonlerr::emit_torn_wal_warning(wl, has_shm, at, err_json);
                     }
-                    return brerror::report(&jsonlerr::conflict_markers_err(jpath, &markers), json, false);
+                    return brerror::report(&jsonlerr::conflict_markers_err(jpath, &markers), err_json, false);
                 }
                 Ok(_) => {}
                 Err(io_err) => {
                     if let Some((wl, has_shm)) = torn_wal {
-                        jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                        jsonlerr::emit_torn_wal_warning(wl, has_shm, at, err_json);
                     }
-                    return brerror::report(&io_err, json, false);
+                    return brerror::report(&io_err, err_json, false);
                 }
             }
         }
@@ -868,9 +953,9 @@ pub fn run_flush_only_ex(
             Ok(found) => found,
             Err(err) => {
                 if let Some((wl, has_shm)) = torn_wal {
-                    jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                    jsonlerr::emit_torn_wal_warning(wl, has_shm, at, err_json);
                 }
-                return brerror::report(&err, json, false);
+                return brerror::report(&err, err_json, false);
             }
         };
         let mut jsonl_ids: HashSet<Vec<u8>> = HashSet::new();
@@ -880,9 +965,9 @@ pub fn run_flush_only_ex(
         let db_issue_rows = sqlwrite::db_rows(&db, "issues");
         if existing_count > 0 && db_issue_rows.is_empty() {
             if let Some((wl, has_shm)) = torn_wal {
-                jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                jsonlerr::emit_torn_wal_warning(wl, has_shm, at, err_json);
             }
-            return brerror::report(&jsonlerr::empty_db_export_err(existing_count), json, false);
+            return brerror::report(&jsonlerr::empty_db_export_err(existing_count), err_json, false);
         }
         if !jsonl_ids.is_empty() {
             let mut db_all_ids: HashSet<Vec<u8>> = HashSet::new();
@@ -900,11 +985,11 @@ pub fn run_flush_only_ex(
             if !missing_list.is_empty() {
                 missing_list.sort();
                 if let Some((wl, has_shm)) = torn_wal {
-                    jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                    jsonlerr::emit_torn_wal_warning(wl, has_shm, at, err_json);
                 }
                 return brerror::report(
                     &jsonlerr::stale_export_err(db_issue_rows.len() as u64, jsonl_ids_vec.len() as u64, &missing_list),
-                    json,
+                    err_json,
                     false,
                 );
             }
@@ -914,19 +999,19 @@ pub fn run_flush_only_ex(
             Some(sh) => {
                 if sh != fhash.as_slice() {
                     if let Some((wl, has_shm)) = torn_wal {
-                        jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                        jsonlerr::emit_torn_wal_warning(wl, has_shm, at, err_json);
                     }
                     let sh_s = String::from_utf8_lossy(sh);
                     let fh_s = String::from_utf8_lossy(&fhash);
-                    return brerror::report(&jsonlerr::noop_hash_mismatch_err(&sh_s, &fh_s), json, false);
+                    return brerror::report(&jsonlerr::noop_hash_mismatch_err(&sh_s, &fh_s), err_json, false);
                 }
             }
             None if existing_count == 0 && db_issue_rows.is_empty() => {}
             None => {
                 if let Some((wl, has_shm)) = torn_wal {
-                    jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                    jsonlerr::emit_torn_wal_warning(wl, has_shm, at, err_json);
                 }
-                return brerror::report(&jsonlerr::noop_hash_missing_err(), json, false);
+                return brerror::report(&jsonlerr::noop_hash_missing_err(), err_json, false);
             }
         }
         let mut retention_needed = false;
@@ -958,9 +1043,9 @@ pub fn run_flush_only_ex(
                 || (!fresh_empty && !store::is_receipted(state));
             if unverified && exp_hash != fhash {
                 if let Some((wl, has_shm)) = torn_wal {
-                    jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                    jsonlerr::emit_torn_wal_warning(wl, has_shm, at, err_json);
                 }
-                return brerror::report(&jsonlerr::unimported_jsonl_err(), json, false);
+                return brerror::report(&jsonlerr::unimported_jsonl_err(), err_json, false);
             }
         }
     }
@@ -968,7 +1053,7 @@ pub fn run_flush_only_ex(
     if !must_export {
         if let Some(text) = &file_opt {
             if !write::keep_base(text, wait) {
-                return fail("error: beads.base.jsonl can't be written\n", 7);
+                return report_base_write_err("error: beads.base.jsonl can't be written\n", err_json);
             }
         }
         return write_out(&noop_out);
@@ -983,9 +1068,9 @@ pub fn run_flush_only_ex(
                     Ok(found) => found,
                     Err(err) => {
                         if let Some((wl, has_shm)) = torn_wal {
-                            jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                            jsonlerr::emit_torn_wal_warning(wl, has_shm, at, err_json);
                         }
-                        return brerror::report(&err, json, false);
+                        return brerror::report(&err, err_json, false);
                     }
                 };
                 let db_issue_rows = sqlwrite::db_rows(&db, "issues");
@@ -1008,15 +1093,15 @@ pub fn run_flush_only_ex(
                 }
                 if !unknown_ids.is_empty() {
                     if let Some((wl, has_shm)) = torn_wal {
-                        jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                        jsonlerr::emit_torn_wal_warning(wl, has_shm, at, err_json);
                     }
-                    return brerror::report(&jsonlerr::collided_export_err(&unknown_ids), json, false);
+                    return brerror::report(&jsonlerr::collided_export_err(&unknown_ids), err_json, false);
                 }
                 if !fresh_empty {
                     if let Some((wl, has_shm)) = torn_wal {
-                        jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                        jsonlerr::emit_torn_wal_warning(wl, has_shm, at, err_json);
                     }
-                    return brerror::report(&jsonlerr::changed_jsonl_export_err(), json, false);
+                    return brerror::report(&jsonlerr::changed_jsonl_export_err(), err_json, false);
                 }
             }
             let unverified = (stored_h != Some(fhash.as_slice()) && !fresh_empty)
@@ -1024,9 +1109,9 @@ pub fn run_flush_only_ex(
                 || (!fresh_empty && !store::is_receipted(state));
             if unverified && exp_hash != fhash {
                 if let Some((wl, has_shm)) = torn_wal {
-                    jsonlerr::emit_torn_wal_warning(wl, has_shm, at, json);
+                    jsonlerr::emit_torn_wal_warning(wl, has_shm, at, err_json);
                 }
-                return brerror::report(&jsonlerr::unimported_jsonl_err(), json, false);
+                return brerror::report(&jsonlerr::unimported_jsonl_err(), err_json, false);
             }
         }
     }
@@ -1040,7 +1125,7 @@ pub fn run_flush_only_ex(
         return fail(&format!("error: could not write {jpath}\n"), 7);
     }
     if !write::write_base(&exp.file, wait) {
-        return fail("error: could not write .beads/beads.base.jsonl\n", 7);
+        return report_base_write_err("error: could not write .beads/beads.base.jsonl\n", err_json);
     }
     if !sqlwrite::finalize_flush(Some(state), &exp.file, &now_db, cfg_prefix.as_deref()) {
         return fail("error: could not update .beads/beads.db\n", 7);
@@ -1051,15 +1136,101 @@ pub fn run_flush_only_ex(
         );
     }
     let hash = store::file_hash(&exp.file);
-    let Ok(out) = flush_export_answer(
-        json, quiet, policy_word, &hash, exp.issues, exp.dependencies, exp.labels, exp.comments, exp.dirty_count,
-    ) else {
-        return fail("error: no such --error-policy\n", 7);
-    };
-    write_out(&out)
+    emit_flush_export(
+        json, quiet, no_color, policy_word, &hash, exp.issues, exp.dependencies, exp.labels, exp.comments, exp.dirty_count,
+    )
 }
 
 // ---- 2. `gate report` (DISC-043)
+
+#[unconfined]
+#[partial]
+fn gate_rule_applies(
+    rule: &GateRule,
+    from_s: &[u8],
+    to_s: &[u8],
+    gate: &[u8],
+    labels: &[Vec<u8>],
+    priority: u64,
+) -> bool {
+    if !is_same(&lowered(&rule.from_status), &lowered(from_s))
+        || !is_same(&lowered(&rule.to_status), &lowered(to_s))
+        || !is_same(&lowered(&rule.gate), &lowered(gate))
+    {
+        return false;
+    }
+    if let Some(ref need) = rule.need_label {
+        let mut has = false;
+        for l in labels.iter() {
+            if is_same(l, need) {
+                has = true;
+                break;
+            }
+        }
+        if !has {
+            return false;
+        }
+    }
+    if let Some(max_p) = rule.max_priority {
+        if priority > max_p {
+            return false;
+        }
+    }
+    true
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_gate_report_err(
+    from_s: &[u8],
+    req_to: &Option<Vec<u8>>,
+    gate: &[u8],
+    labels: &[Vec<u8>],
+    priority: u64,
+    rules: &[GateRule],
+) -> crate::brerror::BrError {
+    let gate_str = String::from_utf8_lossy(gate);
+    let from_str = String::from_utf8_lossy(from_s);
+    if let Some(req) = req_to {
+        let req_t = write::trimmed(req);
+        if req_t.is_empty() {
+            return crate::brerror::validation(b"to", b"--to must not be empty");
+        }
+        let req_str = String::from_utf8_lossy(req_t);
+        let msg = format!(
+            "workflow does not require gate '{gate_str}' for transition '{from_str} -> {req_str}'"
+        );
+        return crate::brerror::validation(b"to", msg.as_bytes());
+    }
+    let mut targets: std::collections::BTreeMap<Vec<u8>, String> = std::collections::BTreeMap::new();
+    for rule in rules.iter() {
+        if gate_rule_applies(rule, from_s, &rule.to_status, gate, labels, priority) {
+            let key = lowered(&rule.to_status);
+            if !targets.contains_key(&key) {
+                targets.insert(key, String::from_utf8_lossy(&rule.to_status).into_owned());
+            }
+        }
+    }
+    if targets.is_empty() {
+        let msg = format!(
+            "no configured transition from '{from_str}' requires gate '{gate_str}'; add a workflow.gates rule or pass a gate name required by the current workflow"
+        );
+        return crate::brerror::validation(b"to", msg.as_bytes());
+    }
+    let mut joined = String::new();
+    let mut first = true;
+    for (_, val) in targets.into_iter() {
+        if !first {
+            joined.push_str(", ");
+        }
+        first = false;
+        joined.push_str(&val);
+    }
+    let msg = format!(
+        "gate '{gate_str}' is required by multiple transitions from '{from_str}' ({joined}); pass --to <status> to select the intended target"
+    );
+    crate::brerror::validation(b"to", msg.as_bytes())
+}
 
 #[unconfined]
 #[partial]
@@ -1098,14 +1269,14 @@ pub fn run_gate_report(line: &Line) -> u8 {
     } else {
         return fail("error: --status must be pass or fail\n", 2);
     };
-    if !it.json && !it.quiet && (setup::is_in_another_format() || (setup::is_in_colors() && !has_no_color)) {
-        return fail("error: br prints TOON or colors here; add --json or --quiet\n", 7);
+    if !it.json && !it.quiet && setup::is_in_another_format() {
+        return fail("error: br prints TOON here; add --json or --quiet\n", 7);
     }
     let Some(raw_id) = it.ids.first() else {
         return fail(USAGE, 2);
     };
     let Some(target) = dbpath::enter(it.db.as_deref()) else {
-        return fail("error: no .beads/ here or in a folder above\n", 7);
+        return crate::doctordb::report_not_initialized_or_fail(it.db.as_deref(), it.no_db, it.err_json);
     };
     if !target.is_standard {
         return fail(SET_UP_OTHERWISE, 7);
@@ -1127,6 +1298,14 @@ pub fn run_gate_report(line: &Line) -> u8 {
     let Some(locks) = write::locked(workspace, wait, it.no_db, it.no_import, false, it.no_db) else {
         return fail(LOCKED, 7);
     };
+    let trimmed_gate = write::trimmed(&gate_arg);
+    let trimmed_prov = write::trimmed(&prov_arg);
+    if trimmed_gate.is_empty() {
+        return crate::report_for(line, &crate::brerror::validation(b"gate", b"--gate must not be empty"));
+    }
+    if trimmed_prov.is_empty() {
+        return crate::report_for(line, &crate::brerror::validation(b"provider", b"--provider must not be empty"));
+    }
     if store::is_no_file(".beads/issues.jsonl") || setup::is_prefix_unusable() {
         return fail(SET_UP_OTHERWISE, 7);
     }
@@ -1189,7 +1368,7 @@ pub fn run_gate_report(line: &Line) -> u8 {
         }
     }
     let Some(issue_id) = found_id else {
-        return fail("error: issue not found\n", 7);
+        return crate::report_for(line, &crate::brerror::issue_not_found(beads_rattle::tasks::trimmed(raw_id).as_slice()));
     };
     let mut labels: Vec<Vec<u8>> = Vec::new();
     for r in sqlwrite::db_rows(&db, "labels").iter() {
@@ -1205,7 +1384,10 @@ pub fn run_gate_report(line: &Line) -> u8 {
         &labels, found_priority, &rules,
     ) {
         Ok(r) => r,
-        Err(_) => return fail("error: gate report rejected by workflow.gates policy\n", 7),
+        Err(_) => {
+            let err = diagnose_gate_report_err(&found_status, &to_arg, trimmed_gate, &labels, found_priority, &rules);
+            return crate::report_for(line, &err);
+        }
     };
 
     let clean_note = match &note_arg {
@@ -1232,6 +1414,11 @@ pub fn run_gate_report(line: &Line) -> u8 {
         return fail("error: failed to write .beads/beads.db\n", 7);
     }
     write::touch(&lowered(&issue_id), bytes_of(&write::process_actor(bytes_of(&layer))));
+    let tty = crate::panels::tty_info(has_no_color);
+    if !it.json && !it.toon && !it.env_toon && !it.quiet && tty.is_rich {
+        let rich = beads_rattle::panels::upgrade_semantic_plain(tty.color_on, &reported.out);
+        return write_out(&rich);
+    }
     write_out(&reported.out)
 }
 
@@ -1258,14 +1445,17 @@ pub(crate) fn run_query_mutate(
         return fail(LOCKED, 7);
     };
     if it.no_db {
-        return fail("error: --no-db is not supported for query commands\n", 7);
+        return crate::report_for(
+            line,
+            &brerror::validation(
+                b"no_db",
+                b"--no-db is not supported for query commands because saved queries are stored only in the database",
+            ),
+        );
     }
     let Some(name_str) = line.words.first() else {
         return fail(USAGE, 2);
     };
-    if !it.json && !it.toon && !it.quiet && !has_no_color && setup::is_in_colors() {
-        return fail("error: br query prints a rich terminal panel here, and the port doesn't (DISC-114)\n", 7);
-    }
     let at = write::now(it.now);
     let Some(clock) = write::clock_of(at) else {
         return fail("error: the clock doesn't give a date\n", 7);
@@ -1290,7 +1480,7 @@ pub(crate) fn run_query_mutate(
                     let merged = match store::merge::source(st, Some(src), store::Use::Write, it.no_import) {
                         Some(store::merge::Source::File(_)) => src.to_vec(),
                         Some(store::merge::Source::Rows(text, _)) => text,
-                        None => return fail("error: cannot auto-import .beads/issues.jsonl\n", 7),
+                        None => return jsonlerr::report_jsonl_err(line, ".beads/issues.jsonl", src, false, 1),
                     };
                     if !sqlwrite::populate_from_jsonl(&mut db, &merged, &now_db, cfg_prefix.as_deref(), false) {
                         return jsonlerr::report_jsonl_err(line, ".beads/issues.jsonl", src, false, 1);
@@ -1326,7 +1516,12 @@ pub(crate) fn run_query_mutate(
     };
     let saved = match res {
         Ok(s) => s,
-        Err(_) => return fail("error: query validation failed (duplicate, missing, or invalid name/filters)\n", 7),
+        Err(_) => {
+            if let Some(e) = diagnose_query_mutate(is_save, name_str.as_bytes(), filters, &existing) {
+                return crate::report_for(line, &e);
+            }
+            return fail("error: query validation failed (duplicate, missing, or invalid name/filters)\n", 7);
+        }
     };
     if is_save {
         sqlwrite::db_set_config(&mut db, &saved.key, &saved.value);
@@ -1338,9 +1533,254 @@ pub(crate) fn run_query_mutate(
     }
     if it.toon {
         crate::toon::print_plain(&saved.out)
+    } else if !it.json && !it.env_toon && !it.quiet {
+        let tty = crate::panels::tty_info(has_no_color);
+        if tty.is_rich {
+            let name_bytes = saved.key.get(12..).unwrap_or(name_str.as_bytes());
+            let rich = if is_save {
+                beads_rattle::panels::query_save_rich(tty.color_on, tty.width, name_bytes, desc)
+            } else {
+                beads_rattle::panels::query_delete_rich(tty.color_on, tty.width, name_bytes)
+            };
+            write_out(&rich)
+        } else {
+            write_out(&saved.out)
+        }
     } else {
         write_out(&saved.out)
     }
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_query_mutate(
+    is_save: bool,
+    raw_name: &[u8],
+    filters: &SavedFilters,
+    existing: &[Named],
+) -> Option<crate::brerror::BrError> {
+    let trim_name = beads_rattle::tasks::trimmed(raw_name);
+    let mut full_key = b"saved_query:".to_vec();
+    full_key.extend_from_slice(&trim_name);
+    let exists = existing.iter().any(|r| is_same(&r.key, &full_key));
+    if !is_save {
+        if !exists {
+            return Some(crate::brerror::validation(
+                b"query",
+                &crate::brerror::cat(&[b"Query '", &trim_name, b"' not found"]),
+            ));
+        }
+        return None;
+    }
+    if trim_name.is_empty() {
+        return Some(crate::brerror::validation(b"name", b"Query name cannot be empty"));
+    }
+    if trim_name.iter().any(|&b| b == b':' || b == b'/') {
+        return Some(crate::brerror::validation(b"name", b"Query name cannot contain ':' or '/'"));
+    }
+    if exists {
+        return Some(crate::brerror::validation(
+            b"name",
+            &crate::brerror::cat(&[b"Query '", &trim_name, b"' already exists. Delete it first to replace."]),
+        ));
+    }
+    if let Err(e) = crate::parse_priority_filter_or_err(&filters.priority) {
+        return Some(e);
+    }
+    if let Some(sk) = &filters.sort {
+        let ok = is_same(sk, b"priority")
+            || is_same(sk, b"created_at")
+            || is_same(sk, b"updated_at")
+            || is_same(sk, b"title")
+            || is_same(sk, b"created")
+            || is_same(sk, b"updated");
+        if !ok {
+            return Some(crate::brerror::validation(
+                b"sort",
+                &crate::brerror::cat(&[b"invalid sort field '", sk, b"'"]),
+            ));
+        }
+    }
+    if let Some(min) = filters.priority_min {
+        if 4 < min {
+            return Some(crate::brerror::invalid_priority(format!("{}", min).as_bytes()));
+        }
+    }
+    if let Some(max) = filters.priority_max {
+        if 4 < max {
+            return Some(crate::brerror::invalid_priority(format!("{}", max).as_bytes()));
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_capacity_mutate(
+    action: u64,
+    clock: &Date,
+    issue_id: &[u8],
+    is_group: bool,
+    raw_name: &[u8],
+    raw_provider: &[u8],
+    raw_reason: &Option<Vec<u8>>,
+    expires_at: &Option<Date>,
+    pol: &CapPolicy,
+    existing: &Option<Exemption>,
+) -> Option<crate::brerror::BrError> {
+    let kind: &[u8] = if is_group { b"group" } else { b"status" };
+    let name_trim = beads_rattle::tasks::trimmed(raw_name);
+    let name_low = lowered(&name_trim);
+    if action == 2 {
+        let Some(ex) = existing else {
+            return Some(crate::brerror::validation(
+                b"capacity",
+                &crate::brerror::cat(&[b"no capacity exemption exists for ", issue_id, b" on ", kind, b" '", &name_low, b"'"]),
+            ));
+        };
+        if let Some(ended_act) = &ex.ended_action {
+            return Some(crate::brerror::validation(
+                b"capacity",
+                &crate::brerror::cat(&[
+                    b"capacity exemption for ",
+                    issue_id,
+                    b" on ",
+                    kind,
+                    b" '",
+                    &name_low,
+                    b"' is already ",
+                    ended_act,
+                ]),
+            ));
+        }
+        return None;
+    }
+    if action == 0 {
+        let blank_reason = match raw_reason {
+            Some(r) => is_blank(r),
+            None => true,
+        };
+        if blank_reason {
+            return Some(crate::brerror::validation(
+                b"reason",
+                b"a capacity exemption requires a non-empty --reason",
+            ));
+        }
+    }
+    if pol.providers.is_empty() {
+        return Some(crate::brerror::validation(
+            b"workflow.capacity.exemptions",
+            b"capacity exemptions are not enabled: list authorized providers under workflow.capacity.exemptions.providers in .beads/policy.yaml",
+        ));
+    }
+    let prov = beads_rattle::tasks::trimmed(raw_provider);
+    let prov_low = lowered(&prov);
+    let auth = !prov.is_empty() && pol.providers.iter().any(|p| is_same(&lowered(p), &prov_low));
+    if !auth {
+        let mut plist = Vec::new();
+        let mut idx = 0usize;
+        while let Some(p) = pol.providers.get(idx) {
+            if 0 < idx {
+                plist.extend_from_slice(b", ");
+            }
+            plist.extend_from_slice(p);
+            idx = idx.saturating_add(1);
+        }
+        return Some(crate::brerror::validation(
+            b"provider",
+            &crate::brerror::cat(&[
+                b"provider '",
+                &prov,
+                b"' is not authorized to manage capacity exemptions; authorized providers: ",
+                &plist,
+            ]),
+        ));
+    }
+    if name_low.is_empty() {
+        return Some(crate::brerror::validation(b"capacity", b"capacity name must not be empty"));
+    }
+    if !is_group {
+        let ok = pol.statuses.iter().any(|s| is_same(&lowered(s), &name_low));
+        if !ok {
+            return Some(crate::brerror::validation(
+                b"capacity",
+                &crate::brerror::cat(&[
+                    b"status '",
+                    &name_low,
+                    b"' has no configured capacity limit and is not observed by any admission rule; an exemption from it would have no effect",
+                ]),
+            ));
+        }
+    } else {
+        let ok = pol.groups.iter().any(|g| is_same(&lowered(g), &name_low));
+        if !ok {
+            return Some(crate::brerror::validation(
+                b"capacity",
+                &crate::brerror::cat(&[
+                    b"capacity group '",
+                    &name_low,
+                    b"' is not configured in workflow.capacity.groups",
+                ]),
+            ));
+        }
+    }
+    if pol.require_expiry && expires_at.is_none() {
+        return Some(crate::brerror::validation(
+            b"expires",
+            b"policy requires every capacity exemption to carry an expiration (workflow.capacity.exemptions.require_expiry)",
+        ));
+    }
+    if let Some(exp) = expires_at {
+        if !is_earlier(clock, exp) {
+            return Some(crate::brerror::validation(b"expires", b"capacity exemption expiry must be in the future"));
+        }
+        if let Some(max_ttl) = pol.max_ttl_seconds {
+            let lim_at = clock.at.saturating_add(max_ttl);
+            if lim_at < exp.at || (exp.at == lim_at && clock.nanos < exp.nanos) {
+                return Some(crate::brerror::validation(
+                    b"expires",
+                    format!(
+                        "capacity exemption expiry exceeds the policy maximum of {} seconds from now (workflow.capacity.exemptions.max_ttl_seconds)",
+                        max_ttl
+                    )
+                    .as_bytes(),
+                ));
+            }
+        }
+    }
+    if action == 1 {
+        let Some(ex) = existing else {
+            return Some(crate::brerror::validation(
+                b"capacity",
+                &crate::brerror::cat(&[
+                    b"no capacity exemption exists for ",
+                    issue_id,
+                    b" on ",
+                    kind,
+                    b" '",
+                    &name_low,
+                    b"'; grant one first",
+                ]),
+            ));
+        };
+        if let Some(ended_act) = &ex.ended_action {
+            return Some(crate::brerror::validation(
+                b"capacity",
+                &crate::brerror::cat(&[
+                    b"capacity exemption for ",
+                    issue_id,
+                    b" on ",
+                    kind,
+                    b" '",
+                    &name_low,
+                    b"' is ",
+                    ended_act,
+                    b"; grant a new exemption instead of renewing",
+                ]),
+            ));
+        }
+    }
+    None
 }
 
 // ---- 4. `capacity exempt` / `renew` / `revoke` (DISC-055)
@@ -1382,7 +1822,15 @@ pub(crate) fn run_capacity_mutate(
     let (is_group, cap_name) = match (status_opt, group_opt) {
         (Some(s), None) => (false, s),
         (None, Some(g)) => (true, g),
-        _ => return fail("error: pass exactly one of --status <name> or --group <name>\n", 7),
+        _ => {
+            return crate::report_for(
+                line,
+                &crate::brerror::validation(
+                    b"capacity",
+                    b"pass exactly one of --status <name> or --group <name> to identify the capacity",
+                ),
+            );
+        }
     };
     let at = write::now(it.now);
     let Some(clock) = write::clock_of(at) else {
@@ -1395,19 +1843,33 @@ pub(crate) fn run_capacity_mutate(
     let expires_date = if action == 2 {
         None
     } else {
+        let is_utc = crate::zone::is_utc();
         let cls = beads_rattle::auditing::expires_class(&clock, &expires_raw);
         if cls == 0 {
+            if let Some(ref raw) = expires_raw {
+                if let Err(err) = crate::changing::check_flexible_date(&clock, is_utc, raw, b"expires") {
+                    return crate::report_for(line, &err);
+                }
+            }
             return fail("error: invalid --expires timestamp\n", 7);
         }
-        if cls == 2 && !crate::zone::is_utc() {
-            return fail("error: local-time --expires requires UTC timezone (DISC-068)\n", 7);
-        }
+        // Slice 56 resolves a local date in the local zone (zone::resolve_local_date), where the base refused unless UTC (DISC-068);
+        // slice 66 answers a date that isn't one with br's error
         match &expires_raw {
             None => None,
             Some(raw) if is_blank(raw) => None,
-            Some(raw) => match beads_rattle::changing::flexible_date(&clock, crate::zone::is_utc(), raw) {
-                Some(d) => Some(d),
-                None => return fail("error: invalid --expires timestamp\n", 7),
+            Some(raw) => match crate::zone::resolve_local_date(clock.at, raw) {
+                Ok(Some(d)) => Some(d),
+                Ok(None) => match beads_rattle::changing::flexible_date(&clock, true, raw) {
+                    Some(d) => Some(d),
+                    None => {
+                        if let Err(err) = crate::changing::check_flexible_date(&clock, true, raw, b"expires") {
+                            return crate::report_for(line, &err);
+                        }
+                        return fail("error: invalid --expires timestamp\n", 7);
+                    }
+                },
+                Err(()) => return fail("error: local-time --expires could not resolve local timezone (DISC-068)\n", 7),
             },
         }
     };
@@ -1449,7 +1911,7 @@ pub(crate) fn run_capacity_mutate(
         }
     }
     let Some(issue_id) = found_id else {
-        return fail("error: issue not found\n", 7);
+        return crate::report_for(line, &crate::brerror::issue_not_found(beads_rattle::tasks::trimmed(raw_id).as_slice()));
     };
 
     // Find existing exemption row for (issue_id, kind, cap_name)
@@ -1503,7 +1965,28 @@ pub(crate) fn run_capacity_mutate(
                         None => true,
                     };
                     if expired {
-                        return fail("error: capacity exemption is expired\n", 7);
+                        let msg = if action == 1 {
+                            crate::brerror::cat(&[
+                                b"capacity exemption for ",
+                                &issue_id,
+                                b" on ",
+                                want_kind,
+                                b" '",
+                                &want_cap,
+                                b"' is expired; grant a new exemption instead of renewing",
+                            ])
+                        } else {
+                            crate::brerror::cat(&[
+                                b"capacity exemption for ",
+                                &issue_id,
+                                b" on ",
+                                want_kind,
+                                b" '",
+                                &want_cap,
+                                b"' is already expired",
+                            ])
+                        };
+                        return crate::report_for(line, &crate::brerror::validation(b"capacity", &msg));
                     }
                 }
             }
@@ -1515,11 +1998,24 @@ pub(crate) fn run_capacity_mutate(
         &expires_date, &actor, &pol, &existing_ex,
     ) {
         Ok(m) => m,
-        Err(_) => return fail("error: capacity exemption request rejected by policy or state\n", 7),
+        Err(_) => {
+            if let Some(e) = diagnose_capacity_mutate(
+                action,
+                &clock,
+                &issue_id,
+                is_group,
+                &cap_name,
+                &provider,
+                &reason,
+                &expires_date,
+                &pol,
+                &existing_ex,
+            ) {
+                return crate::report_for(line, &e);
+            }
+            return fail("error: capacity exemption request rejected by policy or state\n", 7);
+        }
     };
-    if !it.json && !it.toon && !it.quiet && !has_no_color && setup::is_in_colors() {
-        return fail("error: br prints rich terminal output here, and the port doesn't (DISC-054): add --json, --robot, or --no-color\n", 7);
-    }
     let action_u8 = if action == 0 { 0u8 } else if action == 1 { 1u8 } else { 2u8 };
     let db_prov: &[u8] = if action == 2 { write::trimmed(&provider) } else { &mutated.provider };
     sqlwrite::apply_capacity_exemption(
@@ -1538,6 +2034,11 @@ pub(crate) fn run_capacity_mutate(
         return fail("error: failed to write .beads/beads.db\n", 7);
     }
     write::touch(&lowered(&issue_id), bytes_of(&write::process_actor(bytes_of(&layer))));
+    let tty = crate::panels::tty_info(it.no_color || has_no_color);
+    if !it.json && !it.toon && !it.env_toon && !it.quiet && tty.is_rich {
+        let rich = beads_rattle::panels::upgrade_semantic_plain(tty.color_on, &mutated.out);
+        return write_out(&rich);
+    }
     if it.toon {
         return crate::toon::print_plain(&mutated.out);
     }
@@ -1548,7 +2049,38 @@ pub(crate) fn run_capacity_mutate(
 
 #[unconfined]
 #[partial]
-pub fn run_import_nodb_rename(json: bool, quiet: bool, prefix: &[u8], text: &[u8]) -> u8 {
+fn emit_import_recovery(json: bool, quiet: bool, no_color: bool, kept_count: u64) -> u8 {
+    let tty = crate::panels::tty_info(no_color);
+    if !json && !quiet && tty.is_rich {
+        let imp_json = import_recovery_answer(true, false, kept_count);
+        return write_out(&beads_rattle::panels::sync_import_rich(tty.color_on, tty.width, &imp_json));
+    }
+    write_out(&import_recovery_answer(json, quiet, kept_count))
+}
+
+#[unconfined]
+#[partial]
+fn emit_import_full(
+    json: bool,
+    quiet: bool,
+    no_color: bool,
+    created: u64,
+    updated: u64,
+    skipped: u64,
+    tomb_skipped: u64,
+    renames: &[Named],
+) -> u8 {
+    let tty = crate::panels::tty_info(no_color);
+    if !json && !quiet && tty.is_rich {
+        let imp_json = import_full_answer(true, false, created, updated, skipped, tomb_skipped, renames);
+        return write_out(&beads_rattle::panels::sync_import_rich(tty.color_on, tty.width, &imp_json));
+    }
+    write_out(&import_full_answer(json, quiet, created, updated, skipped, tomb_skipped, renames))
+}
+
+#[unconfined]
+#[partial]
+pub fn run_import_nodb_rename(json: bool, quiet: bool, no_color: bool, prefix: &[u8], text: &[u8]) -> u8 {
     let Ok(all) = beads_rattle::fast::read(text) else {
         return fail("error: cannot parse .beads/issues.jsonl\n", 7);
     };
@@ -1582,8 +2114,7 @@ pub fn run_import_nodb_rename(json: bool, quiet: bool, prefix: &[u8], text: &[u8
             renames.push(Named { key: it.id.clone(), text: new_id });
         }
     }
-    let out = import_full_answer(json, quiet, created, 0, skipped, 0, &renames);
-    write_out(&out)
+    emit_import_full(json, quiet, no_color, created, 0, skipped, 0, &renames)
 }
 
 /// Handles `sync --import-only` when writing/creating/updating `beads.db` on disk (DISC-059).
@@ -1593,20 +2124,22 @@ pub fn run_import_db_write(
     state_opt: Option<&store::State>,
     json: bool,
     quiet: bool,
+    no_color: bool,
     force: bool,
     rebuild: bool,
     rename_prefix: bool,
     text: &[u8],
     asked_now: Option<write::Moment>,
 ) -> u8 {
+    let err_json = json || matches!(crate::toon::env_format(), Some(crate::toon::Format::Json | crate::toon::Format::Toon));
     if has_mark(text) {
-        return fail("error: .beads/issues.jsonl contains conflict markers\n", 7);
+        return jsonlerr::report_jsonl_err_mode(err_json, ".beads/issues.jsonl", text, false, 1);
     }
     let Ok(seeds) = beads_rattle::importing::reconcile_seeds(text) else {
-        return fail("error: .beads/issues.jsonl is invalid or has duplicate external_ref\n", 7);
+        return jsonlerr::report_jsonl_err_mode(err_json, ".beads/issues.jsonl", text, false, 1);
     };
     let Ok(all) = beads_rattle::fast::read(text) else {
-        return fail("error: cannot parse .beads/issues.jsonl\n", 7);
+        return jsonlerr::report_jsonl_err_mode(err_json, ".beads/issues.jsonl", text, false, 1);
     };
     let at = write::now(asked_now);
     let Some(now_db) = write::stamp_of(at) else {
@@ -1632,7 +2165,7 @@ pub fn run_import_db_write(
         if !sqlwrite::db_save(&mut fresh, "beads.db") {
             return fail("error: failed to write .beads/beads.db\n", 7);
         }
-        return write_out(&import_recovery_answer(json, quiet, kept_count));
+        return emit_import_recovery(json, quiet, no_color, kept_count);
     }
 
     let Some(state) = state_opt else {
@@ -1673,7 +2206,7 @@ pub fn run_import_db_write(
         if !sqlwrite::db_save(&mut fresh, "beads.db") {
             return fail("error: failed to write .beads/beads.db\n", 7);
         }
-        return write_out(&import_recovery_answer(json, quiet, kept_count));
+        return emit_import_recovery(json, quiet, no_color, kept_count);
     }
 
     // Case 4: Unchecked witness (without --force/--rebuild) -> stamp witness; if hash & count match, report current!
@@ -1719,7 +2252,7 @@ pub fn run_import_db_write(
         if !sqlwrite::db_save(&mut fresh, "beads.db") {
             return fail("error: failed to write .beads/beads.db\n", 7);
         }
-        return write_out(&import_full_answer(json, quiet, kept_count, 0, wisp_count, 0, &[]));
+        return emit_import_full(json, quiet, no_color, kept_count, 0, wisp_count, 0, &[]);
     }
 
     // Case 6: Incremental DB import (match by external_ref / id / content_hash).
@@ -1811,7 +2344,7 @@ pub fn run_import_db_write(
     if !sqlwrite::db_save(&mut db, "beads.db") {
         return fail("error: failed to write .beads/beads.db\n", 7);
     }
-    write_out(&import_full_answer(json, quiet, created, updated, skipped, tomb_skipped, &[]))
+    emit_import_full(json, quiet, no_color, created, updated, skipped, tomb_skipped, &[])
 }
 
 /// Handles `sync --reconcile` (live apply, without `--dry-run`, text mode, DISC-059).
@@ -1824,45 +2357,48 @@ pub fn run_reconcile_apply(
     asked_now: Option<write::Moment>,
     db_arg: Option<&Path>,
 ) -> u8 {
+    let err_json = matches!(crate::toon::env_format(), Some(crate::toon::Format::Json | crate::toon::Format::Toon));
     let Some(target) = dbpath::enter(db_arg) else {
-        return fail("error: no .beads/ here or in a folder above\n", 7);
+        return crate::doctordb::report_not_initialized_or_fail(db_arg, no_db, err_json);
     };
     if !target.is_standard {
         return fail(SET_UP_OTHERWISE, 7);
     }
     if setup::is_unloadable_db(setup::Kind::Write, target.has_cli_db, target.derived_from_cli, None) {
-        return fail(SET_UP_OTHERWISE, 7);
+        return crate::doctordb::report_sync_setup_err(SET_UP_OTHERWISE, no_db, ".beads/issues.jsonl", err_json);
     }
     if !no_db && store::is_hidden("beads.db") {
-        return fail(SHUT, 7);
+        return crate::doctordb::report_write_failure(SHUT, "beads.db", ".beads/issues.jsonl", false, false, err_json);
     }
     let Some(workspace) = write::workspace_locked(wait) else {
-        return fail(LOCKED, 7);
+        return crate::doctordb::report_write_failure(LOCKED, "beads.db", ".beads/issues.jsonl", no_db, false, err_json);
     };
     if setup::is_set_up_otherwise_db(setup::Kind::Write, target.has_cli_db, target.derived_from_cli, None) {
-        return fail(SET_UP_OTHERWISE, 7);
+        return crate::doctordb::report_sync_setup_err(SET_UP_OTHERWISE, no_db, ".beads/issues.jsonl", err_json);
     }
     // `sync --reconcile` takes `.write.lock` + `.br-db-write-*` (NOT `.br-jsonl-write-*`!).
     let Some(locks) = write::locked(workspace, wait, no_db, true, false, true) else {
-        return fail(LOCKED, 7);
+        return crate::doctordb::report_write_failure(LOCKED, "beads.db", ".beads/issues.jsonl", no_db, false, err_json);
     };
     if store::is_no_file(".beads/issues.jsonl") {
-        return fail(SET_UP_OTHERWISE, 7);
+        return crate::doctordb::report_sync_setup_err(SET_UP_OTHERWISE, no_db, ".beads/issues.jsonl", err_json);
     }
     if setup::is_ruled(false) {
-        return fail(RULED, 7);
+        return crate::doctordb::report_sync_setup_err(RULED, no_db, ".beads/issues.jsonl", err_json);
     }
     let Ok(Some(text)) = file_there() else {
-        return fail("error: .beads/issues.jsonl is missing or cannot be read\n", 7);
+        let abs = crate::doctordb::canonical_jsonl_path(".beads/issues.jsonl");
+        let msg = format!("Cannot reconcile: JSONL file not found at {}", abs.display());
+        return brerror::report(&brerror::config(msg.as_bytes()), err_json, false);
     };
     if has_mark(&text) {
-        return fail("error: .beads/issues.jsonl contains conflict markers\n", 7);
+        return jsonlerr::report_jsonl_err_mode(err_json, ".beads/issues.jsonl", &text, false, 1);
     }
     let Ok(seeds) = beads_rattle::importing::reconcile_seeds(&text) else {
-        return fail("error: .beads/issues.jsonl is invalid or has duplicate external_ref\n", 7);
+        return jsonlerr::report_jsonl_err_mode(err_json, ".beads/issues.jsonl", &text, false, 1);
     };
     let Ok(all) = beads_rattle::fast::read(&text) else {
-        return fail("error: cannot parse .beads/issues.jsonl\n", 7);
+        return jsonlerr::report_jsonl_err_mode(err_json, ".beads/issues.jsonl", &text, false, 1);
     };
     let at = write::now(asked_now);
     let Some(now_db) = write::stamp_of(at) else {
@@ -2005,6 +2541,7 @@ pub fn run_reconcile_apply(
 pub fn run_merge(
     json: bool,
     quiet: bool,
+    no_color: bool,
     no_db: bool,
     force: bool,
     force_db: bool,
@@ -2045,7 +2582,8 @@ pub fn run_merge(
         None => write::takes_file(&mut locks, wait),
     };
     if !file_lock_ok {
-        return fail(LOCKED, 7);
+        let err_json = json || matches!(crate::toon::env_format(), Some(crate::toon::Format::Json | crate::toon::Format::Toon));
+        return crate::doctordb::report_write_failure(LOCKED, "beads.db", ".beads/issues.jsonl", no_db, true, err_json);
     }
     write::take_base_lock(wait);
     let at = write::now(asked_now);
@@ -2199,6 +2737,16 @@ pub fn run_merge(
         if !sqlwrite::db_save(&mut db, "beads.db") {
             return fail("error: failed to write .beads/beads.db\n", 7);
         }
+    }
+    let tty = crate::panels::tty_info(no_color);
+    if !json && !quiet && tty.is_rich {
+        return write_out(&beads_rattle::panels::sync_merge_rich(
+            tty.color_on,
+            tty.width,
+            final_exp.issues,
+            0,
+            &notes,
+        ));
     }
     let out = merge_answer(json, quiet, resolution, final_exp.issues, 0, &notes);
     write_out(&out)
@@ -2362,7 +2910,11 @@ pub fn run_doctor_undo(line: &Line, wait: u64, db_arg: Option<&Path>) -> u8 {
     if is_json || !dry_run {
         return fail("error: doctor undo live/json is not ported (DISC-070)\n", 7);
     }
+    let undo_err_json = is_json || matches!(crate::toon::env_format(), Some(crate::toon::Format::Json | crate::toon::Format::Toon));
     let Some(target) = dbpath::enter(db_arg) else {
+        if line.words.first().map(|s| s.as_str()) == Some("latest") && !Path::new(".doctor/runs").is_dir() {
+            return crate::brerror::report(&crate::brerror::internal(b"doctor: no runs found in .doctor/runs/"), undo_err_json, false);
+        }
         return fail("error: no .beads/ here or in a folder above\n", 7);
     };
     if !target.is_standard {
@@ -2371,14 +2923,14 @@ pub fn run_doctor_undo(line: &Line, wait: u64, db_arg: Option<&Path>) -> u8 {
     let Some(workspace) = write::workspace_locked(wait) else {
         return fail(LOCKED, 7);
     };
-    let _locks = write::locked(workspace, wait, true, true, false, true);
+    let _locks = write::locked_workspace_and_db(workspace, wait);
     let Some(req_id) = line.words.first() else {
         return fail(USAGE, 2);
     };
     let runs_root = Path::new(".doctor/runs");
     let run_id = if req_id == "latest" {
         let Ok(entries) = fs::read_dir(runs_root) else {
-            return fail("error: no runs found in .doctor/runs/\n", 7);
+            return crate::brerror::report(&crate::brerror::internal(b"doctor: no runs found in .doctor/runs/"), undo_err_json, false);
         };
         let mut names: Vec<String> = Vec::new();
         for entry in entries {
@@ -2393,7 +2945,7 @@ pub fn run_doctor_undo(line: &Line, wait: u64, db_arg: Option<&Path>) -> u8 {
         names.sort_unstable();
         match names.last() {
             Some(n) => n.clone(),
-            None => return fail("error: no runs found in .doctor/runs/\n", 7),
+            None => return crate::brerror::report(&crate::brerror::internal(b"doctor: no runs found in .doctor/runs/"), undo_err_json, false),
         }
     } else {
         if req_id.is_empty() || req_id.contains('/') || req_id.contains("..") {

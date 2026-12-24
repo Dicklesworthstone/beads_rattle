@@ -1,12 +1,14 @@
 //! `br dep list` and `br dep import` (S26.1-S26.3, S26.13-S26.17).
 
+use crate::brerror;
 use crate::line::{Key, Level, Line, More};
 use crate::toon::{self, Format};
 use crate::{
-    AHEAD, LOCKED, ODD_ACTOR, Opened, RULED, SET_UP_OTHERWISE, SHUT, USAGE, asked, bytes_of, fail, finished, is_db_hidden, issues,
-    refused, setup, store, write,
+    AHEAD, LOCKED, ODD_ACTOR, Opened, RULED, SET_UP_OTHERWISE, SHUT, USAGE, asked, bytes_of, dep_type_or_err, fail,
+    finished, is_db_hidden, issues, refused, report_for, serde_json_err, setup, stale_export_error, store, write,
 };
 use beads_rattle::links::Direction;
+use beads_rattle::text::{is_blank, is_same, lowered};
 use beads_rattle::{Date, Updated};
 use std::fs;
 use std::io::{self, Write as _};
@@ -82,12 +84,8 @@ where
             None => (false, outer_toon),
         }
     };
-    if !is_json && !is_toon && !it.quiet && !no_color && setup::is_in_colors() {
-        return fail(
-            "error: br prints this in colors to a terminal, and the port prints plain text: add --json, --no-color, or --quiet\n",
-            7,
-        );
-    }
+    let tty = crate::panels::tty_info(no_color);
+    let is_rich = !is_json && !is_toon && !it.quiet && tty.is_rich;
     let (text, _) = match issues(&it, setup::Kind::Read, store::Use::Read, true) {
         Ok(found) => found,
         Err(status) => return status,
@@ -95,16 +93,939 @@ where
     let Some(id) = it.ids.first() else {
         return fail(USAGE, 2);
     };
-    match dep_list(is_json || is_toon, dir, &kind_opt, id, &text) {
+    let dir_code = match dir {
+        Direction::Down => 0u64,
+        Direction::Up => 1u64,
+        Direction::Both => 2u64,
+    };
+    match dep_list(is_json || is_toon || is_rich, dir, &kind_opt, id, &text) {
         Ok(_) if it.quiet && !is_json && !is_toon => 0,
         Ok(out) if is_toon => toon::print(&out, has_stats),
-        Ok(out) => match io::stdout().write_all(&out) {
-            Ok(()) => 0,
-            Err(_) => 1,
-        },
-        Err(0) => fail("error: there is no such issue or dependency type. Ids have to be whole\n", 7),
+        Ok(out) => {
+            let bytes = if is_rich {
+                beads_rattle::panels::dep_list_rich(tty.color_on, tty.width, id, dir_code, &out)
+            } else {
+                out
+            };
+            match io::stdout().write_all(&bytes) {
+                Ok(()) => 0,
+                Err(_) => 1,
+            }
+        }
+        Err(0) => {
+            if let Some(e) = crate::changing::diagnose_show_id_err(&[id.clone()], &text, it.no_db) {
+                return report_for(line, &e);
+            }
+            if let Some(k) = &kind_opt {
+                if let Err(e) = crate::dep_type_or_err(k) {
+                    return report_for(line, &e);
+                }
+            }
+            fail("error: there is no such issue or dependency type. Ids have to be whole\n", 7)
+        }
         Err(at) => crate::jsonlerr::report_read_jsonl_err(line, ".beads/issues.jsonl", &text, it.no_db, true, at),
     }
+}
+
+#[derive(Clone, Drop)]
+struct ImpEdge {
+    issue_id: Vec<u8>,
+    depends_on_id: Vec<u8>,
+    dep_type: Vec<u8>,
+}
+
+#[derive(Drop)]
+struct ImpParser<'a> {
+    s: &'a [u8],
+    i: usize,
+    col: usize,
+}
+
+impl<'a> ImpParser<'a> {
+    #[unconfined]
+    #[partial]
+    fn peek(&self) -> Option<u8> {
+        self.s.get(self.i).copied()
+    }
+
+    #[unconfined]
+    #[partial]
+    fn next_ch(&mut self) -> Option<u8> {
+        let b = self.peek()?;
+        if b < 0x80 {
+            self.i = self.i.saturating_add(1);
+        } else {
+            let step = if b < 0xE0 { 2usize } else if b < 0xF0 { 3usize } else { 4usize };
+            self.i = self.i.saturating_add(step);
+            if self.i > self.s.len() {
+                self.i = self.s.len();
+            }
+        }
+        self.col = self.col.saturating_add(1);
+        Some(b)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+                let _ = self.next_ch();
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn read_str(&mut self) -> Option<Vec<u8>> {
+        self.skip_ws();
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        let _ = self.next_ch();
+        let mut out = Vec::new();
+        while let Some(b) = self.peek() {
+            if b == b'"' {
+                let _ = self.next_ch();
+                return Some(out);
+            }
+            if b == b'\\' {
+                let _ = self.next_ch();
+                let esc = self.next_ch()?;
+                match esc {
+                    b'"' => out.push(b'"'),
+                    b'\\' => out.push(b'\\'),
+                    b'/' => out.push(b'/'),
+                    b'b' => out.push(8),
+                    b'f' => out.push(12),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'u' => {
+                        let start = self.i;
+                        let mut k = 0usize;
+                        while k < 4 {
+                            let _ = self.next_ch();
+                            k = k.saturating_add(1);
+                        }
+                        if let Some(hex) = self.s.get(start..self.i) {
+                            let mut cp = 0u32;
+                            let mut ok = hex.len() == 4;
+                            for &hb in hex.iter() {
+                                let d = if b'0' <= hb && hb <= b'9' {
+                                    (hb - b'0') as u32
+                                } else if b'a' <= hb && hb <= b'f' {
+                                    (hb - b'a' + 10) as u32
+                                } else if b'A' <= hb && hb <= b'F' {
+                                    (hb - b'A' + 10) as u32
+                                } else {
+                                    ok = false;
+                                    0
+                                };
+                                cp = (cp << 4) | d;
+                            }
+                            if ok {
+                                if let Some(ch) = char::from_u32(cp) {
+                                    let mut buf = [0u8; 4];
+                                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                                }
+                            }
+                        }
+                    }
+                    other => out.push(other),
+                }
+            } else {
+                let start = self.i;
+                let _ = self.next_ch();
+                if let Some(sl) = self.s.get(start..self.i) {
+                    out.extend_from_slice(sl);
+                }
+            }
+        }
+        None
+    }
+
+    #[unconfined]
+    #[partial]
+    fn skip_val(&mut self) {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'"') => {
+                let _ = self.read_str();
+            }
+            Some(b'{') => {
+                let _ = self.next_ch();
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    let _ = self.next_ch();
+                    return;
+                }
+                loop {
+                    let _ = self.read_str();
+                    self.skip_ws();
+                    if self.peek() == Some(b':') {
+                        let _ = self.next_ch();
+                    }
+                    self.skip_val();
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => {
+                            let _ = self.next_ch();
+                        }
+                        Some(b'}') => {
+                            let _ = self.next_ch();
+                            return;
+                        }
+                        _ => return,
+                    }
+                }
+            }
+            Some(b'[') => {
+                let _ = self.next_ch();
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    let _ = self.next_ch();
+                    return;
+                }
+                loop {
+                    self.skip_val();
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => {
+                            let _ = self.next_ch();
+                        }
+                        Some(b']') => {
+                            let _ = self.next_ch();
+                            return;
+                        }
+                        _ => return,
+                    }
+                }
+            }
+            _ => {
+                while let Some(b) = self.peek() {
+                    if b == b',' || b == b'}' || b == b']' || b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+                        break;
+                    }
+                    let _ = self.next_ch();
+                }
+            }
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn read_opt_str(&mut self) -> Result<Option<Vec<u8>>, Vec<u8>> {
+        self.skip_ws();
+        if self.s.get(self.i..self.i.saturating_add(4)) == Some(b"null".as_slice()) {
+            let mut k = 0usize;
+            while k < 4 {
+                let _ = self.next_ch();
+                k = k.saturating_add(1);
+            }
+            return Ok(None);
+        }
+        if self.peek() == Some(b'"') {
+            if let Some(s) = self.read_str() {
+                return Ok(Some(s));
+            }
+        }
+        let kind = self.val_kind_and_skip();
+        Err(format!("invalid type: {}, expected a string at line 1 column {}", kind, self.col).into_bytes())
+    }
+
+    #[unconfined]
+    #[partial]
+    fn val_kind_and_skip(&mut self) -> &'static str {
+        self.skip_ws();
+        let kind = match self.peek() {
+            Some(b'n') => "null",
+            Some(b't') | Some(b'f') => "boolean",
+            Some(b'"') => "string",
+            Some(b'[') => "sequence",
+            Some(b'{') => "map",
+            _ => "number",
+        };
+        self.skip_val();
+        kind
+    }
+}
+
+#[derive(Drop)]
+struct ImpNested {
+    issue_id: Option<Vec<u8>>,
+    depends_on_id: Vec<u8>,
+    dep_type: Option<Vec<u8>>,
+}
+
+#[unconfined]
+#[partial]
+fn build_imp_edge(issue_id: &[u8], depends_on_id: &[u8], dep_type: Option<&[u8]>, line_no: usize) -> Result<ImpEdge, brerror::BrError> {
+    let iid = beads_rattle::tasks::trimmed(issue_id);
+    let did = beads_rattle::tasks::trimmed(depends_on_id);
+    if iid.is_empty() || did.is_empty() {
+        return Err(brerror::validation(
+            b"jsonl",
+            format!("dependency JSONL line {} contains an empty issue id", line_no).as_bytes(),
+        ));
+    }
+    let dt_raw = match dep_type {
+        Some(t) => beads_rattle::tasks::trimmed(t),
+        None => b"blocks".to_vec(),
+    };
+    let canon = match dep_type_or_err(&dt_raw) {
+        Ok(c) => c,
+        Err(e) => {
+            return Err(brerror::with_context(
+                format!("dependency JSONL line {} has an invalid type", line_no).as_bytes(),
+                &e,
+            ));
+        }
+    };
+    Ok(ImpEdge { issue_id: iid, depends_on_id: did, dep_type: canon.to_vec() })
+}
+
+#[unconfined]
+#[partial]
+fn parse_imp_line(raw_line: &[u8], line_no: usize) -> Result<Vec<ImpEdge>, brerror::BrError> {
+    if let Some(jerr) = serde_json_err(raw_line) {
+        return Err(brerror::validation(
+            b"jsonl",
+            &brerror::cat(&[format!("invalid dependency JSONL at line {}: ", line_no).as_bytes(), &jerr]),
+        ));
+    }
+    let mut p = ImpParser { s: raw_line, i: 0, col: 0 };
+    p.skip_ws();
+    if p.peek() != Some(b'{') {
+        let kind = p.val_kind_and_skip();
+        return Err(brerror::validation(
+            b"jsonl",
+            format!("invalid dependency JSONL at line {}: invalid type: {}, expected struct DepImportLine at line 1 column {}", line_no, kind, p.col).as_bytes(),
+        ));
+    }
+    let _ = p.next_ch();
+    let mut id: Option<Vec<u8>> = None;
+    let mut issue_id: Option<Vec<u8>> = None;
+    let mut depends_on_id: Option<Vec<u8>> = None;
+    let mut dep_type: Option<Vec<u8>> = None;
+    let mut seen_type = false;
+    let mut nested: Vec<ImpNested> = Vec::new();
+    p.skip_ws();
+    if p.peek() != Some(b'}') {
+        loop {
+            let Some(key) = p.read_str() else {
+                break;
+            };
+            let key_end_col = p.col;
+            p.skip_ws();
+            if p.peek() == Some(b':') {
+                let _ = p.next_ch();
+            }
+            if is_same(&key, b"id") {
+                match p.read_opt_str() {
+                    Ok(v) => id = v,
+                    Err(e) => return Err(brerror::validation(b"jsonl", &brerror::cat(&[format!("invalid dependency JSONL at line {}: ", line_no).as_bytes(), &e]))),
+                }
+            } else if is_same(&key, b"issue_id") {
+                match p.read_opt_str() {
+                    Ok(v) => issue_id = v,
+                    Err(e) => return Err(brerror::validation(b"jsonl", &brerror::cat(&[format!("invalid dependency JSONL at line {}: ", line_no).as_bytes(), &e]))),
+                }
+            } else if is_same(&key, b"depends_on_id") {
+                match p.read_opt_str() {
+                    Ok(v) => depends_on_id = v,
+                    Err(e) => return Err(brerror::validation(b"jsonl", &brerror::cat(&[format!("invalid dependency JSONL at line {}: ", line_no).as_bytes(), &e]))),
+                }
+            } else if is_same(&key, b"type") || is_same(&key, b"dep_type") {
+                if seen_type {
+                    return Err(brerror::validation(
+                        b"jsonl",
+                        format!("invalid dependency JSONL at line {}: duplicate field `type` at line 1 column {}", line_no, key_end_col).as_bytes(),
+                    ));
+                }
+                seen_type = true;
+                match p.read_opt_str() {
+                    Ok(v) => dep_type = v,
+                    Err(e) => return Err(brerror::validation(b"jsonl", &brerror::cat(&[format!("invalid dependency JSONL at line {}: ", line_no).as_bytes(), &e]))),
+                }
+            } else if is_same(&key, b"dependencies") {
+                p.skip_ws();
+                if p.peek() != Some(b'[') {
+                    let kind = p.val_kind_and_skip();
+                    return Err(brerror::validation(
+                        b"jsonl",
+                        format!("invalid dependency JSONL at line {}: invalid type: {}, expected a sequence at line 1 column {}", line_no, kind, p.col).as_bytes(),
+                    ));
+                }
+                let _ = p.next_ch();
+                p.skip_ws();
+                if p.peek() == Some(b']') {
+                    let _ = p.next_ch();
+                } else {
+                    loop {
+                        p.skip_ws();
+                        if p.peek() != Some(b'{') {
+                            let kind = p.val_kind_and_skip();
+                            return Err(brerror::validation(
+                                b"jsonl",
+                                format!("invalid dependency JSONL at line {}: invalid type: {}, expected struct DepImportNestedDependency at line 1 column {}", line_no, kind, p.col).as_bytes(),
+                            ));
+                        }
+                        let _ = p.next_ch();
+                        let mut n_iid: Option<Vec<u8>> = None;
+                        let mut n_did: Option<Vec<u8>> = None;
+                        let mut n_type: Option<Vec<u8>> = None;
+                        let mut n_seen_type = false;
+                        p.skip_ws();
+                        if p.peek() != Some(b'}') {
+                            loop {
+                                let Some(nk) = p.read_str() else {
+                                    break;
+                                };
+                                let nk_col = p.col;
+                                p.skip_ws();
+                                if p.peek() == Some(b':') {
+                                    let _ = p.next_ch();
+                                }
+                                if is_same(&nk, b"issue_id") {
+                                    match p.read_opt_str() {
+                                        Ok(v) => n_iid = v,
+                                        Err(e) => return Err(brerror::validation(b"jsonl", &brerror::cat(&[format!("invalid dependency JSONL at line {}: ", line_no).as_bytes(), &e]))),
+                                    }
+                                } else if is_same(&nk, b"depends_on_id") {
+                                    match p.read_opt_str() {
+                                        Ok(Some(v)) => n_did = Some(v),
+                                        Ok(None) => return Err(brerror::validation(b"jsonl", format!("invalid dependency JSONL at line {}: invalid type: null, expected a string at line 1 column {}", line_no, p.col).as_bytes())),
+                                        Err(e) => return Err(brerror::validation(b"jsonl", &brerror::cat(&[format!("invalid dependency JSONL at line {}: ", line_no).as_bytes(), &e]))),
+                                    }
+                                } else if is_same(&nk, b"type") || is_same(&nk, b"dep_type") {
+                                    if n_seen_type {
+                                        return Err(brerror::validation(
+                                            b"jsonl",
+                                            format!("invalid dependency JSONL at line {}: duplicate field `type` at line 1 column {}", line_no, nk_col).as_bytes(),
+                                        ));
+                                    }
+                                    n_seen_type = true;
+                                    match p.read_opt_str() {
+                                        Ok(v) => n_type = v,
+                                        Err(e) => return Err(brerror::validation(b"jsonl", &brerror::cat(&[format!("invalid dependency JSONL at line {}: ", line_no).as_bytes(), &e]))),
+                                    }
+                                } else {
+                                    p.skip_val();
+                                }
+                                p.skip_ws();
+                                if p.peek() == Some(b',') {
+                                    let _ = p.next_ch();
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        if p.peek() == Some(b'}') {
+                            let _ = p.next_ch();
+                        }
+                        let Some(did) = n_did else {
+                            return Err(brerror::validation(
+                                b"jsonl",
+                                format!("invalid dependency JSONL at line {}: missing field `depends_on_id` at line 1 column {}", line_no, p.col).as_bytes(),
+                            ));
+                        };
+                        nested.push(ImpNested { issue_id: n_iid, depends_on_id: did, dep_type: n_type });
+                        p.skip_ws();
+                        if p.peek() == Some(b',') {
+                            let _ = p.next_ch();
+                        } else {
+                            break;
+                        }
+                    }
+                    if p.peek() == Some(b']') {
+                        let _ = p.next_ch();
+                    }
+                }
+            } else {
+                p.skip_val();
+            }
+            p.skip_ws();
+            if p.peek() == Some(b',') {
+                let _ = p.next_ch();
+            } else {
+                break;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let (Some(iid), Some(did)) = (&issue_id, &depends_on_id) {
+        out.push(build_imp_edge(iid, did, dep_type.as_deref(), line_no)?);
+    }
+    if !nested.is_empty() {
+        let parent_owner = match (&id, &issue_id) {
+            (Some(x), _) => x.as_slice(),
+            (None, Some(x)) => x.as_slice(),
+            (None, None) => {
+                return Err(brerror::validation(
+                    b"issue_id",
+                    format!("dependency JSONL line {} has a dependencies array but no id or issue_id", line_no).as_bytes(),
+                ));
+            }
+        };
+        for dep in nested.iter() {
+            let iid = match &dep.issue_id {
+                Some(x) => x.as_slice(),
+                None => parent_owner,
+            };
+            out.push(build_imp_edge(iid, &dep.depends_on_id, dep.dep_type.as_deref(), line_no)?);
+        }
+    }
+    if out.is_empty() && id.is_none() {
+        return Err(brerror::validation(
+            b"jsonl",
+            format!("dependency JSONL line {} must contain either issue_id + depends_on_id or an issue record with dependencies", line_no).as_bytes(),
+        ));
+    }
+    Ok(out)
+}
+
+#[unconfined]
+#[partial]
+fn graph_node_idx(nodes: &[String], target: &str) -> Option<usize> {
+    let mut i = 0usize;
+    while let Some(n) = nodes.get(i) {
+        if n.as_str() == target {
+            return Some(i);
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn find_cycle_witness_br(edges: &[(String, String)]) -> Option<Vec<String>> {
+    let mut nodes: Vec<String> = Vec::new();
+    for (u, v) in edges.iter() {
+        if !nodes.iter().any(|x| x == u) {
+            nodes.push(u.clone());
+        }
+        if !nodes.iter().any(|x| x == v) {
+            nodes.push(v.clone());
+        }
+    }
+    nodes.sort();
+    let n = nodes.len();
+    let mut adj: Vec<Vec<usize>> = Vec::new();
+    let mut rev: Vec<Vec<usize>> = Vec::new();
+    let mut k = 0usize;
+    while k < n {
+        adj.push(Vec::new());
+        rev.push(Vec::new());
+        k = k.saturating_add(1);
+    }
+    for (u, v) in edges.iter() {
+        if let (Some(ui), Some(vi)) = (graph_node_idx(&nodes, u), graph_node_idx(&nodes, v)) {
+            if let Some(a) = adj.get_mut(ui) {
+                if !a.contains(&vi) {
+                    a.push(vi);
+                }
+            }
+        }
+    }
+    let mut u = 0usize;
+    while u < n {
+        if let Some(a) = adj.get_mut(u) {
+            a.sort();
+        }
+        if let Some(a) = adj.get(u) {
+            let mut j = 0usize;
+            while let Some(&v) = a.get(j) {
+                if let Some(r) = rev.get_mut(v) {
+                    r.push(u);
+                }
+                j = j.saturating_add(1);
+            }
+        }
+        u = u.saturating_add(1);
+    }
+    let mut v = 0usize;
+    while v < n {
+        if let Some(r) = rev.get_mut(v) {
+            r.sort();
+        }
+        v = v.saturating_add(1);
+    }
+
+    // Kosaraju finish order (`push_cycle_graph_finish_order`)
+    let mut visited: Vec<bool> = Vec::new();
+    let mut z = 0usize;
+    while z < n {
+        visited.push(false);
+        z = z.saturating_add(1);
+    }
+    let mut finish: Vec<usize> = Vec::new();
+    let mut start = 0usize;
+    while start < n {
+        if visited.get(start).copied().unwrap_or(true) {
+            start = start.saturating_add(1);
+            continue;
+        }
+        let mut stack: Vec<(usize, bool)> = vec![(start, false)];
+        while let Some((node, expanded)) = stack.pop() {
+            if expanded {
+                finish.push(node);
+                continue;
+            }
+            if visited.get(node).copied().unwrap_or(true) {
+                continue;
+            }
+            if let Some(slot) = visited.get_mut(node) {
+                *slot = true;
+            }
+            stack.push((node, true));
+            if let Some(nbrs) = adj.get(node) {
+                let mut idx = nbrs.len();
+                while 0 < idx {
+                    idx = idx.saturating_sub(1);
+                    if let Some(&nb) = nbrs.get(idx) {
+                        if !visited.get(nb).copied().unwrap_or(true) {
+                            stack.push((nb, false));
+                        }
+                    }
+                }
+            }
+        }
+        start = start.saturating_add(1);
+    }
+
+    // Reverse graph components
+    let mut assigned: Vec<bool> = Vec::new();
+    let mut z2 = 0usize;
+    while z2 < n {
+        assigned.push(false);
+        z2 = z2.saturating_add(1);
+    }
+    let mut cycles: Vec<Vec<String>> = Vec::new();
+    let mut fi = finish.len();
+    while 0 < fi {
+        fi = fi.saturating_sub(1);
+        let Some(&node) = finish.get(fi) else {
+            continue;
+        };
+        if assigned.get(node).copied().unwrap_or(true) {
+            continue;
+        }
+        let mut comp: Vec<usize> = Vec::new();
+        let mut stack: Vec<usize> = vec![node];
+        while let Some(cur) = stack.pop() {
+            if assigned.get(cur).copied().unwrap_or(true) {
+                continue;
+            }
+            if let Some(slot) = assigned.get_mut(cur) {
+                *slot = true;
+            }
+            comp.push(cur);
+            if let Some(rnbrs) = rev.get(cur) {
+                let mut idx = rnbrs.len();
+                while 0 < idx {
+                    idx = idx.saturating_sub(1);
+                    if let Some(&nb) = rnbrs.get(idx) {
+                        if !assigned.get(nb).copied().unwrap_or(true) {
+                            stack.push(nb);
+                        }
+                    }
+                }
+            }
+        }
+        comp.sort();
+        if comp.len() == 1 {
+            if let Some(&only) = comp.first() {
+                if adj.get(only).is_some_and(|a| a.contains(&only)) {
+                    if let Some(name) = nodes.get(only) {
+                        cycles.push(vec![name.clone(), name.clone()]);
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(&cstart) = comp.first() else {
+            continue;
+        };
+        if let Some(nbrs) = adj.get(cstart) {
+            let mut ni = 0usize;
+            while let Some(&nb) = nbrs.get(ni) {
+                ni = ni.saturating_add(1);
+                if nb == cstart || !comp.contains(&nb) {
+                    continue;
+                }
+                // `find_cycle_graph_path`
+                let mut pvis: Vec<bool> = Vec::new();
+                let mut pz = 0usize;
+                while pz < n {
+                    pvis.push(false);
+                    pz = pz.saturating_add(1);
+                }
+                let mut pstack: Vec<(usize, Vec<usize>)> = vec![(nb, vec![nb])];
+                let mut found: Option<Vec<usize>> = None;
+                while let Some((cur, path)) = pstack.pop() {
+                    if cur == cstart {
+                        found = Some(path);
+                        break;
+                    }
+                    if pvis.get(cur).copied().unwrap_or(true) {
+                        continue;
+                    }
+                    if let Some(slot) = pvis.get_mut(cur) {
+                        *slot = true;
+                    }
+                    if let Some(cnbrs) = adj.get(cur) {
+                        let mut cj = cnbrs.len();
+                        while 0 < cj {
+                            cj = cj.saturating_sub(1);
+                            if let Some(&cnb) = cnbrs.get(cj) {
+                                if comp.contains(&cnb) && !pvis.get(cnb).copied().unwrap_or(true) {
+                                    let mut next = path.clone();
+                                    next.push(cnb);
+                                    pstack.push((cnb, next));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(path) = found {
+                    let mut cyc: Vec<String> = Vec::new();
+                    if let Some(s) = nodes.get(cstart) {
+                        cyc.push(s.clone());
+                    }
+                    for &pidx in path.iter() {
+                        if let Some(s) = nodes.get(pidx) {
+                            cyc.push(s.clone());
+                        }
+                    }
+                    cycles.push(cyc);
+                    break;
+                }
+            }
+        }
+    }
+    cycles.sort();
+    cycles.into_iter().next()
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn find_cycle_witness_pairs(issues_text: &[u8], pairs: &[(Vec<u8>, Vec<u8>)]) -> Option<Vec<String>> {
+    let mut graph_edges: Vec<(String, String)> = Vec::new();
+    if let Ok(all) = beads_rattle::fast::read(issues_text) {
+        let kept = beads_rattle::issues::kept(all);
+        for iss in kept.iter() {
+            let from_s = String::from_utf8_lossy(&iss.id).into_owned();
+            for e in iss.edges.iter() {
+                let to_s = String::from_utf8_lossy(&e.target).into_owned();
+                if e.parent {
+                    graph_edges.push((to_s, from_s.clone()));
+                } else {
+                    graph_edges.push((from_s.clone(), to_s));
+                }
+            }
+        }
+    }
+    for (from, to) in pairs.iter() {
+        graph_edges.push((
+            String::from_utf8_lossy(from).into_owned(),
+            String::from_utf8_lossy(to).into_owned(),
+        ));
+    }
+    find_cycle_witness_br(&graph_edges)
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_dep_import(path_str: &str, edges_text: &[u8], issues_text: &[u8]) -> Option<brerror::BrError> {
+    let mut deps: Vec<ImpEdge> = Vec::new();
+    let mut line_no = 0usize;
+    for raw_line in edges_text.split(|&b| b == b'\n') {
+        line_no = line_no.saturating_add(1);
+        let stripped = match raw_line.last() {
+            Some(&b'\r') => raw_line.get(..raw_line.len().saturating_sub(1)).unwrap_or(raw_line),
+            _ => raw_line,
+        };
+        if is_blank(stripped) {
+            continue;
+        }
+        match parse_imp_line(stripped, line_no) {
+            Ok(mut more) => deps.append(&mut more),
+            Err(e) => return Some(e),
+        }
+    }
+    if deps.is_empty() {
+        return Some(brerror::validation(
+            b"path",
+            format!("dependency import file '{}' did not contain any dependency edges", path_str).as_bytes(),
+        ));
+    }
+    let kept = match beads_rattle::fast::read(issues_text) {
+        Ok(all) => beads_rattle::issues::kept(all),
+        Err(_) => Vec::new(),
+    };
+    let mut proposed_parents: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut unique_deps: Vec<ImpEdge> = Vec::new();
+    for dep in deps.iter() {
+        if is_same(&dep.issue_id, &dep.depends_on_id) {
+            return Some(brerror::self_dependency(&dep.issue_id));
+        }
+        if is_same(&dep.dep_type, b"parent-child") {
+            if beads_rattle::text::is_external_exact(&dep.issue_id) {
+                return Some(brerror::validation(
+                    b"issue_id",
+                    &brerror::cat(&[b"parent-child dependencies must link local issues: ", &dep.issue_id]),
+                ));
+            }
+            if beads_rattle::text::is_external_exact(&dep.depends_on_id) {
+                return Some(brerror::validation(
+                    b"depends_on_id",
+                    &brerror::cat(&[b"parent-child dependencies must link local issues: ", &dep.depends_on_id]),
+                ));
+            }
+        }
+        let mut src_status: Option<&[u8]> = None;
+        let mut src_idx: Option<usize> = None;
+        let mut idx = 0usize;
+        while let Some(one) = kept.get(idx) {
+            if is_same(&one.id, &dep.issue_id) {
+                src_status = Some(one.status.as_slice());
+                src_idx = Some(idx);
+                break;
+            }
+            idx = idx.saturating_add(1);
+        }
+        match src_status {
+            None => return Some(brerror::issue_not_found(&dep.issue_id)),
+            Some(st) if is_same(st, b"tombstone") => {
+                return Some(brerror::validation(
+                    b"issue_id",
+                    &brerror::cat(&[b"cannot add dependency from tombstone issue: ", &dep.issue_id]),
+                ));
+            }
+            Some(_) => {}
+        }
+        if !beads_rattle::text::is_external_exact(&dep.depends_on_id) {
+            let mut dst_status: Option<&[u8]> = None;
+            for one in kept.iter() {
+                if is_same(&one.id, &dep.depends_on_id) {
+                    dst_status = Some(one.status.as_slice());
+                    break;
+                }
+            }
+            match dst_status {
+                None => return Some(brerror::issue_not_found(&dep.depends_on_id)),
+                Some(st) if is_same(st, b"tombstone") => {
+                    return Some(brerror::validation(
+                        b"depends_on_id",
+                        &brerror::cat(&[b"cannot depend on tombstone issue: ", &dep.depends_on_id]),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        let mut already = false;
+        if let Some(si) = src_idx {
+            if let Some(src) = kept.get(si) {
+                for bond in src.bonds.iter() {
+                    if is_same(&bond.target, &dep.depends_on_id) && is_same(&bond.kind, &dep.dep_type) {
+                        already = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if already {
+            continue;
+        }
+        if is_same(&dep.dep_type, b"parent-child") {
+            let mut prop_hit: Option<&[u8]> = None;
+            for (k, v) in proposed_parents.iter() {
+                if is_same(k, &dep.issue_id) {
+                    prop_hit = Some(v.as_slice());
+                    break;
+                }
+            }
+            if let Some(prev) = prop_hit {
+                if !is_same(prev, &dep.depends_on_id) {
+                    return Some(brerror::validation(
+                        b"depends_on_id",
+                        &brerror::cat(&[b"issue ", &dep.issue_id, b" has multiple imported parents: ", prev, b" and ", &dep.depends_on_id]),
+                    ));
+                }
+            } else {
+                proposed_parents.push((dep.issue_id.clone(), dep.depends_on_id.clone()));
+            }
+            if let Some(si) = src_idx {
+                if let Some(src) = kept.get(si) {
+                    for bond in src.bonds.iter() {
+                        if is_same(&lowered(&bond.kind), b"parent-child") && kept.iter().any(|k| is_same(&k.id, &bond.target)) {
+                            if !is_same(&bond.target, &dep.depends_on_id) {
+                                return Some(brerror::validation(
+                                    b"depends_on_id",
+                                    &brerror::cat(&[
+                                        b"issue ",
+                                        &dep.issue_id,
+                                        b" already has parent ",
+                                        &bond.target,
+                                        b"; clear or replace the existing parent before adding ",
+                                        &dep.depends_on_id,
+                                    ]),
+                                ));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let dup = unique_deps.iter().any(|u| {
+            is_same(&u.issue_id, &dep.issue_id) && is_same(&u.depends_on_id, &dep.depends_on_id) && is_same(&u.dep_type, &dep.dep_type)
+        });
+        if !dup {
+            unique_deps.push(dep.clone());
+        }
+    }
+
+    // Build directed blocking graph and find exact witness (`add_dependencies_bulk_for_import`)
+    let mut graph_edges: Vec<(String, String)> = Vec::new();
+    for one in kept.iter() {
+        let from_s = String::from_utf8_lossy(&one.id).into_owned();
+        for bond in one.bonds.iter() {
+            let klow = lowered(&bond.kind);
+            let to_s = String::from_utf8_lossy(&bond.target).into_owned();
+            if is_same(&klow, b"blocks") || is_same(&klow, b"conditional-blocks") || is_same(&klow, b"waits-for") {
+                graph_edges.push((from_s.clone(), to_s));
+            } else if is_same(&klow, b"parent-child") {
+                graph_edges.push((to_s, from_s.clone()));
+            }
+        }
+    }
+    for dep in unique_deps.iter() {
+        let from_s = String::from_utf8_lossy(&dep.issue_id).into_owned();
+        let to_s = String::from_utf8_lossy(&dep.depends_on_id).into_owned();
+        if is_same(&dep.dep_type, b"blocks") || is_same(&dep.dep_type, b"conditional-blocks") || is_same(&dep.dep_type, b"waits-for") {
+            graph_edges.push((from_s, to_s));
+        } else if is_same(&dep.dep_type, b"parent-child") {
+            graph_edges.push((to_s, from_s));
+        }
+    }
+    if let Some(cycle) = find_cycle_witness_br(&graph_edges) {
+        let mut joined = String::new();
+        let mut i = 0usize;
+        while let Some(node) = cycle.get(i) {
+            if 0 < i {
+                joined.push_str(" -> ");
+            }
+            joined.push_str(node.as_str());
+            i = i.saturating_add(1);
+        }
+        return Some(brerror::dependency_cycle(joined.as_bytes()));
+    }
+    None
 }
 
 #[unconfined]
@@ -142,12 +1063,8 @@ where
     if !it.no_db && is_db_hidden() {
         return fail(SHUT, 7);
     }
-    if !it.json && !it.toon && !it.quiet && !no_color && setup::is_in_colors() {
-        return fail(
-            "error: br prints this in colors to a terminal, and the port prints plain text: add --json, --no-color, or --quiet\n",
-            7,
-        );
-    }
+    let tty = crate::panels::tty_info(no_color);
+    let is_rich = !it.json && !it.toon && !it.quiet && tty.is_rich;
     let wait = it.lock_timeout.unwrap_or(30000);
     let Some(workspace) = write::workspace_locked(wait) else {
         return fail(LOCKED, 7);
@@ -159,9 +1076,7 @@ where
     }) else {
         return fail(SET_UP_OTHERWISE, 7);
     };
-    if setup::is_set_up_otherwise_db(setup::Kind::Write, it.db.is_some(), it.derived_db, None)
-        || setup::is_history_blocked(it.no_db)
-    {
+    if setup::is_set_up_otherwise_db(setup::Kind::Write, it.db.is_some(), it.derived_db, None) {
         return fail(SET_UP_OTHERWISE, 7);
     }
     let Some(mut locks) = write::locked_at(workspace, wait, it.no_db, it.no_import, false, false, jpath.as_str()) else {
@@ -169,9 +1084,6 @@ where
     };
     if setup::is_jsonl_dead_link(jpath.as_str()) || setup::is_jsonl_unusable(jpath.as_str()) {
         return fail(SET_UP_OTHERWISE, 7);
-    }
-    if !it.no_db && !it.no_flush && !write::open_sync_lock() {
-        return fail(LOCKED, 7);
     }
     // `dep import` does not follow routes.jsonl, only policy.yaml.
     if setup::is_ruled(false) {
@@ -183,8 +1095,18 @@ where
     let Ok(text) = fs::read(jpath.as_str()) else {
         return fail(&format!("error: cannot read {jpath}\n"), 7);
     };
+    let mut was_imported = false;
     if let Some(state) = &mut locks.state {
         store::compare(state, &text);
+        if !it.no_db && !state.is_empty_db && !state.is_replaced && store::merge::is_importing(state, it.no_import) {
+            was_imported = true;
+        }
+        if !it.no_db && store::merge::is_importing(state, it.no_import) && !write::open_sync_lock() {
+            return match crate::doctordb::check_sync_lock_err() {
+                Some(e) => crate::brerror::report(&e, it.err_json, false),
+                None => fail(LOCKED, 7),
+            };
+        }
         let is_alone = store::merge::is_as_alone(state, &text, None, false, it.no_import);
         if store::is_ahead(state, &text, store::Use::Write, it.no_import) && !is_alone {
             return fail(AHEAD, 7);
@@ -204,29 +1126,50 @@ where
         jsonl: jpath,
         had_file: true,
         disk,
+        was_imported,
         plan: None,
         dummy_id: None,
         ahead_text: None,
         at: moment,
         clock,
         actor: actor_opt,
+        err_json: it.err_json,
         json_err: it.json_err,
         no_db: it.no_db,
     };
     let Some(path_str) = line.words.first() else {
         return fail(USAGE, 2);
     };
-    let Ok(edges_text) = fs::read(start.join(path_str.as_str())) else {
-        return fail("error: cannot read dependency import file\n", 7);
+    let edges_text = match fs::read(start.join(path_str.as_str())) {
+        Ok(b) => b,
+        Err(e) => return report_for(line, &brerror::io_error(format!("{e}").as_bytes())),
     };
     let actor = write::actor_of(bytes_of(&opened.actor));
     let as_json = it.json || it.toon;
     match dep_import(&opened.clock, it.no_db, as_json, &actor, path_str.as_bytes(), &edges_text, &opened.text) {
-        Ok(updated) => finished(&it, &mut opened, bytes_of(&updated.file), b"", &updated.out),
+        Ok(updated) => {
+            let out = if is_rich {
+                beads_rattle::panels::upgrade_semantic_plain(tty.color_on, &updated.out)
+            } else {
+                updated.out
+            };
+            finished(&it, &mut opened, bytes_of(&updated.file), b"", &out)
+        }
         Err(line_no) => {
             let wisp = line_no == 0
                 && it.no_db
                 && dep_import(&opened.clock, false, as_json, &actor, path_str.as_bytes(), &edges_text, &opened.text).is_ok();
+            if line_no == 0 {
+                if wisp {
+                    if opened.had_file {
+                        let _ = write::back_up_at(opened.at, &opened.disk, opened.jsonl.as_str());
+                    }
+                    return report_for(line, &stale_export_error(&opened.disk, None));
+                }
+                if let Some(e) = diagnose_dep_import(path_str.as_str(), &edges_text, &opened.text) {
+                    return report_for(line, &e);
+                }
+            }
             refused(
                 &opened,
                 line_no,

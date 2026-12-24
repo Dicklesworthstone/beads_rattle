@@ -5,7 +5,7 @@ use crate::line::{Key, Line};
 use crate::store::doctor::{
     DoctorDb, FullRow, RawVal, all_metadata_rows_for_key, col_str, find_table, read_doctor_db,
 };
-use crate::{dbpath, examining, fail, sqlwrite, store, write};
+use crate::{brerror, dbpath, examining, fail, sqlwrite, store, write};
 use beads_rattle::answer::push_quoted;
 use beads_rattle::dates::date;
 use beads_rattle::doctor_writes::{
@@ -598,11 +598,12 @@ fn ensure_doctor_in_gitignore(repo_root: &Path) -> bool {
 #[partial]
 pub fn run_doctor_repair(
     is_json: bool,
+    err_json: bool,
     is_quiet: bool,
     dry_run: bool,
     asked_now: Option<write::Moment>,
     cli_db: Option<&Path>,
-) -> u8 {
+) -> Option<u8> {
     let Some((beads_dir, _db_name, db_path, _ws_lock, _db_lock)) =
         examining::prepare_for_migrate_plan(asked_now, cli_db)
     else {
@@ -618,9 +619,9 @@ pub fn run_doctor_repair(
                 checks: Vec::new(),
             };
             let ans = beads_rattle::examining::doctor_report(&input);
-            return write_out_status(&ans.text, ans.status);
+            return Some(write_out_status(&ans.text, ans.status));
         }
-        return fail(DISC_069, 7);
+        return Some(fail(DISC_069, 7));
     };
 
     // Gate 1: schema_version_downgrade (both live and --dry-run)
@@ -628,9 +629,12 @@ pub fn run_doctor_repair(
         if on_disk > 19 {
             if is_json {
                 let out = refuse_schema_downgrade_json(path_str(&db_path).as_bytes(), u64::from(on_disk), 19);
-                return write_out_status(&out, 4);
+                return Some(write_out_status(&out, 4));
             }
-            return fail("error: refusing --repair: database schema version is newer than binary\n", 7);
+            let msg = format!(
+                "Error: Refusing --repair: doctor: database schema_version={on_disk} > binary schema_version=19 (running an older br against a newer db is unsafe; upgrade br first) (gate=schema_version_downgrade)\n"
+            );
+            return Some(fail(msg.as_str(), 4));
         }
     }
 
@@ -639,14 +643,18 @@ pub fn run_doctor_repair(
     if rec_dir.exists() {
         let mut mismatches: Vec<FpMismatch> = Vec::new();
         if scan_fingerprints_dir(&rec_dir, &mut mismatches).is_err() {
-            return fail(DISC_069, 7);
+            return Some(fail(DISC_069, 7));
         }
         if !mismatches.is_empty() {
             if is_json {
                 let out = refuse_fp_integrity_json(path_str(&rec_dir).as_bytes(), &mismatches);
-                return write_out_status(&out, 4);
+                return Some(write_out_status(&out, 4));
             }
-            return fail("error: refusing --repair: recovery backup fingerprint mismatch\n", 7);
+            let msg = format!(
+                "Error: Refusing --repair: doctor: {} recovery backup(s) diverged from recorded fingerprints; refusing --repair (gate=recovery_fingerprint_integrity)\n",
+                mismatches.len()
+            );
+            return Some(fail(msg.as_str(), 4));
         }
     }
 
@@ -655,18 +663,19 @@ pub fn run_doctor_repair(
         if let Some((reason, ev_inner)) = mutation_merge_pending_refusal(&db_path) {
             if is_json {
                 let out = refuse_merge_pending_json(reason.as_bytes(), ev_inner.as_bytes());
-                return write_out_status(&out, 4);
+                return Some(write_out_status(&out, 4));
             }
-            return fail("error: refusing --repair: sync.merge_pending gate failed\n", 7);
+            let msg = format!("Error: Refusing --repair: {reason} (gate=sync.merge_pending)\n");
+            return Some(fail(msg.as_str(), 4));
         }
     }
 
-    // Gate 4: preservation failure marker (text exits 7 both with and without --allow-repeated-repair)
+    // Gate 4: preservation failure marker (text mode renders flat doctor report in examining::run_flat first)
     if has_preservation_marker(&beads_dir, &db_path) {
         if !is_json {
-            return fail("error: previous JSONL rebuild verification failed\n", 7);
+            return None;
         }
-        return fail(DISC_069, 7);
+        return Some(fail(DISC_069, 7));
     }
 
     // Gate 5: unwritable .doctor run directory (when .doctor is a non-dir regular file)
@@ -678,12 +687,16 @@ pub fn run_doctor_repair(
         let dot_doctor = repo_root.join(".doctor");
         if dot_doctor.exists() && !dot_doctor.is_dir() {
             let _ = ensure_doctor_in_gitignore(&repo_root);
-            return fail("error: cannot create doctor run directory (.doctor is not a directory)\n", 7);
+            return Some(brerror::report(
+                &brerror::config(b"Cannot run doctor --repair without a reversible repair session: failed to create doctor run directory (I/O error: Not a directory (os error 20)). No repair writes were applied. Set BR_DOCTOR_RUNS_DIR to a writable directory if the workspace is read-only."),
+                err_json,
+                false,
+            ));
         }
     }
 
     // Post-session --repair creates .doctor/runs/<ts>__<6hex> using PID + repo_root hash.
-    fail(DISC_138, 7)
+    Some(fail(DISC_138, 7))
 }
 
 // ---- S58.2: `doctor undo RUN_ID|latest`
@@ -981,29 +994,37 @@ fn plan_one(repo_root: &Path, run_dir: &Path, backups_dir: &Path, rec: &StoredAc
 #[unconfined]
 #[partial]
 pub fn run_doctor_undo(line: &Line, is_json: bool, dry_run: bool, cli_db: Option<&Path>) -> u8 {
+    let err_json = crate::jsonlerr::is_json_error_mode(line);
     let Some(req_id) = line.words.first() else {
         return fail("usage: br doctor undo <RUN_ID|latest> [--dry-run] [--json]\n", 2);
     };
-    let Some((beads_dir, _db_name, db_path, _ws_lock, _db_lock)) =
-        examining::prepare_for_migrate_plan(None, cli_db)
-    else {
-        return fail("error: no .beads/ workspace found\n", 7);
-    };
-
-    // Live undo checks pending sync merge BEFORE dispatching execute_undo.
-    if !dry_run {
-        if let Some((reason, ev_inner)) = mutation_merge_pending_refusal(&db_path) {
-            if is_json {
-                let out = refuse_merge_pending_json(reason.as_bytes(), ev_inner.as_bytes());
-                return write_out_status(&out, 4);
+    let repo_root = match examining::prepare_for_migrate_plan(None, cli_db) {
+        Some((beads_dir, _db_name, db_path, _ws_lock, _db_lock)) => {
+            // Live undo checks pending sync merge BEFORE dispatching execute_undo.
+            if !dry_run {
+                if let Some((reason, ev_inner)) = mutation_merge_pending_refusal(&db_path) {
+                    if is_json {
+                        let out = refuse_merge_pending_json(reason.as_bytes(), ev_inner.as_bytes());
+                        return write_out_status(&out, 4);
+                    }
+                    let msg = format!("Error: Refusing doctor undo: {reason} (gate=sync.merge_pending)\n");
+                    return fail(msg.as_str(), 4);
+                }
             }
-            return fail("error: refusing doctor undo: sync.merge_pending gate failed\n", 7);
+            match beads_dir.parent() {
+                Some(p) => p.to_path_buf(),
+                None => beads_dir.clone(),
+            }
         }
-    }
-
-    let repo_root = match beads_dir.parent() {
-        Some(p) => p.to_path_buf(),
-        None => beads_dir.clone(),
+        None => {
+            if examining::has_workspace_with_db(cli_db) {
+                return fail(DISC_069, 7);
+            }
+            match env::current_dir() {
+                Ok(p) => p,
+                Err(e) => return brerror::report(&brerror::io_error(e.to_string().as_bytes()), err_json, false),
+            }
+        }
     };
     let runs_root = match env::var("BR_DOCTOR_RUNS_DIR") {
         Ok(val) if !val.is_empty() => PathBuf::from(val).join("runs"),
@@ -1013,18 +1034,32 @@ pub fn run_doctor_undo(line: &Line, is_json: bool, dry_run: bool, cli_db: Option
     let run_id = if req_id == "latest" {
         match find_latest_run(&runs_root) {
             Some(id) => id,
-            None => return fail("error: no doctor runs found\n", 7),
+            None => {
+                return brerror::report(
+                    &brerror::internal(b"doctor: no runs found in .doctor/runs/"),
+                    err_json,
+                    false,
+                );
+            }
         }
     } else {
         if !valid_run_id(req_id.as_bytes()) {
-            return fail("error: invalid run_id\n", 7);
+            return brerror::report(
+                &brerror::validation(
+                    b"run_id",
+                    b"must be a single doctor run identifier; path separators and absolute paths are refused",
+                ),
+                err_json,
+                false,
+            );
         }
         req_id.clone()
     };
 
     let run_dir = runs_root.join(&run_id);
     if !run_dir.is_dir() {
-        return fail("error: doctor run directory not found\n", 7);
+        let msg = format!("doctor: run-id `{run_id}` not found at {}", run_dir.display());
+        return brerror::report(&brerror::internal(msg.as_bytes()), err_json, false);
     }
 
     if !dry_run {
@@ -2159,7 +2194,53 @@ fn db_schema_is_malformed(db: &DoctorDb) -> bool {
 
 #[unconfined]
 #[partial]
-fn check_v13_18_migration_refusal(db: &DoctorDb) -> Option<String> {
+fn malformed_schema_detail(db: &DoctorDb) -> Option<String> {
+    let mut tables: HashSet<String> = HashSet::new();
+    for entry in &db.schema_rows {
+        if entry.obj_type.as_slice() == b"table" || entry.obj_type.as_slice() == b"view" {
+            if let Ok(s) = std::str::from_utf8(&entry.name) {
+                tables.insert(s.to_ascii_lowercase());
+            }
+        }
+    }
+    for entry in &db.schema_rows {
+        if entry.obj_type.as_slice() == b"index" {
+            if let (Ok(idx), Ok(tbl)) = (std::str::from_utf8(&entry.name), std::str::from_utf8(&entry.tbl_name)) {
+                if !tables.contains(&tbl.to_ascii_lowercase()) {
+                    return Some(format!(
+                        "database disk image is malformed: index `{idx}` refers to missing ordinary table `{tbl}`"
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn unsupported_migration_version_err(v: u32) -> brerror::BrError {
+    let msg = format!(
+        "reviewed schema migration is available only from source schemas 13, 14, 15, 16, 17, and 18 to 19; observed unsupported source version {v}. Run `br doctor migrate-schema heal` instead: it rebuilds this database from issues.jsonl, keeps database-only issues, and retains the old database as a backup"
+    );
+    brerror::internal(msg.as_bytes())
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn report_migration_refusal(reason: &str, err_json: bool) -> u8 {
+    if let Some(body) = reason.strip_prefix("Configuration error: ") {
+        return brerror::report(&brerror::config(body.as_bytes()), err_json, false);
+    }
+    if let Some(body) = reason.strip_prefix("Internal error: ") {
+        return brerror::report(&brerror::internal(body.as_bytes()), err_json, false);
+    }
+    brerror::report(&brerror::config(reason.as_bytes()), err_json, false)
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn check_v13_18_migration_refusal(db: &DoctorDb) -> Option<String> {
     // Check required source tables (`issues`, `dirty_issues`, `export_hashes`)
     for req in ["issues", "dirty_issues", "export_hashes"] {
         if find_table(db, req).is_none() {
@@ -2458,9 +2539,87 @@ fn run_stale_audit(db: &DoctorDb, from_ver: u64, jsonl_opt: Option<&[u8]>) -> Au
     AuditOutcome::Ready(audit, restorable)
 }
 
+/// Outcome of `br`'s automatic startup schema-heal preflight (`main.rs:170-244`, `schema_heal.rs:1073-1138`).
+#[derive(Clone, Copy, PartialEq)]
+pub enum StaleHealCheck {
+    /// Database is absent, unreadable, malformed, or at effective schema >= 19.
+    NotStaleOrUnreadable,
+    /// Stale schema 13..=18 whose reviewed in-place migration succeeds (keeps DB config rows).
+    MigratedInPlace,
+    /// Stale schema < 19 whose JSONL audit is clean and issues.jsonl exists (rebuilt from JSONL; DB config wiped).
+    RebuiltFromJsonl,
+    /// Stale schema < 19 whose automatic heal is refused (dirty, superseded, newer, orphan, unreadable row,
+    /// missing/bad JSONL, blank/duplicate legacy id, or audit error).
+    Refused,
+}
+
+#[unconfined]
+#[partial]
+pub fn db_has_malformed_schema(db_path: &Path) -> bool {
+    match read_doctor_db(db_path) {
+        Some(db) => db_schema_is_malformed(&db),
+        None => false,
+    }
+}
+
+#[unconfined]
+#[partial]
+pub fn check_automatic_stale_heal(db_path: &Path, jsonl_path: &Path) -> StaleHealCheck {
+    let Ok(meta) = fs::symlink_metadata(db_path) else {
+        return StaleHealCheck::NotStaleOrUnreadable;
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return StaleHealCheck::NotStaleOrUnreadable;
+    }
+    let Some(hdr_ver) = read_hdr_user_version(db_path) else {
+        return StaleHealCheck::NotStaleOrUnreadable;
+    };
+    if hdr_ver >= 19 {
+        return StaleHealCheck::NotStaleOrUnreadable;
+    }
+    let Some(db) = read_doctor_db(db_path) else {
+        return StaleHealCheck::NotStaleOrUnreadable;
+    };
+    if db_schema_is_malformed(&db) {
+        return StaleHealCheck::NotStaleOrUnreadable;
+    }
+    let from_ver = u64::from(db.effective_user_version);
+    if from_ver >= 19 {
+        return StaleHealCheck::NotStaleOrUnreadable;
+    }
+    if heal_is_reviewed(from_ver) && check_v13_18_migration_refusal(&db).is_none() {
+        return StaleHealCheck::MigratedInPlace;
+    }
+    let jsonl_bytes = if let Ok(jm) = fs::symlink_metadata(jsonl_path) {
+        if jm.file_type().is_symlink() || !jm.is_file() {
+            return StaleHealCheck::Refused;
+        }
+        match fs::read(jsonl_path) {
+            Ok(b) => Some(b),
+            Err(_) => return StaleHealCheck::Refused,
+        }
+    } else {
+        None
+    };
+    match run_stale_audit(&db, from_ver, jsonl_bytes.as_deref()) {
+        AuditOutcome::Ready(audit, _) => {
+            if audit.unprovable.is_some()
+                || !audit.db_only.is_empty()
+                || !audit.orphan_relations.is_empty()
+                || jsonl_bytes.is_none()
+            {
+                return StaleHealCheck::Refused;
+            }
+            StaleHealCheck::RebuiltFromJsonl
+        }
+        AuditOutcome::AuditErr(_) | AuditOutcome::Unsupported => StaleHealCheck::Refused,
+    }
+}
+
 #[unconfined]
 #[partial]
 pub fn run_doctor_migrate_heal(
+    err_json: bool,
     is_json: bool,
     dry_run: bool,
     discard_db_only: bool,
@@ -2470,7 +2629,10 @@ pub fn run_doctor_migrate_heal(
     let Some((beads_dir, db_name, db_path, _ws_lock, _db_lock)) =
         examining::prepare_for_migrate_plan(asked_now, cli_db)
     else {
-        return fail("error: no .beads/ workspace found\n", 7);
+        if !examining::has_workspace_with_db(cli_db) {
+            return crate::doctordb::report_not_initialized_or_fail(cli_db, false, err_json);
+        }
+        return fail(DISC_069, 7);
     };
 
     // stale_schema_version check: missing DB or header >= 19 -> NotNeeded
@@ -2490,6 +2652,9 @@ pub fn run_doctor_migrate_heal(
         return fail("error: cannot open stale database for schema heal\n", 7);
     };
     if db_schema_is_malformed(&db) {
+        if let Some(detail) = malformed_schema_detail(&db) {
+            return brerror::report(&brerror::database(detail.as_bytes()), err_json, false);
+        }
         return fail("error: malformed database schema\n", 7);
     }
     let from_ver = u64::from(db.effective_user_version);
@@ -2526,7 +2691,7 @@ pub fn run_doctor_migrate_heal(
                 let out = heal_dry_run_audit_err_render(is_json, from_ver, err_msg.as_bytes());
                 return write_out_status(&out, 0);
             }
-            return fail("error: stale database audit failed\n", 7);
+            return report_migration_refusal(&err_msg, err_json);
         }
         AuditOutcome::Unsupported => return fail(DISC_069, 7),
     };
@@ -2543,10 +2708,21 @@ pub fn run_doctor_migrate_heal(
     }
 
     let Some(orig_jsonl) = jsonl_bytes else {
-        return fail("error: no issues.jsonl to rebuild from\n", 7);
+        let migration = match &fallback_reason {
+            Some(reason) => format!(
+                "the reviewed migration did not complete ({})",
+                String::from_utf8_lossy(reason)
+            ),
+            None => format!("no reviewed migration exists for schema {from_ver}"),
+        };
+        let msg = format!(
+            "cannot heal the schema-{from_ver} database: there is no issues.jsonl to rebuild from and {migration}. Export it with the br release that wrote it (`br sync --flush-only`), then rerun `br doctor migrate-schema heal`"
+        );
+        return brerror::report(&brerror::config(msg.as_bytes()), err_json, false);
     };
-    if heal_refuse_rebuild_reason(&audit, discard_db_only, &sorted_rest_ids).is_some() {
-        return fail("error: schema-heal rebuild refused\n", 7);
+    if let Some(reason_bytes) = heal_refuse_rebuild_reason(&audit, discard_db_only, &sorted_rest_ids) {
+        let reason_str = String::from_utf8_lossy(&reason_bytes);
+        return report_migration_refusal(reason_str.as_ref(), err_json);
     }
 
     // Build combined JSONL (original JSONL with restorable DB-only issues overlaid) and write DB via sqlwrite.
@@ -2652,10 +2828,14 @@ pub fn run_doctor_migrate_heal(
 #[unconfined]
 #[partial]
 pub fn run_doctor_migrate_apply(line: &Line, cli_db: Option<&Path>) -> u8 {
+    let err_json = crate::jsonlerr::is_json_error_mode(line);
     let Some((_beads_dir, _db_name, db_path, _ws_lock, _db_lock)) =
         examining::prepare_for_migrate_plan(None, cli_db)
     else {
-        return fail("error: no .beads/ workspace found\n", 7);
+        if !examining::has_workspace_with_db(cli_db) {
+            return crate::doctordb::report_not_initialized_or_fail(cli_db, false, err_json);
+        }
+        return fail(DISC_069, 7);
     };
     let mut token = String::new();
     for one in &line.given {
@@ -2664,7 +2844,11 @@ pub fn run_doctor_migrate_apply(line: &Line, cli_db: Option<&Path>) -> u8 {
         }
     }
     if token.trim().is_empty() {
-        return fail("error: schema migration apply requires a non-empty --plan-token\n", 7);
+        return brerror::report(
+            &brerror::internal(b"schema migration apply requires a non-empty --plan-token"),
+            err_json,
+            false,
+        );
     }
     if !db_path.is_file() {
         // br's verify_migration_exchange_support leaks random .br-schema-exchange-<6rand>/ dir.
@@ -2675,14 +2859,18 @@ pub fn run_doctor_migrate_apply(line: &Line, cli_db: Option<&Path>) -> u8 {
     };
     let v = db.effective_user_version;
     if v == 19 && db.is_canonical_v19 && db.integrity_clean {
-        return fail("error: schema migration apply refused because no migration is currently eligible\n", 7);
+        return brerror::report(
+            &brerror::internal(b"schema migration apply refused because no migration is currently eligible"),
+            err_json,
+            false,
+        );
     }
     if v < 13 || v > 19 {
-        return fail("error: unsupported source schema version for reviewed migration\n", 7);
+        return brerror::report(&unsupported_migration_version_err(v), err_json, false);
     }
     if v < 19 {
-        if check_v13_18_migration_refusal(&db).is_some() {
-            return fail("error: reviewed schema migration refused for core table shape\n", 7);
+        if let Some(reason) = check_v13_18_migration_refusal(&db) {
+            return report_migration_refusal(&reason, err_json);
         }
     }
     // Succeeding apply embeds tempdir path in plan_token and PID in run_id.
@@ -2711,22 +2899,36 @@ fn wal_has_frames(wal_bytes: &[u8]) -> bool {
 
 #[unconfined]
 #[partial]
-pub fn run_doctor_migrate_recover(cli_db: Option<&Path>) -> u8 {
+pub fn run_doctor_migrate_recover(err_json: bool, cli_db: Option<&Path>) -> u8 {
     let Some((_beads_dir, _db_name, db_path, _ws_lock, _db_lock)) =
         examining::prepare_for_migrate_plan(None, cli_db)
     else {
-        return fail("error: no .beads/ workspace found\n", 7);
+        if !examining::has_workspace_with_db(cli_db) {
+            return crate::doctordb::report_not_initialized_or_fail(cli_db, false, err_json);
+        }
+        return fail(DISC_069, 7);
     };
     if !db_path.is_file() {
-        return fail("error: database not found for engine recovery\n", 7);
+        return brerror::report(&brerror::database_not_found(path_str(&db_path).as_bytes()), err_json, false);
     }
     let wal_path = sidecar_path(&db_path, "-wal");
     if let Ok(wal_bytes) = fs::read(&wal_path) {
         if wal_has_frames(&wal_bytes) {
-            return fail("error: engine recovery refused: WAL contains frames\n", 7);
+            return brerror::report(
+                &brerror::sync_conflict(b"engine recovery refused before opening: WAL contains frames that may hold committed, uncheckpointed changes; close other database readers/writers and have the owning SQLite engine complete a truncating checkpoint before retrying; do not delete or replace the WAL or rebuild this database from JSONL"),
+                err_json,
+                false,
+            );
         }
     } else if read_hdr_journal_is_wal(&db_path) {
-        return fail("error: engine recovery failed: private recovery changed -wal\n", 7);
+        let before_dir = crate::doctordb::recovery_before_dir(&db_path);
+        let wrapper = format!(
+            "engine recovery failed at private-recovery; complete pre-state retained at {before_dir}"
+        );
+        let inner = brerror::internal(
+            b"engine admission recovery changed protected database component \"-wal\"; retained the complete pre-state and recovery evidence",
+        );
+        return brerror::report(&brerror::with_context(wrapper.as_bytes(), &inner), err_json, false);
     }
     // Succeeding recovery embeds PID in stdout backup_path.
     fail(DISC_138, 7)
@@ -2736,17 +2938,78 @@ pub fn run_doctor_migrate_recover(cli_db: Option<&Path>) -> u8 {
 
 #[unconfined]
 #[partial]
+fn last_non_ws_pos(bytes: &[u8]) -> (usize, usize) {
+    let mut end = bytes.len();
+    while end > 0 {
+        let b = byte_at(bytes, end.saturating_sub(1));
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            end = end.saturating_sub(1);
+        } else {
+            break;
+        }
+    }
+    let mut line = 1usize;
+    let mut col = 0usize;
+    let mut i = 0usize;
+    while i < end {
+        let b = byte_at(bytes, i);
+        if b == 10 {
+            line = line.saturating_add(1);
+            col = 0;
+        } else if (b & 0xc0) != 0x80 {
+            col = col.saturating_add(1);
+        }
+        i = i.saturating_add(1);
+    }
+    (line, col)
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_applied_receipt_err(bytes: &[u8], parts: &[Part]) -> Option<brerror::BrError> {
+    let required: [&str; 13] = [
+        "schema_version",
+        "run_id",
+        "database_path",
+        "plan_token",
+        "prepared_receipt_sha256",
+        "marked_at",
+        "forecast",
+        "effects",
+        "raw_before",
+        "logical_before",
+        "attested",
+        "attestation_errors",
+        "undo_command",
+    ];
+    for field in required {
+        if find(field.as_bytes(), parts).is_empty() {
+            let (l, c) = last_non_ws_pos(bytes);
+            let msg = format!("missing field `{field}` at line {l} column {c}");
+            return Some(brerror::json_error(msg.as_bytes()));
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
 pub fn run_doctor_migrate_undo(line: &Line, cli_db: Option<&Path>) -> u8 {
+    let err_json = crate::jsonlerr::is_json_error_mode(line);
     let Some(run_id) = line.words.first() else {
         return fail("usage: br doctor migrate-schema undo <RUN_ID> [--dry-run] [--json]\n", 2);
     };
     let Some((beads_dir, _db_name, db_path, _ws_lock, _db_lock)) =
         examining::prepare_for_migrate_plan(None, cli_db)
     else {
-        return fail("error: no .beads/ workspace found\n", 7);
+        if !examining::has_workspace_with_db(cli_db) {
+            return crate::doctordb::report_not_initialized_or_fail(cli_db, false, err_json);
+        }
+        return fail(DISC_069, 7);
     };
     if !valid_migration_run_id(run_id.as_bytes()) {
-        return fail("error: invalid schema migration run id\n", 7);
+        let msg = format!("invalid schema migration run id {:?}", run_id);
+        return brerror::report(&brerror::internal(msg.as_bytes()), err_json, false);
     }
     let run_dir = beads_dir.join(".br_recovery").join("schema-migrations").join(run_id);
     let dp_str = path_str(&db_path);
@@ -2755,6 +3018,9 @@ pub fn run_doctor_migrate_undo(line: &Line, cli_db: Option<&Path>) -> u8 {
         let Ok(bytes) = fs::read(&undone_path) else {
             return fail("error: unreadable undone.json\n", 7);
         };
+        if let Some(jerr) = crate::jsonlerr::validate_strict_json_err(&bytes) {
+            return brerror::report(&brerror::json_error(&jerr), err_json, false);
+        }
         let Some(parts) = parse_json_obj_parts(&bytes) else {
             return fail("error: malformed undone.json\n", 7);
         };
@@ -2764,12 +3030,25 @@ pub fn run_doctor_migrate_undo(line: &Line, cli_db: Option<&Path>) -> u8 {
         return fail(DISC_138, 7);
     }
     let applied_path = run_dir.join("applied.json");
-    let Ok(bytes) = fs::read(&applied_path) else {
-        return fail("error: schema migration artifact applied.json does not exist\n", 7);
+    let bytes = match fs::read(&applied_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let msg = format!("schema migration artifact does not exist: {}", applied_path.display());
+            return brerror::report(&brerror::internal(msg.as_bytes()), err_json, false);
+        }
+        Err(e) => {
+            return brerror::report(&brerror::io_error(e.to_string().as_bytes()), err_json, false);
+        }
     };
+    if let Some(jerr) = crate::jsonlerr::validate_strict_json_err(&bytes) {
+        return brerror::report(&brerror::json_error(&jerr), err_json, false);
+    }
     let Some(parts) = parse_json_obj_parts(&bytes) else {
         return fail("error: malformed applied.json\n", 7);
     };
+    if let Some(err) = diagnose_applied_receipt_err(&bytes, &parts) {
+        return brerror::report(&err, err_json, false);
+    }
     if token_str_of(&parts, b"database_path").as_deref() != Some(dp_str.as_str()) {
         return fail("error: applied receipt belongs to a different database\n", 7);
     }

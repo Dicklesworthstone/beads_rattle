@@ -1,10 +1,13 @@
 //! `br query list`, `br query run`, `br query save`, and `br query delete` (S34.8 - S34.10).
 
+use crate::brerror;
 use crate::line::{Key, Level, Line, More};
 use crate::toon::{self, Format};
-use crate::{SET_UP_OTHERWISE, USAGE, asked, fail, query_source, setup, write};
+use crate::{
+    SET_UP_OTHERWISE, USAGE, asked, fail, parse_priority_filter_or_err, query_source, report_for, serde_json_err, setup, write,
+};
 use beads_rattle::asking::{RunArgs, SavedFilters};
-use beads_rattle::text::natural;
+use beads_rattle::text::{is_same, natural};
 use beads_rattle::{Date, Named};
 use std::io::{self, Write as _};
 
@@ -159,6 +162,331 @@ fn parse_run_args(line: &Line) -> (RunArgs, bool, u8, bool, bool) {
     (args, global_json, local_fmt, has_no_color, has_stats)
 }
 
+#[unconfined]
+#[partial]
+fn is_builtin_status(low: &str) -> bool {
+    matches!(low, "open" | "in_progress" | "inprogress" | "blocked" | "deferred" | "draft" | "closed" | "tombstone" | "pinned")
+}
+
+#[unconfined]
+#[partial]
+fn is_valid_json_field(tok: &str) -> bool {
+    matches!(
+        tok,
+        "id" | "title" | "status" | "priority" | "issue_type" | "assignee" | "owner"
+            | "created_at" | "updated_at" | "created_by" | "description" | "design"
+            | "acceptance_criteria" | "prerequisites" | "notes" | "closed_at" | "close_reason"
+            | "due_at" | "defer_until" | "estimated_minutes" | "external_ref" | "source_repo"
+            | "source_repo_path" | "labels" | "dependency_count" | "dependent_count"
+    )
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn validate_status_filter_err(statuses: &[Vec<u8>], issues_text: &[u8]) -> Option<brerror::BrError> {
+    let has_all = statuses
+        .iter()
+        .any(|s| is_same(&beads_rattle::text::lowered(&beads_rattle::tasks::trimmed(s)), b"all"));
+    if statuses.is_empty() || has_all {
+        return None;
+    }
+    let mut known: Vec<Vec<u8>> = Vec::new();
+    if let Ok(pol) = setup::load_policy() {
+        for ps in pol.statuses.iter() {
+            known.push(beads_rattle::edgetext::uni_lower(ps));
+        }
+    }
+    if let Ok(all) = beads_rattle::fast::read(issues_text) {
+        for one in beads_rattle::issues::kept(all).iter() {
+            known.push(beads_rattle::edgetext::uni_lower(&one.status));
+        }
+    }
+    for s in statuses.iter() {
+        let low = beads_rattle::edgetext::uni_lower(s);
+        let low_str = String::from_utf8_lossy(&low);
+        if !is_builtin_status(low_str.as_ref()) && !known.iter().any(|k| is_same(k, &low)) {
+            let reason = brerror::cat(&[
+                b"unknown status '",
+                &low,
+                b"'. Built-in statuses: open, in_progress, blocked, deferred, draft, closed, tombstone, pinned. Custom statuses must be declared in .beads/policy.yaml (workflow.statuses) or exist on at least one issue. Use --status all to include every status",
+            ]);
+            return Some(brerror::validation(b"status", &reason));
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn validate_fields_err(raw_fields: &[u8]) -> Option<brerror::BrError> {
+    for part in raw_fields.split(|&b| b == b',') {
+        let tok = beads_rattle::tasks::trimmed(part);
+        let tok_s = String::from_utf8_lossy(&tok);
+        if tok.is_empty() || !is_valid_json_field(tok_s.as_ref()) {
+            let reason = brerror::cat(&[
+                b"unknown or empty issue field '",
+                &tok,
+                b"'; choose from: id,title,status,priority,issue_type,assignee,owner,created_at,updated_at,created_by,description,design,acceptance_criteria,prerequisites,notes,closed_at,close_reason,due_at,defer_until,estimated_minutes,external_ref,source_repo,source_repo_path,labels,dependency_count,dependent_count",
+            ]);
+            return Some(brerror::validation(b"fields", &reason));
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn validate_sort_err(sk: &[u8]) -> Option<brerror::BrError> {
+    let ok = is_same(sk, b"priority")
+        || is_same(sk, b"created_at")
+        || is_same(sk, b"updated_at")
+        || is_same(sk, b"title")
+        || is_same(sk, b"created")
+        || is_same(sk, b"updated");
+    if !ok {
+        return Some(brerror::validation(
+            b"sort",
+            &brerror::cat(&[b"invalid sort field '", sk, b"'"]),
+        ));
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn validate_priority_bounds_err(pmin: Option<u8>, pmax: Option<u8>) -> Option<brerror::BrError> {
+    if let Some(min) = pmin {
+        if 4 < min {
+            return Some(brerror::invalid_priority(format!("{}", min).as_bytes()));
+        }
+    }
+    if let Some(max) = pmax {
+        if 4 < max {
+            return Some(brerror::invalid_priority(format!("{}", max).as_bytes()));
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn validate_ready_status_group_err(pol: &setup::Policy) -> Option<brerror::BrError> {
+    if pol.ready_group.is_empty() || !pol.strict || pol.statuses.is_empty() {
+        return None;
+    }
+    let mut unknown: Vec<Vec<u8>> = Vec::new();
+    for rs in pol.ready_group.iter() {
+        let low = beads_rattle::edgetext::uni_lower(rs);
+        let allowed = pol
+            .statuses
+            .iter()
+            .any(|ps| is_same(&beads_rattle::edgetext::uni_lower(ps), &low));
+        if !allowed {
+            unknown.push(rs.clone());
+        }
+    }
+    if unknown.is_empty() {
+        return None;
+    }
+    let mut unk_joined: Vec<u8> = Vec::new();
+    let mut first = true;
+    for u in unknown.iter() {
+        if !first {
+            unk_joined.extend_from_slice(b", ");
+        }
+        unk_joined.extend_from_slice(u);
+        first = false;
+    }
+    let mut allow_joined: Vec<u8> = Vec::new();
+    first = true;
+    for a in pol.statuses.iter() {
+        if !first {
+            allow_joined.extend_from_slice(b", ");
+        }
+        allow_joined.extend_from_slice(a);
+        first = false;
+    }
+    let reason = brerror::cat(&[
+        b"ready status group contains status(es) not permitted by the project workflow policy (.beads/policy.yaml workflow.strict): ",
+        &unk_joined,
+        b". Allowed statuses: ",
+        &allow_joined,
+        b".",
+    ]);
+    Some(brerror::validation(b"workflow.status_groups.ready", &reason))
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn validate_policy_status_err(pol: &setup::Policy, status: &[u8]) -> Option<brerror::BrError> {
+    if beads_rattle::setup_more::policy_allows_status(pol.strict, &pol.statuses, status) {
+        return None;
+    }
+    let mut allow_joined: Vec<u8> = Vec::new();
+    let mut first = true;
+    for a in pol.statuses.iter() {
+        if !first {
+            allow_joined.extend_from_slice(b", ");
+        }
+        allow_joined.extend_from_slice(a);
+        first = false;
+    }
+    let reason = brerror::cat(&[
+        b"status '",
+        status,
+        b"' is not permitted by the project workflow policy (.beads/policy.yaml workflow.strict). Allowed statuses: ",
+        &allow_joined,
+        b".",
+    ]);
+    Some(brerror::validation(b"status", &reason))
+}
+
+#[unconfined]
+#[partial]
+fn parse_saved_query_filters(raw_json: &[u8]) -> Result<SavedFilters, brerror::BrError> {
+    if let Some(jerr) = serde_json_err(raw_json) {
+        return Err(brerror::validation(
+            b"saved_query",
+            &brerror::cat(&[b"Invalid saved query format: ", &jerr]),
+        ));
+    }
+    let Some(crate::told::toon::Val::Obj(top)) = crate::told::toon::parse_json(raw_json) else {
+        return Err(brerror::validation(b"saved_query", b"Invalid saved query format: expected object"));
+    };
+    let mut f = SavedFilters {
+        status: Vec::new(),
+        kind: Vec::new(),
+        assignee: None,
+        unassigned: false,
+        id: Vec::new(),
+        label: Vec::new(),
+        label_any: Vec::new(),
+        exclude_label: Vec::new(),
+        priority: Vec::new(),
+        priority_min: None,
+        priority_max: None,
+        title_contains: None,
+        desc_contains: None,
+        notes_contains: None,
+        all: false,
+        limit: None,
+        offset: None,
+        sort: None,
+        reverse: false,
+        deferred: false,
+        overdue: false,
+    };
+    for (k, v) in top.iter() {
+        if is_same(k, b"filters") {
+            if let crate::told::toon::Val::Obj(entries) = v {
+                for (fk, fv) in entries.iter() {
+                    if is_same(fk, b"status") {
+                        if let crate::told::toon::Val::Arr(items) = fv {
+                            for it in items.iter() {
+                                if let crate::told::toon::Val::Str(s) = it {
+                                    f.status.push(s.clone());
+                                }
+                            }
+                        }
+                    } else if is_same(fk, b"priority") {
+                        if let crate::told::toon::Val::Arr(items) = fv {
+                            for it in items.iter() {
+                                if let crate::told::toon::Val::Str(s) = it {
+                                    f.priority.push(s.clone());
+                                }
+                            }
+                        }
+                    } else if is_same(fk, b"priority_min") {
+                        if let crate::told::toon::Val::Num(d) = fv {
+                            let n = natural(d);
+                            f.priority_min = Some(if n < 256 { n as u8 } else { 255 });
+                        }
+                    } else if is_same(fk, b"priority_max") {
+                        if let crate::told::toon::Val::Num(d) = fv {
+                            let n = natural(d);
+                            f.priority_max = Some(if n < 256 { n as u8 } else { 255 });
+                        }
+                    } else if is_same(fk, b"sort") {
+                        if let crate::told::toon::Val::Str(s) = fv {
+                            f.sort = Some(s.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(f)
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_query_run(
+    name: &[u8],
+    args: &RunArgs,
+    mode: u8,
+    rows: &[Named],
+    issues_text: &[u8],
+) -> Option<brerror::BrError> {
+    let trim_name = beads_rattle::tasks::trimmed(name);
+    let full_key = brerror::cat(&[b"saved_query:", &trim_name]);
+    let mut found_val: Option<&[u8]> = None;
+    for row in rows.iter() {
+        if is_same(&row.key, &full_key) {
+            found_val = Some(row.text.as_slice());
+            break;
+        }
+    }
+    let Some(raw_val) = found_val else {
+        return Some(brerror::validation(
+            b"query",
+            &brerror::cat(&[b"Query '", &trim_name, b"' not found"]),
+        ));
+    };
+    let saved = match parse_saved_query_filters(raw_val) {
+        Ok(f) => f,
+        Err(e) => return Some(e),
+    };
+    let statuses = if !args.filters.status.is_empty() { &args.filters.status } else { &saved.status };
+    let priorities = if !args.filters.priority.is_empty() { &args.filters.priority } else { &saved.priority };
+    let pmin = match args.filters.priority_min {
+        Some(v) => Some(v),
+        None => saved.priority_min,
+    };
+    let pmax = match args.filters.priority_max {
+        Some(v) => Some(v),
+        None => saved.priority_max,
+    };
+    let sort = match &args.filters.sort {
+        Some(v) => Some(v.as_slice()),
+        None => saved.sort.as_deref(),
+    };
+
+    // 1. build_filters -> parse_priority_filter
+    if let Err(e) = parse_priority_filter_or_err(priorities) {
+        return Some(e);
+    }
+    // 2. validate_status_filter
+    if let Some(e) = validate_status_filter_err(statuses, issues_text) {
+        return Some(e);
+    }
+    // 3. FieldSelection::parse for JSON/TOON
+    if mode == 2 || mode == 4 {
+        if let Some(raw_fields) = &args.fields {
+            if let Some(e) = validate_fields_err(raw_fields) {
+                return Some(e);
+            }
+        }
+    }
+    // 4. validate_sort_key
+    if let Some(sk) = sort {
+        if let Some(e) = validate_sort_err(sk) {
+            return Some(e);
+        }
+    }
+    // 5. validate_priority_bounds
+    validate_priority_bounds_err(pmin, pmax)
+}
+
 /// `None` if the line asks for another command.
 #[unconfined]
 #[partial]
@@ -205,7 +533,7 @@ where
                 Ok(it) => it,
                 Err(status) => return Some(status),
             };
-            let (text, rows) = match query_source(&it) {
+            let (text, rows) = match query_source(&it, true) {
                 Ok(found) => found,
                 Err(status) => return Some(status),
             };
@@ -213,28 +541,31 @@ where
                 return Some(crate::jsonlerr::report_read_jsonl_err(line, ".beads/issues.jsonl", &text, it.no_db, true, at));
             }
             let has_no_color = line_has_key(line, Key::NoColor);
-            let (is_json, is_toon) = if it.json {
-                (true, false)
+            let tty = crate::panels::tty_info(has_no_color);
+            let (is_json, is_toon, is_rich) = if it.json {
+                (true, false, false)
             } else if it.quiet {
                 return Some(0);
             } else {
                 let ef = env_format(false);
                 if ef == 2 {
-                    (true, false)
+                    (true, false, false)
                 } else if ef == 4 {
-                    (false, true)
+                    (false, true, false)
                 } else {
-                    if !has_no_color && setup::is_in_colors() {
-                        return Some(fail("error: br query list prints a rich terminal panel here, and the port doesn't (DISC-114)\n", 7));
-                    }
-                    (false, false)
+                    (false, false, tty.is_rich)
                 }
             };
-            let out = query_list(is_json || is_toon, &rows);
+            let out = query_list(is_json || is_toon || is_rich, &rows);
             if is_toon {
                 return Some(toon::print_plain(&out));
             }
-            Some(match io::stdout().write_all(&out) {
+            let bytes = if is_rich {
+                beads_rattle::panels::query_list_rich(tty.color_on, tty.width, &out)
+            } else {
+                out
+            };
+            Some(match io::stdout().write_all(&bytes) {
                 Ok(()) => 0,
                 Err(_) => 1,
             })
@@ -244,15 +575,28 @@ where
                 Ok(it) => it,
                 Err(status) => return Some(status),
             };
-            let (text, rows) = match query_source(&it) {
+            let (text, rows) = match query_source(&it, false) {
                 Ok(found) => found,
                 Err(status) => return Some(status),
             };
             let (mut args, global_json, local_fmt, has_no_color, has_stats) = parse_run_args(line);
             let mode = run_output_mode(global_json, it.quiet, local_fmt, env_format(true));
-            args.mode = if mode == 4 { 2 } else { mode };
-            if mode == 1 && !it.quiet && !has_no_color && setup::is_in_colors() {
-                return Some(fail("error: br query run prints a rich terminal table here, and the port doesn't (DISC-114)\n", 7));
+            let tty = if mode == 1 && !it.quiet {
+                crate::panels::tty_info_cfg(has_no_color, true)
+            } else {
+                crate::panels::TtyInfo { is_rich: false, color_on: false, width: 80 }
+            };
+            let term_w = if mode == 1 && !it.quiet {
+                crate::panels::term_width()
+            } else {
+                80
+            };
+            let dumb_hi = mode == 1 && !it.quiet && !tty.is_rich && crate::panels::is_term_dumb_upper_colored(has_no_color, true);
+            let rich_table = tty.is_rich && !args.tree && !args.pretty;
+            let dumb_table = dumb_hi && !args.tree && !args.pretty && !args.long;
+            args.mode = if mode == 4 || rich_table || dumb_table { 2 } else { mode };
+            if rich_table || dumb_table {
+                args.fields = None;
             }
             let Some(name) = line.words.first() else {
                 return Some(fail(USAGE, 2));
@@ -269,11 +613,38 @@ where
                         toon::print(&out, has_stats)
                     }
                 }
-                Ok(out) => match io::stdout().write_all(&out) {
-                    Ok(()) => 0,
-                    Err(_) => 1,
-                },
-                Err(0) => fail("error: saved query not found or invalid, or invalid filter/fields\n", 7),
+                Ok(out) => {
+                    let bytes = if tty.is_rich {
+                        if args.tree {
+                            beads_rattle::panels::list_tree_styled(true, tty.color_on, term_w, args.wrap, &out)
+                        } else if args.pretty {
+                            beads_rattle::panels::list_blocks_styled(true, tty.color_on, term_w, args.wrap, &out)
+                        } else {
+                            beads_rattle::panels::list_rich(tty.color_on, tty.width, args.long, args.wrap, &out)
+                        }
+                    } else if dumb_hi {
+                        if args.tree {
+                            beads_rattle::panels::list_tree_styled(false, true, term_w, args.wrap, &out)
+                        } else if args.pretty || args.long {
+                            beads_rattle::panels::list_blocks_styled(false, true, term_w, args.wrap, &out)
+                        } else {
+                            beads_rattle::panels::list_plain_colored(term_w, args.wrap, &out)
+                        }
+                    } else {
+                        out
+                    };
+                    match io::stdout().write_all(&bytes) {
+                        Ok(()) => 0,
+                        Err(_) => 1,
+                    }
+                }
+                Err(0) => {
+                    if let Some(e) = diagnose_query_run(name.as_bytes(), &args, mode, &rows, &text) {
+                        report_for(line, &e)
+                    } else {
+                        fail("error: saved query not found or invalid, or invalid filter/fields\n", 7)
+                    }
+                }
                 Err(at) => crate::jsonlerr::report_read_jsonl_err(line, ".beads/issues.jsonl", &text, it.no_db, true, at),
             })
         }
