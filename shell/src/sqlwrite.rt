@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 
 const PAGE_SIZE: usize = 4096;
 const USABLE: usize = 4096;
@@ -831,6 +832,16 @@ pub fn db_set_metadata(db: &mut Database, key: &[u8], val: &[u8]) {
     db_set_rows(db, "metadata", rows);
 }
 
+pub fn db_delete_metadata(db: &mut Database, key: &[u8]) {
+    let mut kept_rows = Vec::new();
+    for r in db_rows(db, "metadata").iter() {
+        if text_of(&r.values, 0) != Some(key) {
+            kept_rows.push(r.clone());
+        }
+    }
+    db_set_rows(db, "metadata", kept_rows);
+}
+
 pub fn db_stamp_witness(db: &mut Database) {
     let val = format!("{WITNESS}{SCHEMA_COOKIE}");
     db_set_metadata(db, b"runtime_schema_witness_v1", val.as_bytes());
@@ -1050,15 +1061,10 @@ pub fn db_to_bytes(db: &mut Database) -> Vec<u8> {
 
 #[unconfined]
 #[partial]
-pub fn db_save(db: &mut Database, db_name: &str) -> bool {
+pub fn db_save_path(db: &mut Database, target: &Path) -> bool {
     let bytes = db_to_bytes(db);
-    let actual = if db_name == "beads.db" {
-        crate::setup::database_name().unwrap_or_else(|| "beads.db".to_string())
-    } else {
-        db_name.to_string()
-    };
-    let target = store::db_file(actual.as_str());
-    let tmp = format!("{target}.beads_rattle_tmp");
+    let target_str = target.to_string_lossy().into_owned();
+    let tmp = format!("{target_str}.beads_rattle_tmp");
     let Ok(mut file) = OpenOptions::new().create(true).write(true).truncate(true).mode(0o644).open(&tmp) else {
         return false;
     };
@@ -1066,14 +1072,27 @@ pub fn db_save(db: &mut Database, db_name: &str) -> bool {
         && file.write_all(&bytes).is_ok()
         && file.sync_all().is_ok();
     drop(file);
-    if !ok || fs::rename(&tmp, &target).is_err() {
+    if !ok || fs::rename(&tmp, target).is_err() {
+        let _ = fs::remove_file(&tmp);
         return false;
     }
     for suf in ["-wal", "-shm", "-journal", "-wal-cert", "-wal-cert-head"] {
-        let side = format!("{target}{suf}");
+        let side = format!("{target_str}{suf}");
         let _ = fs::remove_file(&side);
     }
     true
+}
+
+#[unconfined]
+#[partial]
+pub fn db_save(db: &mut Database, db_name: &str) -> bool {
+    let actual = if db_name == "beads.db" {
+        crate::setup::database_name().unwrap_or_else(|| "beads.db".to_string())
+    } else {
+        db_name.to_string()
+    };
+    let target = store::db_file(actual.as_str());
+    db_save_path(db, Path::new(target.as_str()))
 }
 
 // ---- Converting JSONL issues <-> SQLite schema-19 table rows
@@ -1261,7 +1280,18 @@ pub fn populate_from_jsonl(
     prefix: Option<&[u8]>,
     mark_exported: bool,
 ) -> bool {
-    populate_from_jsonl_keeping(db, jsonl, now_db, prefix, mark_exported, &[])
+    populate_from_jsonl_opts(db, jsonl, now_db, prefix, mark_exported, false)
+}
+
+fn populate_from_jsonl_opts(
+    db: &mut Database,
+    jsonl: &[u8],
+    now_db: &[u8],
+    prefix: Option<&[u8]>,
+    mark_exported: bool,
+    keep_wisps: bool,
+) -> bool {
+    populate_from_jsonl_keeping(db, jsonl, now_db, prefix, mark_exported, &[], keep_wisps)
 }
 
 /// `populate_from_jsonl`, where the issues named in `merge_tombs` keep the `closed_at` of their line, also when it has none.
@@ -1275,11 +1305,12 @@ pub fn populate_from_jsonl_keeping(
     prefix: Option<&[u8]>,
     mark_exported: bool,
     merge_tombs: &[Vec<u8>],
+    keep_wisps: bool,
 ) -> bool {
     let Ok(all) = beads_rattle::fast::read(jsonl) else {
         return false;
     };
-    let all = kept(all);
+    let all = if keep_wisps { all } else { kept(all) };
     let given = beads_rattle::comments::all_given(&all);
 
     let mut id_set: HashMap<Vec<u8>, bool> = HashMap::new();
@@ -1392,11 +1423,13 @@ pub fn populate_from_jsonl_keeping(
             }
         }
 
-        hash_rows.push(Row {
-            number: hash_rowid,
-            values: vec![Value::Text(it.id.clone()), Value::Text(chash), Value::Text(now_db.to_vec())],
-        });
-        hash_rowid = hash_rowid.saturating_add(1);
+        if !it.wisp {
+            hash_rows.push(Row {
+                number: hash_rowid,
+                values: vec![Value::Text(it.id.clone()), Value::Text(chash), Value::Text(now_db.to_vec())],
+            });
+            hash_rowid = hash_rowid.saturating_add(1);
+        }
 
         let mut seen_lbl: Vec<&[u8]> = Vec::new();
         for lbl in it.labels.iter() {
@@ -1601,6 +1634,7 @@ pub struct DbExport {
     pub labels: u64,
     pub comments: u64,
     pub dirty_count: u64,
+    pub exported_dirty_count: u64,
     pub ids: Vec<Vec<u8>>,
 }
 
@@ -1846,7 +1880,20 @@ pub fn export_db_jsonl(db: &Database, now_secs: u64, retention_days: Option<u64>
         n_issues = n_issues.saturating_add(1);
     }
 
-    let dirty_count = db_rows(db, "dirty_issues").len() as u64;
+    let mut exported_set: HashMap<&[u8], bool> = HashMap::new();
+    for id in ids.iter() {
+        exported_set.insert(id.as_slice(), true);
+    }
+    let dirty_rows = db_rows(db, "dirty_issues");
+    let dirty_count = dirty_rows.len() as u64;
+    let mut exported_dirty_count = 0u64;
+    for r in dirty_rows.iter() {
+        if let Some(id) = text_of(&r.values, 0) {
+            if exported_set.contains_key(id) {
+                exported_dirty_count = exported_dirty_count.saturating_add(1);
+            }
+        }
+    }
     Some(DbExport {
         file: out,
         issues: n_issues,
@@ -1854,13 +1901,14 @@ pub fn export_db_jsonl(db: &Database, now_secs: u64, retention_days: Option<u64>
         labels: n_labels,
         comments: n_comments,
         dirty_count,
+        exported_dirty_count,
         ids,
     })
 }
 
 // ---- Command-level DB mutations
 
-fn collect_existing_source_paths(db: &Database) -> HashMap<Vec<u8>, Vec<u8>> {
+pub(crate) fn collect_existing_source_paths(db: &Database) -> HashMap<Vec<u8>, Vec<u8>> {
     let mut map: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
     for r in db_rows(db, "issues").iter() {
         if let (Some(id), Some(path)) = (text_of(&r.values, 0), text_of(&r.values, 36)) {
@@ -1872,7 +1920,36 @@ fn collect_existing_source_paths(db: &Database) -> HashMap<Vec<u8>, Vec<u8>> {
     map
 }
 
-fn collect_own_comment_dates(db: &Database) -> HashMap<(u64, Vec<u8>), Vec<u8>> {
+fn collect_null_orig_size_ids(db: &Database) -> HashMap<Vec<u8>, bool> {
+    let mut map: HashMap<Vec<u8>, bool> = HashMap::new();
+    for r in db_rows(db, "issues").iter() {
+        if matches!(r.values.get(31), None | Some(Value::Null)) {
+            if let Some(id) = text_of(&r.values, 0) {
+                map.insert(id.to_vec(), true);
+            }
+        }
+    }
+    map
+}
+
+fn restore_null_orig_size(db: &mut Database, saved: &HashMap<Vec<u8>, bool>) {
+    if saved.is_empty() {
+        return;
+    }
+    let mut rows = db_rows(db, "issues").to_vec();
+    for r in rows.iter_mut() {
+        if let Some(id) = text_of(&r.values, 0) {
+            if saved.contains_key(id) {
+                if let Some(slot) = r.values.get_mut(31) {
+                    *slot = Value::Null;
+                }
+            }
+        }
+    }
+    db_set_rows(db, "issues", rows);
+}
+
+pub(crate) fn collect_own_comment_dates(db: &Database) -> HashMap<(u64, Vec<u8>), Vec<u8>> {
     let mut map: HashMap<(u64, Vec<u8>), Vec<u8>> = HashMap::new();
     for r in db_rows(db, "comments").iter() {
         if let (Some(iid), Some(dt)) = (text_of(&r.values, 1), text_of(&r.values, 4)) {
@@ -1884,7 +1961,7 @@ fn collect_own_comment_dates(db: &Database) -> HashMap<(u64, Vec<u8>), Vec<u8>> 
     map
 }
 
-fn restore_own_comment_dates(db: &mut Database, saved: &HashMap<(u64, Vec<u8>), Vec<u8>>) {
+pub(crate) fn restore_own_comment_dates(db: &mut Database, saved: &HashMap<(u64, Vec<u8>), Vec<u8>>) {
     if saved.is_empty() {
         return;
     }
@@ -1904,7 +1981,7 @@ fn restore_own_comment_dates(db: &mut Database, saved: &HashMap<(u64, Vec<u8>), 
     db_set_rows(db, "comments", rows);
 }
 
-fn apply_source_repo_paths(
+pub(crate) fn apply_source_repo_paths(
     db: &mut Database,
     preserved: &HashMap<Vec<u8>, Vec<u8>>,
     target_ids: &[Vec<u8>],
@@ -1946,7 +2023,7 @@ fn apply_source_repo_paths(
     db_set_rows(db, "issues", updated);
 }
 
-fn sync_jsonl_receipt(db: &mut Database, disk_jsonl: &[u8]) {
+pub(crate) fn sync_jsonl_receipt(db: &mut Database, disk_jsonl: &[u8]) {
     db_set_metadata(db, b"jsonl_content_hash", &store::file_hash(disk_jsonl));
     if let Ok(all) = beads_rattle::fast::read(disk_jsonl) {
         let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -1991,7 +2068,114 @@ pub fn apply_deferred_mutation_ex(
     now_db: &[u8],
     prefix: Option<&[u8]>,
 ) -> bool {
-    apply_deferred_mutation_full(state, old_jsonl, disk_jsonl, was_imported, new_jsonl, dirty_ids, &[], None, now_db, prefix)
+    apply_deferred_mutation_full(state, old_jsonl, disk_jsonl, was_imported, new_jsonl, dirty_ids, &[], None, b"", &[], false, now_db, prefix)
+}
+
+fn collect_child_counters(db: &Database) -> HashMap<Vec<u8>, u64> {
+    let mut map: HashMap<Vec<u8>, u64> = HashMap::new();
+    for r in db_rows(db, "child_counters").iter() {
+        if let (Some(pid), Some(Value::Number(n))) = (text_of(&r.values, 0), r.values.get(1)) {
+            let cur = map.get(&pid.to_vec()).copied().unwrap_or(0);
+            if *n > cur {
+                map.insert(pid.to_vec(), *n);
+            }
+        }
+    }
+    map
+}
+
+fn preserve_child_counters(db: &mut Database, old_counters: &HashMap<Vec<u8>, u64>) {
+    if old_counters.is_empty() {
+        return;
+    }
+    let mut existing: HashMap<Vec<u8>, bool> = HashMap::new();
+    for r in db_rows(db, "issues").iter() {
+        if let Some(id) = text_of(&r.values, 0) {
+            existing.insert(id.to_vec(), true);
+        }
+    }
+    let mut merged: HashMap<Vec<u8>, u64> = HashMap::new();
+    for r in db_rows(db, "child_counters").iter() {
+        if let (Some(pid), Some(Value::Number(n))) = (text_of(&r.values, 0), r.values.get(1)) {
+            merged.insert(pid.to_vec(), *n);
+        }
+    }
+    for (pid, n) in old_counters.iter() {
+        if existing.contains_key(pid) {
+            let cur = merged.get(pid).copied().unwrap_or(0);
+            if *n > cur {
+                merged.insert(pid.clone(), *n);
+            }
+        }
+    }
+    let mut pairs: Vec<(Vec<u8>, u64)> = merged.into_iter().collect();
+    pairs.sort_unstable();
+    let mut rows: Vec<Row> = Vec::new();
+    let mut rid = 1u64;
+    for (pid, last) in pairs.into_iter() {
+        rows.push(Row {
+            number: rid,
+            values: vec![Value::Text(pid), Value::Number(last)],
+        });
+        rid = rid.saturating_add(1);
+    }
+    db_set_rows(db, "child_counters", rows);
+}
+
+fn reorder_issue_deps(db: &mut Database, issue_id: &[u8], dep_order: &[(Vec<u8>, Vec<u8>)]) {
+    if issue_id.is_empty() || dep_order.is_empty() {
+        return;
+    }
+    let rows = db_rows(db, "dependencies");
+    let mut out: Vec<Row> = Vec::new();
+    let mut own: Vec<Row> = Vec::new();
+    for r in rows.iter() {
+        if text_of(&r.values, 0) == Some(issue_id) {
+            own.push(r.clone());
+        } else {
+            out.push(r.clone());
+        }
+    }
+    if own.len() < 2 {
+        return;
+    }
+    let mut used = vec![false; own.len()];
+    let mut ordered_own: Vec<Row> = Vec::new();
+    for (target, kind) in dep_order.iter() {
+        let mut j = 0usize;
+        while j < own.len() {
+            if !used.get(j).copied().unwrap_or(true) {
+                if let Some(r) = own.get(j) {
+                    if text_of(&r.values, 1) == Some(target.as_slice())
+                        && text_of(&r.values, 2) == Some(kind.as_slice())
+                    {
+                        if let Some(slot) = used.get_mut(j) {
+                            *slot = true;
+                        }
+                        ordered_own.push(r.clone());
+                        break;
+                    }
+                }
+            }
+            j = j.wrapping_add(1);
+        }
+    }
+    let mut j = 0usize;
+    while j < own.len() {
+        if !used.get(j).copied().unwrap_or(true) {
+            if let Some(r) = own.get(j) {
+                ordered_own.push(r.clone());
+            }
+        }
+        j = j.wrapping_add(1);
+    }
+    out.extend(ordered_own);
+    let mut rid = 1u64;
+    for r in out.iter_mut() {
+        r.number = rid;
+        rid = rid.saturating_add(1);
+    }
+    db_set_rows(db, "dependencies", out);
 }
 
 /// Like `apply_deferred_mutation`, also applying `path_update` (`Some(b"")` clears, `Some(p)` sets) on `target_ids`
@@ -2008,7 +2192,42 @@ pub fn apply_deferred_mutation_with_paths(
     now_db: &[u8],
     prefix: Option<&[u8]>,
 ) -> bool {
-    apply_deferred_mutation_full(state, old_jsonl, old_jsonl, false, new_jsonl, dirty_ids, target_ids, path_update, now_db, prefix)
+    apply_deferred_mutation_with_paths_ordered(
+        state,
+        old_jsonl,
+        new_jsonl,
+        dirty_ids,
+        target_ids,
+        path_update,
+        b"",
+        &[],
+        false,
+        now_db,
+        prefix,
+    )
+}
+
+/// Like `apply_deferred_mutation_with_paths`, also preserving CLI dependency insertion order for `order_id`
+/// and optionally keeping ephemeral / `-wisp-` rows in `beads.db`.
+#[unconfined]
+#[partial]
+pub fn apply_deferred_mutation_with_paths_ordered(
+    state: Option<&State>,
+    old_jsonl: &[u8],
+    new_jsonl: &[u8],
+    dirty_ids: &[Vec<u8>],
+    target_ids: &[Vec<u8>],
+    path_update: Option<&[u8]>,
+    order_id: &[u8],
+    dep_order: &[(Vec<u8>, Vec<u8>)],
+    keep_wisps: bool,
+    now_db: &[u8],
+    prefix: Option<&[u8]>,
+) -> bool {
+    // One writer (the join of slices 51/52's receipt and 69's order of dependencies and kept wisps)
+    apply_deferred_mutation_full(
+        state, old_jsonl, old_jsonl, false, new_jsonl, dirty_ids, target_ids, path_update, order_id, dep_order, keep_wisps, now_db, prefix,
+    )
 }
 
 /// Full deferred-mutation DB writer combining `disk_jsonl` / `was_imported` receipt tracking (S72.1)
@@ -2024,6 +2243,9 @@ pub fn apply_deferred_mutation_full(
     dirty_ids: &[Vec<u8>],
     target_ids: &[Vec<u8>],
     path_update: Option<&[u8]>,
+    order_id: &[u8],
+    dep_order: &[(Vec<u8>, Vec<u8>)],
+    keep_wisps: bool,
     now_db: &[u8],
     prefix: Option<&[u8]>,
 ) -> bool {
@@ -2032,7 +2254,9 @@ pub fn apply_deferred_mutation_full(
         _ => db_empty(),
     };
     let old_paths = collect_existing_source_paths(&db);
+    let old_null_orig = collect_null_orig_size_ids(&db);
     let old_own_comments = collect_own_comment_dates(&db);
+    let old_child_counters = collect_child_counters(&db);
     let fresh_hash = was_imported || db_get_metadata(&db, b"jsonl_content_hash").is_none();
     let old_hash = if fresh_hash {
         store::file_hash(disk_jsonl)
@@ -2059,11 +2283,14 @@ pub fn apply_deferred_mutation_full(
     let old_cocc = db_rows(&db, "capacity_occupancy").to_vec();
     let old_cfg = db_rows(&db, "config").to_vec();
 
-    if !populate_from_jsonl(&mut db, new_jsonl, now_db, prefix, false) {
+    if !populate_from_jsonl_opts(&mut db, new_jsonl, now_db, prefix, false, keep_wisps) {
         return false;
     }
     apply_source_repo_paths(&mut db, &old_paths, target_ids, path_update);
+    restore_null_orig_size(&mut db, &old_null_orig);
     restore_own_comment_dates(&mut db, &old_own_comments);
+    preserve_child_counters(&mut db, &old_child_counters);
+    reorder_issue_deps(&mut db, order_id, dep_order);
     db_set_rows(&mut db, "events", old_events);
     db_set_rows(&mut db, "gate_results", old_gates);
     db_set_rows(&mut db, "gate_result_history", old_ghist);
@@ -2074,8 +2301,13 @@ pub fn apply_deferred_mutation_full(
         db_set_rows(&mut db, "config", old_cfg);
     }
     db_set_metadata(&mut db, b"jsonl_content_hash", &old_hash);
-    if let Some(ref rh) = old_row_hashes {
-        db_set_metadata(&mut db, b"jsonl_row_hashes", rh);
+    // The base's `old_row_hashes` (fresh from the file on disk when the database had no hash) with slice 69's `else`: a stored hash
+    // without row hashes, and a changed file, take the receipt of the old file (join-40).
+    if let Some(rh) = old_row_hashes {
+        db_set_metadata(&mut db, b"jsonl_row_hashes", &rh);
+    } else if !is_same(old_jsonl, new_jsonl) {
+        sync_jsonl_receipt(&mut db, old_jsonl);
+        db_set_metadata(&mut db, b"jsonl_content_hash", &old_hash);
     }
     db_set_metadata(&mut db, b"last_import_time", &old_import);
     db_set_metadata(&mut db, b"last_export_time", &old_export);
@@ -2129,12 +2361,44 @@ pub fn apply_flushed_source_paths(
     now_db: &[u8],
     prefix: Option<&[u8]>,
 ) -> bool {
+    apply_flushed_source_paths_ordered(
+        state,
+        db_jsonl,
+        disk_jsonl,
+        target_ids,
+        path_update,
+        b"",
+        &[],
+        false,
+        now_db,
+        prefix,
+    )
+}
+
+/// Like `apply_flushed_source_paths`, also preserving CLI dependency insertion order for `order_id`
+/// and optionally keeping ephemeral / `-wisp-` rows in `beads.db`.
+#[unconfined]
+#[partial]
+pub fn apply_flushed_source_paths_ordered(
+    state: Option<&State>,
+    db_jsonl: &[u8],
+    disk_jsonl: &[u8],
+    target_ids: &[Vec<u8>],
+    path_update: Option<&[u8]>,
+    order_id: &[u8],
+    dep_order: &[(Vec<u8>, Vec<u8>)],
+    keep_wisps: bool,
+    now_db: &[u8],
+    prefix: Option<&[u8]>,
+) -> bool {
     let mut db = match state {
         Some(s) if !store::is_replaced(s) && s.olds.is_none() && !s.is_empty_db => db_from_state(s),
         _ => db_empty(),
     };
     let old_paths = collect_existing_source_paths(&db);
+    let old_null_orig = collect_null_orig_size_ids(&db);
     let old_own_comments = collect_own_comment_dates(&db);
+    let old_child_counters = collect_child_counters(&db);
     let old_events = db_rows(&db, "events").to_vec();
     let old_gates = db_rows(&db, "gate_results").to_vec();
     let old_ghist = db_rows(&db, "gate_result_history").to_vec();
@@ -2143,11 +2407,14 @@ pub fn apply_flushed_source_paths(
     let old_cocc = db_rows(&db, "capacity_occupancy").to_vec();
     let old_cfg = db_rows(&db, "config").to_vec();
 
-    if !populate_from_jsonl(&mut db, db_jsonl, now_db, prefix, true) {
+    if !populate_from_jsonl_opts(&mut db, db_jsonl, now_db, prefix, true, keep_wisps) {
         return false;
     }
     apply_source_repo_paths(&mut db, &old_paths, target_ids, path_update);
+    restore_null_orig_size(&mut db, &old_null_orig);
     restore_own_comment_dates(&mut db, &old_own_comments);
+    preserve_child_counters(&mut db, &old_child_counters);
+    reorder_issue_deps(&mut db, order_id, dep_order);
     db_set_rows(&mut db, "events", old_events);
     db_set_rows(&mut db, "gate_results", old_gates);
     db_set_rows(&mut db, "gate_result_history", old_ghist);
@@ -2194,6 +2461,12 @@ pub fn finalize_flush(state: Option<&State>, exported_jsonl: &[u8], now_db: &[u8
     db_set_rows(&mut db, "dirty_issues", Vec::new());
     db_set_metadata(&mut db, b"needs_flush", b"false");
     db_set_metadata(&mut db, b"jsonl_unimported_source", b"false");
+    db_delete_metadata(&mut db, b"purged_ids_pending_export");
+    if db_get_metadata(&db, b"sync_merge_pending_v1").is_none()
+        && db_get_metadata(&db, b"sync_merge_pending_v2").is_none()
+    {
+        db_delete_metadata(&mut db, b"import_omitted_ids");
+    }
     db_set_metadata(&mut db, b"jsonl_content_hash", &store::file_hash(exported_jsonl));
     db_set_metadata(&mut db, b"last_export_time", now_db);
     db_set_metadata(&mut db, b"jsonl_row_receipt_version", b"1");
@@ -2389,6 +2662,91 @@ pub fn apply_capacity_exemption(
     });
     db_set_rows(db, "capacity_exemption_history", hist);
     db_set_sequence(db, b"capacity_exemption_history", next_id);
+}
+
+/// Ends active capacity exemptions for issues leaving their applicable status/group (`left_status`),
+/// and persists the updated `issues.jsonl` + exemption tables to `beads.db` in sync with a flushed JSONL.
+#[unconfined]
+#[partial]
+pub fn apply_left_status_exemptions(
+    state: &State,
+    flushed_jsonl: &[u8],
+    departures: &[(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)], // (issue_id, kind, name, from_st, to_st)
+    actor: &[u8],
+    now_db: &[u8],
+    now_sqlite: &[u8],
+    prefix: Option<&[u8]>,
+) -> bool {
+    let mut db = db_from_state(state);
+    let old_paths = collect_existing_source_paths(&db);
+    let old_null_orig = collect_null_orig_size_ids(&db);
+    let old_own_comments = collect_own_comment_dates(&db);
+    let old_events = db_rows(&db, "events").to_vec();
+    let old_gates = db_rows(&db, "gate_results").to_vec();
+    let old_ghist = db_rows(&db, "gate_result_history").to_vec();
+    let mut cexs = db_rows(&db, "capacity_exemptions").to_vec();
+    let mut chist = db_rows(&db, "capacity_exemption_history").to_vec();
+    let old_cocc = db_rows(&db, "capacity_occupancy").to_vec();
+    let old_cfg = db_rows(&db, "config").to_vec();
+    let mut next_id = db_next_autoincrement(&db, "capacity_exemption_history");
+
+    for (issue_id, kind, name, from_st, to_st) in departures.iter() {
+        for r in cexs.iter_mut() {
+            let ended_is_null = matches!(r.values.get(8), None | Some(Value::Null));
+            if ended_is_null
+                && text_of(&r.values, 0) == Some(issue_id.as_slice())
+                && text_of(&r.values, 1) == Some(kind.as_slice())
+                && text_of(&r.values, 2) == Some(name.as_slice())
+            {
+                let prov = text_of(&r.values, 3).unwrap_or(b"").to_vec();
+                let exp_v = r.values.get(7).cloned().unwrap_or(Value::Null);
+                if let Some(s) = r.values.get_mut(8) { *s = Value::Text(now_sqlite.to_vec()); }
+                if let Some(s) = r.values.get_mut(9) { *s = Value::Text(b"left_status".to_vec()); }
+                if let Some(s) = r.values.get_mut(10) { *s = Value::Text(actor.to_vec()); }
+                let mut reason = b"issue left the applicable status set (".to_vec();
+                reason.extend_from_slice(from_st);
+                reason.extend_from_slice(b" -> ");
+                reason.extend_from_slice(to_st);
+                reason.push(41);
+                chist.push(Row {
+                    number: next_id,
+                    values: vec![
+                        Value::Null,
+                        Value::Text(issue_id.clone()),
+                        Value::Text(kind.clone()),
+                        Value::Text(name.clone()),
+                        Value::Text(b"left_status".to_vec()),
+                        Value::Text(prov),
+                        Value::Text(reason),
+                        Value::Text(actor.to_vec()),
+                        exp_v,
+                        Value::Text(now_sqlite.to_vec()),
+                    ],
+                });
+                next_id = next_id.saturating_add(1);
+            }
+        }
+    }
+
+    if !populate_from_jsonl(&mut db, flushed_jsonl, now_db, prefix, true) {
+        return false;
+    }
+    apply_source_repo_paths(&mut db, &old_paths, &[], None);
+    restore_null_orig_size(&mut db, &old_null_orig);
+    restore_own_comment_dates(&mut db, &old_own_comments);
+    db_set_rows(&mut db, "events", old_events);
+    db_set_rows(&mut db, "gate_results", old_gates);
+    db_set_rows(&mut db, "gate_result_history", old_ghist);
+    db_set_rows(&mut db, "capacity_exemptions", cexs);
+    db_set_rows(&mut db, "capacity_exemption_history", chist);
+    if next_id > 1 {
+        db_set_sequence(&mut db, b"capacity_exemption_history", next_id.saturating_sub(1));
+    }
+    db_set_rows(&mut db, "capacity_occupancy", old_cocc);
+    if !old_cfg.is_empty() {
+        db_set_rows(&mut db, "config", old_cfg);
+    }
+    db_save(&mut db, "beads.db")
 }
 
 /// Removes rows belonging to `deleted_ids` across all issue-scoped tables (`delete --hard`).

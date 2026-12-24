@@ -1279,6 +1279,139 @@ pub fn is_inherited_enabled() -> bool {
     doc_inherited_enabled(&doc)
 }
 
+/// Normalizes a configured issue prefix like `br-src/src/util/id.rs::normalize_prefix`:
+/// trim, lowercase, strip trailing hyphens. Falls back to `b"br"` when empty.
+#[partial]
+fn normalize_configured_prefix_bytes(raw: &[u8]) -> Vec<u8> {
+    let t = crate::write::trimmed(raw);
+    let mut low = beads_rattle::edgetext::uni_lower(t);
+    while low.last() == Some(&45) {
+        low.pop();
+    }
+    if low.is_empty() {
+        b"br".to_vec()
+    } else {
+        low
+    }
+}
+
+/// Extracts the inferred prefix from the first valid issue ID in JSONL bytes
+/// (`first_prefix_from_jsonl_snapshot` in `br-src/src/config/mod.rs`).
+#[partial]
+fn first_prefix_from_jsonl_bytes(jsonl: &[u8]) -> Option<Vec<u8>> {
+    let mut rest = jsonl;
+    while !rest.is_empty() {
+        let mut end = 0usize;
+        while end < rest.len() && byte(rest, end) != 10 {
+            end += 1;
+        }
+        let line = stripped(rest.get(..end).unwrap_or(b""));
+        rest = rest.get(end.saturating_add(1)..).unwrap_or(b"");
+        if line.is_empty() {
+            continue;
+        }
+        let parts = parts_of_line(line);
+        let id = text_in(b"id", &parts);
+        if !id.is_empty() {
+            if let Some(pfx) = beads_rattle::setting::parse_id_prefix(id) {
+                return Some(normalize_configured_prefix_bytes(&pfx));
+            }
+        }
+    }
+    None
+}
+
+/// Active default `issue_prefix` from merged config layers (`defaults < jsonl_inferred < db < startup < cli`,
+/// matching `load_config_from_startup_layers` + `id_config_from_layer`), defaulting to `b"br"`.
+#[unconfined]
+#[partial]
+pub fn resolved_prefix(db_name: Option<&str>, jsonl_for_infer: Option<&[u8]>) -> Vec<u8> {
+    let db_rows: Option<Vec<Named>> = match db_name {
+        Some(name) if crate::store::is_there(name) => {
+            crate::store::facts_fixed(name, crate::store::Use::Read, true)
+                .and_then(|st| crate::store::saved_queries(&st))
+        }
+        _ => None,
+    };
+    if let Ok(cfg) = load_config(db_rows.as_deref()) {
+        if let Some(ref p) = cfg.issue_prefix {
+            return normalize_configured_prefix_bytes(p);
+        }
+    }
+    if let Some(bytes) = jsonl_for_infer {
+        if let Some(pfx) = first_prefix_from_jsonl_bytes(bytes) {
+            return pfx;
+        }
+    }
+    b"br".to_vec()
+}
+
+/// Extracts `external_projects.<name> = <path>` entries from config layers (`external_projects_from_layer`
+/// in `br-src/src/config/mod.rs:7009`), resolving relative paths against the workspace root (parent of `.beads`).
+#[unconfined]
+#[partial]
+pub fn external_projects() -> Vec<(Vec<u8>, PathBuf)> {
+    let mut merged = ConfigLayer::empty();
+    for path in home_files() {
+        if let Ok((layer, _)) = layer_from_file(&path) {
+            merged.merge_from(&layer);
+        }
+    }
+    let proj_path = beads_path("config.yaml");
+    if let Ok((proj_layer, _)) = layer_from_file(proj_path.as_bytes()) {
+        merged.merge_from(&proj_layer);
+    }
+    if let Ok(env_layer) = layer_from_env() {
+        merged.merge_from(&env_layer);
+    }
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let bdir = Path::new(beads_dir());
+    let abs_bdir = if bdir.is_absolute() { bdir.to_path_buf() } else { cwd.join(bdir) };
+    let base_dir = match abs_bdir.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => cwd,
+    };
+    let mut pairs: Vec<(Vec<u8>, PathBuf)> = Vec::new();
+    let mut insert_entries = |entries: &HashMap<Vec<u8>, Vec<u8>>| {
+        for (k, v) in entries.iter() {
+            let proj_opt = if starts(k, b"external_projects.") {
+                k.get(18..)
+            } else if starts(k, b"external-projects.") {
+                k.get(18..)
+            } else {
+                None
+            };
+            let Some(proj_raw) = proj_opt else {
+                continue;
+            };
+            let proj = crate::write::trimmed(proj_raw);
+            let val = crate::write::trimmed(v);
+            if proj.is_empty() || val.is_empty() {
+                continue;
+            }
+            let Ok(val_str) = std::str::from_utf8(val) else {
+                continue;
+            };
+            let raw_p = PathBuf::from(val_str);
+            let resolved = if raw_p.is_absolute() { raw_p } else { base_dir.join(raw_p) };
+            let mut replaced = false;
+            for (ek, ev) in pairs.iter_mut() {
+                if is_same(ek, proj) {
+                    *ev = resolved.clone();
+                    replaced = true;
+                    break;
+                }
+            }
+            if !replaced {
+                pairs.push((proj.to_vec(), resolved));
+            }
+        }
+    };
+    insert_entries(&merged.startup);
+    insert_entries(&merged.runtime);
+    pairs
+}
+
 // ---- Policy (.beads/policy.yaml)
 
 #[derive(Drop)]
@@ -1289,6 +1422,7 @@ pub struct Policy {
     pub has_workflow_gates: bool,
     pub workflow_gates: Vec<beads_rattle::setup_rest::PolicyTransitionRule>,
     pub has_workflow_other: bool,
+    pub has_workflow_capacity: bool,
     pub require_close_reason: bool,
     pub min_close_reason_len: usize,
     pub has_close_reason_regex: bool,
@@ -1309,6 +1443,7 @@ impl Policy {
             has_workflow_gates: false,
             workflow_gates: Vec::new(),
             has_workflow_other: false,
+            has_workflow_capacity: false,
             require_close_reason: false,
             min_close_reason_len: 20,
             has_close_reason_regex: false,
@@ -1646,12 +1781,22 @@ pub fn load_policy() -> Result<Policy, ()> {
                                 }
                                 _ => return Err(()),
                             }
-                        } else if is_same(wk, b"required_fields") || is_same(wk, b"capacity") {
+                        } else if is_same(wk, b"required_fields") {
                             match wv {
                                 YamlVal::Null => {}
                                 YamlVal::Map(gm) => {
                                     if gm.len() != 0 {
                                         pol.has_workflow_other = true;
+                                    }
+                                }
+                                _ => return Err(()),
+                            }
+                        } else if is_same(wk, b"capacity") {
+                            match wv {
+                                YamlVal::Null => {}
+                                YamlVal::Map(gm) => {
+                                    if gm.len() != 0 {
+                                        pol.has_workflow_capacity = true;
                                     }
                                 }
                                 _ => return Err(()),
@@ -2071,8 +2216,14 @@ fn follow_redirects(start: &Path) -> Option<PathBuf> {
 #[partial]
 fn primary_beads_dir_from_git_file(git_file: &Path) -> Option<PathBuf> {
     let content = fs::read_to_string(git_file).ok()?;
-    let first = content.lines().next()?.trim();
-    let raw_gitdir = first.strip_prefix("gitdir:")?.trim();
+    let mut raw_gitdir: Option<&str> = None;
+    for line in content.lines() {
+        if let Some(rest) = line.trim().strip_prefix("gitdir:") {
+            raw_gitdir = Some(rest.trim());
+            break;
+        }
+    }
+    let raw_gitdir = raw_gitdir?;
     if raw_gitdir.is_empty() {
         return None;
     }
@@ -2106,10 +2257,6 @@ fn primary_beads_dir_from_git_file(git_file: &Path) -> Option<PathBuf> {
     let primary_beads = primary_root.join(".beads");
     if primary_beads.is_dir() {
         return Some(primary_beads);
-    }
-    let primary_under = primary_root.join("_beads");
-    if primary_under.is_dir() {
-        return Some(primary_under);
     }
     None
 }
@@ -2297,14 +2444,22 @@ fn resolve_route_target(base: &Path, route_path: &[u8]) -> Option<PathBuf> {
 #[unconfined]
 #[partial]
 pub fn check_routes(ids: &[Vec<u8>]) -> Result<Option<PathBuf>, ()> {
-    let project_root = env::current_dir().map_err(|_| ())?;
+    let Ok(project_root) = env::current_dir() else {
+        return Err(());
+    };
     let local_beads = project_root.join(beads_dir());
-    let local_canon = fs::canonicalize(&local_beads).unwrap_or_else(|_| local_beads.clone());
+    let local_canon = match fs::canonicalize(&local_beads) {
+        Ok(p) => p,
+        Err(_) => local_beads.clone(),
+    };
     let local_routes = load_routes_file(&local_beads.join("routes.jsonl"))?;
     let town_root = find_town_root(&project_root);
     let town_routes = if let Some(ref tr) = town_root {
         let tb = tr.join(".beads");
-        let tb_canon = fs::canonicalize(&tb).unwrap_or_else(|_| tb.clone());
+        let tb_canon = match fs::canonicalize(&tb) {
+            Ok(p) => p,
+            Err(_) => tb.clone(),
+        };
         if tb_canon != local_canon && tb.is_dir() {
             Some((tr.clone(), load_routes_file(&tb.join("routes.jsonl"))?))
         } else {
@@ -2336,6 +2491,69 @@ pub fn check_routes(ids: &[Vec<u8>]) -> Result<Option<PathBuf>, ()> {
         }
     }
     Ok(external_target)
+}
+
+/// Groups `ids` by target tracker `beads_dir` when they span 2+ trackers (`show` multi-route).
+/// Returns `Ok(None)` when all ids belong to a single tracker, `Ok(Some(groups))` when 2+ trackers are involved,
+/// or `Err(())` on malformed routes.jsonl or missing target tracker.
+#[unconfined]
+#[partial]
+pub fn route_groups(ids: &[Vec<u8>]) -> Result<Option<Vec<(PathBuf, Vec<(usize, Vec<u8>)>)>>, ()> {
+    let Ok(project_root) = env::current_dir() else {
+        return Err(());
+    };
+    let local_beads = project_root.join(beads_dir());
+    let local_canon = match fs::canonicalize(&local_beads) {
+        Ok(p) => p,
+        Err(_) => local_beads.clone(),
+    };
+    let local_routes = load_routes_file(&local_beads.join("routes.jsonl"))?;
+    let town_root = find_town_root(&project_root);
+    let town_routes = if let Some(ref tr) = town_root {
+        let tb = tr.join(".beads");
+        let tb_canon = match fs::canonicalize(&tb) {
+            Ok(p) => p,
+            Err(_) => tb.clone(),
+        };
+        if tb_canon != local_canon && tb.is_dir() {
+            Some((tr.clone(), load_routes_file(&tb.join("routes.jsonl"))?))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut groups: Vec<(PathBuf, Vec<(usize, Vec<u8>)>)> = Vec::new();
+    for (idx, id) in ids.iter().enumerate() {
+        let matched = if let Some(p) = match_route(id, &local_routes) {
+            Some((project_root.clone(), p))
+        } else if let Some((ref tr, ref tr_routes)) = town_routes {
+            match_route(id, tr_routes).map(|p| (tr.clone(), p))
+        } else {
+            None
+        };
+        let target = match matched {
+            Some((base, rel_path)) => resolve_route_target(&base, &rel_path).ok_or(())?,
+            None => local_canon.clone(),
+        };
+        let mut placed = false;
+        for (g_target, g_ids) in groups.iter_mut() {
+            if *g_target == target {
+                g_ids.push((idx, id.clone()));
+                placed = true;
+                break;
+            }
+        }
+        if !placed {
+            groups.push((target, vec![(idx, id.clone())]));
+        }
+    }
+    if groups.len() <= 1 {
+        Ok(None)
+    } else {
+        Ok(Some(groups))
+    }
 }
 
 /// Switches CWD to an external routed tracker if any id matches local or town `routes.jsonl`.
@@ -2384,6 +2602,9 @@ pub fn is_ruled(by_id: bool) -> bool {
     if load_policy().is_err() {
         return true;
     }
+    if crate::dbwrite::load_workflow_capacity().is_err() {
+        return true;
+    }
     if !by_id {
         return false;
     }
@@ -2423,8 +2644,22 @@ pub fn database_name() -> Option<String> {
     Some(meta.database)
 }
 
-/// Resolves the JSONL file path (using `BEADS_JSONL`, `db:` sibling, `metadata.jsonl_export`, or `issues.jsonl`/`beads.jsonl`),
-/// and validates symlink boundaries (inside `<beads_dir>/` unless explicit external).
+fn is_excluded_jsonl(name: &str) -> bool {
+    matches!(
+        name,
+        "beads.base.jsonl"
+            | "deletions.jsonl"
+            | "interactions.jsonl"
+            | "routes.jsonl"
+            | "last-touched"
+            | "beads.left.jsonl"
+            | "beads.right.jsonl"
+            | "merge-artifacts.jsonl"
+    )
+}
+
+/// Resolves the JSONL file path (using `BEADS_JSONL`, non-default `metadata.jsonl_export`, `db:` sibling with `beads.jsonl` fallback,
+/// or `<beads_dir>/issues.jsonl` / `beads.jsonl`), and validates symlink boundaries (inside `<beads_dir>/` unless explicit external).
 #[unconfined]
 #[partial]
 pub fn jsonl_path(start: &Path) -> Result<String, ()> {
@@ -2450,6 +2685,12 @@ pub fn jsonl_path(start: &Path) -> Result<String, ()> {
             return Ok(s);
         }
     }
+    let meta = load_metadata()?;
+    if let Some(exp) = meta.jsonl_export {
+        if exp != "issues.jsonl" && !is_excluded_jsonl(exp.as_str()) {
+            return Ok(format!("{bdir}/{exp}"));
+        }
+    }
     let cfg = load_config(None)?;
     if let Some(raw_db) = cfg.db_override {
         let p = PathBuf::from(&raw_db);
@@ -2461,22 +2702,18 @@ pub fn jsonl_path(start: &Path) -> Result<String, ()> {
         if !parent.is_dir() {
             return Err(());
         }
-        let sibling = parent.join("issues.jsonl");
-        return sibling.to_str().map(|s| s.to_string()).ok_or(());
+        let primary = parent.join("issues.jsonl");
+        let fallback = parent.join("beads.jsonl");
+        let chosen = if !primary.is_file() && fallback.is_file() { fallback } else { primary };
+        return chosen.to_str().map(|s| s.to_string()).ok_or(());
     }
-    let meta = load_metadata()?;
-    let candidate = if let Some(exp) = meta.jsonl_export {
-        format!("{bdir}/{exp}")
+    let primary = format!("{bdir}/issues.jsonl");
+    let fallback = format!("{bdir}/beads.jsonl");
+    if !is_file(primary.as_str()) && is_file(fallback.as_str()) {
+        Ok(fallback)
     } else {
-        let primary = format!("{bdir}/issues.jsonl");
-        let fallback = format!("{bdir}/beads.jsonl");
-        if !is_file(primary.as_str()) && is_file(fallback.as_str()) {
-            fallback
-        } else {
-            primary
-        }
-    };
-    Ok(candidate)
+        Ok(primary)
+    }
 }
 
 #[unconfined]

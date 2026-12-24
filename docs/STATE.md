@@ -1,16 +1,43 @@
 # State of the port of beads_rattle
 
-Phase: join-37 of a fleet of slices, at phase 4. Of 21,947 cases, 21,936 are answered as `br` answers them and 11 are refused as
-agreed (DISC-041 7, DISC-025 3, DISC-022 1); none differs. Of the 101 commands, 95 are answered in all their cases (39 at join-25), and
-of the 472 options 469 (438 then) (`docs/SURFACE.tsv`). Since join-25, the last version here, it has joined slices 32 (panels on a
-terminal), 36 (the rest of damaged databases), 37 (what was left), 44 (`br`'s errors of conflicts), 48 (of the database), 49 (of
-links), 50 (`source_repo_path` of new issues), 51 (the rest of a folder's setup), 53 (reads after `doctor`'s writes), 54 (errors of
-b-tree pages), 55 (of the schema), 56 (the oracle's environment: `TZ`, `COLUMNS`, `HOME`, `PATH`, `TMPDIR`, `XDG_CACHE_HOME`,
-`GIT_CONFIG_*`, and local time zones), 57 (reads after a merge), 58 (smaller cases), 59 and 60 (reviews of the errors of writes and
-of wrong use), 66 (errors of the workspace) and 67 (of issues). Each passed its gates on its own base first. Where two met, the join
-was made by hand (CHANGELOG). Slices of reviews and of the last refusals (61 to 87) are at work on later joins.
+Phase: join-42 of a fleet of slices, at phase 4. Of 24,706 cases, 24,687 are answered as `br` answers them, 13 are refused as
+agreed (DISC-041 7, DISC-025 3, DISC-069 2, DISC-022 1), and 6 fail for the build host's shared home, not for the program (below).
+Of the 101 commands, 94 are answered in all their cases (95 at join-37: `doctor` now has the 2 of DISC-069), and of the 472 options
+469 (469 then) (`docs/SURFACE.tsv`). Since join-37, the last version here, it has joined slices 47 (its list of `br`'s errors of
+reads, which the slices joined since its base answer), 52 (a review of a folder's setup), 61 (the options with one or two cases), 62
+(`sync` in all its modes), 65 (the filters and sorts of `list`, `ready`, `search` and `blocked`), 68 (`show` in every form), 69 (what
+`update`, `create`, `close` and `comments add` answer and write), 71 (15 answered errors that a join had lost), 72 (labels, `reopen`,
+`defer`, `undefer`, `delete`), 76 (`doctor` on healthy trackers, `init`, `upgrade`, `vcs-status`), 78 (the last of `br`'s errors in its own
+words) and 87 (help, version and clap's texts): 2,759 new cases. Each passed its gates on its own base first. Where two met, the join
+was made by hand (CHANGELOG). Slices of reviews and of the last refusals (40, 41, 63, 64, 70, 73 to 75, 79 to 86, 88) are at work on
+later joins.
 
-Gates of join-37, on the build host, on the code of the commit that wrote these lines:
+Gates of join-42, on the build host, on the code of the commit that wrote these lines:
+
+```
+cases:               24706; those new or changed since the base captured again, each 3 times with equal results
+check-spec:          ADMITTED, 146 modules, 16892 declarations, 0 refused; 10662 equations from goldens (4311 in Vectors.antt,
+                     6351 in 56 slices' modules), counted as the lines `= refl` of the Vectors files (join-37's, counted so,
+                     are 9372: its line below said 9366 and 52 facts)
+build:               bazel build //...  exit 0 (1514 s)
+conform (beads):     {"verdict": "FAIL", "passed": 24687, "refused_as_agreed": 13, "failed": 6, "unclear": 0, "pending": 0, "cases": 24706}
+conform (beads.o3):  the same
+the 6 that fail:     setting_cfg_path_text, _no_tracker, _no_project_file, _toon, _tty and envfmt_cfg_path_toon: `config path`
+                     prints the user's config.yaml as "(exists)" where the goldens have "(not found)". The build host's shared
+                     oracle home holds a user config of 3 bytes (`{}`), which one agent's trial wrote there on 12-24, and `br`
+                     prints "(exists)" there too (a capture of a new case showed it). They pass once the file is gone
+agreed refusals:     13 (DISC-041 7, DISC-025 3, DISC-069 2, DISC-022 1), of which the joined program answers 0
+errors:              legacy/errors_gate.py check: {"verdict": "FAIL", "cases": 7388, "same": 7318, "differ": 70, "answered": 6995,
+                     "answered_differ": 1, "answered_not_captured": 0, "not_captured": 58}. The one answered that differs is
+                     envk_sess_pol_two_s1 (`update --status` past a session's capacity): slice 78 answers it on its own base
+                     with br's WORKFLOW_CAPACITY_EXCEEDED and status 4, and a check of capacity that a slice of join-40 put
+                     before it refuses it with 7 (found at join-42; the next join mends it). No joined slice answers the other 69:
+                     58 are cases of the review slices (review_ 20, revdoc_ 15, revsync_ 12, revthin_ 9, revfilt_ 2),
+                     joined before their own errors gate ran; 8 start a program (upgrade, version --check: DISC-042,
+                     DISC-062); in 3 br panics on an environment that isn't UTF-8 (DISC-301)
+```
+
+The lines of the gates of join-37 (the version before this one), kept as they were:
 
 ```
 cases:               21947; those new or changed since the base captured again, each 3 times with equal results
@@ -27,8 +54,8 @@ errors:              legacy/errors_gate.py check: {"verdict": "FAIL", "cases": 7
                      answers 19; 8 start a program (upgrade, version --check: DISC-042, DISC-062); in 3 br panics (DISC-301)
 ```
 
-The lines of the gates of join-25 (the version before this one), kept as they were; those of the writes, the real calls and the real
-trackers below were not run again on join-37:
+The lines of the gates of join-25 (the version before that), kept as they were; those of the writes, the real calls and the real
+trackers below were not run again on join-37 or join-42:
 
 ```
 cases:               20566, of which the slices' new ones captured again in the joined tree, each 3 times with equal results

@@ -44,8 +44,8 @@ br 0.7.6  ==  the spec in AnTT  ==  the code in Rattle
        tested on goldens          proved by the compiler
 ```
 
-- **The spec equals `br`**: a script captures what `br` printed for each of 21,947 cases. Each answer that the core decides
-  becomes an equation about the spec, 9,366 of them, which AnTT checks. The others, about the command line, the folder and
+- **The spec equals `br`**: a script captures what `br` printed for each of 24,706 cases. Each answer that the core decides
+  becomes an equation about the spec, 10,662 of them, which AnTT checks. The others, about the command line, the folder and
   `br`'s database, test the program itself.
 - **The code equals the spec**: every function carries `ensures { result ≡ spec … }`, but for one helper whose result is only a
   hint, and `bazel build //...` exits with 0 only if every proof goes through. The core is `#![total]`, so it is also proved to
@@ -183,107 +183,107 @@ say, from [docs/SURFACE.tsv](docs/SURFACE.tsv). A refusal that no case can hold 
 
 | Command | Calls in 30 days | Cases answered as `br` answers | Cases refused, by number |
 |---|---:|---:|---|
-| `show` | 143,015 | 825 | none |
-| `comments add` | 71,033 | 2,998 | none |
-| `update` | 62,117 | 2,133 | DISC-025 3 |
-| `list` | 45,832 | 2,700 | none |
-| `sync` | 36,450 | 2,684 | none |
-| `ready` | 31,147 | 1,066 | DISC-022 1 |
-| `create` | 23,864 | 1,058 | none |
-| `close` | 18,979 | 677 | none |
-| `dep cycles` | 11,395 | 191 | none |
-| `search` | 8,052 | 319 | none |
-| `comments` | 7,089 | 3,289 | none |
-| `dep add` | 6,839 | 612 | none |
-| `comments list` | 5,893 | 27 | none |
-| `where` | 3,032 | 77 | DISC-041 2 |
-| `gate report` | 2,478 | 41 | none |
-| `dep list` | 1,723 | 89 | none |
-| `stats` | 1,638 | 151 | none |
-| `gate list` | 814 | 94 | none |
-| `blocked` | 745 | 331 | none |
-| `lint` | 717 | 80 | none |
-| `doctor` | 679 | 688 | none |
-| `dep remove` | 673 | 456 | none |
-| `dep tree` | 637 | 84 | none |
-| `coordination status` | 636 | 88 | none |
-| `reopen` | 556 | 418 | none |
-| `dep` | 551 | 1,534 | none |
-| `count` | 471 | 141 | none |
-| `label add` | 404 | 73 | none |
-| `init` | 376 | 87 | none |
-| `gate` | 219 | 142 | none |
-| `status` | 212 | 61 | none |
-| `config list` | 109 | 98 | none |
-| `history` | 85 | 150 | none |
-| `label` | 85 | 247 | none |
-| `info` | 75 | 67 | DISC-041 2 |
-| `label remove` | 74 | 33 | none |
-| `doctor migrate-schema plan` | 68 | 17 | none |
-| `dep import` | 62 | 79 | none |
-| `doctor migrate-schema recover` | 61 | 14 | none |
-| `config get` | 60 | 47 | none |
-| `epic status` | 47 | 56 | none |
-| `config` | 44 | 304 | DISC-041 3 |
-| `delete` | 39 | 117 | none |
-| `label list` | 38 | 55 | none |
-| `doctor migrate-schema apply` | 33 | 19 | none |
-| `q` | 29 | 86 | none |
-| `epic` | 28 | 151 | none |
-| `vcs-status` | 25 | 134 | none |
-| `capabilities` | 24 | 194 | none |
-| `config set` | 24 | 55 | DISC-041 3 |
-| `robot-docs` | 23 | 27 | none |
-| `graph` | 21 | 103 | none |
-| `upgrade` | 21 | 14 | none |
-| `history prune` | 19 | 33 | none |
-| `doctor migrate-schema` | 18 | 147 | none |
-| `config schema` | 17 | 24 | none |
-| `defer` | 17 | 102 | none |
-| `schema` | 17 | 70 | none |
-| `history list` | 16 | 34 | none |
-| `capacity` | 15 | 197 | none |
-| `doctor health` | 15 | 38 | none |
-| `label list-all` | 15 | 38 | none |
-| `robot-docs guide` | 15 | 21 | none |
-| `audit` | 9 | 238 | none |
-| `coordination` | 9 | 95 | none |
-| `doctor migrate-schema heal` | 8 | 71 | none |
-| `audit log` | 7 | 28 | none |
-| `agents` | 6 | 138 | none |
-| `epic close-eligible` | 6 | 88 | none |
-| `version` | 6 | 29 | none |
-| `changelog` | 4 | 109 | none |
-| `audit record` | 3 | 87 | none |
-| `capacity exempt` | 3 | 66 | none |
-| `audit summary` | 2 | 30 | none |
-| `config edit` | 2 | 5 | none |
-| `config path` | 2 | 23 | none |
-| `doctor capabilities` | 2 | 30 | none |
-| `history restore` | 2 | 26 | none |
-| `orphans` | 2 | 62 | none |
-| `scheduler` | 2 | 81 | none |
-| `doctor migrate-schema undo` | 1 | 15 | none |
-| `audit coordination` | 0 | 50 | none |
-| `audit label` | 0 | 33 | none |
-| `capacity exemptions` | 0 | 31 | none |
-| `capacity renew` | 0 | 45 | none |
-| `capacity revoke` | 0 | 48 | none |
-| `completions` | 0 | 28 | none |
-| `config delete` | 0 | 41 | none |
-| `doctor explain` | 0 | 51 | none |
-| `doctor ls` | 0 | 21 | none |
-| `doctor robot-docs` | 0 | 17 | none |
-| `doctor undo` | 0 | 51 | none |
-| `history diff` | 0 | 50 | none |
-| `label rename` | 0 | 41 | none |
-| `query` | 0 | 444 | none |
-| `query delete` | 0 | 15 | none |
-| `query list` | 0 | 68 | none |
-| `query run` | 0 | 249 | none |
-| `query save` | 0 | 106 | none |
-| `stale` | 0 | 70 | none |
-| `undefer` | 0 | 50 | none |
+| `show` | 143,015 | 1,054 | none |
+| `comments add` | 71,033 | 3,058 | none |
+| `update` | 62,117 | 2,267 | DISC-025 3 |
+| `list` | 45,832 | 2,876 | none |
+| `sync` | 36,450 | 2,918 | none |
+| `ready` | 31,147 | 1,141 | DISC-022 1 |
+| `create` | 23,864 | 1,161 | none |
+| `close` | 18,979 | 793 | none |
+| `dep cycles` | 11,395 | 193 | none |
+| `search` | 8,052 | 421 | none |
+| `comments` | 7,089 | 3,369 | none |
+| `dep add` | 6,839 | 615 | none |
+| `comments list` | 5,893 | 37 | none |
+| `where` | 3,032 | 79 | DISC-041 2 |
+| `gate report` | 2,478 | 52 | none |
+| `dep list` | 1,723 | 92 | none |
+| `stats` | 1,638 | 153 | none |
+| `gate list` | 814 | 96 | none |
+| `blocked` | 745 | 367 | none |
+| `lint` | 717 | 82 | none |
+| `doctor` | 679 | 942 | DISC-069 2 |
+| `dep remove` | 673 | 458 | none |
+| `dep tree` | 637 | 86 | none |
+| `coordination status` | 636 | 95 | none |
+| `reopen` | 556 | 483 | none |
+| `dep` | 551 | 1,562 | none |
+| `count` | 471 | 156 | none |
+| `label add` | 404 | 125 | none |
+| `init` | 376 | 150 | none |
+| `gate` | 219 | 161 | none |
+| `status` | 212 | 102 | none |
+| `config list` | 109 | 100 | none |
+| `history` | 85 | 166 | none |
+| `label` | 85 | 410 | none |
+| `info` | 75 | 69 | DISC-041 2 |
+| `label remove` | 74 | 61 | none |
+| `doctor migrate-schema plan` | 68 | 21 | none |
+| `dep import` | 62 | 81 | none |
+| `doctor migrate-schema recover` | 61 | 16 | none |
+| `config get` | 60 | 49 | none |
+| `epic status` | 47 | 58 | none |
+| `config` | 44 | 329 | DISC-041 3 |
+| `delete` | 39 | 208 | none |
+| `label list` | 38 | 95 | none |
+| `doctor migrate-schema apply` | 33 | 22 | none |
+| `q` | 29 | 89 | none |
+| `epic` | 28 | 162 | none |
+| `vcs-status` | 25 | 184 | none |
+| `capabilities` | 24 | 201 | none |
+| `config set` | 24 | 57 | DISC-041 3 |
+| `robot-docs` | 23 | 39 | none |
+| `graph` | 21 | 105 | none |
+| `upgrade` | 21 | 36 | none |
+| `history prune` | 19 | 35 | none |
+| `doctor migrate-schema` | 18 | 175 | none |
+| `config schema` | 17 | 26 | none |
+| `defer` | 17 | 173 | none |
+| `schema` | 17 | 77 | none |
+| `history list` | 16 | 36 | none |
+| `capacity` | 15 | 245 | none |
+| `doctor health` | 15 | 44 | none |
+| `label list-all` | 15 | 56 | none |
+| `robot-docs guide` | 15 | 28 | none |
+| `audit` | 9 | 293 | none |
+| `coordination` | 9 | 107 | none |
+| `doctor migrate-schema heal` | 8 | 77 | none |
+| `audit log` | 7 | 30 | none |
+| `agents` | 6 | 140 | none |
+| `epic close-eligible` | 6 | 91 | none |
+| `version` | 6 | 91 | none |
+| `changelog` | 4 | 111 | none |
+| `audit record` | 3 | 110 | none |
+| `capacity exempt` | 3 | 89 | none |
+| `audit summary` | 2 | 32 | none |
+| `config edit` | 2 | 7 | none |
+| `config path` | 2 | 25 | none |
+| `doctor capabilities` | 2 | 32 | none |
+| `history restore` | 2 | 28 | none |
+| `orphans` | 2 | 64 | none |
+| `scheduler` | 2 | 88 | none |
+| `doctor migrate-schema undo` | 1 | 17 | none |
+| `audit coordination` | 0 | 63 | none |
+| `audit label` | 0 | 39 | none |
+| `capacity exemptions` | 0 | 39 | none |
+| `capacity renew` | 0 | 50 | none |
+| `capacity revoke` | 0 | 52 | none |
+| `completions` | 0 | 33 | none |
+| `config delete` | 0 | 43 | none |
+| `doctor explain` | 0 | 56 | none |
+| `doctor ls` | 0 | 26 | none |
+| `doctor robot-docs` | 0 | 19 | none |
+| `doctor undo` | 0 | 53 | none |
+| `history diff` | 0 | 52 | none |
+| `label rename` | 0 | 57 | none |
+| `query` | 0 | 559 | none |
+| `query delete` | 0 | 17 | none |
+| `query list` | 0 | 70 | none |
+| `query run` | 0 | 285 | none |
+| `query save` | 0 | 173 | none |
+| `stale` | 0 | 72 | none |
+| `undefer` | 0 | 81 | none |
 
 [docs/SPEC.md](docs/SPEC.md) has the decisions, by topic: S1 the command line, S2 the input, S4 what is computed, S5 the output,
 S6 the order, and each slice's `slices/*/SPEC.md` those of its commands. Each clause names its cases. The first sixteen commands, and
@@ -309,7 +309,7 @@ All of them read the file with `Json.antt`, `Fields.antt`, `Issues.antt`, `Dates
 
 [docs/SURFACE.tsv](docs/SURFACE.tsv) lists every command and option of `br` 0.7.6, with how often agents used it in 30 days, and
 what the cases say of it: `surface.py` works each state out from `cases.tsv` and `differences.tsv`, and nothing in it is written by hand.
-Each of the 101 commands has cases: 95 are answered in all of them, and 6 have some cases that the port refuses, with their numbers. Of
+Each of the 101 commands has cases: 94 are answered in all of them, and 7 have some cases that the port refuses, with their numbers. Of
 the 472 options (each command's own, and the global ones once), 469 are answered in all their cases, 3 in some, none in none, and 0
 are named by no case. What that is worth in real calls is counted apart: over
 473,966 calls of 30 days, sorted by their form, the program of 6604cd3 answers 78.3 %, refuses 17.9 % only because of the state of the tracker it was
@@ -324,11 +324,11 @@ rattle-mega-skill:
 
 | Gate | Shows | Last |
 |---|---|---|
-| `check-spec.sh` | The spec type-checks with `antt` alone, and each golden that the core decides holds as an equation | ADMITTED, 9,366 equations from goldens, and 52 facts |
+| `check-spec.sh` | The spec type-checks with `antt` alone, and each golden that the core decides holds as an equation | ADMITTED, 10,662 equations from goldens (the lines `= refl` of the Vectors files) |
 | `bazel build //...` | Every function meets its contract, ends, and doesn't panic | exit 0 |
 | `plant-bugs.sh` | Each wrong spec, wrong program and wrong shell is caught | 690 of 690 specs, 367 of 367 programs, 987 of 987 shells, on the code before the join. On the join's slices: their wrong specs, and some of their wrong programs and shells, all caught; the rest not run (CHANGELOG) |
-| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 21,936 equal, 11 refused as agreed, 0 different, with both programs. What a refusal leaves is compared, too. An error is compared as an error: what it says is the next gate's |
-| `legacy/errors_gate.py` | What an error says: the status, standard output and standard error of each case that ends in an error of `br`'s, byte for byte, against `br`'s own, captured three times (DISC-001) | 7,033 of `br`'s errors captured, and 56 more that vary between its own runs: the port prints 7,002 of them the same, among them 6,973 of the 6,974 that slices answered. Of the 31 others, slice 78 (verified, not yet joined) answers 20, that one among them; 8 are `upgrade` and `version --check`, which start a program (DISC-042, DISC-062); in 3 `br` panics (DISC-301) |
+| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 24,687 equal, 13 refused as agreed, and 6 different, with both programs: the 6 are `config path`, which finds a user config that a trial left in the build host's shared oracle home, as `br` does there too ([docs/STATE.md](docs/STATE.md)). What a refusal leaves is compared, too. An error is compared as an error: what it says is the next gate's |
+| `legacy/errors_gate.py` | What an error says: the status, standard output and standard error of each case that ends in an error of `br`'s, byte for byte, against `br`'s own, captured three times (DISC-001) | 7,388 of `br`'s errors captured, and 58 more that vary between its own runs: the port prints 7,318 of them the same, among them 6,994 of the 6,995 that slices answered. The one is a capacity error of `update` that slice 78 answers on its own base, and that a check of a later slice refuses first; the next join mends it. Of the 69 others, 58 are the review slices' (joined before their own errors gate ran), 8 start a program (DISC-042, DISC-062), and in 3 `br` panics (DISC-301) |
 | `compare_random.py` | Both programs on random files, and on each field with each kind of value | 2,500 random reads: 0 differ. 13,500 writes: 1 differs, where both refuse and `br` has made a copy of the file by then (DISC-009). 69 are refused. 21,000 of the table for reads and as many for writes: 0 differ (on e52763c) |
 | Real trackers | Both programs on the files of private trackers, `br` with a database that has just read the file | 462 real trackers, 38,393 questions in JSON and text: no wrong answer, and no refusal without a number (on the program of 0da6c50) |
 | `store_check.py` | The reader of `br`'s database, on copies of real ones, against SQLite and `br` | copies of 151 databases: no wrong answer; how many get one is below (on e52763c) |
@@ -409,18 +409,20 @@ Rattle builds only on x86-64-v3 Linux, and needs its compiler built at `3237c149
 
 ## Limitations
 
-- Of the 21,947 cases, 11 are refused, each with its number ([Commands](#commands)): 7 rich output on a terminal for `where`, `info`
-  and `config` (DISC-041), 3 a session's capacity in `policy.yaml` (DISC-025), and 1 a database that `br` reads in a way the port
-  can't tell (DISC-022). A slice is at work on them
+- Of the 24,706 cases, 13 are refused, each with its number ([Commands](#commands)): 7 rich output on a terminal for `where`, `info`
+  and `config` (DISC-041), 3 a session's capacity in `policy.yaml` (DISC-025), 2 `doctor --fix` where `config.yaml` or
+  `metadata.json` can't be parsed (DISC-069), and 1 a database that `br` reads in a way the port can't tell (DISC-022).
+  Slices are at work on them
 - No program is started: `upgrade`, `doctor --selftest` and `doctor --bundle` start one, so the port refuses them (DISC-062). Rattle's
   standard library has no way to start a process, and none to speak TLS
 - What a write leaves in `br`'s database is not yet always what `br` leaves: on d7725b9's program, of 11,764 writes that pass every case, 1,273 leave
   a tracker whose next reads differ from `br`'s (`legacy/db_after_check.py`). The cases compare the files, and leave the database out
   (DISC-018)
 - No configuration of its own: it reads `config.yaml` and `policy.yaml` as `br` does, or refuses where it can't (DISC-020, DISC-025)
-- The text and status of some errors differ from `br`'s (DISC-001): of 7,033 of `br`'s errors that the errors gate compares, the port
-  prints 7,002 the same (status, output and standard error). Of the other 31, slice 78 (verified, not yet joined) answers 20; 8
-  start a program (DISC-042, DISC-062), and in 3 `br` panics (DISC-301)
+- The text and status of some errors differ from `br`'s (DISC-001): of 7,388 of `br`'s errors that the errors gate compares, the port
+  prints 7,318 the same (status, output and standard error). Of the other 70, one is answered by slice 78 and refused first by a later
+  slice's check (the next join mends it). Of the 69 others, 58 are cases of the review slices, joined before their own errors gate
+  ran; 8 are `upgrade` and `version --check`, which start a program (DISC-042, DISC-062); in 3 `br` panics (DISC-301)
 - Only the core's meaning is proved. The shell's safety is proved and its meaning tested. Nothing about time or memory is proved
 - x86-64-v3 Linux only. Rattle is a research preview, pinned at `3237c149`
 - On large trackers `br search` loses some issues, through a bug in its SQL engine (DISC-017). The port doesn't, so there they
@@ -442,7 +444,7 @@ whether either would notice a wrong program.
 
 ### Can it replace `br`?
 
-Not yet. It has all 101 of `br`'s commands, and reads the command line as `br` does, but it refuses 11 of the 21,947 cases
+Not yet. It has all 101 of `br`'s commands, and reads the command line as `br` does, but it refuses 13 of the 24,706 cases
 ([Limitations](#limitations)), and after a write its database is not yet always `br`'s: 1,273 of 11,764 writes leave a tracker
 whose next reads differ. A refusal is safe, since it says so with status 7 and changes nothing; a difference after a write is not.
 

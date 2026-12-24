@@ -3,14 +3,17 @@ and after it.
 
 The oracle leaves the database out of the state after a write (DISC-018: the port had no writer then). Where the next call imports the
 changed file again that is no loss; where a write goes only into the database (saved queries, gate results, capacity), nothing else
-carries it, and no check sees it lost. This loads ORACLE as a module and changes nothing of it but two names: its `subprocess`, so that
-just before the command runs the same reads run on a copy of the folder, and `files_in`, so that after it they run in the folder itself.
+carries it, and no check sees it lost. This loads ORACLE as a module and changes nothing of it on `br`'s side but two names: its `subprocess`, so that just before the command
+runs the same reads run on a copy of the folder, and `files_in`, so that after it they run in the folder itself. On `--port` it also wraps
+`terminal` and captures standard output so the port's status and output are taken by the oracle's own rules for `br` (matching
+legacy/oracle_port.py), while keeping the files after and all reads intact.
 The reads are `list --json --all`, `show --json` of every id listed, `query list --json` and `config list --json`, by the same program
 (br under its clock, or the port with --now, at the case's time). Each is an entry ["<reads before>" or "<reads after>", ARGUMENTS,
 STATUS, OUTPUT] after the oracle's list of files. With DB_AFTER_DUMP=1 each .beads/*.db's rows, read by SQLite, follow too.
 Only for checks that run br and the port side by side (db_after_check.py): its output is no golden.
 """
 import importlib.util
+import io
 import json
 import os
 import re
@@ -22,6 +25,26 @@ import tempfile
 
 BEFORE = []
 HOME = [""]
+RUNS = []
+
+
+class Out:
+    """Stands for the standard output that the oracle writes to on the `--port` path."""
+
+    def __init__(self):
+        self.buffer = io.BytesIO()
+
+    def write(self, text):
+        self.buffer.write(text.encode("utf-8"))
+
+    def flush(self):
+        pass
+
+
+def emit(data, status):
+    sys.stdout.buffer.write(data)
+    sys.stdout.flush()
+    sys.exit(status)
 
 
 def dump(path):
@@ -116,7 +139,9 @@ class Before:
                             os.chmod(os.path.join(root, name), 0o700, follow_symlinks=False)
                         except (OSError, NotImplementedError):
                             pass
-        return subprocess.run(command, **kw)
+        run = subprocess.run(command, **kw)
+        RUNS.append((command, run, kw.get("cwd")))
+        return run
 
 
 NOW = None
@@ -149,7 +174,52 @@ def main():
     oracle.files_in = with_reads
     oracle.subprocess = Before()
     sys.argv = [path, *sys.argv[2:]]  # the oracle's own words: program_and_env() takes the program from them
-    oracle.main()
+    if sys.argv[1:2] != ["--port"]:
+        oracle.main()
+        return
+
+    # On the `--port` path, take the port's status and output by the oracle's own rules for br (matching legacy/oracle_port.py),
+    # while preserving `after` (files after + `<reads before>` + `<reads after>`) unchanged.
+    terminal = oracle.terminal
+
+    def kept_terminal(command, place, env):
+        run = terminal(command, place, env)
+        RUNS.append((command, run, place))
+        return run
+
+    oracle.terminal = kept_terminal
+    real, out = sys.stdout, Out()
+    sys.stdout = out
+    status = 0
+    try:
+        oracle.main()
+    except SystemExit as e:
+        status = e.code
+    finally:
+        sys.stdout = real
+    data = out.buffer.getvalue()
+    if not isinstance(status, int):  # the oracle's own failure, such as a signal: passed on as it is
+        sys.stdout.buffer.write(data)
+        sys.exit(status)
+    mine = [r for r in RUNS if r[2]]
+    if not mine:
+        emit(data, status)
+    command, run, _ = mine[-1]
+    shown = run.stdout if isinstance(run.stdout, bytes) else b""
+    if not data.startswith(shown) or status != run.returncode:
+        emit(data, status)
+    after = data[len(shown):]
+    args = list(command[3:])  # [PORT, "--now", NOW, *ARGS]
+    words = oracle.command_words(args)
+    if status == 5 and words == ("dep", "cycles") and not oracle.reports_error(run):
+        emit(shown, 5)
+    if status == 3 and words[:1] == ("close",) and oracle.is_partly_closed(run):
+        emit(shown + after, 3)
+    if 0 < status < 100 and status != 2 and not oracle.is_settled(args) and not oracle.reports_error(run):
+        emit(shown + after, status)
+    if status:
+        emit(after, 2 if status == 2 and not shown and not oracle.reports_error(run) else 7)
+    emit(shown + after, 0)
 
 
 if __name__ == "__main__":

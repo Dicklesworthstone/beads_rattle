@@ -5,6 +5,46 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Twelve slices of reviews and of `br`'s last errors: setup, sync, filters, `show`, writes, labels, `doctor`, help (2026-12-24)
+
+Join-42, made on join-37 (5dac2d9) in five joins, and checked again as one port: the spec admitted (146 modules, 16,892
+declarations, 0 refused, 10,662 equations from goldens), `bazel build //...` exit 0, and all 24,706 cases with both programs:
+24,687 equal to `br`, 13 refused as agreed (DISC-041 7, DISC-025 3, DISC-069 2, DISC-022 1), and 6 that fail. The 6 are the cases
+of `config path`: the build host's shared oracle home holds a user `config.yaml` (`{}`) that a slice's trial wrote there, which
+`br` finds too; they pass once it is gone. Of the 101 commands 94 are answered in all their cases (95 before: `doctor` now has the
+2 of DISC-069), and of the 472 options 469 (469). The errors gate compares 7,388 of `br`'s errors: the port prints 7,318 the same,
+and of the 6,995 that slices answered, 6,994. The one is `envk_sess_pol_two_s1` (below).
+
+- Slice 47, `br`'s errors of reads: 778 of its 801 cases answered (`errors.txt`); of the 23 others 12 vary in `br`, 8 need the
+  network, and in 3 `br` panics (DISC-301)
+- Slice 52, a review of a folder's setup, clause by clause (`config.yaml`'s four layers, YAML scalars, redirects, worktrees):
+  220 new cases
+- Slice 61, the 69 options that had one or two cases (`thin-options.tsv`): 382 new
+- Slice 62, `sync` in all its modes: 205 new
+- Slice 65, the filters and sorts of `list`, `ready`, `search` and `blocked`: 280 new
+- Slice 68, `show` in every form: 206 new
+- Slice 69, what `update`, `create`, `close` and `comments add` answer and write: 251 new
+- Slice 71, the order of `br`'s checks where joins had met two slices' checks (the 15 answered errors that differed at join-32,
+  in four kinds): one kind (a schema's root page) mended in the code, and the order chosen by hand for the other three checked
+  against `br`'s source
+- Slice 72, labels, `reopen`, `defer`, `undefer`, `delete`: 311 new
+- Slice 76, `doctor` on healthy trackers, `init`, `upgrade`, `vcs-status`: 269 new, 2 refused (DISC-069: `doctor --fix` where
+  `config.yaml` or `metadata.json` can't be parsed)
+- Slice 78, the last of `br`'s errors in its own words: 21 answered
+- Slice 87, help, `version` and clap's texts: 635 new
+- By hand, where slices met: `doctor --repair`'s refusals before a write exit with 4, as `br`; the 9 places that report a broken
+  sync setup (`importing`, `syncrest`, `dbwrite`) exit with 8; `build_repair_preservation_report` calls slice 76's `prepare_flat`
+  with its two new arguments (the build had refused the old call); 72's `diagnose_delete_error` takes the prefix and the file it
+  simulates; `dbwrite` reads `err_json` once; slice 76's prelude of `run_doctor_repair` kept with the base's checks
+- `revdoc_vcs_timeout_min` (`vcs-status --timeout-ms 25` outside a repository) left out of slice 76's cases: `br`'s own answer
+  depends on whether its git probe ends within 25 ms, so it changes with the host's load. The bounds stay covered (24 refused, 1000
+  answered)
+- Known, for the next join: `envk_sess_pol_two_s1` (`update --status` past a session's hard capacity). Slice 78 answers it on
+  its base with `br`'s `WORKFLOW_CAPACITY_EXCEEDED` and status 4, but a check of capacity that an earlier join put before it
+  refuses it first, with 7
+- `legacy/oracle_db.py` from slice 77, the state after a write read through each of `br`'s database layouts
+- `docs/SURFACE.tsv` from `surface.py` again
+
 ### Eighteen slices of the second round: panels, damaged databases, setups, the oracle's environment, and `br`'s errors (2026-12-24)
 
 Join-37, made on join-25 (1d386a8) in twelve joins, and checked again as one port: the spec admitted (137 modules, 15,524

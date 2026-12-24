@@ -17,7 +17,8 @@ use beads_rattle::answer::{
     push_number, push_opposite, push_plain, push_quoted, push_ready_rows, ready_items,
 };
 use beads_rattle::comments::{all_given, push_said, said_from};
-use beads_rattle::dates::{date, is_earlier};
+use beads_rattle::dates::{date, is_earlier, no_date};
+use beads_rattle::edgetext::{str_width, uni_lower, uni_upper};
 use beads_rattle::fields::{find, flag_in, number_in, text_in, text_of as field_text_of};
 use beads_rattle::graph::{blockers as graph_blockers, position, spread};
 use beads_rattle::issues::{
@@ -34,11 +35,12 @@ use beads_rattle::relations::{is_there, push_parent, push_ties, ties_in, ties_ou
 use beads_rattle::rollup::{one_more, push_rollup};
 use beads_rattle::show::{all_lowered, comments_page};
 use beads_rattle::tasks::{push_tasks, tasks};
-use beads_rattle::text::{contains, is_external_exact, is_same, lowered, natural};
+use beads_rattle::text::{behind, contains, front, is_external_exact, is_same, lowered, natural, white_at, within};
 use beads_rattle::update::push_clean;
 use beads_rattle::write::{export_linked, link_kind, push_bypass};
 use beads_rattle::{Closing, Count, Date, Filter, Issue, Item, Link, Part, Said, Token};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 
 /// Sorts `Item`s by `(key, at)` without calling `beads_rattle::answer::sorted` (which has a `requires` contract).
 fn sort_items(items: Vec<Item>) -> Vec<Item> {
@@ -860,13 +862,19 @@ fn push_fallback_fields(out: &mut Vec<u8>, parts: &[Part]) {
 
 /// `br show --json` JSONL fallback (`build_issue_details_from_jsonl`, src/cli/commands/show.rs).
 pub fn show_jsonl_fallback(ids: &[Vec<u8>], text: &[u8]) -> Result<Vec<u8>, usize> {
+    show_jsonl_fallback_with_prefix(ids, text, b"br")
+}
+
+/// `br show --json` JSONL fallback with configured `default_prefix` and formatted `external:` titles.
+pub fn show_jsonl_fallback_with_prefix(ids: &[Vec<u8>], text: &[u8], default_prefix: &[u8]) -> Result<Vec<u8>, usize> {
     let all_read = beads_rattle::fast::read(text)?;
     let issues = kept(all_read);
     if ids.is_empty() {
         return Err(0);
     }
+    let resolved_ids = resolve_ids_against_issues(&issues, ids, default_prefix);
     let mut low_ids: Vec<Vec<u8>> = Vec::new();
-    for id in ids.iter() {
+    for id in resolved_ids.iter() {
         let low = lowered(id);
         let at = position(&low, &issues);
         if issues.len() <= at {
@@ -919,7 +927,7 @@ pub fn show_jsonl_fallback(ids: &[Vec<u8>], text: &[u8]) -> Result<Vec<u8>, usiz
                 } else if target_id.starts_with(b"external:") {
                     deps_out.push(DepMeta {
                         id: target_id.clone(),
-                        title: target_id.get(9..).unwrap_or(b"").to_vec(),
+                        title: format_ext_dep_title(&target_id, false),
                         status: b"blocked".to_vec(),
                         priority: 2,
                         dep_type,
@@ -1041,6 +1049,8 @@ pub struct WritePlan {
     pub unportable_omitted: bool,
     /// Non-terminal, non-template omitted DB-only rows with non-lowercase IDs: `(orig_id, lowered_id, is_active, lowered_parent_targets)`.
     pub unportable_active: Vec<(Vec<u8>, Vec<u8>, bool, Vec<Vec<u8>>)>,
+    /// DB rows whose SQLite `original_size` column is `NULL` (omitted when serialized by `br`, unlike default `0`).
+    pub null_orig_size: HashSet<Vec<u8>>,
 }
 
 /// Whether any requested close ID has a live open child among omitted non-lowercase DB-only rows.
@@ -1189,7 +1199,18 @@ fn sync_scalar_key(parts: &[Part]) -> Option<Vec<u8>> {
 }
 
 /// Exact `skipped_import_matches_stored_issue` (`Issue::sync_equals` after `canonicalize_persisted_issue_defaults`).
-fn entry_sync_equals(stored_entry: &Entry, target_id: &[u8], incoming_parts: &[Part], renames: &HashMap<Vec<u8>, Vec<u8>>) -> Option<bool> {
+fn entry_sync_equals(
+    stored_entry: &Entry,
+    target_id: &[u8],
+    incoming_parts: &[Part],
+    renames: &HashMap<Vec<u8>, Vec<u8>>,
+    stored_null_orig: bool,
+) -> Option<bool> {
+    // `canonicalize_persisted_issue_defaults` sets `incoming.original_size.get_or_insert(0)` (so always `Some`),
+    // whereas a stored DB row with `original_size IS NULL` has `None` -> `sync_equals` is false (`sync/mod.rs:15383`).
+    if stored_null_orig {
+        return Some(false);
+    }
     // Compare scalar fields (ignoring created_at, updated_at, source_repo_path, bypass*).
     let mut stored_obj = stored_entry.shown.clone();
     stored_obj.push(125);
@@ -1404,6 +1425,7 @@ pub fn prepare_write(
             has_disk,
             unportable_omitted: false,
             unportable_active: Vec::new(),
+            null_orig_size: HashSet::new(),
         });
     }
     // Extract metadata and auxiliary tables from `state`.
@@ -1456,10 +1478,14 @@ pub fn prepare_write(
     let mut rows = entries_of(state, Use::Read)?;
     let mut db_ephemeral: HashSet<Vec<u8>> = HashSet::new();
     let mut db_deleted_at: HashMap<Vec<u8>, Date> = HashMap::new();
+    let mut db_null_orig_size: HashSet<Vec<u8>> = HashSet::new();
     for Row { values, .. } in rows_of(b"issues", &state.tables)?.iter() {
         let id = text_of(values, ISSUE_ID)?.to_vec();
         if matches!(values.get(ISSUE_EPHEMERAL), Some(Value::Number(1))) {
             db_ephemeral.insert(id.clone());
+        }
+        if matches!(values.get(31), None | Some(Value::Null)) {
+            db_null_orig_size.insert(id.clone());
         }
         if let Some(d_raw) = text_of(values, 24) {
             if let Some(shown) = date_shown(d_raw) {
@@ -1649,7 +1675,7 @@ pub fn prepare_write(
                                 // Certify earlier skips before modifying relation rows.
                                 for (s_at, s_id, s_parts) in pending_skips.drain(..) {
                                     let s_entry = rows.get(s_at)?;
-                                    if !entry_sync_equals(s_entry, &s_id, &s_parts, &renames)? {
+                                    if !entry_sync_equals(s_entry, &s_id, &s_parts, &renames, db_null_orig_size.contains(&s_id))? {
                                         uncertified_local_wins = uncertified_local_wins.saturating_add(1);
                                         continue;
                                     }
@@ -1678,7 +1704,7 @@ pub fn prepare_write(
                     // Flush pending skips before mutation.
                     for (s_at, s_id, s_parts) in pending_skips.drain(..) {
                         let s_entry = rows.get(s_at)?;
-                        if !entry_sync_equals(s_entry, &s_id, &s_parts, &renames)? {
+                        if !entry_sync_equals(s_entry, &s_id, &s_parts, &renames, db_null_orig_size.contains(&s_id))? {
                             uncertified_local_wins = uncertified_local_wins.saturating_add(1);
                             continue;
                         }
@@ -1736,6 +1762,7 @@ pub fn prepare_write(
                         empty_assignee,
                     };
                     *rows.get_mut(existing_at)? = entry;
+                    db_null_orig_size.remove(&target_id);
                     if !inc_bypass.is_empty() && !close_audit.contains_key(&target_id) {
                         close_audit.insert(target_id.clone(), inc_bypass.clone());
                     }
@@ -1750,7 +1777,7 @@ pub fn prepare_write(
                     // Insert: flush pending skips before mutation.
                     for (s_at, s_id, s_parts) in pending_skips.drain(..) {
                         let s_entry = rows.get(s_at)?;
-                        if !entry_sync_equals(s_entry, &s_id, &s_parts, &renames)? {
+                        if !entry_sync_equals(s_entry, &s_id, &s_parts, &renames, db_null_orig_size.contains(&s_id))? {
                             uncertified_local_wins = uncertified_local_wins.saturating_add(1);
                             continue;
                         }
@@ -1797,7 +1824,7 @@ pub fn prepare_write(
             // Certify remaining pending skips.
             for (s_at, s_id, s_parts) in pending_skips.drain(..) {
                 let s_entry = rows.get(s_at)?;
-                if !entry_sync_equals(s_entry, &s_id, &s_parts, &renames)? {
+                if !entry_sync_equals(s_entry, &s_id, &s_parts, &renames, db_null_orig_size.contains(&s_id))? {
                     uncertified_local_wins = uncertified_local_wins.saturating_add(1);
                     continue;
                 }
@@ -1918,7 +1945,33 @@ pub fn prepare_write(
         has_disk,
         unportable_omitted,
         unportable_active,
+        null_orig_size: db_null_orig_size,
     })
+}
+
+/// Removes the synthetic sentinel line (`dummy_id`) injected by `create_input` from `jsonl` if present.
+pub fn strip_dummy(jsonl: &[u8], dummy_id: Option<&[u8]>) -> Vec<u8> {
+    let Some(did) = dummy_id else {
+        return jsonl.to_vec();
+    };
+    let mut out = Vec::new();
+    let mut rest = jsonl;
+    while !rest.is_empty() {
+        let line = first_line(rest);
+        rest = after_line(rest);
+        let t = without_space(line);
+        if t.is_empty() {
+            continue;
+        }
+        let parts = parts_of_line(t);
+        let id = text_in(b"id", &parts);
+        if is_same(id, did) {
+            continue;
+        }
+        out.extend_from_slice(line);
+        out.push(10);
+    }
+    out
 }
 
 /// For `create --parent` / `q --parent`: if `child_counters` has counted further than existing children
@@ -2126,6 +2179,164 @@ fn canonical_export_map(post_jsonl: &[u8]) -> Option<BTreeMap<Vec<u8>, Vec<u8>>>
     Some(out)
 }
 
+#[partial]
+pub fn strip_null_orig_size(line: &[u8]) -> Vec<u8> {
+    let pat = b",\"original_size\":0";
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut depth = 0usize;
+    while i < line.len() {
+        let b = match line.get(i) {
+            Some(&v) => v,
+            None => break,
+        };
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == 92 {
+                esc = true;
+            } else if b == 34 {
+                in_str = false;
+            }
+            i = i.saturating_add(1);
+            continue;
+        }
+        if b == 34 {
+            in_str = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if b == 123 || b == 91 {
+            depth = depth.saturating_add(1);
+            i = i.saturating_add(1);
+            continue;
+        }
+        if b == 125 || b == 93 {
+            depth = depth.saturating_sub(1);
+            i = i.saturating_add(1);
+            continue;
+        }
+        if depth == 1 {
+            if let Some(rest) = line.get(i..) {
+                if rest.starts_with(pat) {
+                    let after = rest.get(pat.len()).copied();
+                    if after.is_none() || after == Some(44) || after == Some(125) {
+                        let mut out = line.get(..i).unwrap_or(b"").to_vec();
+                        out.extend_from_slice(line.get(i.saturating_add(pat.len())..).unwrap_or(b""));
+                        return out;
+                    }
+                }
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    line.to_vec()
+}
+
+/// Strips `,"original_size":0` from top-level issue JSON objects whose `id` is in `null_orig_ids`
+/// (matching `br`'s `skip_serializing_if = "Option::is_none"` when SQLite `issues.original_size IS NULL`).
+#[partial]
+pub fn strip_null_orig_in_json(json: &[u8], null_orig_ids: &[Vec<u8>]) -> Vec<u8> {
+    if null_orig_ids.is_empty() {
+        return json.to_vec();
+    }
+    let target_brace_depth: usize = if json.first() == Some(&91) {
+        0
+    } else if json.first() == Some(&123) {
+        1
+    } else {
+        return json.to_vec();
+    };
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut brace_depth = 0usize;
+    while i < json.len() {
+        let b = match json.get(i) {
+            Some(&v) => v,
+            None => break,
+        };
+        if in_str {
+            out.push(b);
+            if esc {
+                esc = false;
+            } else if b == 92 {
+                esc = true;
+            } else if b == 34 {
+                in_str = false;
+            }
+            i = i.saturating_add(1);
+            continue;
+        }
+        if b == 34 {
+            in_str = true;
+            out.push(b);
+            i = i.saturating_add(1);
+            continue;
+        }
+        if b == 123 && brace_depth == target_brace_depth {
+            let start = i;
+            let mut j = i.saturating_add(1);
+            let mut obj_depth = 1usize;
+            let mut o_str = false;
+            let mut o_esc = false;
+            while j < json.len() && obj_depth > 0 {
+                let c = match json.get(j) {
+                    Some(&v) => v,
+                    None => break,
+                };
+                if o_str {
+                    if o_esc {
+                        o_esc = false;
+                    } else if c == 92 {
+                        o_esc = true;
+                    } else if c == 34 {
+                        o_str = false;
+                    }
+                } else if c == 34 {
+                    o_str = true;
+                } else if c == 123 {
+                    obj_depth = obj_depth.saturating_add(1);
+                } else if c == 125 {
+                    obj_depth = obj_depth.saturating_sub(1);
+                }
+                j = j.saturating_add(1);
+            }
+            if obj_depth == 0 {
+                let obj = json.get(start..j).unwrap_or(b"");
+                let parts = parts_of_line(obj);
+                let id = text_in(b"id", &parts);
+                if null_orig_ids.iter().any(|x| x.as_slice() == id) {
+                    out.extend_from_slice(&strip_null_orig_size(obj));
+                } else {
+                    out.extend_from_slice(obj);
+                }
+                i = j;
+                continue;
+            }
+        }
+        if b == 123 {
+            brace_depth = brace_depth.saturating_add(1);
+        } else if b == 125 {
+            brace_depth = brace_depth.saturating_sub(1);
+        }
+        out.push(b);
+        i = i.saturating_add(1);
+    }
+    out
+}
+
+#[partial]
+fn adjust_orig_size(plan: &WritePlan, id: &Vec<u8>, raw: &[u8]) -> Vec<u8> {
+    if plan.null_orig_size.contains(id) {
+        strip_null_orig_size(raw)
+    } else {
+        raw.to_vec()
+    }
+}
+
 /// Exact 2-branch `auto_flush_with_authority` (`br-src/src/sync/mod.rs`).
 /// Returns `(needs_file_lock, FlushOutcome)`.
 pub fn plan_flush(
@@ -2225,10 +2436,10 @@ pub fn plan_flush(
                 // preexisting dirty rows need `canonical_map`.
                 if touched_ids.contains(id) {
                     if let Some(line) = post_map.get(id) {
-                        replacement_lines.insert(id.clone(), line.clone());
+                        replacement_lines.insert(id.clone(), adjust_orig_size(plan, id, line));
                     }
                 } else if let Some(canon) = canonical_map.get(id) {
-                    replacement_lines.insert(id.clone(), canon.clone());
+                    replacement_lines.insert(id.clone(), adjust_orig_size(plan, id, canon));
                 }
             } else {
                 removed_hash_ids.insert(id.clone());
@@ -2402,12 +2613,12 @@ pub fn plan_flush(
         if exportable_ids.contains(id) {
             if touched_ids.contains(id) {
                 if let Some(line) = post_map.get(id) {
-                    out.extend_from_slice(line);
+                    out.extend_from_slice(&adjust_orig_size(plan, id, line));
                     out.push(10);
                     continue;
                 }
             }
-            out.extend_from_slice(canon);
+            out.extend_from_slice(&adjust_orig_size(plan, id, canon));
             out.push(10);
         }
     }
@@ -2593,11 +2804,22 @@ fn rollup_counts_all(id: &[u8], issues: &[Issue], graph: &[Vec<Link>]) -> Vec<Co
 
 /// `br show --json` over all DB rows (including ephemeral and `-wisp-` rows stored in SQLite).
 pub fn show_all_rows(own: &[u64], text: &[u8], ids: &[Vec<u8>]) -> Result<Vec<u8>, usize> {
+    show_all_rows_with_prefix(own, text, ids, b"br")
+}
+
+/// `br show --json` over all DB rows with configured `default_prefix` resolution.
+pub fn show_all_rows_with_prefix(
+    own: &[u64],
+    text: &[u8],
+    ids: &[Vec<u8>],
+    default_prefix: &[u8],
+) -> Result<Vec<u8>, usize> {
     let issues = beads_rattle::fast::read(text)?;
-    let low_ids = all_lowered(ids);
-    if low_ids.is_empty() {
+    if ids.is_empty() {
         return Err(0);
     }
+    let resolved = resolve_ids_against_issues(&issues, ids, default_prefix);
+    let low_ids = all_lowered(&resolved);
     for id in low_ids.iter() {
         if !is_there(id, &issues) {
             return Err(0);
@@ -2691,4 +2913,1167 @@ pub fn ready_all_rows(
 pub fn comments_all_rows(own: &[u64], text: &[u8], id: &[u8]) -> Result<Vec<u8>, usize> {
     let issues = beads_rattle::fast::read(text)?;
     comments_page(own, text, &lowered(id), &issues)
+}
+
+// ---- Slice 68 (`68-review-show`, S88): prefix-aware ID resolution, relaxed `--no-db` show,
+//      `external_projects` resolution, custom `workflow.statuses` rollup, and unified show-text formatter.
+
+/// Exact `format_external_dependency_title` from `br-src/src/cli/commands/show.rs:1098`.
+pub fn format_ext_dep_title(dep_id: &[u8], satisfied: bool) -> Vec<u8> {
+    let icon: &[u8] = if satisfied { b"\xe2\x9c\x93 " } else { b"\xe2\x8f\xb3 " };
+    let mut out = icon.to_vec();
+    if let Some((proj, cap)) = parse_ext_dep_parts(dep_id) {
+        out.extend_from_slice(proj);
+        out.push(58);
+        out.extend_from_slice(cap);
+    } else {
+        out.extend_from_slice(dep_id);
+    }
+    out
+}
+
+#[partial]
+fn parse_ext_dep_parts(dep_id: &[u8]) -> Option<(&[u8], &[u8])> {
+    let rest = dep_id.strip_prefix(b"external:")?;
+    let mut colon = None;
+    let mut i = 0usize;
+    while i < rest.len() {
+        if rest.get(i) == Some(&58) {
+            colon = Some(i);
+            break;
+        }
+        i = i.wrapping_add(1);
+    }
+    let c = colon?;
+    let proj = rest.get(..c)?;
+    let cap = rest.get(c.saturating_add(1)..)?;
+    if proj.is_empty() || cap.is_empty() {
+        return None;
+    }
+    Some((proj, cap))
+}
+
+#[partial]
+fn last_dash(s: &[u8]) -> Option<usize> {
+    let mut i = s.len();
+    while 0 < i {
+        i = i.saturating_sub(1);
+        if s.get(i) == Some(&45) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+#[partial]
+fn first_dot(s: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    while i < s.len() {
+        if s.get(i) == Some(&46) {
+            return Some(i);
+        }
+        i = i.wrapping_add(1);
+    }
+    None
+}
+
+/// Resolves a single `raw` ID against a known list of lowercase issue IDs using `default_prefix`
+/// (`IdResolver::resolve_fallible`, `br-src/src/util/id.rs:936`).
+#[partial]
+pub fn resolve_one_id(all_ids: &[Vec<u8>], raw: &[u8], default_prefix: &[u8]) -> Option<Vec<u8>> {
+    let t = beads_rattle::tasks::trimmed(raw);
+    if t.is_empty() {
+        return None;
+    }
+    let norm = uni_lower(&t);
+    for id in all_ids.iter() {
+        if is_same(&uni_lower(id), &norm) {
+            return Some(id.clone());
+        }
+    }
+    if !contains(b"-", &norm) && !default_prefix.is_empty() {
+        let mut with_pfx = default_prefix.to_vec();
+        with_pfx.push(45);
+        with_pfx.extend_from_slice(&norm);
+        for id in all_ids.iter() {
+            if is_same(&uni_lower(id), &with_pfx) {
+                return Some(id.clone());
+            }
+        }
+    }
+    let (pfx_opt, hash_pat) = match last_dash(&norm) {
+        Some(d) if 0 < d => (norm.get(..d), norm.get(d.saturating_add(1)..).unwrap_or(b"")),
+        _ => (None, norm.as_slice()),
+    };
+    if hash_pat.is_empty() {
+        return None;
+    }
+    let (search_base, search_child) = match first_dot(hash_pat) {
+        Some(dot) => (hash_pat.get(..dot).unwrap_or(b""), hash_pat.get(dot.saturating_add(1)..)),
+        None => (hash_pat, None),
+    };
+    let mut matches: Vec<Vec<u8>> = Vec::new();
+    for id in all_ids.iter() {
+        let low_id = uni_lower(id);
+        let Some(d) = last_dash(&low_id) else {
+            continue;
+        };
+        if d == 0 || d.saturating_add(1) >= low_id.len() {
+            continue;
+        }
+        if let Some(p) = pfx_opt {
+            let mut want = p.to_vec();
+            want.push(45);
+            if !low_id.starts_with(&want) {
+                continue;
+            }
+        }
+        let rem = low_id.get(d.saturating_add(1)..).unwrap_or(b"");
+        let (base_hash, cand_child) = match first_dot(rem) {
+            Some(dot) => (rem.get(..dot).unwrap_or(b""), rem.get(dot.saturating_add(1)..)),
+            None => (rem, None),
+        };
+        if !contains(search_base, base_hash) {
+            continue;
+        }
+        let child_ok = match search_child {
+            None => true,
+            Some(sc) => match cand_child {
+                Some(cc) => is_same(cc, sc),
+                None => false,
+            },
+        };
+        if child_ok {
+            matches.push(id.clone());
+        }
+    }
+    if matches.len() == 1 {
+        matches.into_iter().next()
+    } else {
+        None
+    }
+}
+
+fn resolve_ids_against_issues(issues: &[Issue], ids: &[Vec<u8>], default_prefix: &[u8]) -> Vec<Vec<u8>> {
+    let mut all_ids: Vec<Vec<u8>> = Vec::with_capacity(issues.len());
+    for it in issues.iter() {
+        all_ids.push(it.id.clone());
+    }
+    let mut out = Vec::with_capacity(ids.len());
+    for raw in ids.iter() {
+        match resolve_one_id(&all_ids, raw, default_prefix) {
+            Some(hit) => out.push(hit),
+            None => out.push(raw.clone()),
+        }
+    }
+    out
+}
+
+/// Resolves `ids` against the active issues in JSONL `text` using `default_prefix`.
+/// Falls back to keeping the original raw ID when resolution fails (so downstream error paths report original input).
+pub fn resolve_show_ids(
+    ids: &[Vec<u8>],
+    text: &[u8],
+    include_wisps: bool,
+    relaxed_labels: bool,
+    default_prefix: &[u8],
+) -> Vec<Vec<u8>> {
+    if relaxed_labels {
+        if let Ok(rows) = parse_relaxed_jsonl_rows(text) {
+            let mut all_ids: Vec<Vec<u8>> = Vec::with_capacity(rows.len());
+            for r in rows.iter() {
+                all_ids.push(r.id.clone());
+            }
+            let mut out = Vec::with_capacity(ids.len());
+            for raw in ids.iter() {
+                match resolve_one_id(&all_ids, raw, default_prefix) {
+                    Some(hit) => out.push(hit),
+                    None => out.push(raw.clone()),
+                }
+            }
+            return out;
+        }
+    }
+    match beads_rattle::fast::read(text) {
+        Ok(all) => {
+            let issues = if include_wisps { all } else { kept(all) };
+            resolve_ids_against_issues(&issues, ids, default_prefix)
+        }
+        Err(_) => ids.to_vec(),
+    }
+}
+
+#[derive(Drop)]
+struct RelaxedRow {
+    id: Vec<u8>,
+    title: Vec<u8>,
+    status: Vec<u8>,
+    priority: u64,
+    created: Date,
+    parts: Vec<Part>,
+}
+
+fn no_db_status_from_parts(parts: &[Part]) -> Vec<u8> {
+    let raw = text_in(b"status", parts);
+    if raw.is_empty() {
+        return b"open".to_vec();
+    }
+    let low = uni_lower(raw);
+    if is_same(&low, b"inprogress") {
+        b"in_progress".to_vec()
+    } else {
+        low
+    }
+}
+
+fn no_db_kind_from_parts(parts: &[Part]) -> Vec<u8> {
+    let raw = text_in(b"issue_type", parts);
+    if raw.is_empty() {
+        b"task".to_vec()
+    } else {
+        uni_lower(raw)
+    }
+}
+
+/// Parses JSONL lines for `--no-db` `show` without enforcing DB-import label character validation
+/// (`read_issues_from_jsonl` in `br-src/src/sync/mod.rs`). Returns 1-based line number on JSON/schema error.
+fn parse_relaxed_jsonl_rows(text: &[u8]) -> Result<Vec<RelaxedRow>, usize> {
+    let mut rows: Vec<RelaxedRow> = Vec::new();
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    let mut rest = text;
+    let mut line_no = 0usize;
+    while !rest.is_empty() {
+        line_no = line_no.wrapping_add(1);
+        let line = first_line(rest);
+        rest = after_line(rest);
+        let trimmed_line = beads_rattle::tasks::trimmed(line);
+        if trimmed_line.is_empty() {
+            continue;
+        }
+        let Some(tokens) = beads_rattle::json::scan_raw(&trimmed_line) else {
+            return Err(line_no);
+        };
+        let Some(parts) = split(tokens) else {
+            return Err(line_no);
+        };
+        if !is_text(find(b"id", &parts))
+            || !is_text(find(b"title", &parts))
+            || !is_text(find(b"created_at", &parts))
+            || !is_text(find(b"updated_at", &parts))
+        {
+            return Err(line_no);
+        }
+        let id = text_in(b"id", &parts).to_vec();
+        if !seen.insert(id.clone()) {
+            return Err(line_no);
+        }
+        let Some(created) = date(text_in(b"created_at", &parts)) else {
+            return Err(line_no);
+        };
+        if date(text_in(b"updated_at", &parts)).is_none() {
+            return Err(line_no);
+        }
+        let title = text_in(b"title", &parts).to_vec();
+        let status = no_db_status_from_parts(&parts);
+        let prio_digits = number_in(b"priority", &parts);
+        let priority = if prio_digits.is_empty() { 2 } else { natural(prio_digits) };
+        rows.push(RelaxedRow { id, title, status, priority, created, parts });
+    }
+    Ok(rows)
+}
+
+fn push_no_db_fields_relaxed(out: &mut Vec<u8>, row: &RelaxedRow) {
+    let parts = &row.parts;
+    out.push(123);
+    push_name(out, b"id");
+    push_quoted(out, &row.id);
+    push_always(out, b"title", &row.title);
+    push_text_if_there(out, b"description", parts);
+    push_text_if_there(out, b"design", parts);
+    push_text_if_there(out, b"acceptance_criteria", parts);
+    push_text_if_there(out, b"prerequisites", parts);
+    push_text_if_there(out, b"notes", parts);
+    push_always(out, b"status", &row.status);
+    push_count(out, b"priority", row.priority);
+    push_always(out, b"issue_type", &no_db_kind_from_parts(parts));
+    push_text_if_there(out, b"assignee", parts);
+    push_text_if_there(out, b"owner", parts);
+    let est = number_in(b"estimated_minutes", parts);
+    if !est.is_empty() {
+        push_plain(out, b"estimated_minutes", est);
+    }
+    push_always(out, b"created_at", &row.created.shown);
+    push_text_if_there(out, b"created_by", parts);
+    let upd = date(text_in(b"updated_at", parts)).unwrap_or_else(no_date);
+    push_always(out, b"updated_at", &upd.shown);
+    push_date(out, b"closed_at", parts);
+    push_text_if_there(out, b"close_reason", parts);
+    push_text_if_there(out, b"closed_by_session", parts);
+    push_bypass(out, parts);
+    push_date(out, b"due_at", parts);
+    push_date(out, b"defer_until", parts);
+    push_text_if_there(out, b"external_ref", parts);
+    push_text_if_there(out, b"source_system", parts);
+    push_text_if_there(out, b"source_repo", parts);
+    push_text_if_there(out, b"source_repo_path", parts);
+    push_text_if_there(out, b"agent_context", parts);
+    push_date(out, b"deleted_at", parts);
+    push_text_if_there(out, b"deleted_by", parts);
+    push_text_if_there(out, b"delete_reason", parts);
+    push_text_if_there(out, b"original_type", parts);
+    let comp = number_in(b"compaction_level", parts);
+    push_plain(out, b"compaction_level", if comp.is_empty() { b"0" } else { comp });
+    push_date(out, b"compacted_at", parts);
+    push_text_if_there(out, b"compacted_at_commit", parts);
+    let orig = number_in(b"original_size", parts);
+    if !orig.is_empty() {
+        push_plain(out, b"original_size", orig);
+    }
+    push_text_if_there(out, b"sender", parts);
+    if flag_in(b"ephemeral", parts) {
+        push_plain(out, b"ephemeral", b"true");
+    }
+    if flag_in(b"pinned", parts) {
+        push_plain(out, b"pinned", b"true");
+    }
+    if flag_in(b"is_template", parts) {
+        push_plain(out, b"is_template", b"true");
+    }
+    let labels = raw_labels_in(parts);
+    if !labels.is_empty() {
+        push_plain(out, b"labels", b"[");
+        push_listed(out, &labels);
+    }
+}
+
+/// Complete `--no-db` `br show --json` matching `load_issue_details_from_jsonl` (`show.rs:640-965`):
+/// relaxed label characters, configured `default_prefix` + partial/child ID resolution, preserved `Some("")`
+/// fields, `external:` dep placeholder formatting (`⏳ ...`), and JSONL-order comments.
+pub fn show_no_db_json(ids: &[Vec<u8>], text: &[u8], default_prefix: &[u8]) -> Result<Vec<u8>, usize> {
+    if ids.is_empty() {
+        return Err(0);
+    }
+    // Keep fast::read validation for non-label JSONL errors when labels are normal; fall back to relaxed
+    // parsing only when `fast::read` rejects on label characters (preserving exact error behavior on corrupt JSONL).
+    let rows = match beads_rattle::fast::read(text) {
+        Ok(_) => parse_relaxed_jsonl_rows(text)?,
+        Err(line_no) => {
+            // Check if the error was purely invalid label characters on a valid JSONL row.
+            match parse_relaxed_jsonl_rows(text) {
+                Ok(parsed) => parsed,
+                Err(_) => return Err(line_no),
+            }
+        }
+    };
+    let mut all_ids: Vec<Vec<u8>> = Vec::with_capacity(rows.len());
+    let mut by_id: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut all_deps: Vec<Vec<Vec<Part>>> = Vec::with_capacity(rows.len());
+    let mut idx = 0usize;
+    for r in rows.iter() {
+        all_ids.push(r.id.clone());
+        by_id.insert(r.id.clone(), idx);
+        all_deps.push(deps_in(&r.parts));
+        idx = idx.wrapping_add(1);
+    }
+    let mut target_indices: Vec<usize> = Vec::with_capacity(ids.len());
+    for raw in ids.iter() {
+        let Some(resolved) = resolve_one_id(&all_ids, raw, default_prefix) else {
+            return Err(0);
+        };
+        let Some(&at) = by_id.get(&resolved) else {
+            return Err(0);
+        };
+        target_indices.push(at);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.push(91);
+    let mut first_row = true;
+    for &at in target_indices.iter() {
+        if !first_row {
+            out.push(44);
+        }
+        first_row = false;
+        let Some(row) = rows.get(at) else {
+            return Err(0);
+        };
+        push_no_db_fields_relaxed(&mut out, row);
+        let mut deps_out: Vec<DepMeta> = Vec::new();
+        let mut parent: Option<Vec<u8>> = None;
+        if let Some(raw_deps) = all_deps.get(at) {
+            for dep in raw_deps.iter() {
+                let target_id = text_in(b"depends_on_id", dep).to_vec();
+                let dep_type = uni_lower(text_in(b"type", dep));
+                if dep_type.as_slice() == b"parent-child" {
+                    parent = Some(target_id.clone());
+                }
+                if let Some(t) = by_id.get(&target_id).and_then(|&t_at| rows.get(t_at)) {
+                    deps_out.push(DepMeta {
+                        id: t.id.clone(),
+                        title: t.title.clone(),
+                        status: t.status.clone(),
+                        priority: t.priority,
+                        dep_type,
+                        created: t.created.clone(),
+                    });
+                } else if target_id.starts_with(b"external:") {
+                    deps_out.push(DepMeta {
+                        id: target_id.clone(),
+                        title: format_ext_dep_title(&target_id, false),
+                        status: b"blocked".to_vec(),
+                        priority: 2,
+                        dep_type,
+                        created: date_in(b"created_at", dep),
+                    });
+                } else {
+                    let mut missing_title = b"[missing issue: ".to_vec();
+                    missing_title.extend_from_slice(&target_id);
+                    missing_title.push(93);
+                    deps_out.push(DepMeta {
+                        id: target_id,
+                        title: missing_title,
+                        status: b"tombstone".to_vec(),
+                        priority: 2,
+                        dep_type,
+                        created: date_in(b"created_at", dep),
+                    });
+                }
+            }
+        }
+        let deps_out = sort_dep_metas(deps_out);
+        if !deps_out.is_empty() {
+            push_plain(&mut out, b"dependencies", b"[");
+            let mut f = true;
+            for d in deps_out.iter() {
+                if !f {
+                    out.push(44);
+                }
+                f = false;
+                push_dep_meta(&mut out, d);
+            }
+            out.push(93);
+        }
+        let mut dependents_out: Vec<DepMeta> = Vec::new();
+        let mut c_at = 0usize;
+        for cand in rows.iter() {
+            if let Some(raw_deps) = all_deps.get(c_at) {
+                for dep in raw_deps.iter() {
+                    if is_same(text_in(b"depends_on_id", dep), &row.id) {
+                        dependents_out.push(DepMeta {
+                            id: cand.id.clone(),
+                            title: cand.title.clone(),
+                            status: cand.status.clone(),
+                            priority: cand.priority,
+                            dep_type: uni_lower(text_in(b"type", dep)),
+                            created: cand.created.clone(),
+                        });
+                    }
+                }
+            }
+            c_at = c_at.wrapping_add(1);
+        }
+        let dependents_out = sort_dep_metas(dependents_out);
+        if !dependents_out.is_empty() {
+            push_plain(&mut out, b"dependents", b"[");
+            let mut f = true;
+            for d in dependents_out.iter() {
+                if !f {
+                    out.push(44);
+                }
+                f = false;
+                push_dep_meta(&mut out, d);
+            }
+            out.push(93);
+        }
+        // Comments in raw JSONL order, defaulting issue_id when empty.
+        let citems = parts_of(find(b"comments", &row.parts));
+        if !citems.is_empty() {
+            push_plain(&mut out, b"comments", b"[");
+            let mut f = true;
+            for item in citems.iter() {
+                if !f {
+                    out.push(44);
+                }
+                f = false;
+                let Some(cparts) = split(item.value.clone()) else {
+                    continue;
+                };
+                let id_digits = number_in(b"id", &cparts);
+                let id_num = if id_digits.is_empty() { 0 } else { natural(id_digits) };
+                let cid = text_in(b"issue_id", &cparts);
+                out.push(123);
+                push_name(&mut out, b"id");
+                push_number(&mut out, id_num);
+                push_always(&mut out, b"issue_id", if cid.is_empty() { &row.id } else { cid });
+                push_always(&mut out, b"author", text_in(b"author", &cparts));
+                push_always(&mut out, b"text", text_in(b"text", &cparts));
+                push_always(&mut out, b"created_at", &date_in(b"created_at", &cparts).shown);
+                out.push(125);
+            }
+            out.push(93);
+        }
+        if let Some(pid) = parent {
+            push_always(&mut out, b"parent", &pid);
+        }
+        push_tasks(&mut out, &tasks(text_in(b"acceptance_criteria", &row.parts)));
+        out.push(125);
+    }
+    out.push(93);
+    out.push(10);
+    Ok(out)
+}
+
+// ---- External projects capability resolution (`external_projects` in config.yaml)
+
+#[unconfined]
+#[partial]
+fn ext_project_has_satisfied_cap(proj_path: &PathBuf, cap: &[u8]) -> bool {
+    let beads_dir = if proj_path.file_name().and_then(|n| n.to_str()) == Some(".beads") {
+        proj_path.clone()
+    } else {
+        proj_path.join(".beads")
+    };
+    if !beads_dir.is_dir() {
+        return false;
+    }
+    let db_path = beads_dir.join("beads.db");
+    let Some(db_str) = db_path.to_str() else {
+        return false;
+    };
+    let Some(state) = store::facts_fixed(db_str, Use::Read, true) else {
+        return false;
+    };
+    let Some(entries) = entries_of(&state, Use::Show) else {
+        return false;
+    };
+    let mut want_label = b"provides:".to_vec();
+    want_label.extend_from_slice(cap);
+    for entry in entries.iter() {
+        let mut obj = entry.shown.clone();
+        obj.push(125);
+        let parts = parts_of_line(&obj);
+        if !is_same(&status_in(&parts), b"closed") {
+            continue;
+        }
+        for lbl in entry.labels.iter() {
+            if is_same(lbl, &want_label) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn push_json_obj_raw(out: &mut Vec<u8>, parts: &[Part]) {
+    out.push(123);
+    let mut first = true;
+    for p in parts.iter() {
+        if !first {
+            out.push(44);
+        }
+        first = false;
+        push_name(out, &p.key);
+        push_raw_tokens(out, &p.value);
+    }
+    out.push(125);
+}
+
+fn push_raw_tokens(out: &mut Vec<u8>, toks: &[Token]) {
+    for tok in toks.iter() {
+        match tok {
+            Token::Mark(b) => out.push(*b),
+            Token::Text(s) => push_quoted(out, s),
+            Token::Number(d) => out.extend_from_slice(d),
+            Token::Yes => out.extend_from_slice(b"true"),
+            Token::No => out.extend_from_slice(b"false"),
+            Token::Null => out.extend_from_slice(b"null"),
+        }
+    }
+}
+
+fn rewrite_dep_array_ext(arr_toks: &[Token], satisfied: &HashSet<Vec<u8>>) -> Vec<Token> {
+    let mut out_bytes = Vec::new();
+    out_bytes.push(91);
+    let items = parts_of(arr_toks);
+    let mut first = true;
+    for item in items.iter() {
+        if !first {
+            out_bytes.push(44);
+        }
+        first = false;
+        let Some(dparts) = split(item.value.clone()) else {
+            push_raw_tokens(&mut out_bytes, &item.value);
+            continue;
+        };
+        let dep_id = text_in(b"id", &dparts);
+        if satisfied.contains(dep_id) {
+            let new_title = format_ext_dep_title(dep_id, true);
+            out_bytes.push(123);
+            let mut pf = true;
+            for p in dparts.iter() {
+                if !pf {
+                    out_bytes.push(44);
+                }
+                pf = false;
+                push_name(&mut out_bytes, &p.key);
+                if is_same(&p.key, b"title") {
+                    push_quoted(&mut out_bytes, &new_title);
+                } else if is_same(&p.key, b"status") {
+                    push_quoted(&mut out_bytes, b"closed");
+                } else {
+                    push_raw_tokens(&mut out_bytes, &p.value);
+                }
+            }
+            out_bytes.push(125);
+        } else {
+            push_json_obj_raw(&mut out_bytes, &dparts);
+        }
+    }
+    out_bytes.push(93);
+    scan(&out_bytes).unwrap_or_else(|| arr_toks.to_vec())
+}
+
+/// Applies `external_projects` satisfaction checks to any `external:<proj>:<cap>` entries in a
+/// `show` JSON array (`apply_external_dependency_metadata`, `br-src/src/cli/commands/show.rs:1076`).
+#[unconfined]
+#[partial]
+pub fn apply_external_projects_to_show_json(show_json: &[u8], ext_projs: &[(Vec<u8>, PathBuf)]) -> Vec<u8> {
+    if ext_projs.is_empty() || !contains(b"\"external:", show_json) {
+        return show_json.to_vec();
+    }
+    let Some(toks) = scan(show_json) else {
+        return show_json.to_vec();
+    };
+    let elems = parts_of(&toks);
+    let mut ext_ids: HashSet<Vec<u8>> = HashSet::new();
+    for el in elems.iter() {
+        let Some(parts) = split(el.value.clone()) else {
+            continue;
+        };
+        for key in [b"dependencies".as_slice(), b"dependents".as_slice()] {
+            for item in parts_of(find(key, &parts)).iter() {
+                if let Some(dp) = split(item.value.clone()) {
+                    let did = text_in(b"id", &dp);
+                    if did.starts_with(b"external:") {
+                        ext_ids.insert(did.to_vec());
+                    }
+                }
+            }
+        }
+    }
+    if ext_ids.is_empty() {
+        return show_json.to_vec();
+    }
+    let mut satisfied: HashSet<Vec<u8>> = HashSet::new();
+    for did in ext_ids.iter() {
+        let Some((proj, cap)) = parse_ext_dep_parts(did) else {
+            continue;
+        };
+        for (ep_name, ep_path) in ext_projs.iter() {
+            if is_same(ep_name, proj) && ext_project_has_satisfied_cap(ep_path, cap) {
+                satisfied.insert(did.clone());
+                break;
+            }
+        }
+    }
+    if satisfied.is_empty() {
+        return show_json.to_vec();
+    }
+    let mut out = Vec::new();
+    out.push(91);
+    let mut first = true;
+    for el in elems.iter() {
+        if !first {
+            out.push(44);
+        }
+        first = false;
+        let Some(mut parts) = split(el.value.clone()) else {
+            push_raw_tokens(&mut out, &el.value);
+            continue;
+        };
+        for p in parts.iter_mut() {
+            if is_same(&p.key, b"dependencies") || is_same(&p.key, b"dependents") {
+                p.value = rewrite_dep_array_ext(&p.value, &satisfied);
+            }
+        }
+        push_json_obj_raw(&mut out, &parts);
+    }
+    out.push(93);
+    out.push(10);
+    out
+}
+
+// ---- Custom `workflow.statuses` rollup recomputation (`sqlite.rs:16615`)
+
+fn policy_rollup_status(desc_parts: &[Part], workflow_statuses: &[Vec<u8>]) -> Vec<u8> {
+    let mut order: Vec<Vec<u8>> = Vec::with_capacity(workflow_statuses.len());
+    for s in workflow_statuses.iter() {
+        order.push(uni_lower(&beads_rattle::tasks::trimmed(s)));
+    }
+    let mut best_rank: usize = 0;
+    let mut best_name: Vec<u8> = Vec::new();
+    for p in desc_parts.iter() {
+        let st = &p.key;
+        if is_same(st, b"closed") || is_same(st, b"tombstone") {
+            continue;
+        }
+        let mut r: usize = 0;
+        let mut idx = 0usize;
+        for cand in order.iter() {
+            if is_same(cand, st) {
+                r = idx.saturating_add(1);
+                break;
+            }
+            idx = idx.wrapping_add(1);
+        }
+        if best_name.is_empty() || best_rank < r || (best_rank == r && beads_rattle::text::is_less(&best_name, st)) {
+            best_rank = r;
+            best_name = st.clone();
+        }
+    }
+    if best_name.is_empty() {
+        b"closed".to_vec()
+    } else {
+        best_name
+    }
+}
+
+/// Recomputes `rollup.status` in a `show` JSON array when `.beads/policy.yaml` defines `workflow.statuses`.
+pub fn apply_policy_rollup_to_show_json(show_json: &[u8], workflow_statuses: &[Vec<u8>]) -> Vec<u8> {
+    if workflow_statuses.is_empty() || !contains(b"\"rollup\":", show_json) {
+        return show_json.to_vec();
+    }
+    let Some(toks) = scan(show_json) else {
+        return show_json.to_vec();
+    };
+    let elems = parts_of(&toks);
+    let mut out = Vec::new();
+    out.push(91);
+    let mut first = true;
+    for el in elems.iter() {
+        if !first {
+            out.push(44);
+        }
+        first = false;
+        let Some(mut parts) = split(el.value.clone()) else {
+            push_raw_tokens(&mut out, &el.value);
+            continue;
+        };
+        for p in parts.iter_mut() {
+            if is_same(&p.key, b"rollup") {
+                if let Some(mut rparts) = split(p.value.clone()) {
+                    let desc_parts = parts_of(find(b"descendants", &rparts));
+                    let new_st = policy_rollup_status(&desc_parts, workflow_statuses);
+                    for rp in rparts.iter_mut() {
+                        if is_same(&rp.key, b"status") {
+                            rp.value = vec![Token::Text(new_st.clone())];
+                        }
+                    }
+                    let mut rb = Vec::new();
+                    push_json_obj_raw(&mut rb, &rparts);
+                    if let Some(rtoks) = scan(&rb) {
+                        p.value = rtoks;
+                    }
+                }
+            }
+        }
+        push_json_obj_raw(&mut out, &parts);
+    }
+    out.push(93);
+    out.push(10);
+    out
+}
+
+// ---- Unified `format_issue_details` (`show --format text`) from any `show` JSON array
+
+#[partial]
+fn push_clean_text_multiline(out: &mut Vec<u8>, text: &[u8]) {
+    let mut i = 0usize;
+    while i < text.len() {
+        let b = text.get(i).copied().unwrap_or(0);
+        let next = text.get(i.saturating_add(1)).copied().unwrap_or(0);
+        if b == 194 && within(128, 159, next) {
+            push_hex_escape(out, next);
+            i = i.saturating_add(2);
+            continue;
+        }
+        if b == 9 || b == 10 {
+            out.push(b);
+        } else if b == 13 {
+            out.extend_from_slice(b"\\r");
+        } else if b < 32 || b == 127 {
+            push_hex_escape(out, b);
+        } else {
+            out.push(b);
+        }
+        i = i.saturating_add(1);
+    }
+}
+
+fn push_hex_escape(out: &mut Vec<u8>, code: u8) {
+    let hex = b"0123456789abcdef";
+    out.extend_from_slice(b"\\u{");
+    if 16 <= code {
+        if let Some(&h) = hex.get((code / 16) as usize) {
+            out.push(h);
+        }
+    }
+    if let Some(&l) = hex.get((code % 16) as usize) {
+        out.push(l);
+    }
+    out.push(125);
+}
+
+fn wrap_body_exact(out: &mut Vec<u8>, width: usize, text: &[u8]) {
+    if width == 0 {
+        out.extend_from_slice(text);
+        return;
+    }
+    let w_u64 = if width == 0 { 1 } else { width as u64 };
+    let mut line_idx = 0usize;
+    for line in text.split(|&b| b == 10) {
+        if 0 < line_idx {
+            out.push(10);
+        }
+        line_idx = line_idx.wrapping_add(1);
+        if str_width(line) <= w_u64 {
+            out.extend_from_slice(line);
+            continue;
+        }
+        // Leading whitespace indent (matching `str::trim_start`)
+        let mut ind_len = 0usize;
+        while ind_len < line.len() {
+            let ws = white_at(line.get(ind_len..).unwrap_or(b""));
+            if ws == 0 {
+                break;
+            }
+            ind_len = ind_len.saturating_add(ws);
+        }
+        let indent = line.get(..ind_len).unwrap_or(b"");
+        let rest = line.get(ind_len..).unwrap_or(b"");
+        let indent_w = str_width(indent);
+        let avail = w_u64.saturating_sub(indent_w);
+        out.extend_from_slice(indent);
+        let mut cur_w = 0u64;
+        let mut started = false;
+        for word in rest.split(|&b| b == 32) {
+            let word_w = str_width(word);
+            if !started {
+                out.extend_from_slice(word);
+                cur_w = word_w;
+                started = true;
+            } else if 0 < cur_w && cur_w.saturating_add(1).saturating_add(word_w) > avail {
+                out.push(10);
+                out.extend_from_slice(indent);
+                out.extend_from_slice(word);
+                cur_w = word_w;
+            } else {
+                out.push(32);
+                out.extend_from_slice(word);
+                cur_w = cur_w.saturating_add(1).saturating_add(word_w);
+            }
+        }
+    }
+}
+
+fn push_defer_countdown_exact(out: &mut Vec<u8>, now: &Date, defer: &Date) {
+    if !is_earlier(now, defer) {
+        return;
+    }
+    let secs = if now.at < defer.at && defer.nanos < now.nanos {
+        defer.at.saturating_sub(now.at).saturating_sub(1)
+    } else {
+        defer.at.saturating_sub(now.at)
+    };
+    let days = secs / 86400;
+    out.extend_from_slice(b" (gate opens in ");
+    if 0 < days && (0 < secs % 86400 || defer.nanos != now.nanos) {
+        out.extend_from_slice(b"over ");
+    }
+    if days == 0 {
+        out.extend_from_slice(b"under a day");
+    } else if days == 1 {
+        out.extend_from_slice(b"1 day");
+    } else {
+        push_number(out, days);
+        out.extend_from_slice(b" days");
+    }
+    out.push(41);
+}
+
+fn push_status_icon_exact(out: &mut Vec<u8>, status: &[u8]) {
+    if is_same(status, b"open") {
+        out.extend_from_slice(b"\xe2\x97\x8b");
+    } else if is_same(status, b"in_progress") {
+        out.extend_from_slice(b"\xe2\x97\x90");
+    } else if is_same(status, b"blocked") {
+        out.extend_from_slice(b"\xe2\x97\x8f");
+    } else if is_same(status, b"deferred") || is_same(status, b"draft") {
+        out.extend_from_slice(b"\xe2\x9d\x84");
+    } else if is_same(status, b"closed") {
+        out.extend_from_slice(b"\xe2\x9c\x93");
+    } else if is_same(status, b"tombstone") {
+        out.extend_from_slice(b"\xe2\x9c\x97");
+    } else if is_same(status, b"pinned") {
+        out.extend_from_slice(b"\xf0\x9f\x93\x8c");
+    } else {
+        out.push(63);
+    }
+}
+
+/// Formats a single `IssueDetails` JSON object's `parts` into exact `br show --format text` output.
+pub fn format_show_one_parts_as_text(parts: &[Part], now: &Date, width: usize, user: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let status = text_in(b"status", parts);
+    let prio_d = number_in(b"priority", parts);
+    let prio = if prio_d.is_empty() { 2 } else { natural(prio_d) };
+    // Header line: `{icon} {id} · {title}   [● P{prio} · {STATUS}]`
+    push_status_icon_exact(&mut out, status);
+    out.push(32);
+    push_clean(&mut out, text_in(b"id", parts));
+    out.extend_from_slice(b" \xc2\xb7 ");
+    push_clean(&mut out, text_in(b"title", parts));
+    out.extend_from_slice(b"   [\xe2\x97\x8f P");
+    push_number(&mut out, prio);
+    out.extend_from_slice(b" \xc2\xb7 ");
+    let mut st_clean = Vec::new();
+    push_clean(&mut st_clean, status);
+    out.extend_from_slice(&uni_upper(&st_clean));
+    out.push(93);
+    out.push(10);
+
+    // Owner/Type line (honoring `Some("")` when `"owner":""` is present!)
+    out.extend_from_slice(b"Owner: ");
+    if is_text(find(b"owner", parts)) {
+        push_clean(&mut out, text_in(b"owner", parts));
+    } else {
+        push_clean(&mut out, user);
+    }
+    out.extend_from_slice(b" \xc2\xb7 Type: ");
+    push_clean(&mut out, text_in(b"issue_type", parts));
+    out.push(10);
+
+    // Created/Updated line
+    let cr = date_in(b"created_at", parts);
+    let up = date_in(b"updated_at", parts);
+    out.extend_from_slice(b"Created: ");
+    out.extend_from_slice(front(&cr.shown, 10));
+    out.extend_from_slice(b" \xc2\xb7 Updated: ");
+    out.extend_from_slice(front(&up.shown, 10));
+    out.push(10);
+
+    // Assignee (honoring `Some("")`!)
+    if is_text(find(b"assignee", parts)) {
+        out.extend_from_slice(b"Assignee: ");
+        push_clean(&mut out, text_in(b"assignee", parts));
+        out.push(10);
+    }
+
+    // Labels (sanitized!)
+    let labels = raw_labels_in(parts);
+    if !labels.is_empty() {
+        out.extend_from_slice(b"Labels: ");
+        let mut lf = true;
+        for lbl in labels.iter() {
+            if !lf {
+                out.extend_from_slice(b", ");
+            }
+            lf = false;
+            push_clean(&mut out, lbl);
+        }
+        out.push(10);
+    }
+
+    // Ref (only when non-empty)
+    let ext_ref = text_in(b"external_ref", parts);
+    if !ext_ref.is_empty() {
+        out.extend_from_slice(b"Ref: ");
+        push_clean(&mut out, ext_ref);
+        out.push(10);
+    }
+
+    // Due
+    let due_raw = text_in(b"due_at", parts);
+    if !due_raw.is_empty() {
+        let d = date(due_raw).unwrap_or_else(no_date);
+        out.extend_from_slice(b"Due: ");
+        out.extend_from_slice(front(&d.shown, 10));
+        out.push(10);
+    }
+
+    // Deferred until
+    let def_raw = text_in(b"defer_until", parts);
+    if !def_raw.is_empty() {
+        let d = date(def_raw).unwrap_or_else(no_date);
+        out.extend_from_slice(b"Deferred until: ");
+        out.extend_from_slice(front(&d.shown, 10));
+        push_defer_countdown_exact(&mut out, now, &d);
+        out.push(10);
+    }
+
+    // Estimate (minutes > 0)
+    let est_raw = number_in(b"estimated_minutes", parts);
+    if !est_raw.is_empty() && est_raw.first() != Some(&45) {
+        let mins = natural(est_raw);
+        if 0 < mins {
+            out.extend_from_slice(b"Estimate: ");
+            let hrs = mins / 60;
+            let rem = mins % 60;
+            if 0 < hrs {
+                push_number(&mut out, hrs);
+                out.push(104);
+                if 0 < rem {
+                    out.push(32);
+                    push_number(&mut out, rem);
+                    out.push(109);
+                }
+            } else {
+                push_number(&mut out, rem);
+                out.push(109);
+            }
+            out.push(10);
+        }
+    }
+
+    // Closed (present iff `closed_at` is present; `close_reason` honors `Some("")`!)
+    let closed_raw = text_in(b"closed_at", parts);
+    if !closed_raw.is_empty() {
+        let d = date(closed_raw).unwrap_or_else(no_date);
+        out.extend_from_slice(b"Closed: ");
+        out.extend_from_slice(front(&d.shown, 10));
+        out.extend_from_slice(b" (");
+        if is_text(find(b"close_reason", parts)) {
+            push_clean(&mut out, text_in(b"close_reason", parts));
+        } else {
+            out.extend_from_slice(b"closed");
+        }
+        out.push(41);
+        out.push(10);
+    }
+
+    // Rollup
+    let rtoks = find(b"rollup", parts);
+    if !rtoks.is_empty() {
+        if let Some(rparts) = split(rtoks.to_vec()) {
+            let rstat = text_in(b"status", &rparts);
+            let dparts = parts_of(find(b"descendants", &rparts));
+            out.extend_from_slice(b"Rollup: ");
+            push_clean(&mut out, rstat);
+            out.extend_from_slice(b" (");
+            let mut rf = true;
+            for dp in dparts.iter() {
+                if !rf {
+                    out.extend_from_slice(b", ");
+                }
+                rf = false;
+                let n = match dp.value.first() {
+                    Some(Token::Number(d)) => natural(d),
+                    _ => 0,
+                };
+                push_number(&mut out, n);
+                out.push(32);
+                push_clean(&mut out, &dp.key);
+            }
+            out.push(41);
+            out.push(10);
+        }
+    }
+
+    // Description (honoring `Some("")`!)
+    if is_text(find(b"description", parts)) {
+        out.push(10);
+        let mut cleaned = Vec::new();
+        push_clean_text_multiline(&mut cleaned, text_in(b"description", parts));
+        wrap_body_exact(&mut out, width, &cleaned);
+        out.push(10);
+    }
+
+    // Design, Prerequisites, Acceptance Criteria, Notes (only when non-empty)
+    for (key, heading) in [
+        (b"design".as_slice(), b"Design".as_slice()),
+        (b"prerequisites".as_slice(), b"Prerequisites".as_slice()),
+        (b"acceptance_criteria".as_slice(), b"Acceptance Criteria".as_slice()),
+        (b"notes".as_slice(), b"Notes".as_slice()),
+    ] {
+        let body = text_in(key, parts);
+        if !body.is_empty() {
+            out.push(10);
+            out.extend_from_slice(heading);
+            out.push(58);
+            out.push(10);
+            let mut cleaned = Vec::new();
+            push_clean_text_multiline(&mut cleaned, body);
+            wrap_body_exact(&mut out, width, &cleaned);
+            out.push(10);
+        }
+    }
+
+    // Dependencies & Dependents
+    for (key, heading, arrow) in [
+        (b"dependencies".as_slice(), b"Dependencies".as_slice(), b"  -> ".as_slice()),
+        (b"dependents".as_slice(), b"Dependents".as_slice(), b"  <- ".as_slice()),
+    ] {
+        let items = parts_of(find(key, parts));
+        if !items.is_empty() {
+            out.push(10);
+            out.extend_from_slice(heading);
+            out.push(58);
+            out.push(10);
+            for item in items.iter() {
+                if let Some(dp) = split(item.value.clone()) {
+                    out.extend_from_slice(arrow);
+                    push_clean(&mut out, text_in(b"id", &dp));
+                    out.extend_from_slice(b" (");
+                    push_clean(&mut out, text_in(b"dependency_type", &dp));
+                    out.extend_from_slice(b") - ");
+                    push_clean(&mut out, text_in(b"title", &dp));
+                    out.push(10);
+                }
+            }
+        }
+    }
+
+    // Comments
+    let cmts = parts_of(find(b"comments", parts));
+    if !cmts.is_empty() {
+        out.push(10);
+        out.extend_from_slice(b"Comments:\n");
+        for item in cmts.iter() {
+            if let Some(cp) = split(item.value.clone()) {
+                let cd = date_in(b"created_at", &cp);
+                out.extend_from_slice(b"  [");
+                out.extend_from_slice(front(&cd.shown, 10));
+                out.push(32);
+                out.extend_from_slice(front(behind(&cd.shown, 11), 5));
+                out.extend_from_slice(b" UTC] ");
+                push_clean(&mut out, text_in(b"author", &cp));
+                out.extend_from_slice(b": ");
+                let mut cleaned = Vec::new();
+                push_clean_text_multiline(&mut cleaned, text_in(b"text", &cp));
+                wrap_body_exact(&mut out, width, &cleaned);
+                out.push(10);
+            }
+        }
+    }
+
+    out
+}
+
+/// Formats an entire `show` JSON array into per-issue text blocks (`Vec<(plain, status, prio)>`),
+/// allowing `saidshow.rt` to prepend deduplicated inherited context and color each header cleanly.
+pub fn format_show_json_pieces(show_json: &[u8], now: &Date, width: usize, user: &[u8]) -> Vec<(Vec<u8>, Vec<u8>, u64)> {
+    let Some(toks) = scan(show_json) else {
+        return Vec::new();
+    };
+    let elems = parts_of(&toks);
+    let mut out = Vec::with_capacity(elems.len());
+    for el in elems.iter() {
+        if let Some(parts) = split(el.value.clone()) {
+            let status = text_in(b"status", &parts).to_vec();
+            let prio_d = number_in(b"priority", &parts);
+            let prio = if prio_d.is_empty() { 2 } else { natural(prio_d) };
+            let plain = format_show_one_parts_as_text(&parts, now, width, user);
+            out.push((plain, status, prio));
+        }
+    }
+    out
 }

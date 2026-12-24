@@ -237,6 +237,193 @@ fn configured_default_prefix() -> Vec<u8> {
     b"br".to_vec()
 }
 
+#[unconfined]
+#[partial]
+fn follow_vcs_redirect(dir: PathBuf) -> Option<PathBuf> {
+    let redir = dir.join("redirect");
+    if !redir.is_file() {
+        return Some(dir);
+    }
+    let text = fs::read_to_string(&redir).ok()?;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let target = PathBuf::from(t);
+        let resolved = if target.is_absolute() {
+            target
+        } else {
+            dir.join(target)
+        };
+        return if resolved.is_dir() { Some(resolved) } else { None };
+    }
+    Some(dir)
+}
+
+#[unconfined]
+#[partial]
+fn discover_vcs_beads_dir(start: &Path, cli_db: Option<&Path>) -> Option<PathBuf> {
+    if let Some(raw_db) = cli_db {
+        if let Ok(Some(bd)) = dbpath::discover_doctor_beads_dir(raw_db) {
+            return follow_vcs_redirect(bd);
+        }
+    }
+    if let Ok(val) = env::var("BEADS_DIR") {
+        let t = val.trim();
+        if !t.is_empty() {
+            let p = Path::new(t);
+            let cand = if p.is_absolute() { p.to_path_buf() } else { start.join(p) };
+            if cand.is_dir() {
+                return follow_vcs_redirect(cand);
+            }
+            return None;
+        }
+    }
+    let mut cur = start.to_path_buf();
+    loop {
+        let dot = cur.join(".beads");
+        if dot.is_dir() {
+            return follow_vcs_redirect(dot);
+        }
+        let under = cur.join("_beads");
+        if under.is_dir() {
+            return follow_vcs_redirect(under);
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn vcs_metadata_field(beads_dir: &Path, key: &[u8]) -> Option<String> {
+    let bytes = fs::read(beads_dir.join("metadata.json")).ok()?;
+    let parts = beads_rattle::record::parts_of_line(&bytes);
+    if let [beads_rattle::Token::Text(v)] = beads_rattle::fields::find(key, &parts) {
+        let s = String::from_utf8(v.clone()).ok()?;
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn vcs_config_db_override(beads_dir: &Path) -> Result<Option<PathBuf>, ()> {
+    let cfg_path = beads_dir.join("config.yaml");
+    let bytes = match fs::read(&cfg_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let mut val: Option<String> = None;
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Err(());
+    };
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let kl = k.trim().to_ascii_lowercase();
+        // Only `db` is a startup key in `br`'s `is_startup_key`; `database` lives in runtime config.
+        if kl != "db" {
+            continue;
+        }
+        let raw_v = rest.trim();
+        let unquoted = if let Some(s) = raw_v.strip_prefix('"') {
+            match s.strip_suffix('"') {
+                Some(inner) => inner,
+                None => raw_v,
+            }
+        } else if let Some(s) = raw_v.strip_prefix('\'') {
+            match s.strip_suffix('\'') {
+                Some(inner) => inner,
+                None => raw_v,
+            }
+        } else {
+            raw_v
+        };
+        let v = unquoted.trim();
+        if !v.is_empty() && v != "null" && v != "~" {
+            val = Some(v.to_string());
+        }
+    }
+    match val {
+        Some(v) => {
+            let p = PathBuf::from(v);
+            if p.is_absolute() {
+                Ok(Some(p))
+            } else {
+                Ok(Some(beads_dir.join(p)))
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn vcs_runtime_db_rel(
+    start: &Path,
+    canon_beads: &Path,
+    cli_db: Option<&Path>,
+) -> Result<Option<String>, &'static str> {
+    let requested = if let Some(p) = cli_db {
+        p.to_path_buf()
+    } else {
+        match vcs_config_db_override(canon_beads) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                let db_name = vcs_metadata_field(canon_beads, b"database")
+                    .unwrap_or_else(|| "beads.db".to_string());
+                let p = PathBuf::from(db_name);
+                if p.is_absolute() { p } else { canon_beads.join(p) }
+            }
+            Err(()) => return Err("configured_database_scope_unavailable"),
+        }
+    };
+    let absolute = if requested.is_absolute() {
+        requested
+    } else {
+        start.join(requested)
+    };
+    let Some(parent) = absolute.parent() else {
+        return Err("configured_database_scope_unavailable");
+    };
+    let Ok(canon_parent) = fs::canonicalize(parent) else {
+        return Err("configured_database_scope_unavailable");
+    };
+    let Ok(rel_parent) = canon_parent.strip_prefix(canon_beads) else {
+        return Ok(None);
+    };
+    let Some(fname) = absolute.file_name() else {
+        return Err("configured_database_scope_unavailable");
+    };
+    let rel = rel_parent.join(fname);
+    let mut parts: Vec<String> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(s) => match s.to_str() {
+                Some(t) if !t.is_empty() => parts.push(t.to_string()),
+                _ => return Err("unsupported_path_encoding"),
+            },
+            _ => return Err("configured_database_scope_unavailable"),
+        }
+    }
+    if parts.is_empty() {
+        return Err("configured_database_scope_unavailable");
+    }
+    Ok(Some(parts.join("/")))
+}
+
 /// `None` if the line asks for another command.
 #[unconfined]
 #[partial]
@@ -512,7 +699,15 @@ where
             return Some(fail(SHUT, 7));
         } else if let Some(ref name) = db_name {
             if write::is_shut_to_a_read_at(name.as_str(), &target.jsonl_path) {
-                return Some(fail(SHUT, 7));
+                return Some(crate::doctordb::report_read_failure(
+                    SHUT,
+                    name.as_str(),
+                    target.jsonl_path.to_string_lossy().as_ref(),
+                    false,
+                    it.is_fixed && it.no_flush,
+                    false,
+                    it.err_json,
+                ));
             }
         }
         if setup::is_ruled(false) {
@@ -669,17 +864,13 @@ where
             ),
         ));
     }
-    if has_nonempty_env("BEADS_JSONL") || (it.db.is_none() && (has_nonempty_env("BEADS_DIR") || has_underscore_beads())) {
-        return Some(fail(SET_UP_OTHERWISE, 7));
-    }
-    let Some(target) = dbpath::enter(it.db.as_deref()) else {
+    let Ok(raw_start) = env::current_dir() else {
+        return Some(fail("error: cannot determine current directory\n", 7));
+    };
+    let Some(selected_beads) = discover_vcs_beads_dir(&raw_start, it.db.as_deref()) else {
         return Some(crate::doctordb::report_not_initialized_or_fail(it.db.as_deref(), it.no_db, it.err_json));
     };
-    let raw_start = target.start.clone();
-    if setup::is_link(".beads") || fs::metadata(".beads/redirect").is_ok() {
-        return Some(fail(SET_UP_OTHERWISE, 7));
-    }
-    let Ok(beads_dir) = fs::canonicalize(".beads") else {
+    let Ok(beads_dir) = fs::canonicalize(&selected_beads) else {
         return Some(report_for(
             line,
             &brerror::validation(b"runtime_files", b"the selected metadata directory is not accessible"),
@@ -691,7 +882,9 @@ where
     };
 
     if runtime {
-        if has_git_component(beads_dir.as_os_str().as_bytes()) {
+        if has_git_component(selected_beads.as_os_str().as_bytes())
+            || has_git_component(beads_dir.as_os_str().as_bytes())
+        {
             return Some(report_for(
                 line,
                 &brerror::validation(b"runtime_files", b"VCS diagnostics refuse directories inside Git metadata"),
@@ -701,9 +894,25 @@ where
             Some(name) => name.as_bytes().to_vec(),
             None => b".beads".to_vec(),
         };
-        let db_name = setup::database_name();
-        let info = match gitread::collect_vcs_runtime(&beads_dir, db_name.as_deref()) {
-            Ok(info) => info,
+        let info = match gitread::collect_vcs_runtime(&beads_dir, None) {
+            Ok(mut base) => {
+                if base.unavailable.is_none() {
+                    match vcs_runtime_db_rel(&start, &beads_dir, it.db.as_deref()) {
+                        Ok(db_rel) => {
+                            base.database = db_rel.map(|s| s.into_bytes());
+                        }
+                        Err(reason) => {
+                            base = VcsRuntime {
+                                unavailable: Some(reason.as_bytes().to_vec()),
+                                prefix: Vec::new(),
+                                database: None,
+                                paths: Vec::new(),
+                            };
+                        }
+                    }
+                }
+                base
+            }
             Err(()) => {
                 return Some(fail(
                     "error: br vcs-status --runtime-files encountered an unsupported git repository format (DISC-050)\n",
@@ -730,10 +939,41 @@ where
             }
         }
         None => {
-            if target.jsonl_path.is_absolute() {
-                target.jsonl_path.clone()
+            let env_jsonl = match env::var("BEADS_JSONL") {
+                Ok(v) if !v.trim().is_empty() => Some(v.trim().to_string()),
+                _ => None,
+            };
+            if let Some(raw) = env_jsonl {
+                if is_abs_bytes(raw.as_bytes()) {
+                    PathBuf::from(raw)
+                } else {
+                    start.join(raw)
+                }
+            } else if let Some(raw_db) = it.db.as_deref() {
+                let Some((_, abs_jsonl, is_standard)) = dbpath::resolve_doctor_db(&beads_dir, raw_db) else {
+                    return Some(fail("error: invalid --db path\n", 7));
+                };
+                if is_standard {
+                    if let Some(configured) = vcs_metadata_field(&beads_dir, b"jsonl_export") {
+                        let p = PathBuf::from(configured);
+                        if p.is_absolute() { p } else { beads_dir.join(p) }
+                    } else {
+                        abs_jsonl
+                    }
+                } else {
+                    abs_jsonl
+                }
+            } else if let Some(configured) = vcs_metadata_field(&beads_dir, b"jsonl_export") {
+                let p = PathBuf::from(configured);
+                if p.is_absolute() { p } else { beads_dir.join(p) }
             } else {
-                beads_dir.join("issues.jsonl")
+                let primary = beads_dir.join("issues.jsonl");
+                if primary.exists() {
+                    primary
+                } else {
+                    let legacy = beads_dir.join("beads.jsonl");
+                    if legacy.exists() { legacy } else { primary }
+                }
             }
         }
     };

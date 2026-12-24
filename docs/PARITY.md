@@ -1,7 +1,8 @@
 # Parity of beads_rattle
 
-Programs: `tool/beads` (SHA-256 `d9dd5f88…8a7b`) and `tool/beads.o3` (`0184b33b…1eb7`), built by `bazel build` from the tree of the
-commit that wrote this page (join-37). Both pass the same goldens; the errors gate runs `beads.o3`. The random files, `store_check.py`,
+Programs: `tool/beads` (SHA-256 `5f6a3b89…f231`) and `tool/beads.o3` (`bde096e2…1fd5`), built by `bazel build` from the tree of the
+commit that wrote this page (join-42). Both pass the same goldens, but for the 6 cases of `config path` that the build host's
+shared oracle home makes fail (docs/STATE.md); the errors gate runs `beads.o3`. The random files, `store_check.py`,
 `corpus_check.py` and `merge_check.py` were not run again on them: they ran on the programs of 1d386a8 (`8d084bdc…98d1` and
 `3ae7e80b…57e8`) or before, as each line below says. Where a line says "before", it was a program before those.
 
@@ -57,10 +58,10 @@ conform runs with `--no-stderr --refuses differences.tsv --answers 5,3 --refusal
 changes: status 7 and no output compare as they did. What it lets through: where `br` fails, a port that reports an error as `br` does,
 with any status but 0, passes the main gate whatever its error says and whatever its status, as `br`'s own errors always did. That is
 the errors gate's: `legacy/errors_gate.py` compares status, standard output and standard error of each case that ends in an error of
-`br`'s (7,089 cases, `br`'s answers captured three times each in `errors-goldens.json`, of which 56 vary between runs), with the tokens of a run masked (a hash of
+`br`'s (7,446 cases, `br`'s answers captured three times each in `errors-goldens.json`, of which 58 vary between runs), with the tokens of a run masked (a hash of
 the run's folder, a process or thread id, a temporary name). A case listed in a slice's `errors.txt` has to be the same, or the gate
-fails. So a wrong error passes the main gate, and the errors gate catches it only where a slice has answered it. At join-37, slices have answered
-6,974, and the port prints 7,002 of the 7,033 the same: all that slices answered but one (STATE.md).
+fails. So a wrong error passes the main gate, and the errors gate catches it only where a slice has answered it. At join-42, slices have answered
+6,995, and the port prints 7,318 of the 7,388 the same: all that slices answered but one (STATE.md).
 
 The real trackers are private, and are read where they are. Only counts are recorded. Each was compared in a new folder with
 `br` and a database that has just read the file, which the port then checks as it does in place. In place `br` answers from

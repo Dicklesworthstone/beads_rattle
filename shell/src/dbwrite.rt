@@ -12,8 +12,8 @@ use beads_rattle::auditing::Exemption;
 use beads_rattle::dates::{date, is_earlier};
 use beads_rattle::dbwrite::{
     capacity_mutate, doctor_heal_answer, doctor_repair_indexes_text, doctor_undo_text, flush_export_answer, gate_report,
-    import_full_answer, import_recovery_answer, merge_answer, query_delete, query_save, reconcile_apply_text, CapPolicy,
-    GateRule,
+    import_full_answer, import_full_answer_ex, import_recovery_answer, merge_answer, query_delete, query_save,
+    reconcile_apply_text, CapPolicy, GateRule, PrefixRename,
 };
 use beads_rattle::fields::{find, text_in};
 use beads_rattle::issues::kept;
@@ -343,164 +343,1078 @@ pub fn load_gate_rules() -> Result<Vec<GateRule>, ()> {
     Ok(rules)
 }
 
-/// Parses `.beads/policy.yaml` `workflow.capacity` into `CapPolicy`.
-#[unconfined]
-#[partial]
-pub fn load_capacity_policy() -> Result<CapPolicy, ()> {
-    let mut pol = CapPolicy {
-        providers: Vec::new(),
-        statuses: Vec::new(),
-        groups: Vec::new(),
-        require_expiry: false,
-        max_ttl_seconds: None,
-    };
-    let text = match fs::read(setup::beads_path("policy.yaml").as_str()) {
-        Ok(t) => t,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(pol),
-        Err(_) => return Err(()),
-    };
-    if std::str::from_utf8(&text).is_err() {
-        return Err(());
+/// Full parsed `workflow.capacity` configuration from `.beads/policy.yaml`.
+#[derive(Clone, Drop)]
+pub struct CapLimit {
+    pub soft: Option<u32>,
+    pub hard: Option<u32>,
+}
+
+#[derive(Clone, Drop)]
+pub struct CapGroupDef {
+    pub name: Vec<u8>,
+    pub statuses: Vec<Vec<u8>>,
+    pub soft: Option<u32>,
+    pub hard: Option<u32>,
+}
+
+#[derive(Clone, Drop)]
+pub struct WorkflowCapacity {
+    pub statuses: Vec<(Vec<u8>, CapLimit)>,
+    pub groups: Vec<CapGroupDef>,
+    pub admission_statuses: Vec<Vec<u8>>,
+    pub scoped_statuses: Vec<Vec<u8>>,
+    pub scoped_groups: Vec<Vec<u8>>,
+    pub has_admission: bool,
+    pub has_scopes: bool,
+    pub non_all_counting: bool,
+    pub providers: Vec<Vec<u8>>,
+    pub require_expiry: bool,
+    pub max_ttl_seconds: Option<u64>,
+}
+
+impl WorkflowCapacity {
+    pub fn empty() -> Self {
+        Self {
+            statuses: Vec::new(),
+            groups: Vec::new(),
+            admission_statuses: Vec::new(),
+            scoped_statuses: Vec::new(),
+            scoped_groups: Vec::new(),
+            has_admission: false,
+            has_scopes: false,
+            non_all_counting: false,
+            providers: Vec::new(),
+            require_expiry: false,
+            max_ttl_seconds: None,
+        }
     }
-    let mut in_workflow = false;
-    let mut wf_indent = 0usize;
-    let mut in_cap = false;
-    let mut cap_indent = 0usize;
-    // section: 0=none, 1=statuses, 2=groups, 3=exemptions
-    let mut section = 0u8;
-    let mut sec_indent = 0usize;
-    let mut status_item_indent: Option<usize> = None;
-    let mut group_item_indent: Option<usize> = None;
-    let mut in_providers = false;
-    let mut prov_indent = 0usize;
 
-    for raw_line in text.split(|&b| b == 10) {
-        let raw = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        let indent = line_indent(raw);
-        let content = strip_yaml_comment(raw.get(indent..).unwrap_or(b""));
-        if content.is_empty() {
-            continue;
-        }
-        if in_providers && indent <= prov_indent {
-            in_providers = false;
-        }
-        if section != 0 && indent <= sec_indent {
-            section = 0;
-            status_item_indent = None;
-            group_item_indent = None;
-        }
-        if in_cap && indent <= cap_indent {
-            in_cap = false;
-        }
-        if in_workflow && indent <= wf_indent {
-            in_workflow = false;
-        }
+    pub fn is_active(&self) -> bool {
+        !self.statuses.is_empty() || !self.groups.is_empty() || self.has_admission || self.has_scopes
+    }
+}
 
-        if !in_workflow {
-            if let Some((k, v)) = split_kv(content) {
-                if k == b"workflow" && v.is_empty() {
-                    in_workflow = true;
-                    wf_indent = indent;
-                }
-            }
-            continue;
-        }
-        if !in_cap {
-            if let Some((k, v)) = split_kv(content) {
-                if k == b"capacity" && v.is_empty() {
-                    in_cap = true;
-                    cap_indent = indent;
-                }
-            }
-            continue;
-        }
-        if section == 0 {
-            let Some((k, _)) = split_kv(content) else {
+#[derive(Clone, Drop)]
+pub struct CapWarning {
+    pub issue_id: Vec<u8>,
+    pub from_status: Option<Vec<u8>>,
+    pub to_status: Vec<u8>,
+    pub capacity_kind: Vec<u8>,
+    pub capacity_name: Vec<u8>,
+    pub exempt: Option<u32>,
+    pub current: u32,
+    pub prospective: u32,
+    pub soft_limit: u32,
+    pub hard_limit: Option<u32>,
+    pub policy_path: Vec<u8>,
+}
+
+fn yaml_u64_opt(v: &setup::YamlVal) -> Result<Option<u64>, ()> {
+    match v {
+        setup::YamlVal::Null => Ok(None),
+        setup::YamlVal::Scalar(s) => {
+            let t = write::trimmed(s);
+            if t.is_empty() {
                 return Err(());
-            };
-            if k == b"statuses" {
-                section = 1;
-                sec_indent = indent;
-                status_item_indent = None;
-            } else if k == b"groups" {
-                section = 2;
-                sec_indent = indent;
-                group_item_indent = None;
-            } else if k == b"exemptions" {
-                section = 3;
-                sec_indent = indent;
-            } else if k == b"counting" || k == b"admission" || k == b"scopes" {
-                // recognized optional fields under workflow.capacity
+            }
+            for &b in t {
+                if b < 48 || 57 < b {
+                    return Err(());
+                }
+            }
+            let n = natural(t);
+            if n == u64::MAX && !is_same(t, b"18446744073709551615") {
+                return Err(());
+            }
+            Ok(Some(n))
+        }
+        _ => Err(()),
+    }
+}
+
+fn yaml_u32_opt(v: &setup::YamlVal) -> Result<Option<u32>, ()> {
+    match yaml_u64_opt(v)? {
+        None => Ok(None),
+        Some(n) => {
+            if u64::from(u32::MAX) < n {
+                Err(())
             } else {
-                return Err(());
+                Ok(Some(n as u32))
             }
-            continue;
         }
-        if section == 1 {
-            let expected = match status_item_indent {
-                Some(ei) => ei,
-                None => {
-                    status_item_indent = Some(indent);
-                    indent
-                }
-            };
-            if indent == expected {
-                if let Some((k, _)) = split_kv(content) {
-                    if !k.is_empty() {
-                        pol.statuses.push(k.to_vec());
-                    }
-                }
-            }
-        } else if section == 2 {
-            let expected = match group_item_indent {
-                Some(ei) => ei,
-                None => {
-                    group_item_indent = Some(indent);
-                    indent
-                }
-            };
-            if indent == expected {
-                if let Some((k, _)) = split_kv(content) {
-                    if !k.is_empty() {
-                        pol.groups.push(k.to_vec());
-                    }
+    }
+}
+
+fn yaml_str_vec(v: &setup::YamlVal) -> Result<Vec<Vec<u8>>, ()> {
+    match v {
+        setup::YamlVal::Null => Ok(Vec::new()),
+        setup::YamlVal::Seq(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                match item {
+                    setup::YamlVal::Scalar(s) => out.push(s.clone()),
+                    setup::YamlVal::Bool(true) => out.push(b"true".to_vec()),
+                    setup::YamlVal::Bool(false) => out.push(b"false".to_vec()),
+                    _ => return Err(()),
                 }
             }
-        } else if section == 3 {
-            if in_providers {
-                if let Some(rest) = content.strip_prefix(b"-") {
-                    let p = strip_quotes(rest);
-                    if !p.is_empty() {
-                        pol.providers.push(p.to_vec());
-                    }
-                    continue;
-                }
-            }
-            if let Some((k, v)) = split_kv(content) {
-                if k == b"providers" {
-                    if let Some(items) = parse_flow_list(v) {
-                        for item in items.iter() {
-                            pol.providers.push(item.clone());
-                        }
-                    } else {
-                        in_providers = true;
-                        prov_indent = indent;
-                    }
-                } else if k == b"require_expiry" {
-                    let lv = lowered(strip_quotes(v));
-                    pol.require_expiry = is_same(&lv, b"true");
-                } else if k == b"max_ttl_seconds" {
-                    let val = strip_quotes(v);
-                    if !val.is_empty() && !is_same(&lowered(val), b"null") {
-                        pol.max_ttl_seconds = Some(natural(val));
-                    }
+            Ok(out)
+        }
+        _ => Err(()),
+    }
+}
+
+fn yaml_str_val(v: &setup::YamlVal) -> Result<Vec<u8>, ()> {
+    match v {
+        setup::YamlVal::Scalar(s) => Ok(s.clone()),
+        setup::YamlVal::Bool(true) => Ok(b"true".to_vec()),
+        setup::YamlVal::Bool(false) => Ok(b"false".to_vec()),
+        _ => Err(()),
+    }
+}
+
+fn yaml_bool_val(v: &setup::YamlVal) -> Result<bool, ()> {
+    match v {
+        setup::YamlVal::Bool(b) => Ok(*b),
+        setup::YamlVal::Null => Ok(false),
+        _ => Err(()),
+    }
+}
+
+fn is_in_set_ci(val: &[u8], set: &HashSet<Vec<u8>>) -> bool {
+    let c = lowered(write::trimmed(val));
+    !c.is_empty() && set.contains(&c)
+}
+
+fn parse_cap_limit_map(v: &setup::YamlVal, require_threshold: bool) -> Result<CapLimit, ()> {
+    let mut lim = CapLimit { soft: None, hard: None };
+    match v {
+        setup::YamlVal::Null => {}
+        setup::YamlVal::Map(entries) => {
+            for (k, fv) in entries {
+                if is_same(k, b"soft") {
+                    lim.soft = yaml_u32_opt(fv)?;
+                } else if is_same(k, b"hard") {
+                    lim.hard = yaml_u32_opt(fv)?;
                 } else {
                     return Err(());
                 }
             }
         }
+        _ => return Err(()),
     }
-    Ok(pol)
+    if require_threshold && lim.soft.is_none() && lim.hard.is_none() {
+        return Err(());
+    }
+    if lim.soft == Some(0) || lim.hard == Some(0) {
+        return Err(());
+    }
+    if let (Some(s), Some(h)) = (lim.soft, lim.hard) {
+        if s > h {
+            return Err(());
+        }
+    }
+    Ok(lim)
+}
+
+fn parse_status_capacities_map(
+    v: &setup::YamlVal,
+    declared: &HashSet<Vec<u8>>,
+) -> Result<Vec<(Vec<u8>, CapLimit)>, ()> {
+    let mut out: Vec<(Vec<u8>, CapLimit)> = Vec::new();
+    let entries = match v {
+        setup::YamlVal::Null => return Ok(out),
+        setup::YamlVal::Map(m) => m,
+        _ => return Err(()),
+    };
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    for (st, lv) in entries {
+        let canon = lowered(write::trimmed(st));
+        if canon.is_empty() || !declared.contains(&canon) || !seen.insert(canon) {
+            return Err(());
+        }
+        let lim = parse_cap_limit_map(lv, true)?;
+        out.push((st.clone(), lim));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+fn parse_group_capacities_map(
+    v: &setup::YamlVal,
+    declared: &HashSet<Vec<u8>>,
+) -> Result<(Vec<CapGroupDef>, HashSet<Vec<u8>>), ()> {
+    let mut out: Vec<CapGroupDef> = Vec::new();
+    let mut names: HashSet<Vec<u8>> = HashSet::new();
+    let entries = match v {
+        setup::YamlVal::Null => return Ok((out, names)),
+        setup::YamlVal::Map(m) => m,
+        _ => return Err(()),
+    };
+    for (gname, gv) in entries {
+        let gcanon = lowered(write::trimmed(gname));
+        if gcanon.is_empty() || !names.insert(gcanon) {
+            return Err(());
+        }
+        let setup::YamlVal::Map(fields) = gv else {
+            return Err(());
+        };
+        let mut g_statuses: Vec<Vec<u8>> = Vec::new();
+        let mut soft: Option<u32> = None;
+        let mut hard: Option<u32> = None;
+        for (fk, fv) in fields {
+            if is_same(fk, b"statuses") {
+                g_statuses = yaml_str_vec(fv)?;
+            } else if is_same(fk, b"soft") {
+                soft = yaml_u32_opt(fv)?;
+            } else if is_same(fk, b"hard") {
+                hard = yaml_u32_opt(fv)?;
+            } else {
+                return Err(());
+            }
+        }
+        if g_statuses.is_empty() || soft == Some(0) || hard == Some(0) {
+            return Err(());
+        }
+        if let (Some(s), Some(h)) = (soft, hard) {
+            if s > h {
+                return Err(());
+            }
+        }
+        let mut members: HashSet<Vec<u8>> = HashSet::new();
+        for s in g_statuses.iter() {
+            let sc = lowered(write::trimmed(s));
+            if sc.is_empty() || !declared.contains(&sc) || !members.insert(sc) {
+                return Err(());
+            }
+        }
+        out.push(CapGroupDef { name: gname.clone(), statuses: g_statuses, soft, hard });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok((out, names))
+}
+
+fn push_unique_ci(list: &mut Vec<Vec<u8>>, val: &[u8]) {
+    let low = lowered(write::trimmed(val));
+    if low.is_empty() {
+        return;
+    }
+    if !list.iter().any(|x| is_same(&lowered(x), &low)) {
+        list.push(write::trimmed(val).to_vec());
+    }
+}
+
+#[unconfined]
+#[partial]
+fn validate_cap_weights(v: &setup::YamlVal) -> Result<bool, ()> {
+    let wm = match v {
+        setup::YamlVal::Null => return Ok(false),
+        setup::YamlVal::Map(m) => m,
+        _ => return Err(()),
+    };
+    let mut configured = false;
+    for (wk, wv) in wm {
+        if is_same(wk, b"default") {
+            if yaml_u32_opt(wv)?.is_some() {
+                configured = true;
+            }
+        } else if is_same(wk, b"types") {
+            match wv {
+                setup::YamlVal::Null => {}
+                setup::YamlVal::Map(tm) => {
+                    let mut tnames: HashSet<Vec<u8>> = HashSet::new();
+                    for (tk, tv) in tm {
+                        let tc = lowered(write::trimmed(tk));
+                        if tc.is_empty() || !tnames.insert(tc) {
+                            return Err(());
+                        }
+                        if yaml_u32_opt(tv)?.is_none() {
+                            return Err(());
+                        }
+                        configured = true;
+                    }
+                }
+                _ => return Err(()),
+            }
+        } else if is_same(wk, b"issues") {
+            match wv {
+                setup::YamlVal::Null => {}
+                setup::YamlVal::Map(im) => {
+                    for (ik, iv) in im {
+                        if write::trimmed(ik).is_empty() {
+                            return Err(());
+                        }
+                        if yaml_u32_opt(iv)?.is_none() {
+                            return Err(());
+                        }
+                        configured = true;
+                    }
+                }
+                _ => return Err(()),
+            }
+        } else {
+            return Err(());
+        }
+    }
+    Ok(configured)
+}
+
+#[unconfined]
+#[partial]
+fn validate_cap_counting(cv: &setup::YamlVal) -> Result<bool, ()> {
+    let cm = match cv {
+        setup::YamlVal::Null => return Ok(false),
+        setup::YamlVal::Map(m) => m,
+        _ => return Err(()),
+    };
+    let mut hierarchy = b"all".to_vec();
+    let mut weights_configured = false;
+    for (k, v) in cm {
+        if is_same(k, b"hierarchy") {
+            let h = yaml_str_val(v)?;
+            if !is_same(&h, b"all")
+                && !is_same(&h, b"leaf_work")
+                && !is_same(&h, b"roots")
+                && !is_same(&h, b"weighted")
+            {
+                return Err(());
+            }
+            hierarchy = h;
+        } else if is_same(k, b"weights") {
+            if validate_cap_weights(v)? {
+                weights_configured = true;
+            }
+        } else {
+            return Err(());
+        }
+    }
+    if weights_configured && !is_same(&hierarchy, b"weighted") {
+        return Err(());
+    }
+    Ok(!is_same(&hierarchy, b"all"))
+}
+
+#[unconfined]
+#[partial]
+fn validate_cap_exemptions(ev: &setup::YamlVal, cap: &mut WorkflowCapacity) -> Result<(), ()> {
+    let em = match ev {
+        setup::YamlVal::Null => return Ok(()),
+        setup::YamlVal::Map(m) => m,
+        _ => return Err(()),
+    };
+    for (ek, val) in em {
+        if is_same(ek, b"providers") {
+            let list = yaml_str_vec(val)?;
+            let mut seen_p: HashSet<Vec<u8>> = HashSet::new();
+            for p in list {
+                let pc = lowered(write::trimmed(&p));
+                if pc.is_empty() || !seen_p.insert(pc) {
+                    return Err(());
+                }
+                cap.providers.push(p);
+            }
+        } else if is_same(ek, b"require_expiry") {
+            cap.require_expiry = yaml_bool_val(val)?;
+        } else if is_same(ek, b"max_ttl_seconds") {
+            cap.max_ttl_seconds = yaml_u64_opt(val)?;
+            if cap.max_ttl_seconds == Some(0) {
+                return Err(());
+            }
+        } else {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
+fn check_opt_map_nonempty(node: Option<&setup::YamlVal>) -> Result<bool, ()> {
+    match node {
+        None | Some(setup::YamlVal::Null) => Ok(false),
+        Some(setup::YamlVal::Map(m)) => Ok(!m.is_empty()),
+        _ => Err(()),
+    }
+}
+
+fn check_opt_seq_nonempty(node: Option<&setup::YamlVal>) -> Result<bool, ()> {
+    match node {
+        None | Some(setup::YamlVal::Null) => Ok(false),
+        Some(setup::YamlVal::Seq(s)) => Ok(!s.is_empty()),
+        _ => Err(()),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn validate_admission_require_below(
+    rv: &setup::YamlVal,
+    declared: &HashSet<Vec<u8>>,
+    group_names: &HashSet<Vec<u8>>,
+    cap: &mut WorkflowCapacity,
+) -> Result<bool, ()> {
+    let setup::YamlVal::Map(rbm) = rv else {
+        return Err(());
+    };
+    let mut has_req = false;
+    for (rbk, rbv) in rbm {
+        if is_same(rbk, b"statuses") {
+            match rbv {
+                setup::YamlVal::Null => {}
+                setup::YamlVal::Map(sm) => {
+                    let mut seen_s: HashSet<Vec<u8>> = HashSet::new();
+                    for (sk, sv) in sm {
+                        let sc = lowered(write::trimmed(sk));
+                        if sc.is_empty() || !declared.contains(&sc) || !seen_s.insert(sc) {
+                            return Err(());
+                        }
+                        let Some(thr) = yaml_u32_opt(sv)? else {
+                            return Err(());
+                        };
+                        if thr == 0 {
+                            return Err(());
+                        }
+                        push_unique_ci(&mut cap.admission_statuses, sk);
+                        has_req = true;
+                    }
+                }
+                _ => return Err(()),
+            }
+        } else if is_same(rbk, b"groups") {
+            match rbv {
+                setup::YamlVal::Null => {}
+                setup::YamlVal::Map(gm) => {
+                    let mut seen_g: HashSet<Vec<u8>> = HashSet::new();
+                    for (gk, gv) in gm {
+                        let gc = lowered(write::trimmed(gk));
+                        if gc.is_empty() || !group_names.contains(&gc) || !seen_g.insert(gc) {
+                            return Err(());
+                        }
+                        let Some(thr) = yaml_u32_opt(gv)? else {
+                            return Err(());
+                        };
+                        if thr == 0 {
+                            return Err(());
+                        }
+                        has_req = true;
+                    }
+                }
+                _ => return Err(()),
+            }
+        } else {
+            return Err(());
+        }
+    }
+    Ok(has_req)
+}
+
+#[unconfined]
+#[partial]
+fn validate_admission_rule(
+    rule: &setup::YamlVal,
+    declared: &HashSet<Vec<u8>>,
+    group_names: &HashSet<Vec<u8>>,
+    rnames: &mut HashSet<Vec<u8>>,
+    cap: &mut WorkflowCapacity,
+) -> Result<(), ()> {
+    let setup::YamlVal::Map(rm) = rule else {
+        return Err(());
+    };
+    cap.has_admission = true;
+    let mut rname = Vec::new();
+    let mut from_list: Vec<Vec<u8>> = Vec::new();
+    let mut to_list: Vec<Vec<u8>> = Vec::new();
+    let mut has_req = false;
+    for (rk, rv) in rm {
+        if is_same(rk, b"name") {
+            rname = yaml_str_val(rv)?;
+        } else if is_same(rk, b"transitions") {
+            let setup::YamlVal::Map(tm) = rv else {
+                return Err(());
+            };
+            for (tk, tv) in tm {
+                if is_same(tk, b"from") {
+                    from_list = yaml_str_vec(tv)?;
+                } else if is_same(tk, b"to") {
+                    to_list = yaml_str_vec(tv)?;
+                } else {
+                    return Err(());
+                }
+            }
+        } else if is_same(rk, b"require_below") {
+            has_req = validate_admission_require_below(rv, declared, group_names, cap)?;
+        } else {
+            return Err(());
+        }
+    }
+    let rcanon = lowered(write::trimmed(&rname));
+    if rcanon.is_empty() || !rnames.insert(rcanon) {
+        return Err(());
+    }
+    if from_list.is_empty() || to_list.is_empty() || !has_req {
+        return Err(());
+    }
+    for s in from_list.iter() {
+        if !is_in_set_ci(s, declared) {
+            return Err(());
+        }
+    }
+    for s in to_list.iter() {
+        if !is_in_set_ci(s, declared) {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn validate_cap_scopes(
+    sm: &[(Vec<u8>, setup::YamlVal)],
+    declared: &HashSet<Vec<u8>>,
+    cap: &mut WorkflowCapacity,
+) -> Result<(), ()> {
+    let mut seen_scopes: HashSet<Vec<u8>> = HashSet::new();
+    for (sname, sv) in sm {
+        let sc = lowered(write::trimmed(sname));
+        if !is_same(&sc, b"repository")
+            && !is_same(&sc, b"actor")
+            && !is_same(&sc, b"assignee")
+            && !is_same(&sc, b"harness")
+            && !is_same(&sc, b"session")
+            && !is_same(&sc, b"subtree")
+        {
+            return Err(());
+        }
+        if !seen_scopes.insert(sc) {
+            return Err(());
+        }
+        let setup::YamlVal::Map(fields) = sv else {
+            return Err(());
+        };
+        let mut s_statuses_v: Option<&setup::YamlVal> = None;
+        let mut s_groups_v: Option<&setup::YamlVal> = None;
+        for (fk, fv) in fields {
+            if is_same(fk, b"statuses") {
+                s_statuses_v = Some(fv);
+            } else if is_same(fk, b"groups") {
+                s_groups_v = Some(fv);
+            } else {
+                return Err(());
+            }
+        }
+        let s_st = match s_statuses_v {
+            Some(v) => parse_status_capacities_map(v, declared)?,
+            None => Vec::new(),
+        };
+        let (s_gp, _) = match s_groups_v {
+            Some(v) => parse_group_capacities_map(v, declared)?,
+            None => (Vec::new(), HashSet::new()),
+        };
+        if s_st.is_empty() && s_gp.is_empty() {
+            return Err(());
+        }
+        cap.has_scopes = true;
+        for (st_name, _) in &s_st {
+            push_unique_ci(&mut cap.scoped_statuses, st_name);
+        }
+        for g in &s_gp {
+            push_unique_ci(&mut cap.scoped_groups, &g.name);
+        }
+    }
+    Ok(())
+}
+
+/// Parses and validates `.beads/policy.yaml` `workflow.capacity` using the full YAML 1.2 parser (`setup::parse_yaml_doc`),
+/// mirroring `Workflow::validate_capacity` in `br-src/src/close_policy.rs`.
+#[unconfined]
+#[partial]
+pub fn load_workflow_capacity() -> Result<WorkflowCapacity, ()> {
+    let mut cap = WorkflowCapacity::empty();
+    let path = setup::beads_path("policy.yaml");
+    let Ok(meta) = fs::metadata(path.as_str()) else {
+        return Ok(cap);
+    };
+    if !meta.is_file() {
+        return Err(());
+    }
+    let Ok(text) = fs::read(path.as_str()) else {
+        return Err(());
+    };
+    let Some(doc) = setup::parse_yaml_doc(&text) else {
+        return Err(());
+    };
+    let root_entries = match &doc {
+        setup::YamlVal::Null => return Ok(cap),
+        setup::YamlVal::Map(m) => m,
+        _ => return Err(()),
+    };
+    let mut wf_entries: Option<&Vec<(Vec<u8>, setup::YamlVal)>> = None;
+    for (k, v) in root_entries {
+        if is_same(k, b"workflow") {
+            match v {
+                setup::YamlVal::Null => return Ok(cap),
+                setup::YamlVal::Map(m) => wf_entries = Some(m),
+                _ => return Err(()),
+            }
+        }
+    }
+    let Some(wf_entries) = wf_entries else {
+        return Ok(cap);
+    };
+    let mut wf_statuses: Vec<Vec<u8>> = Vec::new();
+    let mut cap_val: Option<&setup::YamlVal> = None;
+    for (wk, wv) in wf_entries {
+        if is_same(wk, b"statuses") {
+            wf_statuses = yaml_str_vec(wv)?;
+        } else if is_same(wk, b"capacity") {
+            cap_val = Some(wv);
+        }
+    }
+    let Some(cap_val) = cap_val else {
+        return Ok(cap);
+    };
+    let cap_entries = match cap_val {
+        setup::YamlVal::Null => return Ok(cap),
+        setup::YamlVal::Map(m) => m,
+        _ => return Err(()),
+    };
+    let mut statuses_node: Option<&setup::YamlVal> = None;
+    let mut groups_node: Option<&setup::YamlVal> = None;
+    let mut admission_node: Option<&setup::YamlVal> = None;
+    let mut scopes_node: Option<&setup::YamlVal> = None;
+    let mut counting_node: Option<&setup::YamlVal> = None;
+    let mut exemptions_node: Option<&setup::YamlVal> = None;
+    for (ck, cv) in cap_entries {
+        if is_same(ck, b"statuses") {
+            statuses_node = Some(cv);
+        } else if is_same(ck, b"groups") {
+            groups_node = Some(cv);
+        } else if is_same(ck, b"admission") {
+            admission_node = Some(cv);
+        } else if is_same(ck, b"scopes") {
+            scopes_node = Some(cv);
+        } else if is_same(ck, b"counting") {
+            counting_node = Some(cv);
+        } else if is_same(ck, b"exemptions") {
+            exemptions_node = Some(cv);
+        } else {
+            return Err(());
+        }
+    }
+
+    if let Some(cv) = counting_node {
+        cap.non_all_counting = validate_cap_counting(cv)?;
+    }
+    if let Some(ev) = exemptions_node {
+        validate_cap_exemptions(ev, &mut cap)?;
+    }
+
+    let has_any_status = check_opt_map_nonempty(statuses_node)?;
+    let has_any_group = check_opt_map_nonempty(groups_node)?;
+    let has_any_adm = check_opt_seq_nonempty(admission_node)?;
+    let has_any_scope = check_opt_map_nonempty(scopes_node)?;
+    if !has_any_status && !has_any_group && !has_any_adm && !has_any_scope {
+        return Ok(cap);
+    }
+
+    if wf_statuses.is_empty() {
+        return Err(());
+    }
+    let mut declared: HashSet<Vec<u8>> = HashSet::new();
+    for s in wf_statuses.iter() {
+        let c = lowered(write::trimmed(s));
+        if c.is_empty() || !declared.insert(c) {
+            return Err(());
+        }
+    }
+
+    if let Some(sv) = statuses_node {
+        cap.statuses = parse_status_capacities_map(sv, &declared)?;
+    }
+    let group_names = if let Some(gv) = groups_node {
+        let (gs, gnames) = parse_group_capacities_map(gv, &declared)?;
+        cap.groups = gs;
+        gnames
+    } else {
+        HashSet::new()
+    };
+
+    if let Some(setup::YamlVal::Seq(rules)) = admission_node {
+        let mut rnames: HashSet<Vec<u8>> = HashSet::new();
+        for rule in rules {
+            validate_admission_rule(rule, &declared, &group_names, &mut rnames, &mut cap)?;
+        }
+    }
+    if let Some(setup::YamlVal::Map(sm)) = scopes_node {
+        validate_cap_scopes(sm, &declared, &mut cap)?;
+    }
+
+    Ok(cap)
+}
+
+/// Parses `.beads/policy.yaml` `workflow.capacity` into `CapPolicy` (including admission & scoped statuses/groups).
+#[unconfined]
+#[partial]
+pub fn load_capacity_policy() -> Result<CapPolicy, ()> {
+    let wf = load_workflow_capacity()?;
+    let mut statuses: Vec<Vec<u8>> = Vec::new();
+    for (s, _) in &wf.statuses {
+        push_unique_ci(&mut statuses, s);
+    }
+    for s in &wf.admission_statuses {
+        push_unique_ci(&mut statuses, s);
+    }
+    for s in &wf.scoped_statuses {
+        push_unique_ci(&mut statuses, s);
+    }
+    let mut groups: Vec<Vec<u8>> = Vec::new();
+    for g in &wf.groups {
+        push_unique_ci(&mut groups, &g.name);
+    }
+    for g in &wf.scoped_groups {
+        push_unique_ci(&mut groups, g);
+    }
+    Ok(CapPolicy {
+        providers: wf.providers,
+        statuses,
+        groups,
+        require_expiry: wf.require_expiry,
+        max_ttl_seconds: wf.max_ttl_seconds,
+    })
+}
+
+/// Evaluates repository-level `workflow.capacity` status & group limits for a batch of transitions.
+/// Returns `Ok(warnings)` if allowed, `Err(())` if any hard limit is exceeded or an unported capacity mode is active.
+#[unconfined]
+#[partial]
+pub fn evaluate_capacity(
+    cap: &WorkflowCapacity,
+    state: Option<&store::State>,
+    clock: &Date,
+    jsonl_text: &[u8],
+    transitions: &[(Vec<u8>, Option<Vec<u8>>, Vec<u8>)], // (issue_id, from_status, to_status)
+) -> Result<Vec<CapWarning>, ()> {
+    if !cap.is_active() || transitions.is_empty() {
+        return Ok(Vec::new());
+    }
+    if cap.non_all_counting || cap.has_scopes || cap.has_admission {
+        return Err(());
+    }
+    let Ok(all) = beads_rattle::fast::read(jsonl_text) else {
+        return Err(());
+    };
+    let mut cur_status: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    for it in all.iter() {
+        if !it.wisp {
+            cur_status.insert(it.id.clone(), lowered(&it.status));
+        }
+    }
+    // Load active authorized exemptions from `state` (`capacity_exemptions`).
+    let mut exempt_set: HashMap<(Vec<u8>, Vec<u8>), HashSet<Vec<u8>>> = HashMap::new();
+    if !cap.providers.is_empty() {
+        if let Some(st) = state {
+            let (exs, _) = store::capacity_tables(st);
+            for ex in exs {
+                if ex.ended_at.is_some() {
+                    continue;
+                }
+                let expired = match &ex.expires_at {
+                    Some(raw) => match date(raw) {
+                        Some(exp_d) => !is_earlier(clock, &exp_d),
+                        None => true,
+                    },
+                    None => false,
+                };
+                if expired {
+                    continue;
+                }
+                let prov = lowered(write::trimmed(&ex.provider));
+                let authorized = cap.providers.iter().any(|p| is_same(&lowered(write::trimmed(p)), &prov));
+                if !authorized {
+                    continue;
+                }
+                let key = (lowered(&ex.kind), lowered(&ex.name));
+                exempt_set.entry(key).or_insert_with(HashSet::new).insert(ex.issue_id);
+            }
+        }
+    }
+
+    // Build prospective issue -> status map
+    let mut next_status = cur_status.clone();
+    for (iid, _, to_st) in transitions {
+        next_status.insert(iid.clone(), lowered(to_st));
+    }
+
+    let mut warnings: Vec<CapWarning> = Vec::new();
+
+    // Status limits (sorted)
+    for (st_name, lim) in &cap.statuses {
+        let st_low = lowered(write::trimmed(st_name));
+        let ex_ids = exempt_set.get(&(b"status".to_vec(), st_low.clone()));
+        let mut current: u32 = 0;
+        for (iid, st) in &cur_status {
+            if is_same(st, &st_low) && !ex_ids.is_some_and(|s| s.contains(iid)) {
+                current = current.saturating_add(1);
+            }
+        }
+        let mut prospective: u32 = 0;
+        let mut exempt_cnt: u32 = 0;
+        for (iid, st) in &next_status {
+            if is_same(st, &st_low) {
+                if ex_ids.is_some_and(|s| s.contains(iid)) {
+                    exempt_cnt = exempt_cnt.saturating_add(1);
+                } else {
+                    prospective = prospective.saturating_add(1);
+                }
+            }
+        }
+        let entering = transitions.iter().find(|(_, from, to)| {
+            !from.as_ref().is_some_and(|f| is_same(&lowered(f), &st_low)) && is_same(&lowered(to), &st_low)
+        });
+        if let Some((iid, from, to)) = entering {
+            if prospective > current {
+                if let Some(h) = lim.hard {
+                    if prospective > h {
+                        return Err(());
+                    }
+                }
+                if let Some(s) = lim.soft {
+                    if prospective >= s {
+                        let mut ppath = b"workflow.capacity.statuses.".to_vec();
+                        ppath.extend_from_slice(st_name);
+                        warnings.push(CapWarning {
+                            issue_id: iid.clone(),
+                            from_status: from.clone(),
+                            to_status: to.clone(),
+                            capacity_kind: b"status".to_vec(),
+                            capacity_name: st_name.clone(),
+                            exempt: if exempt_cnt > 0 { Some(exempt_cnt) } else { None },
+                            current,
+                            prospective,
+                            soft_limit: s,
+                            hard_limit: lim.hard,
+                            policy_path: ppath,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Group limits (sorted)
+    for grp in &cap.groups {
+        let g_low = lowered(write::trimmed(&grp.name));
+        let g_sts: Vec<Vec<u8>> = grp.statuses.iter().map(|s| lowered(write::trimmed(s))).collect();
+        let ex_ids = exempt_set.get(&(b"group".to_vec(), g_low));
+        let in_group = |st: &[u8]| g_sts.iter().any(|gs| is_same(st, gs));
+        let mut current: u32 = 0;
+        for (iid, st) in &cur_status {
+            if in_group(st) && !ex_ids.is_some_and(|s| s.contains(iid)) {
+                current = current.saturating_add(1);
+            }
+        }
+        let mut prospective: u32 = 0;
+        let mut exempt_cnt: u32 = 0;
+        for (iid, st) in &next_status {
+            if in_group(st) {
+                if ex_ids.is_some_and(|s| s.contains(iid)) {
+                    exempt_cnt = exempt_cnt.saturating_add(1);
+                } else {
+                    prospective = prospective.saturating_add(1);
+                }
+            }
+        }
+        let entering = transitions.iter().find(|(_, from, to)| {
+            !from.as_ref().is_some_and(|f| in_group(&lowered(f))) && in_group(&lowered(to))
+        });
+        if let Some((iid, from, to)) = entering {
+            if prospective > current {
+                if let Some(h) = grp.hard {
+                    if prospective > h {
+                        return Err(());
+                    }
+                }
+                if let Some(s) = grp.soft {
+                    if prospective >= s {
+                        let mut ppath = b"workflow.capacity.groups.".to_vec();
+                        ppath.extend_from_slice(&grp.name);
+                        warnings.push(CapWarning {
+                            issue_id: iid.clone(),
+                            from_status: from.clone(),
+                            to_status: to.clone(),
+                            capacity_kind: b"group".to_vec(),
+                            capacity_name: grp.name.clone(),
+                            exempt: if exempt_cnt > 0 { Some(exempt_cnt) } else { None },
+                            current,
+                            prospective,
+                            soft_limit: s,
+                            hard_limit: grp.hard,
+                            policy_path: ppath,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(warnings)
+}
+
+/// Collects active `capacity_exemptions` rows departed by `transitions` (`left_status`).
+#[unconfined]
+#[partial]
+pub fn collect_departed_exemptions(
+    cap: &WorkflowCapacity,
+    state: &store::State,
+    transitions: &[(Vec<u8>, Option<Vec<u8>>, Vec<u8>)],
+) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::new();
+    if transitions.is_empty() {
+        return out;
+    }
+    let (exs, _) = store::capacity_tables(state);
+    for (iid, from_opt, to_st) in transitions {
+        let Some(from_st) = from_opt else {
+            continue;
+        };
+        let from_c = lowered(write::trimmed(from_st));
+        let to_c = lowered(write::trimmed(to_st));
+        if from_c.is_empty() || is_same(&from_c, &to_c) {
+            continue;
+        }
+        for ex in &exs {
+            if ex.ended_at.is_some() || !is_same(&ex.issue_id, iid) {
+                continue;
+            }
+            let departed = if is_same(&ex.kind, b"status") {
+                is_same(&ex.name, &from_c) && !is_same(&ex.name, &to_c)
+            } else if is_same(&ex.kind, b"group") {
+                cap.groups
+                    .iter()
+                    .find(|g| is_same(&lowered(write::trimmed(&g.name)), &lowered(&ex.name)))
+                    .is_some_and(|g| {
+                        let has_from = g.statuses.iter().any(|s| is_same(&lowered(write::trimmed(s)), &from_c));
+                        let has_to = g.statuses.iter().any(|s| is_same(&lowered(write::trimmed(s)), &to_c));
+                        has_from && !has_to
+                    })
+            } else {
+                false
+            };
+            if departed {
+                out.push((iid.clone(), ex.kind.clone(), ex.name.clone(), from_c.clone(), to_c.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Wraps `update --json` array output with `{"updated":...,"warnings":[...]}` when soft capacity warnings fired.
+#[unconfined]
+#[partial]
+pub fn wrap_update_warnings_json(updated_out: &[u8], warnings: &[CapWarning]) -> Vec<u8> {
+    use beads_rattle::answer::{push_always, push_count, push_name, push_plain, push_quoted};
+    let arr = updated_out.strip_suffix(b"\n").unwrap_or(updated_out);
+    let mut out = b"{\"updated\":".to_vec();
+    out.extend_from_slice(arr);
+    out.extend_from_slice(b",\"warnings\":[");
+    for (i, w) in warnings.iter().enumerate() {
+        if i > 0 {
+            out.push(44);
+        }
+        out.push(123);
+        push_name(&mut out, b"issue_id");
+        push_quoted(&mut out, &w.issue_id);
+        match &w.from_status {
+            Some(f) => push_always(&mut out, b"from_status", f),
+            None => push_plain(&mut out, b"from_status", b"null"),
+        }
+        push_always(&mut out, b"to_status", &w.to_status);
+        push_always(&mut out, b"capacity_kind", &w.capacity_kind);
+        push_always(&mut out, b"capacity_name", &w.capacity_name);
+        push_always(&mut out, b"scope", b"repository");
+        push_always(&mut out, b"counting_mode", b"all");
+        if let Some(ex) = w.exempt {
+            push_count(&mut out, b"exempt", u64::from(ex));
+        }
+        push_count(&mut out, b"current", u64::from(w.current));
+        push_count(&mut out, b"prospective", u64::from(w.prospective));
+        push_count(&mut out, b"soft_limit", u64::from(w.soft_limit));
+        match w.hard_limit {
+            Some(h) => push_count(&mut out, b"hard_limit", u64::from(h)),
+            None => push_plain(&mut out, b"hard_limit", b"null"),
+        }
+        push_always(&mut out, b"policy_path", &w.policy_path);
+        out.push(125);
+    }
+    out.extend_from_slice(b"]}\n");
+    out
+}
+
+/// Resolves an issue ID (exact, `<prefix>-<raw>`, or unique prefix/hash match) over `db`'s `issues` table.
+#[unconfined]
+#[partial]
+fn resolve_db_issue_id(db: &Database, raw_id: &[u8], cfg_prefix: Option<&[u8]>) -> Option<Vec<u8>> {
+    let want = lowered(write::trimmed(raw_id));
+    if want.is_empty() {
+        return None;
+    }
+    let mut all_ids: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for r in sqlwrite::db_rows(db, "issues").iter() {
+        if let Some(iid) = store::text_of(&r.values, 0) {
+            all_ids.push((iid.to_vec(), lowered(iid)));
+        }
+    }
+    // 1. Exact case-insensitive match
+    for (orig, low) in &all_ids {
+        if is_same(low, &want) {
+            return Some(orig.clone());
+        }
+    }
+    // Determine effective prefix (configured or inferred from first issue)
+    let eff_prefix: Option<Vec<u8>> = match cfg_prefix {
+        Some(p) if !p.is_empty() => Some(lowered(p)),
+        _ => all_ids.first().and_then(|(_, low)| {
+            low.iter().rposition(|&b| b == 45).map(|pos| low[..pos].to_vec())
+        }),
+    };
+    let with_pref: Option<Vec<u8>> = eff_prefix.as_ref().map(|p| {
+        let mut s = p.clone();
+        s.push(45);
+        s.extend_from_slice(&want);
+        s
+    });
+    // 2. Exact match with `<prefix>-<raw>`
+    if let Some(ref wp) = with_pref {
+        for (orig, low) in &all_ids {
+            if is_same(low, wp) {
+                return Some(orig.clone());
+            }
+        }
+    }
+    // 3. Unique prefix match on `want` or `<prefix>-<want>`
+    let mut matches: Vec<Vec<u8>> = Vec::new();
+    for (orig, low) in &all_ids {
+        let hit = starts(&want, low) || with_pref.as_ref().is_some_and(|wp| starts(wp, low));
+        if hit {
+            matches.push(orig.clone());
+        }
+    }
+    if matches.len() == 1 {
+        return matches.into_iter().next();
+    }
+    // 4. Unique substring match on hash part (after last '-')
+    let mut sub_matches: Vec<Vec<u8>> = Vec::new();
+    for (orig, low) in &all_ids {
+        if let Some(pos) = low.iter().rposition(|&b| b == 45) {
+            if starts(&want, &low[pos + 1..]) {
+                sub_matches.push(orig.clone());
+            }
+        }
+    }
+    if sub_matches.len() == 1 {
+        return sub_matches.into_iter().next();
+    }
+    None
 }
 
 // ---- Flexible timestamp parser for `capacity --expires` delegates to `beads_rattle::changing::flexible_date`.
@@ -693,12 +1607,7 @@ pub fn run_flush_only_ex(
     derived_db: bool,
     jpath: &str,
 ) -> u8 {
-    if manifest && !json && !quiet && crate::panels::tty_info(no_color).is_rich {
-        return fail(
-            "error: br sync --flush-only --manifest prints a workspace path inside a rich panel (DISC-041): add --json or --no-color\n",
-            7,
-        );
-    }
+    let rich_manifest_block = manifest && !json && !quiet && crate::panels::tty_info(no_color).is_rich;
     let torn_wal = jsonlerr::detect_torn_wal(no_db);
     let err_json = json || matches!(crate::toon::env_format(), Some(crate::toon::Format::Json | crate::toon::Format::Toon));
     let db_name = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
@@ -812,6 +1721,12 @@ pub fn run_flush_only_ex(
                 return fail("error: failed to write rebuilt .beads/beads.db\n", 7);
             }
             if force {
+                if rich_manifest_block {
+                    return fail(
+                        "error: br sync --flush-only --manifest prints a workspace path inside a rich panel (DISC-041): add --json or --no-color\n",
+                        7,
+                    );
+                }
                 // Proceed to force export from the freshly rebuilt DB below.
                 let Some(exp) = sqlwrite::export_db_jsonl(&fresh, at.seconds, retention) else {
                     return fail("error: failed to export rebuilt database\n", 7);
@@ -843,6 +1758,12 @@ pub fn run_flush_only_ex(
     // Case B: `--no-db`, no existing `beads.db`, or 0-byte `beads.db`
     if locks.state.is_none() || locks.state.as_ref().is_some_and(|s| s.is_empty_db) {
         let Some(text) = &file_opt else {
+            if rich_manifest_block {
+                return fail(
+                    "error: br sync --flush-only --manifest prints a workspace path inside a rich panel (DISC-041): add --json or --no-color\n",
+                    7,
+                );
+            }
             // No issues.jsonl -> export empty tracker (0 issues), no .br_history!
             if !no_db {
                 let mut fresh = sqlwrite::db_empty();
@@ -861,6 +1782,12 @@ pub fn run_flush_only_ex(
             return emit_flush_export(json, quiet, no_color, policy_word, &hash, 0, 0, 0, 0, 0);
         };
         if force {
+            if rich_manifest_block {
+                return fail(
+                    "error: br sync --flush-only --manifest prints a workspace path inside a rich panel (DISC-041): add --json or --no-color\n",
+                    7,
+                );
+            }
             let exported = match beads_rattle::importing::export_file(text) {
                 Ok(e) => e,
                 Err(line_no) => {
@@ -934,6 +1861,7 @@ pub fn run_flush_only_ex(
     }
     let db = sqlwrite::db_from_state(state);
     let needs_flush = sqlwrite::db_get_metadata(&db, b"needs_flush").as_deref() == Some(b"true".as_slice());
+    let purged_ids = crate::syncrest::parse_metadata_id_set(&db, b"purged_ids_pending_export").unwrap_or_default();
     let Some(exp) = sqlwrite::export_db_jsonl(&db, at.seconds, retention) else {
         return fail(UNSURE, 7);
     };
@@ -978,7 +1906,8 @@ pub fn run_flush_only_ex(
             }
             let mut missing_list: Vec<String> = Vec::new();
             for jid in jsonl_ids_vec.iter() {
-                if !db_all_ids.contains(&jid.as_bytes().to_vec()) {
+                let jb = jid.as_bytes().to_vec();
+                if !db_all_ids.contains(&jb) && !purged_ids.contains(&jb) {
                     missing_list.push(jid.clone());
                 }
             }
@@ -1014,6 +1943,19 @@ pub fn run_flush_only_ex(
                 return brerror::report(&jsonlerr::noop_hash_missing_err(), err_json, false);
             }
         }
+        let omitted_ids = match crate::syncrest::parse_metadata_id_set(&db, b"import_omitted_ids") {
+            Ok(s) => s,
+            Err(()) => {
+                if let Some((wl, has_shm)) = torn_wal {
+                    jsonlerr::emit_torn_wal_warning(wl, has_shm, at, err_json);
+                }
+                return brerror::report(
+                    &brerror::sync_conflict(b"Cannot verify imported JSONL omissions: invalid metadata"),
+                    err_json,
+                    false,
+                );
+            }
+        };
         let mut retention_needed = false;
         for r in db_issue_rows.iter() {
             if store::text_of(&r.values, store::ISSUE_STATUS) != Some(b"tombstone".as_slice()) {
@@ -1029,12 +1971,55 @@ pub fn run_flush_only_ex(
             }
             let is_retained = sqlwrite::is_row_exportable(&r.values, at.seconds, retention) == Some(true);
             let in_jsonl = jsonl_ids.contains(id);
-            if (is_retained && !in_jsonl) || (!is_retained && in_jsonl) {
+            if (is_retained && !in_jsonl && !omitted_ids.contains(id)) || (!is_retained && in_jsonl) {
                 retention_needed = true;
                 break;
             }
         }
         if retention_needed {
+            // Certify every record in JSONL against the database before authorizing a clean retention export
+            // (`clean_retention_export_required`, br-src/src/sync/mod.rs:13941).
+            let Some(db_all_exp) = sqlwrite::export_db_jsonl(&db, at.seconds, None) else {
+                return fail(UNSURE, 7);
+            };
+            let Some(db_map) = crate::syncrest::parse_rich_jsonl(&db_all_exp.file) else {
+                return fail(UNSURE, 7);
+            };
+            let Some((src_list, _)) = crate::syncrest::parse_rich_jsonl_list(text, true, false, false) else {
+                if let Some((wl, has_shm)) = torn_wal {
+                    jsonlerr::emit_torn_wal_warning(wl, has_shm, at, err_json);
+                }
+                return brerror::report(
+                    &brerror::sync_conflict(b"Cannot apply retention during a clean flush: invalid or duplicate JSONL issue"),
+                    err_json,
+                    false,
+                );
+            };
+            for inc in src_list.iter() {
+                let matched = match db_map.get(&inc.id) {
+                    Some(actual) => {
+                        actual.created_at.at == inc.created_at.at
+                            && actual.created_at.nanos == inc.created_at.nanos
+                            && actual.updated_at.at == inc.updated_at.at
+                            && actual.updated_at.nanos == inc.updated_at.nanos
+                            && actual.bypassed_policy == inc.bypassed_policy
+                            && actual.bypass_reason == inc.bypass_reason
+                            && actual.policy_gates_fired == inc.policy_gates_fired
+                            && crate::syncrest::sync_equals_with_defaults(actual, inc)
+                    }
+                    None => false,
+                };
+                if !matched {
+                    if let Some((wl, has_shm)) = torn_wal {
+                        jsonlerr::emit_torn_wal_warning(wl, has_shm, at, err_json);
+                    }
+                    let id_s = String::from_utf8_lossy(&inc.id);
+                    let msg = format!(
+                        "Cannot apply retention during a clean flush: JSONL issue '{id_s}' differs from the database; reconcile with `br sync --merge` before exporting"
+                    );
+                    return brerror::report(&brerror::sync_conflict(msg.as_bytes()), err_json, false);
+                }
+            }
             must_export = true;
         } else {
             let fresh_empty = stored_h.is_none() && fhash == empty_sha;
@@ -1057,6 +2042,13 @@ pub fn run_flush_only_ex(
             }
         }
         return write_out(&noop_out);
+    }
+
+    if rich_manifest_block {
+        return fail(
+            "error: br sync --flush-only --manifest prints a workspace path inside a rich panel (DISC-041): add --json or --no-color\n",
+            7,
+        );
     }
 
     if !force {
@@ -1087,7 +2079,8 @@ pub fn run_flush_only_ex(
                 }
                 let mut unknown_ids: Vec<String> = Vec::new();
                 for sid in source_ids.iter() {
-                    if !db_ids.contains(&sid.as_bytes().to_vec()) {
+                    let sb = sid.as_bytes().to_vec();
+                    if !db_ids.contains(&sb) && !purged_ids.contains(&sb) {
                         unknown_ids.push(sid.clone());
                     }
                 }
@@ -1102,6 +2095,55 @@ pub fn run_flush_only_ex(
                         jsonlerr::emit_torn_wal_warning(wl, has_shm, at, err_json);
                     }
                     return brerror::report(&jsonlerr::changed_jsonl_export_err(), err_json, false);
+                }
+            }
+            // `ensure_full_export_preserves_imported_omissions` (br-src/src/sync/mod.rs:12161)
+            let omitted_ids = match crate::syncrest::parse_metadata_id_set(&db, b"import_omitted_ids") {
+                Ok(s) => s,
+                Err(()) => {
+                    if let Some((wl, has_shm)) = torn_wal {
+                        jsonlerr::emit_torn_wal_warning(wl, has_shm, at, err_json);
+                    }
+                    return brerror::report(
+                        &brerror::sync_conflict(b"Cannot verify imported JSONL omissions: invalid metadata"),
+                        err_json,
+                        false,
+                    );
+                }
+            };
+            if !omitted_ids.is_empty() {
+                let mut dirty_set: HashSet<Vec<u8>> = HashSet::new();
+                for r in sqlwrite::db_rows(&db, "dirty_issues").iter() {
+                    if let Some(id) = store::text_of(&r.values, 0) {
+                        dirty_set.insert(id.to_vec());
+                    }
+                }
+                let mut exp_hash_set: HashSet<Vec<u8>> = HashSet::new();
+                for r in sqlwrite::db_rows(&db, "export_hashes").iter() {
+                    if let Some(id) = store::text_of(&r.values, 0) {
+                        exp_hash_set.insert(id.to_vec());
+                    }
+                }
+                for r in sqlwrite::db_rows(&db, "issues").iter() {
+                    if matches!(r.values.get(store::ISSUE_EPHEMERAL), Some(store::Value::Number(1))) {
+                        continue;
+                    }
+                    let Some(id) = store::text_of(&r.values, store::ISSUE_ID) else { continue; };
+                    if beads_rattle::text::contains(b"-wisp-", &lowered(id)) {
+                        continue;
+                    }
+                    if omitted_ids.contains(id) && !dirty_set.contains(id) && !exp_hash_set.contains(id) {
+                        if let Some((wl, has_shm)) = torn_wal {
+                            jsonlerr::emit_torn_wal_warning(wl, has_shm, at, err_json);
+                        }
+                        return brerror::report(
+                            &brerror::sync_conflict(
+                                b"Full export would republish rows omitted by the imported JSONL. Run `br sync --merge` to reconcile branch-local issues and peer purges",
+                            ),
+                            err_json,
+                            false,
+                        );
+                    }
                 }
             }
             let unverified = (stored_h != Some(fhash.as_slice()) && !fresh_empty)
@@ -1120,6 +2162,59 @@ pub fn run_flush_only_ex(
         if !write::back_up_at(at, old, jpath) {
             return fail(&format!("error: could not back up {jpath}\n"), 7);
         }
+        // Post-backup safety checks inside `export_to_jsonl` (br-src/src/sync/mod.rs:11559-11610):
+        // compares non-ephemeral DB issues (excluding wisps/ephemerals) against existing JSONL IDs.
+        if !force {
+            let (jsonl_count, jsonl_ids_vec) = match jsonlerr::analyze_partial_ids(old, jpath) {
+                Ok(found) => found,
+                Err(err) => {
+                    if let Some((wl, has_shm)) = torn_wal {
+                        jsonlerr::emit_torn_wal_warning(wl, has_shm, at, err_json);
+                    }
+                    return brerror::report(&err, err_json, false);
+                }
+            };
+            let mut db_non_eph: HashSet<Vec<u8>> = HashSet::new();
+            for r in sqlwrite::db_rows(&db, "issues").iter() {
+                if matches!(r.values.get(store::ISSUE_EPHEMERAL), Some(store::Value::Number(1))) {
+                    continue;
+                }
+                if let Some(id) = store::text_of(&r.values, store::ISSUE_ID) {
+                    if !beads_rattle::text::contains(b"-wisp-", &lowered(id)) {
+                        db_non_eph.insert(id.to_vec());
+                    }
+                }
+            }
+            if db_non_eph.is_empty()
+                && jsonl_count > 0
+                && jsonl_ids_vec.iter().any(|jid| !purged_ids.contains(&jid.as_bytes().to_vec()))
+            {
+                if let Some((wl, has_shm)) = torn_wal {
+                    jsonlerr::emit_torn_wal_warning(wl, has_shm, at, err_json);
+                }
+                return brerror::report(&jsonlerr::empty_db_export_err(jsonl_count), err_json, false);
+            }
+            if !jsonl_ids_vec.is_empty() {
+                let mut missing_list: Vec<String> = Vec::new();
+                for jid in jsonl_ids_vec.iter() {
+                    let jb = jid.as_bytes().to_vec();
+                    if !db_non_eph.contains(&jb) && !purged_ids.contains(&jb) {
+                        missing_list.push(jid.clone());
+                    }
+                }
+                if !missing_list.is_empty() {
+                    missing_list.sort();
+                    if let Some((wl, has_shm)) = torn_wal {
+                        jsonlerr::emit_torn_wal_warning(wl, has_shm, at, err_json);
+                    }
+                    return brerror::report(
+                        &jsonlerr::stale_export_err(db_non_eph.len() as u64, jsonl_ids_vec.len() as u64, &missing_list),
+                        err_json,
+                        false,
+                    );
+                }
+            }
+        }
     }
     if !write::replace_at(&exp.file, jpath) {
         return fail(&format!("error: could not write {jpath}\n"), 7);
@@ -1132,12 +2227,12 @@ pub fn run_flush_only_ex(
     }
     if manifest {
         return crate::syncrest::finish_manifest_export(
-            json, quiet, policy_word, &exp.file, at, exp.issues, exp.dependencies, exp.labels, exp.comments, exp.dirty_count,
+            json, quiet, policy_word, &exp.file, at, exp.issues, exp.dependencies, exp.labels, exp.comments, exp.exported_dirty_count,
         );
     }
     let hash = store::file_hash(&exp.file);
     emit_flush_export(
-        json, quiet, no_color, policy_word, &hash, exp.issues, exp.dependencies, exp.labels, exp.comments, exp.dirty_count,
+        json, quiet, no_color, policy_word, &hash, exp.issues, exp.dependencies, exp.labels, exp.comments, exp.exported_dirty_count,
     )
 }
 
@@ -1816,7 +2911,10 @@ pub(crate) fn run_capacity_mutate(
     let Some(workspace) = write::workspace_locked(wait) else {
         return fail(LOCKED, 7);
     };
-    let Some(locks) = write::locked(workspace, wait, it.no_db, it.no_import, false, it.no_db) else {
+    if setup::is_set_up_otherwise_db(setup::Kind::Write, it.db.is_some(), it.derived_db, None) {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let Some(mut locks) = write::locked(workspace, wait, it.no_db, it.no_import, false, it.no_db) else {
         return fail(LOCKED, 7);
     };
     let (is_group, cap_name) = match (status_opt, group_opt) {
@@ -1887,30 +2985,47 @@ pub(crate) fn run_capacity_mutate(
         Ok(p) => p,
         Err(()) => None,
     };
-    let mut db = match locks.state.as_ref() {
-        Some(st) if !store::is_replaced(st) && st.olds.is_none() && !st.is_empty_db => sqlwrite::db_from_state(st),
+    let file_opt = match file_there() {
+        Ok(f) => f,
+        Err(()) => return fail("error: cannot read .beads/issues.jsonl\n", 7),
+    };
+    let mut db = match locks.state.as_mut() {
+        Some(st) if !store::is_replaced(st) && st.olds.is_none() && !st.is_empty_db => {
+            let mut db = sqlwrite::db_from_state(st);
+            if let Some(src) = file_opt.as_deref() {
+                store::compare(st, src);
+                if store::merge::is_importing(st, it.no_import) {
+                    let merged = match store::merge::source(st, Some(src), store::Use::Write, it.no_import) {
+                        Some(store::merge::Source::File(_)) => src.to_vec(),
+                        Some(store::merge::Source::Rows(text, _)) => text,
+                        None => return fail("error: cannot auto-import .beads/issues.jsonl\n", 7),
+                    };
+                    let old_cexs = sqlwrite::db_rows(&db, "capacity_exemptions").to_vec();
+                    let old_chist = sqlwrite::db_rows(&db, "capacity_exemption_history").to_vec();
+                    let old_cocc = sqlwrite::db_rows(&db, "capacity_occupancy").to_vec();
+                    if !sqlwrite::populate_from_jsonl(&mut db, &merged, &now_db, cfg_prefix.as_deref(), false) {
+                        return fail("error: cannot parse .beads/issues.jsonl\n", 7);
+                    }
+                    sqlwrite::db_set_rows(&mut db, "capacity_exemptions", old_cexs);
+                    sqlwrite::db_set_rows(&mut db, "capacity_exemption_history", old_chist);
+                    sqlwrite::db_set_rows(&mut db, "capacity_occupancy", old_cocc);
+                    sqlwrite::db_set_metadata(&mut db, b"jsonl_content_hash", &store::file_hash(src));
+                }
+            }
+            db
+        }
         _ => {
             let mut fresh = sqlwrite::db_empty();
-            let src = file_there().ok().flatten().unwrap_or(Vec::new());
-            if !sqlwrite::populate_from_jsonl(&mut fresh, &src, &now_db, cfg_prefix.as_deref(), false) {
+            let src = file_opt.as_deref().unwrap_or(b"");
+            if !sqlwrite::populate_from_jsonl(&mut fresh, src, &now_db, cfg_prefix.as_deref(), false) {
                 return fail("error: cannot parse .beads/issues.jsonl\n", 7);
             }
             fresh
         }
     };
 
-    // Resolve issue ID (case-insensitive)
-    let want_id = lowered(raw_id);
-    let mut found_id: Option<Vec<u8>> = None;
-    for r in sqlwrite::db_rows(&db, "issues").iter() {
-        if let Some(iid) = store::text_of(&r.values, 0) {
-            if is_same(&lowered(iid), &want_id) {
-                found_id = Some(iid.to_vec());
-                break;
-            }
-        }
-    }
-    let Some(issue_id) = found_id else {
+    // Resolve issue ID (exact, `<prefix>-<raw>`, or unique partial match)
+    let Some(issue_id) = resolve_db_issue_id(&db, raw_id, cfg_prefix.as_deref()) else {
         return crate::report_for(line, &crate::brerror::issue_not_found(beads_rattle::tasks::trimmed(raw_id).as_slice()));
     };
 
@@ -2080,41 +3195,107 @@ fn emit_import_full(
 
 #[unconfined]
 #[partial]
-pub fn run_import_nodb_rename(json: bool, quiet: bool, no_color: bool, prefix: &[u8], text: &[u8]) -> u8 {
-    let Ok(all) = beads_rattle::fast::read(text) else {
-        return fail("error: cannot parse .beads/issues.jsonl\n", 7);
-    };
-    let mut tag = prefix.to_vec();
-    tag.push(45);
-    let mut created = 0u64;
-    let mut skipped = 0u64;
-    let mut renames: Vec<Named> = Vec::new();
-    for it in all.iter() {
-        if it.wisp {
-            skipped = skipped.saturating_add(1);
-            continue;
-        }
-        created = created.saturating_add(1);
-        if !is_same(&it.status, b"tombstone") && !starts(&tag, &it.id) {
-            let mut new_id = tag.clone();
-            let mut dash_pos: Option<usize> = None;
-            let mut idx = 0usize;
-            while idx < it.id.len() {
-                if it.id.get(idx).copied() == Some(45) {
-                    dash_pos = Some(idx);
-                    break;
-                }
-                idx = idx.wrapping_add(1);
-            }
-            if let Some(pos) = dash_pos {
-                new_id.extend_from_slice(it.id.get(pos.wrapping_add(1)..).unwrap_or(b""));
-            } else {
-                new_id.extend_from_slice(&it.id);
-            }
-            renames.push(Named { key: it.id.clone(), text: new_id });
+fn emit_import_full_ex(
+    json: bool,
+    quiet: bool,
+    no_color: bool,
+    created: u64,
+    updated: u64,
+    skipped: u64,
+    tomb_skipped: u64,
+    dedup_comments: u64,
+    renames: &[PrefixRename],
+) -> u8 {
+    let tty = crate::panels::tty_info(no_color);
+    if !json && !quiet && tty.is_rich && dedup_comments == 0 {
+        let imp_json = import_full_answer_ex(true, false, created, updated, skipped, tomb_skipped, dedup_comments, renames);
+        return write_out(&beads_rattle::panels::sync_import_rich(tty.color_on, tty.width, &imp_json));
+    }
+    write_out(&import_full_answer_ex(json, quiet, created, updated, skipped, tomb_skipped, dedup_comments, renames))
+}
+
+#[unconfined]
+#[partial]
+fn detect_prefix_from_issues(issues: &[crate::syncrest::RichIssue]) -> Option<Vec<u8>> {
+    let mut counts: HashMap<Vec<u8>, usize> = HashMap::new();
+    for it in issues.iter() {
+        if let Some((pref, _, _)) = crate::syncrest::parse_id_valid(&it.id) {
+            let e = counts.entry(pref).or_insert(0);
+            *e = e.saturating_add(1);
         }
     }
-    emit_import_full(json, quiet, no_color, created, 0, skipped, 0, &renames)
+    let mut best: Option<(Vec<u8>, usize)> = None;
+    for (p, c) in counts.into_iter() {
+        let take = match &best {
+            None => true,
+            Some((bp, bc)) => c > *bc || (c == *bc && p < *bp),
+        };
+        if take {
+            best = Some((p, c));
+        }
+    }
+    best.map(|(p, _)| p)
+}
+
+#[unconfined]
+#[partial]
+fn restore_preserved_into_db(
+    db: &mut Database,
+    disk_jsonl: &[u8],
+    preserved: &[crate::syncrest::RichIssue],
+    preserved_dirty_ids: &HashSet<Vec<u8>>,
+    preserved_paths: &HashMap<Vec<u8>, Vec<u8>>,
+    now_db: &[u8],
+    now_secs: u64,
+    cfg_prefix: Option<&[u8]>,
+) -> bool {
+    if preserved.is_empty() {
+        return true;
+    }
+    let Some(cur_exp) = sqlwrite::export_db_jsonl(db, now_secs, None) else {
+        return false;
+    };
+    let Some(mut map) = crate::syncrest::parse_rich_jsonl(&cur_exp.file) else {
+        return false;
+    };
+    let extras = crate::syncrest::save_db_extras(db);
+    for it in preserved.iter() {
+        map.insert(it.id.clone(), it.clone());
+    }
+    let mut rows: Vec<crate::syncrest::RichIssue> = map.values().cloned().collect();
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut merged = Vec::new();
+    for r in rows.iter() {
+        merged.extend_from_slice(&crate::syncrest::serialize_rich_issue_line(r));
+    }
+    if !sqlwrite::populate_from_jsonl(db, &merged, now_db, cfg_prefix, false) {
+        return false;
+    }
+    crate::syncrest::restore_db_extras(db, &extras, false);
+    let mut keep_paths: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    for it in preserved.iter() {
+        if let Some(p) = preserved_paths.get(&it.id) {
+            keep_paths.insert(it.id.clone(), p.clone());
+        }
+    }
+    sqlwrite::apply_source_repo_paths(db, &keep_paths, &[], None);
+    if !preserved_dirty_ids.is_empty() {
+        let mut dirty_rows: Vec<store::Row> = Vec::new();
+        let mut rid = 1u64;
+        let mut sorted: Vec<Vec<u8>> = preserved_dirty_ids.iter().cloned().collect();
+        sorted.sort();
+        for id in sorted.into_iter() {
+            dirty_rows.push(store::Row {
+                number: rid,
+                values: vec![store::Value::Text(id), store::Value::Text(now_db.to_vec())],
+            });
+            rid = rid.saturating_add(1);
+        }
+        sqlwrite::db_set_rows(db, "dirty_issues", dirty_rows);
+    }
+    sqlwrite::sync_jsonl_receipt(db, disk_jsonl);
+    sqlwrite::db_set_metadata(db, b"last_import_time", now_db);
+    true
 }
 
 /// Handles `sync --import-only` when writing/creating/updating `beads.db` on disk (DISC-059).
@@ -2128,6 +3309,7 @@ pub fn run_import_db_write(
     force: bool,
     rebuild: bool,
     rename_prefix: bool,
+    orphans: Option<&str>,
     text: &[u8],
     asked_now: Option<write::Moment>,
 ) -> u8 {
@@ -2135,10 +3317,10 @@ pub fn run_import_db_write(
     if has_mark(text) {
         return jsonlerr::report_jsonl_err_mode(err_json, ".beads/issues.jsonl", text, false, 1);
     }
-    let Ok(seeds) = beads_rattle::importing::reconcile_seeds(text) else {
+    if !rename_prefix && beads_rattle::importing::reconcile_seeds(text).is_err() {
         return jsonlerr::report_jsonl_err_mode(err_json, ".beads/issues.jsonl", text, false, 1);
-    };
-    let Ok(all) = beads_rattle::fast::read(text) else {
+    }
+    let Some((parsed_issues, _)) = crate::syncrest::parse_rich_jsonl_list(text, true, true, rename_prefix) else {
         return jsonlerr::report_jsonl_err_mode(err_json, ".beads/issues.jsonl", text, false, 1);
     };
     let at = write::now(asked_now);
@@ -2149,12 +3331,15 @@ pub fn run_import_db_write(
         Ok(p) => p,
         Err(()) => None,
     };
+    let retention = setup::retention_days();
 
-    // Case 1: Missing or 0-byte DB -> automatic recovery!
-    if state_opt.is_none() || state_opt.is_some_and(|s| s.is_empty_db) {
+    // Case 1: Missing or 0-byte DB (without --rename-prefix) -> automatic recovery!
+    // When --rename-prefix is set, `should_defer_jsonl_recovery` defers auto-recovery so the
+    // explicit import below rewrites prefixes and clears duplicate external_refs in one pass.
+    if !rename_prefix && (state_opt.is_none() || state_opt.is_some_and(|s| s.is_empty_db)) {
         let mut kept_count = 0u64;
-        for it in all.iter() {
-            if !it.wisp {
+        for it in parsed_issues.iter() {
+            if !it.ephemeral {
                 kept_count = kept_count.saturating_add(1);
             }
         }
@@ -2168,50 +3353,99 @@ pub fn run_import_db_write(
         return emit_import_recovery(json, quiet, no_color, kept_count);
     }
 
-    let Some(state) = state_opt else {
-        return fail(UNSURE, 7);
-    };
-
     // Case 2: Aged schema or duplicate-config rebuild -> rebuild v19 DB from JSONL, then report current!
-    if state.olds.is_some() || state.is_replaced {
-        if let Some(olds) = &state.olds {
-            if !store::old::is_carried(olds, text) {
-                return fail("error: older schema database holds rows not in .beads/issues.jsonl\n", 7);
+    if let Some(state) = state_opt {
+        if state.olds.is_some() || state.is_replaced {
+            if let Some(olds) = &state.olds {
+                if !store::old::is_carried(olds, text) {
+                    return fail("error: older schema database holds rows not in .beads/issues.jsonl\n", 7);
+                }
             }
-        }
-        let mut fresh = sqlwrite::db_empty();
-        if !sqlwrite::populate_from_jsonl(&mut fresh, text, &now_db, cfg_prefix.as_deref(), false) {
-            return fail("error: failed to rebuild .beads/beads.db\n", 7);
-        }
-        if !sqlwrite::db_save(&mut fresh, "beads.db") {
-            return fail("error: failed to write .beads/beads.db\n", 7);
-        }
-        if !force && !rebuild {
-            return write_out(&beads_rattle::importing::import_current(json, quiet));
+            let mut fresh = sqlwrite::db_empty();
+            if !sqlwrite::populate_from_jsonl(&mut fresh, text, &now_db, cfg_prefix.as_deref(), false) {
+                return fail("error: failed to rebuild .beads/beads.db\n", 7);
+            }
+            if !sqlwrite::db_save(&mut fresh, "beads.db") {
+                return fail("error: failed to write .beads/beads.db\n", 7);
+            }
+            if !force && !rebuild && !rename_prefix {
+                return write_out(&beads_rattle::importing::import_current(json, quiet));
+            }
         }
     }
 
-    // Case 3: `--rebuild` without `--rename-prefix` -> delegates to auto-recovery rebuild!
+    // Snapshot existing DB state (if present and non-empty) for tombstone/dirty preservation and incremental merge.
+    let mut db = match state_opt {
+        Some(st) if !st.is_empty_db && st.olds.is_none() && !st.is_replaced => sqlwrite::db_from_state(st),
+        _ => sqlwrite::db_empty(),
+    };
+
+    // Case 3: `--rebuild` without `--rename-prefix` on existing DB -> delegates to `recover_database_from_jsonl`!
+    // Preserves unflushed DB tombstones AND dirty live DB issues whose latest edit is absent/newer than JSONL.
     if rebuild && !rename_prefix {
-        let mut kept_count = 0u64;
-        for it in all.iter() {
-            if !it.wisp {
-                kept_count = kept_count.saturating_add(1);
+        let mut jsonl_tomb_ids: HashSet<Vec<u8>> = HashSet::new();
+        let mut jsonl_live_upd: HashMap<Vec<u8>, Date> = HashMap::new();
+        for it in parsed_issues.iter() {
+            if is_same(&it.status, b"tombstone") {
+                jsonl_tomb_ids.insert(it.id.clone());
+            } else {
+                jsonl_live_upd.insert(it.id.clone(), it.updated_at.clone());
+            }
+        }
+        let mut old_dirty_ids: HashSet<Vec<u8>> = HashSet::new();
+        for r in sqlwrite::db_rows(&db, "dirty_issues").iter() {
+            if let Some(id) = store::text_of(&r.values, 0) {
+                old_dirty_ids.insert(id.to_vec());
+            }
+        }
+        let old_paths = sqlwrite::collect_existing_source_paths(&db);
+        let mut preserved: Vec<crate::syncrest::RichIssue> = Vec::new();
+        let mut preserved_dirty: HashSet<Vec<u8>> = HashSet::new();
+        if let Some(old_exp) = sqlwrite::export_db_jsonl(&db, at.seconds, None) {
+            if let Some(old_map) = crate::syncrest::parse_rich_jsonl(&old_exp.file) {
+                for (id, row) in old_map.into_iter() {
+                    if is_same(&row.status, b"tombstone") {
+                        if !jsonl_tomb_ids.contains(&id) {
+                            preserved.push(row);
+                        }
+                    } else if old_dirty_ids.contains(&id) && !jsonl_tomb_ids.contains(&id) {
+                        let keep = match jsonl_live_upd.get(&id) {
+                            Some(j_upd) => is_earlier(j_upd, &row.updated_at),
+                            None => true,
+                        };
+                        if keep {
+                            preserved_dirty.insert(id);
+                            preserved.push(row);
+                        }
+                    }
+                }
             }
         }
         let mut fresh = sqlwrite::db_empty();
         if !sqlwrite::populate_from_jsonl(&mut fresh, text, &now_db, cfg_prefix.as_deref(), false) {
             return fail("error: failed to rebuild .beads/beads.db\n", 7);
         }
+        if !restore_preserved_into_db(
+            &mut fresh,
+            text,
+            &preserved,
+            &preserved_dirty,
+            &old_paths,
+            &now_db,
+            at.seconds,
+            cfg_prefix.as_deref(),
+        ) {
+            return fail("error: failed to restore preserved issues during rebuild\n", 7);
+        }
+        let total_created = sqlwrite::db_rows(&fresh, "issues").len() as u64;
         if !sqlwrite::db_save(&mut fresh, "beads.db") {
             return fail("error: failed to write .beads/beads.db\n", 7);
         }
-        return emit_import_recovery(json, quiet, no_color, kept_count);
+        return emit_import_recovery(json, quiet, no_color, total_created);
     }
 
     // Case 4: Unchecked witness (without --force/--rebuild) -> stamp witness; if hash & count match, report current!
-    let mut db = sqlwrite::db_from_state(state);
-    if !force && !rebuild {
+    if !force && !rebuild && state_opt.is_some_and(|s| !s.is_empty_db) {
         let stored_h = sqlwrite::db_get_metadata(&db, b"jsonl_content_hash");
         let last_imp = sqlwrite::db_get_metadata(&db, b"last_import_time");
         let fhash = store::file_hash(text);
@@ -2234,117 +3468,126 @@ pub fn run_import_db_write(
         }
     }
 
-    // Case 5: `--force` -> re-import all kept issues (counted as created, wisps skipped).
-    if force {
-        let mut kept_count = 0u64;
-        let mut wisp_count = 0u64;
-        for it in all.iter() {
-            if it.wisp {
-                wisp_count = wisp_count.saturating_add(1);
+    // Validate `--orphans` on all non-shortcut DB import paths (`br-src/src/cli/commands/sync.rs:3733`).
+    if let Some(raw) = orphans {
+        if let Some(err) = jsonlerr::validate_orphan_mode_err(raw.as_bytes()) {
+            return brerror::report(&err, err_json, false);
+        }
+    }
+
+    let eff_prefix: Option<Vec<u8>> = if rename_prefix {
+        if let Some(p) = &cfg_prefix {
+            Some(lowered(p))
+        } else if let Some(d) = detect_prefix_from_issues(&parsed_issues) {
+            Some(d)
+        } else {
+            Some(b"br".to_vec())
+        }
+    } else {
+        None
+    };
+
+    // Case 5: `--force` or `--rebuild --rename-prefix` -> replace DB from JSONL preserving unflushed DB tombstones!
+    if force || (rebuild && rename_prefix) {
+        let mut jsonl_tomb_ids: HashSet<Vec<u8>> = HashSet::new();
+        let mut jsonl_live_ids: HashSet<Vec<u8>> = HashSet::new();
+        for it in parsed_issues.iter() {
+            if is_same(&it.status, b"tombstone") {
+                jsonl_tomb_ids.insert(it.id.clone());
             } else {
-                kept_count = kept_count.saturating_add(1);
+                jsonl_live_ids.insert(it.id.clone());
+            }
+        }
+        let old_paths = sqlwrite::collect_existing_source_paths(&db);
+        let mut preserved_tombs: Vec<crate::syncrest::RichIssue> = Vec::new();
+        let mut res_attempts = 0u64;
+        if let Some(old_exp) = sqlwrite::export_db_jsonl(&db, at.seconds, None) {
+            if let Some(old_map) = crate::syncrest::parse_rich_jsonl(&old_exp.file) {
+                for (id, row) in old_map.into_iter() {
+                    if is_same(&row.status, b"tombstone") && !jsonl_tomb_ids.contains(&id) {
+                        if jsonl_live_ids.contains(&id) {
+                            res_attempts = res_attempts.saturating_add(1);
+                        }
+                        preserved_tombs.push(row);
+                    }
+                }
             }
         }
         let mut fresh = sqlwrite::db_empty();
-        if !sqlwrite::populate_from_jsonl(&mut fresh, text, &now_db, cfg_prefix.as_deref(), false) {
-            return fail("error: failed to populate .beads/beads.db\n", 7);
+        let imp = match crate::syncrest::apply_direct_db_import(
+            &mut fresh,
+            text,
+            &now_db,
+            at.seconds,
+            eff_prefix.as_deref().or(cfg_prefix.as_deref()),
+            retention,
+            false,
+            rename_prefix,
+            eff_prefix.as_deref(),
+            true,
+        ) {
+            Ok(res) => res,
+            Err(msg) => return fail(msg, 7),
+        };
+        let empty_dirty: HashSet<Vec<u8>> = HashSet::new();
+        if !restore_preserved_into_db(
+            &mut fresh,
+            text,
+            &preserved_tombs,
+            &empty_dirty,
+            &old_paths,
+            &now_db,
+            at.seconds,
+            eff_prefix.as_deref().or(cfg_prefix.as_deref()),
+        ) {
+            return fail("error: failed to restore preserved tombstones\n", 7);
         }
         if !sqlwrite::db_save(&mut fresh, "beads.db") {
             return fail("error: failed to write .beads/beads.db\n", 7);
         }
-        return emit_import_full(json, quiet, no_color, kept_count, 0, wisp_count, 0, &[]);
+        return emit_import_full_ex(
+            json,
+            quiet,
+            no_color,
+            imp.created,
+            imp.updated,
+            imp.skipped,
+            imp.tombstone_skipped.saturating_add(res_attempts),
+            imp.exact_dup_comments,
+            &imp.prefix_renames,
+        );
     }
 
-    // Case 6: Incremental DB import (match by external_ref / id / content_hash).
-    let mut existing_by_id: HashMap<Vec<u8>, (Date, bool, Vec<u8>)> = HashMap::new();
-    let mut existing_by_ref: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
-    let mut existing_by_hash: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
-    for r in sqlwrite::db_rows(&db, "issues").iter() {
-        let Some(id) = store::text_of(&r.values, 0) else { continue; };
-        let is_tomb = store::text_of(&r.values, 7) == Some(b"tombstone".as_slice());
-        let upd_raw = store::text_of(&r.values, 15).unwrap_or(b"");
-        let upd = match store::date_shown(&store::date_written(upd_raw)).and_then(|s| date(&s)) {
-            Some(d) => d,
-            None => continue,
-        };
-        let chash = store::text_of(&r.values, 1).unwrap_or(b"").to_vec();
-        existing_by_id.insert(id.to_vec(), (upd, is_tomb, chash.clone()));
-        if let Some(ext) = store::text_of(&r.values, 21) {
-            if !ext.is_empty() {
-                existing_by_ref.insert(ext.to_vec(), id.to_vec());
-            }
-        }
-        if !is_tomb && !chash.is_empty() {
-            existing_by_hash.insert(chash, id.to_vec());
-        }
-    }
-
-    let (mut created, mut updated, mut skipped, mut tomb_skipped) = (0u64, 0u64, 0u64, 0u64);
-    let mut idx = 0usize;
-    for it in all.iter() {
-        let seed_hash = match seeds.get(idx) {
-            Some(s) => write::sha256(s),
-            None => Vec::new(),
-        };
-        idx = idx.wrapping_add(1);
-        if it.wisp {
-            skipped = skipped.saturating_add(1);
-            continue;
-        }
-        let matched_id = if !it.external.is_empty() && existing_by_ref.contains_key(&it.external) {
-            existing_by_ref.get(&it.external).cloned()
-        } else if existing_by_id.contains_key(&it.id) {
-            Some(it.id.clone())
-        } else if !seed_hash.is_empty() && existing_by_hash.contains_key(&seed_hash) {
-            existing_by_hash.get(&seed_hash).cloned()
-        } else {
-            None
-        };
-        match matched_id.and_then(|mid| existing_by_id.get(&mid)) {
-            None => created = created.saturating_add(1),
-            Some((_, true, _)) => {
-                if is_same(&it.status, b"tombstone") {
-                    skipped = skipped.saturating_add(1);
-                } else {
-                    tomb_skipped = tomb_skipped.saturating_add(1);
-                }
-            }
-            Some((db_upd, false, _)) => {
-                if is_earlier(db_upd, &it.updated) {
-                    updated = updated.saturating_add(1);
-                } else {
-                    skipped = skipped.saturating_add(1);
-                }
-            }
-        }
-    }
-
-    // Write merged DB state via sqlwrite.
-    let merged_src = match store::merge::source(state, Some(text), store::Use::Read, false) {
-        Some(store::merge::Source::Rows(rows_jsonl, _)) => rows_jsonl,
-        _ => text.to_vec(),
+    // Case 6: Direct incremental DB import (handles dirty DBs, ID collisions, comment union, exact dup dedup, --rename-prefix).
+    let imp = match crate::syncrest::apply_direct_db_import(
+        &mut db,
+        text,
+        &now_db,
+        at.seconds,
+        eff_prefix.as_deref().or(cfg_prefix.as_deref()),
+        retention,
+        false,
+        rename_prefix,
+        eff_prefix.as_deref(),
+        true,
+    ) {
+        Ok(res) => res,
+        Err(msg) => return fail(msg, 7),
     };
-    let old_events = sqlwrite::db_rows(&db, "events").to_vec();
-    let old_gates = sqlwrite::db_rows(&db, "gate_results").to_vec();
-    let old_ghist = sqlwrite::db_rows(&db, "gate_result_history").to_vec();
-    let old_cexs = sqlwrite::db_rows(&db, "capacity_exemptions").to_vec();
-    let old_chist = sqlwrite::db_rows(&db, "capacity_exemption_history").to_vec();
-    let old_cfg = sqlwrite::db_rows(&db, "config").to_vec();
-    let _ = sqlwrite::populate_from_jsonl(&mut db, &merged_src, &now_db, cfg_prefix.as_deref(), false);
-    sqlwrite::db_set_rows(&mut db, "events", old_events);
-    sqlwrite::db_set_rows(&mut db, "gate_results", old_gates);
-    sqlwrite::db_set_rows(&mut db, "gate_result_history", old_ghist);
-    sqlwrite::db_set_rows(&mut db, "capacity_exemptions", old_cexs);
-    sqlwrite::db_set_rows(&mut db, "capacity_exemption_history", old_chist);
-    if !old_cfg.is_empty() {
-        sqlwrite::db_set_rows(&mut db, "config", old_cfg);
-    }
-    sqlwrite::db_set_metadata(&mut db, b"jsonl_content_hash", &store::file_hash(text));
-    sqlwrite::db_set_metadata(&mut db, b"last_import_time", &now_db);
     if !sqlwrite::db_save(&mut db, "beads.db") {
         return fail("error: failed to write .beads/beads.db\n", 7);
     }
-    emit_import_full(json, quiet, no_color, created, updated, skipped, tomb_skipped, &[])
+    emit_import_full_ex(
+        json,
+        quiet,
+        no_color,
+        imp.created,
+        imp.updated,
+        imp.skipped,
+        imp.tombstone_skipped,
+        imp.exact_dup_comments,
+        &imp.prefix_renames,
+    )
 }
 
 /// Handles `sync --reconcile` (live apply, without `--dry-run`, text mode, DISC-059).
@@ -2352,8 +3595,8 @@ pub fn run_import_db_write(
 #[partial]
 pub fn run_reconcile_apply(
     quiet: bool,
-    no_db: bool,
-    wait: u64,
+    mut no_db: bool,
+    mut wait: u64,
     asked_now: Option<write::Moment>,
     db_arg: Option<&Path>,
 ) -> u8 {
@@ -2363,6 +3606,16 @@ pub fn run_reconcile_apply(
     };
     if !target.is_standard {
         return fail(SET_UP_OTHERWISE, 7);
+    }
+    let mut cfg_no_import = false;
+    let mut cfg_no_flush = false;
+    let mut cfg_wait = Some(wait);
+    if setup::apply_config_flags(&mut no_db, &mut cfg_no_import, &mut cfg_no_flush, &mut cfg_wait).is_err() {
+        // br's own error for a config it can't read (YAML error, exit 8), as before slice 62's check (join-42)
+        return crate::doctordb::report_sync_setup_err(SET_UP_OTHERWISE, no_db, ".beads/issues.jsonl", err_json);
+    }
+    if let Some(w) = cfg_wait {
+        wait = w;
     }
     if setup::is_unloadable_db(setup::Kind::Write, target.has_cli_db, target.derived_from_cli, None) {
         return crate::doctordb::report_sync_setup_err(SET_UP_OTHERWISE, no_db, ".beads/issues.jsonl", err_json);
@@ -2499,25 +3752,36 @@ pub fn run_reconcile_apply(
             db_only = db_only.saturating_add(1);
         }
     }
-    let needs_flush = older > 0 || db_only > 0;
+    let mut needs_flush = older > 0 || db_only > 0;
+    let mut orphan_deps = 0u64;
 
     if !no_db {
         let mut db = match locks.state.as_ref() {
             Some(st) if !store::is_replaced(st) && st.olds.is_none() && !st.is_empty_db => sqlwrite::db_from_state(st),
             _ => sqlwrite::db_empty(),
         };
-        if created > 0 || updated > 0 || from_file {
-            let merged_src = match locks.state.as_ref().and_then(|st| store::merge::source(st, Some(&text), store::Use::Read, false)) {
-                Some(store::merge::Source::Rows(rows_jsonl, _)) => rows_jsonl,
-                _ => text.clone(),
+        if from_file {
+            let _ = sqlwrite::populate_from_jsonl(&mut db, &text, &now_db, cfg_prefix.as_deref(), false);
+            needs_flush = false;
+            orphan_deps = 0;
+        } else {
+            let imp = match crate::syncrest::apply_direct_db_import(
+                &mut db,
+                &text,
+                &now_db,
+                at.seconds,
+                cfg_prefix.as_deref(),
+                None,
+                true,
+                false,
+                None,
+                false,
+            ) {
+                Ok(res) => res,
+                Err(msg) => return fail(msg, 7),
             };
-            let old_events = sqlwrite::db_rows(&db, "events").to_vec();
-            let old_cfg = sqlwrite::db_rows(&db, "config").to_vec();
-            let _ = sqlwrite::populate_from_jsonl(&mut db, &merged_src, &now_db, cfg_prefix.as_deref(), false);
-            sqlwrite::db_set_rows(&mut db, "events", old_events);
-            if !old_cfg.is_empty() {
-                sqlwrite::db_set_rows(&mut db, "config", old_cfg);
-            }
+            orphan_deps = imp.orphan_deps_cleaned;
+            needs_flush = imp.uncertified_local_wins > 0 || db_only > 0;
         }
         sqlwrite::db_set_metadata(&mut db, b"jsonl_content_hash", &store::file_hash(&text));
         sqlwrite::db_set_metadata(&mut db, b"last_import_time", &now_db);
@@ -2530,7 +3794,7 @@ pub fn run_reconcile_apply(
     }
     let out = reconcile_apply_text(
         quiet, all.len() as u64, ephemeral, created, updated, equal, older, tomb, db_only, events,
-        rel_labels, rel_deps, rel_comments, 0, hash_matches, true, needs_flush,
+        rel_labels, rel_deps, rel_comments, orphan_deps, hash_matches, true, needs_flush,
     );
     write_out(&out)
 }
@@ -2844,54 +4108,63 @@ pub fn run_migrate_source_repo_path_quiet(
 
 #[unconfined]
 #[partial]
-pub fn run_doctor_repair_indexes(dry_run: bool, wait: u64, db_arg: Option<&Path>) -> u8 {
-    let Some(target) = dbpath::enter(db_arg) else {
-        return fail("error: no .beads/ here or in a folder above\n", 7);
-    };
-    if !target.is_standard {
-        return fail(SET_UP_OTHERWISE, 7);
+pub fn run_doctor_repair_indexes(
+    is_json: bool,
+    is_quiet: bool,
+    dry_run: bool,
+    _wait: u64,
+    asked_now: Option<write::Moment>,
+    db_arg: Option<&Path>,
+) -> u8 {
+    let (beads_dir, _db_name, db_path, _ws_lock, _db_lock) =
+        match crate::examining::prepare_for_doctor_mutation(asked_now, db_arg, "--repair-indexes", is_json, is_quiet) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+    if let Some(code) = crate::doctor_writes::check_refuse_gates(&beads_dir, &db_path, "--repair-indexes", dry_run, is_json) {
+        return code;
     }
-    let Some(workspace) = write::workspace_locked(wait) else {
-        return fail(LOCKED, 7);
-    };
-    let Some(locks) = write::locked(workspace, wait, false, true, false, true) else {
-        return fail(LOCKED, 7);
-    };
-    let db_path = match fs::canonicalize(".beads") {
-        Ok(dir) => format!("{}/beads.db", dir.to_string_lossy()),
-        Err(_) => ".beads/beads.db".to_string(),
-    };
+    let quiet_out = is_json || is_quiet || crate::toon::env_format().is_some();
+    let db_disp = db_path.to_string_lossy().into_owned();
     if dry_run {
-        let out = doctor_repair_indexes_text(true, db_path.as_bytes(), 44);
+        if quiet_out {
+            return 0;
+        }
+        let out = doctor_repair_indexes_text(true, db_disp.as_bytes(), 44);
         return write_out(&out);
     }
-    let Some(st) = locks.state.as_ref() else {
+    if !db_path.exists() {
         return fail("error: no database found to repair\n", 7);
+    }
+    let abs_db = fs::canonicalize(&db_path).unwrap_or_else(|_| db_path.clone());
+    let Some(st) = store::facts(abs_db.to_string_lossy().as_ref(), store::Use::Show) else {
+        return fail("error: cannot inspect database to repair indexes\n", 7);
     };
-    if store::is_replaced(st) || st.olds.is_some() {
+    if store::is_replaced(&st) || st.olds.is_some() {
         return fail("error: database schema must be healed before repairing indexes\n", 7);
     }
-    // Snapshot beads.db -> beads.db.pre-repair-indexes (refusing symlink/non-file target).
-    let snap = ".beads/beads.db.pre-repair-indexes";
-    if store::is_no_file(snap) {
+    let snap = db_path.with_extension("db.pre-repair-indexes");
+    if store::is_no_file_path(&snap) {
         return fail("error: refusing to overwrite non-file pre-snapshot target\n", 7);
     }
-    let Ok(orig) = fs::read(".beads/beads.db") else {
-        return fail("error: cannot read .beads/beads.db\n", 7);
+    let Ok(orig) = fs::read(&db_path) else {
+        return fail("error: cannot read database for pre-snapshot\n", 7);
     };
-    let Ok(mut sf) = OpenOptions::new().create(true).write(true).truncate(true).open(snap) else {
+    let Ok(mut sf) = OpenOptions::new().create(true).write(true).truncate(true).open(&snap) else {
         return fail("error: cannot write pre-snapshot backup\n", 7);
     };
     if sf.write_all(&orig).is_err() || sf.sync_all().is_err() {
         return fail("error: cannot write pre-snapshot backup\n", 7);
     }
     drop(sf);
-    let mut db = sqlwrite::db_from_state(st);
-    if !sqlwrite::db_save(&mut db, "beads.db") {
+    let mut db = sqlwrite::db_from_state(&st);
+    if !sqlwrite::db_save_path(&mut db, &db_path) {
         return fail("error: failed to rebuild database indexes\n", 7);
     }
-    // 55 total indexes minus 11 sqlite_autoindex_* = 44 user indexes.
-    let out = doctor_repair_indexes_text(false, db_path.as_bytes(), 44);
+    if quiet_out {
+        return 0;
+    }
+    let out = doctor_repair_indexes_text(false, db_disp.as_bytes(), 44);
     write_out(&out)
 }
 

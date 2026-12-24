@@ -328,6 +328,126 @@ fn is_readable_beads_setup(beads_dir: &Path) -> bool {
     true
 }
 
+fn is_prefix_sep_byte(b: u8) -> bool {
+    b == 95 || b == 45 || b == 46 || b == 58 || b == 35
+}
+
+/// Matches `br-src/src/util/id.rs::normalize_prefix` for `config.issue_prefix` stored in `beads.db`.
+#[unconfined]
+#[partial]
+fn normalize_db_prefix(raw: &[u8]) -> Vec<u8> {
+    let s = String::from_utf8_lossy(raw);
+    let mut kept: Vec<u8> = Vec::new();
+    for &b in s.trim().as_bytes() {
+        let low = if 65 <= b && b <= 90 { b.wrapping_add(32) } else { b };
+        if (97 <= low && low <= 122) || (48 <= low && low <= 57) || is_prefix_sep_byte(low) {
+            kept.push(low);
+            if kept.len() >= 64 {
+                break;
+            }
+        }
+    }
+    while let Some(&last) = kept.last() {
+        if is_prefix_sep_byte(last) {
+            let _ = kept.pop();
+        } else {
+            break;
+        }
+    }
+    if kept.is_empty() {
+        b"br".to_vec()
+    } else {
+        kept
+    }
+}
+
+/// Moves orphaned SQLite/fsqlite sidecars aside into `.br_recovery/` before creating a fresh `beads.db`.
+#[unconfined]
+#[partial]
+fn quarantine_orphaned_sidecars(db_path: &Path, beads_dir: &Path) {
+    if fs::symlink_metadata(db_path).is_ok() {
+        return;
+    }
+    let base = db_path.to_string_lossy().into_owned();
+    let mut orphans: Vec<PathBuf> = Vec::new();
+    for suf in [
+        "-wal",
+        "-shm",
+        "-journal",
+        "-wal-cert",
+        "-wal-cert-head",
+        "-fsqlite-ns-gate",
+        "-fsqlite-ns-use",
+        ".fsqlite-migration-state",
+    ] {
+        let p = PathBuf::from(format!("{base}{suf}"));
+        if let Ok(m) = fs::symlink_metadata(&p) {
+            if m.file_type().is_file() {
+                orphans.push(p);
+            }
+        }
+    }
+    if orphans.is_empty() {
+        return;
+    }
+    let rec_dir = beads_dir.join(".br_recovery");
+    let _ = fs::create_dir_all(&rec_dir);
+    for p in orphans {
+        if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+            let dest = rec_dir.join(format!("{fname}.orphaned-sidecar"));
+            let _ = fs::rename(&p, &dest);
+        }
+    }
+}
+
+/// Startup gate for `init --force` on an existing `beads.db` (matches `br-src/src/main.rs:436`).
+#[unconfined]
+#[partial]
+fn check_existing_init_db(db_path: &Path) -> Result<(), u8> {
+    let Some(doc_db) = crate::store::doctor::read_doctor_db(db_path) else {
+        return Err(fail("error: failed to open existing database for init --force\n", 7));
+    };
+    if doc_db.effective_user_version != 19 {
+        return Err(fail("error: existing database schema version is incompatible with init --force\n", 7));
+    }
+    let v2 = crate::store::doctor::all_metadata_rows_for_key(&doc_db, "sync_merge_pending_v2");
+    let v1 = crate::store::doctor::all_metadata_rows_for_key(&doc_db, "sync_merge_pending_v1");
+    if !v2.is_empty() || !v1.is_empty() {
+        return Err(fail("error: refusing init --force while a sync merge is pending\n", 7));
+    }
+    Ok(())
+}
+
+/// Creates or updates `.beads/beads.db` for `br init` (`S33.1`, `S96.1`).
+#[unconfined]
+#[partial]
+fn write_init_db(db_path: &Path, beads_dir: &Path, db_existed: bool, raw_prefix: &[u8]) -> Result<(), u8> {
+    let mut db = if db_existed {
+        let abs = fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+        let Some(st) = crate::store::facts(abs.to_string_lossy().as_ref(), crate::store::Use::Show) else {
+            return Err(fail("error: failed to read existing database for init --force\n", 7));
+        };
+        crate::sqlwrite::db_from_state(&st)
+    } else {
+        quarantine_orphaned_sidecars(db_path, beads_dir);
+        let mut fresh = crate::sqlwrite::db_empty();
+        crate::sqlwrite::db_set_metadata(&mut fresh, b"blocked_cache_state", b"");
+        crate::sqlwrite::db_set_metadata(&mut fresh, b"needs_flush", b"false");
+        crate::sqlwrite::db_set_metadata(&mut fresh, b"jsonl_content_hash", b"");
+        crate::sqlwrite::db_set_metadata(&mut fresh, b"jsonl_mtime", b"");
+        crate::sqlwrite::db_set_metadata(&mut fresh, b"jsonl_size", b"");
+        crate::sqlwrite::db_set_metadata(&mut fresh, b"last_export_time", b"");
+        crate::sqlwrite::db_set_metadata(&mut fresh, b"last_import_time", b"");
+        fresh
+    };
+    let db_prefix = normalize_db_prefix(raw_prefix);
+    crate::sqlwrite::db_set_config(&mut db, b"issue_prefix", &db_prefix);
+    if !crate::sqlwrite::db_save_path(&mut db, db_path) {
+        return Err(fail("error: failed to write .beads/beads.db\n", 7));
+    }
+    Ok(())
+}
+
 /// `None` if the line asks for another command.
 #[unconfined]
 #[partial]
@@ -413,9 +533,17 @@ pub fn run(found: &Line) -> Option<u8> {
             &crate::brerror::already_initialized(b"./.beads/beads.db"),
         ));
     }
+    if db_existed {
+        if let Err(code) = check_existing_init_db(&db_path) {
+            return Some(code);
+        }
+    }
     if !dir_existed {
-        if fs::create_dir(&target_beads).is_err() {
-            return Some(fail("error: failed to create .beads directory\n", 7));
+        if let Err(e) = fs::create_dir(&target_beads) {
+            return Some(crate::report_for(
+                found,
+                &crate::brerror::io_error(format!("{e}").as_bytes()),
+            ));
         }
     }
     let canon_cwd = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
@@ -424,6 +552,9 @@ pub fn run(found: &Line) -> Option<u8> {
         .map(|n| n.as_bytes().to_vec())
         .unwrap_or_else(Vec::new);
     let prefix = prefix_of(&asked_prefix, &dir_name);
+    if let Err(code) = write_init_db(&db_path, &target_beads, db_existed, &prefix) {
+        return Some(code);
+    }
 
     let meta_path = target_beads.join("metadata.json");
     let meta_status = match fs::symlink_metadata(&meta_path) {
@@ -486,6 +617,15 @@ pub fn run(found: &Line) -> Option<u8> {
         Ok(_) => false,
         Err(_) => return Some(fail("error: cannot inspect .beads/issues.jsonl\n", 7)),
     };
+
+    if !db_existed {
+        let mut db = crate::sqlwrite::db_empty();
+        crate::sqlwrite::db_set_config(&mut db, b"issue_prefix", &prefix);
+        let db_bytes = crate::sqlwrite::db_to_bytes(&mut db);
+        if !write_atomic(&db_path, &db_bytes, None) {
+            return Some(fail("error: failed to write .beads/beads.db\n", 7));
+        }
+    }
 
     let files = InitFiles {
         dir_created: !dir_existed,

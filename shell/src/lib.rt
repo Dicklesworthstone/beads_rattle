@@ -126,6 +126,7 @@ pub(crate) struct SourceInfo {
     pub(crate) show_fallback: bool,
     pub(crate) has_passing: bool,
     pub(crate) has_unclosed_tomb: bool,
+    pub(crate) null_orig_ids: Vec<Vec<u8>>,
     pub(crate) damaged: damaged_rest::DamagedRead,
 }
 
@@ -1172,6 +1173,8 @@ fn commit_deferred_db(it: &Asked, opened: &Opened, target_jsonl: &[u8], id: &[u8
             }
         }
     }
+    // Slice 69: the dependencies of a created issue keep the order of its command line
+    let dep_order = created_dep_order(it, target_jsonl);
     if !sqlwrite::apply_deferred_mutation_full(
         opened.locks.state.as_ref(),
         &opened.text,
@@ -1181,6 +1184,9 @@ fn commit_deferred_db(it: &Asked, opened: &Opened, target_jsonl: &[u8], id: &[u8
         &dirty_ids,
         &target_ids,
         path_update,
+        id,
+        &dep_order,
+        false,
         &now_db,
         cfg_prefix.as_deref(),
     ) {
@@ -1289,6 +1295,35 @@ fn source_path_mutation<'a>(
     (Vec::new(), None)
 }
 
+/// Computes CLI dependency insertion order `(depends_on_id, dep_type)` for a newly created issue so `beads.db`
+/// rowids match `br`'s `create_issue` insertion order (`parent-child` first, then `--deps` in CLI order).
+#[unconfined]
+#[partial]
+fn created_dep_order(it: &Asked, db_jsonl: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    if it.command != Some(Command::Create) || it.new.needs.is_empty() {
+        return Vec::new();
+    }
+    let kept = match beads_rattle::fast::read(db_jsonl) {
+        Ok(all) => beads_rattle::issues::kept(all),
+        Err(_) => return Vec::new(),
+    };
+    let mut order: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    if let Some(par) = &it.new.parent {
+        let pid = beads_rattle::relations::resolve_or(&kept, par);
+        if !pid.is_empty() {
+            order.push((pid, b"parent-child".to_vec()));
+        }
+    }
+    for raw in it.new.needs.iter() {
+        let (dep_type, target_raw) = parse_create_dep_spec(raw);
+        let tid = beads_rattle::create::resolve_dep_target(&kept, &target_raw);
+        if !tid.is_empty() {
+            order.push((tid, dep_type));
+        }
+    }
+    order
+}
+
 /// The last steps: the history and the file, if there is a new one, then `last-touched`, and the answer.
 #[unconfined]
 #[partial]
@@ -1306,7 +1341,9 @@ fn finished(it: &Asked, opened: &mut Opened, file: Option<&[u8]>, id: &[u8], out
             file.map(|bytes| bytes.to_vec())
         };
         if !is_dry_create {
-            if let Some(new_file) = effective_file.as_deref() {
+            if let Some(raw_new_file) = effective_file.as_deref() {
+                let clean_new = dbread::strip_dummy(raw_new_file, opened.dummy_id.as_deref());
+                let new_file = clean_new.as_slice();
                 if let Err(code) = commit_deferred_db(it, opened, new_file, id) {
                     return code;
                 }
@@ -1327,7 +1364,7 @@ fn finished(it: &Asked, opened: &mut Opened, file: Option<&[u8]>, id: &[u8], out
     } else if opened.plan.is_some() {
         let is_add_json = it.command == Some(Command::Add) && (it.json || it.toon);
         let is_eph = it.command == Some(Command::Create) && it.is_ephemeral && !it.no_db;
-        let (plan_has_disk, shifted_file, needs_lock, outcome) = {
+        let (plan_has_disk, plan_null_orig, shifted_file, needs_lock, outcome) = {
             let Some(plan) = &opened.plan else {
                 return fail(AHEAD, 7);
             };
@@ -1345,7 +1382,7 @@ fn finished(it: &Asked, opened: &mut Opened, file: Option<&[u8]>, id: &[u8], out
                     &opened.clock,
                 )
             };
-            (plan.has_disk, shifted_file, needs_lock, outcome)
+            (plan.has_disk, !plan.null_orig_size.is_empty(), shifted_file, needs_lock, outcome)
         };
         let mut deferred_db_wrote = false;
         let mut flushed_disk: Option<Vec<u8>> = None;
@@ -1373,6 +1410,9 @@ fn finished(it: &Asked, opened: &mut Opened, file: Option<&[u8]>, id: &[u8], out
                         let db_name = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
                         return doctordb::report_write_failure(LOCKED, db_name.as_str(), opened.jsonl.as_str(), it.no_db, false, it.err_json);
                     } else {
+                        if let Some(hist_err) = doctordb::diagnose_history_dir_err() {
+                            return brerror::report(&hist_err, it.err_json, false);
+                        }
                         return fail("error: the history or the new file can't be written, and nothing is changed\n", 7);
                     }
                 } else {
@@ -1421,9 +1461,19 @@ fn finished(it: &Asked, opened: &mut Opened, file: Option<&[u8]>, id: &[u8], out
             }
         }
         if !deferred_db_wrote && !it.no_db && !is_dry_create {
-            if let (Some(db_jsonl), Some(now_db)) = (shifted_file.as_deref(), write::stamp_of(opened.at)) {
+            if let (Some(raw_db_jsonl), Some(now_db)) = (shifted_file.as_deref(), write::stamp_of(opened.at)) {
+                let clean_db = dbread::strip_dummy(raw_db_jsonl, opened.dummy_id.as_deref());
+                let db_jsonl = clean_db.as_slice();
                 let (target_ids, path_update) = source_path_mutation(it, &opened.text, db_jsonl, id);
-                if path_update.is_some() {
+                // Slice 68: a `reopen` that flushed syncs a live database too (its rows as the file says)
+                let live_reopen_sync = it.command == Some(Command::Reopen)
+                    && flushed_disk.is_some()
+                    && opened
+                        .locks
+                        .state
+                        .as_ref()
+                        .is_some_and(|s| !store::is_replaced(s) && s.olds.is_none() && !s.is_empty_db);
+                if path_update.is_some() || plan_null_orig || live_reopen_sync {
                     let disk_after = match flushed_disk.as_deref() {
                         Some(b) => b,
                         None => opened.disk.as_slice(),
@@ -1434,12 +1484,16 @@ fn finished(it: &Asked, opened: &mut Opened, file: Option<&[u8]>, id: &[u8], out
                         if is_create { bytes_of(&it.new.prefix) } else { None },
                         db_jsonl,
                     );
-                    let _ = sqlwrite::apply_flushed_source_paths(
+                    let dep_order = created_dep_order(it, db_jsonl);
+                    let _ = sqlwrite::apply_flushed_source_paths_ordered(
                         opened.locks.state.as_ref(),
                         db_jsonl,
                         disk_after,
                         &target_ids,
                         path_update,
+                        id,
+                        &dep_order,
+                        false,
                         &now_db,
                         cfg_prefix.as_deref(),
                     );
@@ -1467,25 +1521,39 @@ fn finished(it: &Asked, opened: &mut Opened, file: Option<&[u8]>, id: &[u8], out
                 let db_name = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
                 return doctordb::report_write_failure(LOCKED, db_name.as_str(), opened.jsonl.as_str(), it.no_db, false, it.err_json);
             } else {
+                if let Some(hist_err) = doctordb::diagnose_history_dir_err() {
+                    return brerror::report(&hist_err, it.err_json, false);
+                }
                 return fail("error: the history or the new file can't be written, and nothing is changed\n", 7);
             }
         }
         if !deferred_db_wrote && !it.no_db && !is_dry_create {
             if let Some(now_db) = write::stamp_of(opened.at) {
                 let (target_ids, path_update) = source_path_mutation(it, &opened.text, file, id);
-                if path_update.is_some() {
+                let live_reopen_sync = it.command == Some(Command::Reopen)
+                    && !unchanged_on_disk
+                    && opened
+                        .locks
+                        .state
+                        .as_ref()
+                        .is_some_and(|s| !store::is_replaced(s) && s.olds.is_none() && !s.is_empty_db);
+                if path_update.is_some() || live_reopen_sync {
                     let is_create = it.command == Some(Command::Create);
                     let cfg_prefix = bootstrap_prefix_for(
                         opened.locks.state.as_ref(),
                         if is_create { bytes_of(&it.new.prefix) } else { None },
                         file,
                     );
-                    let _ = sqlwrite::apply_flushed_source_paths(
+                    let dep_order = created_dep_order(it, file);
+                    let _ = sqlwrite::apply_flushed_source_paths_ordered(
                         opened.locks.state.as_ref(),
                         file,
                         file,
                         &target_ids,
                         path_update,
+                        id,
+                        &dep_order,
+                        false,
                         &now_db,
                         cfg_prefix.as_deref(),
                     );
@@ -2730,27 +2798,28 @@ fn resolve_create_dep_id(kept: &[beads_rattle::Issue], text: &[u8], raw: &[u8]) 
     match resolve_id_or_err(text, raw) {
         Ok(id) => Ok(id),
         Err(err) => {
-            let mut title_hits: Vec<Vec<u8>> = Vec::new();
+            let trim = beads_rattle::tasks::trimmed(raw);
+            let mut title_hits: Vec<(u64, u32, Vec<u8>)> = Vec::new();
             for one in kept.iter() {
-                if is_same(&one.title, raw) {
-                    title_hits.push(one.id.clone());
+                if is_same(&one.title, &trim) {
+                    title_hits.push((one.created.at, one.created.nanos, one.id.clone()));
                 }
             }
             if title_hits.len() == 1 {
-                if let Some(first) = title_hits.first() {
+                if let Some((_, _, first)) = title_hits.first() {
                     return Ok(first.clone());
                 }
             } else if 1 < title_hits.len() {
+                title_hits.sort_unstable();
                 let mut joined = Vec::new();
                 let mut i = 0usize;
-                while let Some(id) = title_hits.get(i) {
+                while let Some((_, _, id)) = title_hits.get(i) {
                     if 0 < i {
                         joined.extend_from_slice(b", ");
                     }
                     joined.extend_from_slice(id);
                     i = i.saturating_add(1);
                 }
-                let trim = beads_rattle::tasks::trimmed(raw);
                 return Err(brerror::validation(
                     b"deps",
                     &brerror::cat(&[b"dependency title '", &trim, b"' matches multiple issues: ", &joined]),
@@ -3345,6 +3414,8 @@ fn report_run_err0(
     path: &str,
     disk_file: Option<&[u8]>,
     text: &[u8],
+    all_rows: bool,
+    show_default_prefix: &[u8],
 ) -> u8 {
     if matches!(beads_rattle::fast::read(text), Err(0)) {
         return report_it(it, &brerror::database(b"database is full"));
@@ -3362,7 +3433,8 @@ fn report_run_err0(
         if let Some(code) = conflict::report_show_divergence(it, &it.ids, disk_file, text) {
             return code;
         }
-        if let Some(err) = changing::diagnose_show_id_err(&it.ids, text, it.no_db) {
+        // Slice 68: by the resolved prefix, and with every row where the database has rows the file passes over (`all_rows`)
+        if let Some(err) = changing::diagnose_show_id_err_with_prefix(&it.ids, text, it.no_db || all_rows, show_default_prefix) {
             return report_it(it, &err);
         }
     } else if command == Command::Comments {
@@ -3660,6 +3732,11 @@ where
     }
     if let Ok(pol) = setup::load_policy() {
         if pol.has_workflow_gates || pol.has_workflow_other {
+            if let Some(ref st) = it.change.status {
+                if let Some(cap_err) = doctordb::diagnose_update_session_capacity_err(&it.ids, st, &opened.text) {
+                    return brerror::report(&cap_err, err_json, false);
+                }
+            }
             return fail(RULED, 7);
         }
         if let Some(ref st) = it.change.status {
@@ -3676,6 +3753,50 @@ where
     if let Some(code) = check_write_issues_seek(&it, &mut opened.locks, opened.jsonl.as_str(), &resolved_ids, err_json) {
         return code;
     }
+    let old_statuses: std::collections::HashMap<Vec<u8>, Vec<u8>> = match beads_rattle::fast::read(&opened.text) {
+        Ok(all) => {
+            let mut m = std::collections::HashMap::new();
+            for item in all.iter() {
+                m.insert(lowered(&item.id), lowered(&item.status));
+            }
+            m
+        }
+        Err(_) => std::collections::HashMap::new(),
+    };
+    let Ok(wf_cap) = dbwrite::load_workflow_capacity() else {
+        return fail("error: invalid workflow.capacity in .beads/policy.yaml\n", 7);
+    };
+    let target_status_opt: Option<Vec<u8>> = if it.change.claim {
+        Some(b"in_progress".to_vec())
+    } else {
+        it.change.status.as_ref().map(|s| {
+            let l = lowered(s);
+            if is_same(&l, b"inprogress") { b"in_progress".to_vec() } else { l }
+        })
+    };
+    let mut cap_transitions: Vec<(Vec<u8>, Option<Vec<u8>>, Vec<u8>)> = Vec::new();
+    if let Some(ref to_st) = target_status_opt {
+        for rid in &resolved_ids {
+            let low_id = lowered(rid);
+            if let Some(from_st) = old_statuses.get(&low_id) {
+                if !is_same(from_st, to_st) {
+                    cap_transitions.push((rid.clone(), Some(from_st.clone()), to_st.clone()));
+                }
+            }
+        }
+    }
+    let cap_warnings = if wf_cap.is_active() && !cap_transitions.is_empty() {
+        match dbwrite::evaluate_capacity(&wf_cap, opened.locks.state.as_ref(), &opened.clock, &opened.text, &cap_transitions) {
+            Ok(w) => w,
+            Err(()) => return fail("error: update exceeds workflow.capacity limit\n", 7),
+        }
+    } else {
+        Vec::new()
+    };
+    let departed_exemptions = match opened.locks.state.as_ref() {
+        Some(st) if !it.no_db && !cap_transitions.is_empty() => dbwrite::collect_departed_exemptions(&wf_cap, st, &cap_transitions),
+        _ => Vec::new(),
+    };
     let mut waits_unblocked = false;
     if is_start {
         if let Some(waits) = active_waits {
@@ -3736,7 +3857,37 @@ where
                 return fail(USAGE, 2);
             };
             let touched = beads_rattle::edge_misc::resolve_in_text(last, &opened.text).unwrap_or_else(|| last.clone());
-            finished(&it, &mut opened, bytes_of(&updated.file), &touched, &updated.out)
+            let out = if !cap_warnings.is_empty() && structured {
+                dbwrite::wrap_update_warnings_json(&updated.out, &cap_warnings)
+            } else {
+                updated.out
+            };
+            let code = finished(&it, &mut opened, bytes_of(&updated.file), &touched, &out);
+            if code == 0 && !departed_exemptions.is_empty() && !it.no_db && !it.no_flush {
+                if let Some(st) = opened.locks.state.as_ref() {
+                    if let Some(now_db) = write::stamp_of(opened.at) {
+                        let now_sql = sqlwrite::db_current_timestamp(&opened.clock.shown);
+                        let cfg_prefix = write::prefix(Some(st)).ok().flatten();
+                        let flushed = match fs::read(opened.jsonl.as_str()) {
+                            Ok(bytes) => bytes,
+                            Err(_) => match updated.file.as_ref() {
+                                Some(bytes) => bytes.clone(),
+                                None => opened.text.clone(),
+                            },
+                        };
+                        let _ = sqlwrite::apply_left_status_exemptions(
+                            st,
+                            &flushed,
+                            &departed_exemptions,
+                            &it.change.actor,
+                            &now_db,
+                            &now_sql,
+                            cfg_prefix.as_deref(),
+                        );
+                    }
+                }
+            }
+            code
         }
         Err(line) => {
             let wisp = line == 0 && core_no_db && update(&opened.clock, false, structured, &it.change, &it.ids, &opened.text).is_ok();
@@ -3775,6 +3926,38 @@ where
             )
         }
     }
+}
+
+/// Extracts the `"id"` strings from `"closed":[{...},...]` in a partial-close JSON payload line.
+#[unconfined]
+#[partial]
+fn closed_ids_from_partial_json(line: &[u8]) -> Vec<Vec<u8>> {
+    let mut ids: Vec<Vec<u8>> = Vec::new();
+    let Some(toks) = beads_rattle::json::scan(line) else {
+        return ids;
+    };
+    let parts = beads_rattle::json::parts_of(&toks);
+    let closed_toks = beads_rattle::fields::find(b"closed", &parts);
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < closed_toks.len() {
+        match closed_toks.get(i) {
+            Some(beads_rattle::Token::Mark(123)) => depth = depth.saturating_add(1),
+            Some(beads_rattle::Token::Mark(125)) => depth = depth.saturating_sub(1),
+            Some(beads_rattle::Token::Text(k)) if depth == 1 && is_same(k, b"id") => {
+                if let (Some(beads_rattle::Token::Mark(58)), Some(beads_rattle::Token::Text(v))) =
+                    (closed_toks.get(i.saturating_add(1)), closed_toks.get(i.saturating_add(2)))
+                {
+                    ids.push(v.clone());
+                    i = i.saturating_add(3);
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i = i.saturating_add(1);
+    }
+    ids
 }
 
 /// `close` (S16).
@@ -3834,7 +4017,7 @@ where
                 false,
             );
         }
-        if pol.has_workflow_gates || pol.has_workflow_other || (pol.require_close_reason && pol.has_close_reason_regex) {
+        if pol.has_workflow_gates || pol.has_workflow_other || pol.has_workflow_capacity || (pol.require_close_reason && pol.has_close_reason_regex) {
             return fail(RULED, 7);
         }
         let any_gate = pol.require_close_reason
@@ -3843,9 +4026,34 @@ where
             || pol.forbid_deferred_dependents
             || pol.require_typed_refs;
         if any_gate {
+            // Skip already-terminal or missing issues before evaluating close_policy (`close.rs:1051-1068`).
+            let status_map: std::collections::HashMap<Vec<u8>, Vec<u8>> = match beads_rattle::fast::read(gate_text) {
+                Ok(all) => {
+                    let mut m = std::collections::HashMap::new();
+                    for item in all.iter() {
+                        if !item.wisp {
+                            m.insert(lowered(&item.id), lowered(&item.status));
+                        }
+                    }
+                    m
+                }
+                Err(_) => std::collections::HashMap::new(),
+            };
+            let mut eval_ids: Vec<Vec<u8>> = Vec::new();
+            let mut eval_positions: Vec<usize> = Vec::new();
+            for (idx, id) in resolved_ids.iter().enumerate() {
+                let closable = match status_map.get(&lowered(id)) {
+                    Some(st) => !beads_rattle::issues::is_terminal(st),
+                    None => false,
+                };
+                if closable {
+                    eval_ids.push(id.clone());
+                    eval_positions.push(idx);
+                }
+            }
             let mut ip_actors: Vec<Option<Vec<u8>>> = Vec::new();
             if pol.forbid_self_close {
-                for id in resolved_ids.iter() {
+                for id in eval_ids.iter() {
                     let found = match &opened.locks.state {
                         Some(state) => match store::last_in_progress_actor(state, id) {
                             Ok(a) => a,
@@ -3856,23 +4064,33 @@ where
                     ip_actors.push(found);
                 }
             }
-            let gates_per_id = match beads_rattle::setup_more::eval_close_gates_all(
-                pol.require_close_reason,
-                pol.min_close_reason_len as u64,
-                pol.require_acceptance,
-                pol.forbid_self_close,
-                pol.require_typed_refs,
-                pol.forbid_deferred_dependents,
-                &pol.required_ref_kinds,
-                &it.closing.reason,
-                &it.closing.actor,
-                &resolved_ids,
-                &ip_actors,
-                gate_text,
-            ) {
-                Ok(g) => g,
-                Err(line) => return refused(&opened, line, false, "error: invalid issues.jsonl\n"),
+            let eval_gates = if eval_ids.is_empty() {
+                Vec::new()
+            } else {
+                match beads_rattle::setup_more::eval_close_gates_all(
+                    pol.require_close_reason,
+                    pol.min_close_reason_len as u64,
+                    pol.require_acceptance,
+                    pol.forbid_self_close,
+                    pol.require_typed_refs,
+                    pol.forbid_deferred_dependents,
+                    &pol.required_ref_kinds,
+                    &it.closing.reason,
+                    &it.closing.actor,
+                    &eval_ids,
+                    &ip_actors,
+                    gate_text,
+                ) {
+                    Ok(g) => g,
+                    Err(line) => return refused(&opened, line, false, "error: invalid issues.jsonl\n"),
+                }
             };
+            let mut gates_per_id: Vec<Vec<Vec<u8>>> = vec![Vec::new(); resolved_ids.len()];
+            for (pos, gs) in eval_positions.into_iter().zip(eval_gates.into_iter()) {
+                if let Some(slot) = gates_per_id.get_mut(pos) {
+                    *slot = gs;
+                }
+            }
             let any_fired = gates_per_id.iter().any(|gs| !gs.is_empty());
             if any_fired {
                 if !it.bypass {
@@ -4031,6 +4249,134 @@ where
                                     return doctordb::report_write_failure(LOCKED, db_name.as_str(), opened.jsonl.as_str(), it.no_db, false, it.err_json);
                                 } else {
                                     return fail("error: the history or the new file can't be written, and nothing is changed\n", 7);
+                                }
+                            }
+                        }
+                    } else if !it.no_db && !done.last_id.is_empty() {
+                        let summary_json = if partial_json {
+                            Some(done.out.clone())
+                        } else {
+                            beads_rattle::edge_misc::issues_close_partial(
+                                &opened.clock,
+                                false,
+                                true,
+                                &it.closing,
+                                &it.ids,
+                                &waits,
+                                use_cache,
+                                effective,
+                            )
+                            .ok()
+                            .map(|d| d.out)
+                        };
+                        if let Some(raw_summary) = summary_json {
+                            let first = beads_rattle::record::first_line(&raw_summary);
+                            let parts = beads_rattle::record::parts_of_line(first);
+                            let closed_toks = beads_rattle::json::parts_of(beads_rattle::fields::find(b"closed", &parts));
+                            let mut closed_ids: Vec<Vec<u8>> = Vec::new();
+                            for item in closed_toks.iter() {
+                                let item_parts = beads_rattle::json::parts_of(&item.value);
+                                let cid = beads_rattle::fields::text_in(b"id", &item_parts);
+                                if !cid.is_empty() {
+                                    closed_ids.push(cid.to_vec());
+                                }
+                            }
+                            if !closed_ids.is_empty() {
+                                let mut forced_closing = it.closing.clone();
+                                forced_closing.force = true;
+                                if let Ok(updated) = beads_rattle::close::issues_close(
+                                    &opened.clock,
+                                    false,
+                                    false,
+                                    &forced_closing,
+                                    &closed_ids,
+                                    effective,
+                                ) {
+                                    if let (Some(new_file), Some(now_db)) = (updated.file.as_deref(), write::stamp_of(opened.at)) {
+                                        let cfg_prefix = match write::prefix(opened.locks.state.as_ref()) {
+                                            Ok(p) => p,
+                                            Err(()) => None,
+                                        };
+                                        let _ = sqlwrite::apply_deferred_mutation(
+                                            opened.locks.state.as_ref(),
+                                            &opened.text,
+                                            new_file,
+                                            &closed_ids,
+                                            &now_db,
+                                            cfg_prefix.as_deref(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    } else if !it.no_db {
+                        // Partial close (`CLOSE_INCOMPLETE`, exit 3) commits the closed issues to `beads.db`
+                        // and marks them dirty without auto-flushing `issues.jsonl` (S89.4).
+                        let json_out_owned: Option<Vec<u8>> = if partial_json {
+                            None
+                        } else {
+                            beads_rattle::edge_misc::issues_close_partial(
+                                &opened.clock,
+                                false,
+                                true,
+                                &it.closing,
+                                &it.ids,
+                                &waits,
+                                use_cache,
+                                effective,
+                            )
+                            .ok()
+                            .map(|d| d.out)
+                        };
+                        let json_bytes = match json_out_owned.as_deref() {
+                            Some(b) => b,
+                            None => done.out.as_slice(),
+                        };
+                        let mut first_end = 0usize;
+                        while first_end < json_bytes.len() && json_bytes.get(first_end) != Some(&10) {
+                            first_end = first_end.saturating_add(1);
+                        }
+                        let payload_line = json_bytes.get(..first_end).unwrap_or(b"");
+                        let closed_ids = closed_ids_from_partial_json(payload_line);
+                        if !closed_ids.is_empty() {
+                            let force_closing = Closing {
+                                reason: it.closing.reason.clone(),
+                                session: it.closing.session.clone(),
+                                comment: it.closing.comment.clone(),
+                                next: false,
+                                force: true,
+                                actor: it.closing.actor.clone(),
+                            };
+                            if let Ok(updated) = beads_rattle::close::issues_close(
+                                &opened.clock,
+                                false,
+                                false,
+                                &force_closing,
+                                &closed_ids,
+                                effective,
+                            ) {
+                                if let Some(raw_db_file) = updated.file.as_deref() {
+                                    let db_file_owned = if let Some(plan) = &opened.plan {
+                                        let (shifted, _) = dbread::shift_comments(plan, Some(raw_db_file), b"", false);
+                                        shifted.unwrap_or_else(|| raw_db_file.to_vec())
+                                    } else {
+                                        raw_db_file.to_vec()
+                                    };
+                                    if let Some(now_db) = write::stamp_of(opened.at) {
+                                        let cfg_prefix = bootstrap_prefix_for(
+                                            opened.locks.state.as_ref(),
+                                            None,
+                                            &db_file_owned,
+                                        );
+                                        let _ = sqlwrite::apply_deferred_mutation(
+                                            opened.locks.state.as_ref(),
+                                            &opened.disk,
+                                            &db_file_owned,
+                                            &closed_ids,
+                                            &now_db,
+                                            cfg_prefix.as_deref(),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -4429,7 +4775,7 @@ where
 #[partial]
 fn reopening<O>(it: Asked, start: &Path, reopen: O) -> u8
 where
-    O: Fn(&Date, bool, bool, &[u8], &Option<Vec<u8>>, &[Vec<u8>], &[u8]) -> Result<Reopened, usize> + Drop,
+    O: Fn(&Option<Vec<u8>>, &Date, bool, bool, &[u8], &Option<Vec<u8>>, &[Vec<u8>], &[u8]) -> Result<Reopened, usize> + Drop,
     requires reopens_any { (arguments : _) → O-Fn.pre reopen arguments }
 {
     let mut it = it;
@@ -4439,10 +4785,15 @@ where
         Err(status) => return status,
     };
     let actor = write::actor_of(bytes_of(&opened.actor));
+    let pfx = write::id_prefix_for(
+        opened.locks.state.as_ref(),
+        if !opened.disk.is_empty() { &opened.disk } else { &opened.text },
+    );
+    let pfx_opt = Some(pfx.clone());
     let tty = panels::tty_info(it.no_color);
     let is_rich = !it.json && !it.toon && !it.env_toon && !it.quiet && tty.is_rich;
     let structured = it.json || it.toon || is_rich;
-    match reopen(&opened.clock, it.no_db, structured, &actor, &it.closing.reason, &it.ids, &opened.text) {
+    match reopen(&pfx_opt, &opened.clock, it.no_db, structured, &actor, &it.closing.reason, &it.ids, &opened.text) {
         Ok(done) => {
             let out = if is_rich {
                 beads_rattle::panels::reopen_rich(tty.color_on, tty.width, &it.closing.reason, &done.out)
@@ -4454,7 +4805,7 @@ where
         Err(line) => {
             let wisp = line == 0
                 && it.no_db
-                && reopen(&opened.clock, false, structured, &actor, &it.closing.reason, &it.ids, &opened.text).is_ok();
+                && reopen(&pfx_opt, &opened.clock, false, structured, &actor, &it.closing.reason, &it.ids, &opened.text).is_ok();
             if line == 0 && !wisp && !opened.had_file && opened.text.is_empty() {
                 if let Some(missing) = it.ids.first() {
                     return jsonlerr::report_issue_not_found(opened.json_err, missing);
@@ -4470,6 +4821,7 @@ where
                     &it.closing.reason,
                     &it.ids,
                     &opened.text,
+                    &pfx,
                     wisp,
                     &opened.disk,
                 ) {
@@ -4590,6 +4942,22 @@ where
             return report_opened(&it, &opened, &e);
         }
     }
+    let Ok(wf_cap) = dbwrite::load_workflow_capacity() else {
+        return fail("error: invalid workflow.capacity in .beads/policy.yaml\n", 7);
+    };
+    if wf_cap.is_active() && !it.is_dry {
+        let create_st = match &it.new.status {
+            Some(st) => {
+                let l = lowered(st);
+                if is_same(&l, b"inprogress") { b"in_progress".to_vec() } else { l }
+            }
+            None => b"open".to_vec(),
+        };
+        let trans = vec![(b"<new>".to_vec(), None, create_st)];
+        if dbwrite::evaluate_capacity(&wf_cap, opened.locks.state.as_ref(), &opened.clock, &opened.text, &trans).is_err() {
+            return fail("error: create exceeds workflow.capacity limit\n", 7);
+        }
+    }
     if let Some(name) = it.unported {
         // DISC-024
         return fail(&format!("error: the port doesn't take {name} of br create\n"), 7);
@@ -4688,20 +5056,100 @@ where
             let out = if is_rich {
                 beads_rattle::panels::upgrade_semantic_plain(tty.color_on, &created.out)
             } else {
-                created.out
+                created.out.clone()
             };
+            let is_wisp_id = beads_rattle::text::contains(b"-wisp-", &created.id);
             if it.is_dry {
                 finished(&it, &mut opened, None, &[], &out)
-            } else if it.is_ephemeral && !it.no_db {
-                finished(&it, &mut opened, None, &created.id, &out)
-            } else if beads_rattle::text::contains(b"-wisp-", &created.id) && !it.no_db {
-                let locked_ok = if opened.plan.as_ref().is_some_and(|p| !p.has_disk) {
-                    write::takes_file_at(&mut opened.locks, it.lock_timeout.unwrap_or(30000), opened.jsonl.as_str())
+            } else if (it.is_ephemeral || is_wisp_id) && !it.no_db {
+                if is_wisp_id && !it.is_ephemeral && !it.no_flush {
+                    let locked_ok = if opened.plan.as_ref().is_some_and(|p| !p.has_disk) {
+                        write::takes_file_at(&mut opened.locks, it.lock_timeout.unwrap_or(30000), opened.jsonl.as_str())
+                    } else {
+                        write::file_locked_at(&mut opened.locks, it.lock_timeout.unwrap_or(30000), &opened.disk, opened.jsonl.as_str())
+                    };
+                    if !locked_ok {
+                        return fail(LOCKED, 7);
+                    }
+                }
+                let json_line: Option<Vec<u8>> = if structured && !it.new.silent {
+                    Some(created.out.clone())
                 } else {
-                    write::file_locked_at(&mut opened.locks, it.lock_timeout.unwrap_or(30000), &opened.disk, opened.jsonl.as_str())
+                    let json_new = Creation {
+                        title: it.new.title.clone(),
+                        kind: it.new.kind.clone(),
+                        level: it.new.level.clone(),
+                        status: it.new.status.clone(),
+                        texts: clone_named(&it.new.texts),
+                        minutes: it.new.minutes,
+                        labels: it.new.labels.clone(),
+                        parent: it.new.parent.clone(),
+                        needs: it.new.needs.clone(),
+                        slug: it.new.slug.clone(),
+                        actor: it.new.actor.clone(),
+                        prefix: it.new.prefix.clone(),
+                        repo: it.new.repo.clone(),
+                        place: it.new.place.clone(),
+                        silent: false,
+                    };
+                    let jres = if use_sized {
+                        let count = match beads_rattle::issues::read(&opened.text) {
+                            Ok(all) => beads_rattle::issues::kept(all).len() as u64,
+                            Err(_) => 0,
+                        };
+                        let size = beads_rattle::setup_more::optimal_hash_len(count, min_len, max_len, prob_p12);
+                        beads_rattle::create::issue_create_sized(&opened.clock, false, true, &json_new, &numbers, &create_text, size, max_len)
+                    } else {
+                        create(&opened.clock, false, true, &json_new, &numbers, &create_text)
+                    };
+                    jres.ok().map(|c| c.out)
                 };
-                if !locked_ok {
-                    return fail(LOCKED, 7);
+                if let (Some(jline), Some(now_db)) = (json_line, write::stamp_of(opened.at)) {
+                    let mut db_jsonl = opened.text.clone();
+                    if !db_jsonl.is_empty() && db_jsonl.last().copied() != Some(10) {
+                        db_jsonl.push(10);
+                    }
+                    db_jsonl.extend_from_slice(&jline);
+                    if db_jsonl.last().copied() != Some(10) {
+                        db_jsonl.push(10);
+                    }
+                    let cfg_prefix = bootstrap_prefix_for(
+                        opened.locks.state.as_ref(),
+                        bytes_of(&it.new.prefix),
+                        &db_jsonl,
+                    );
+                    let dep_order = created_dep_order(&it, &db_jsonl);
+                    let target_ids = vec![created.id.clone()];
+                    let path_upd = if it.new.place.is_empty() { None } else { Some(it.new.place.as_slice()) };
+                    let sync_shut = !it.no_flush && !write::open_sync_lock();
+                    if it.no_flush || sync_shut {
+                        let _ = sqlwrite::apply_deferred_mutation_with_paths_ordered(
+                            opened.locks.state.as_ref(),
+                            &opened.disk,
+                            &db_jsonl,
+                            &target_ids,
+                            &target_ids,
+                            path_upd,
+                            &created.id,
+                            &dep_order,
+                            true,
+                            &now_db,
+                            cfg_prefix.as_deref(),
+                        );
+                    } else {
+                        let _ = sqlwrite::apply_flushed_source_paths_ordered(
+                            opened.locks.state.as_ref(),
+                            &db_jsonl,
+                            &opened.disk,
+                            &target_ids,
+                            path_upd,
+                            &created.id,
+                            &dep_order,
+                            true,
+                            &now_db,
+                            cfg_prefix.as_deref(),
+                        );
+                    }
                 }
                 finished(&it, &mut opened, None, &created.id, &out)
             } else {
@@ -5336,9 +5784,9 @@ pub(crate) fn query_source(it: &Asked, allow_unclosed_tomb: bool) -> Result<(Vec
     let Some(rows) = store::saved_queries(&state) else {
         return Err(fail(UNSURE, 7));
     };
-    match store::merge::source_with_waits(&state, file.as_deref(), store::Use::Read, no_import, false, false, allow_unclosed_tomb) {
-        Some((Source::File(_), _, _, _)) => Ok((file.unwrap_or(Vec::new()), rows)),
-        Some((Source::Rows(text, _), _, _, _)) => Ok((text, rows)),
+    match store::merge::source_with_waits(&state, file.as_deref(), store::Use::Read, no_import, false, allow_unclosed_tomb, allow_unclosed_tomb) {
+        Some((Source::File(_), _, _, _, _)) => Ok((file.unwrap_or(Vec::new()), rows)),
+        Some((Source::Rows(text, _), _, _, _, _)) => Ok((text, rows)),
         None => {
             let shown_path = target.jsonl_path.to_string_lossy().into_owned();
             Err(doctordb::report_read_failure(UNSURE, name.as_str(), shown_path.as_str(), false, is_fixed, false, it.err_json))
@@ -5438,7 +5886,7 @@ where
     N: Fn(&Date, bool, bool, &Creation, &[u64], &[u8]) -> Result<Created, usize> + Drop,
     G: Fn(&Date, bool, bool, &[u8], &[u8], &[u8], &[u8], &Option<Vec<u8>>, &[u8]) -> Result<Updated, usize> + Drop,
     H: Fn(&Date, bool, bool, &[u8], &[u8], &Option<Vec<u8>>, &[u8]) -> Result<Updated, usize> + Drop,
-    O: Fn(&Date, bool, bool, &[u8], &Option<Vec<u8>>, &[Vec<u8>], &[u8]) -> Result<Reopened, usize> + Drop,
+    O: Fn(&Option<Vec<u8>>, &Date, bool, bool, &[u8], &Option<Vec<u8>>, &[Vec<u8>], &[u8]) -> Result<Reopened, usize> + Drop,
     requires readies_any { (arguments : _) → R-Fn.pre ready arguments }
     requires blocks_any { (arguments : _) → B-Fn.pre blocked arguments }
     requires shows_any { (arguments : _) → S-Fn.pre show arguments }
@@ -5488,6 +5936,186 @@ where
             return fail(SET_UP_OTHERWISE, 7);
         }
         if is_routed_read {
+            if command == Command::Show && it.db.is_none() && 1 < it.ids.len() {
+                match setup::route_groups(&it.ids) {
+                    Err(()) => return fail(RULED, 7),
+                    Ok(Some(groups)) => {
+                        let orig_cwd = match env::current_dir() {
+                            Ok(p) => p,
+                            Err(_) => target.start.clone(),
+                        };
+                        let mut slots: Vec<Option<Vec<u8>>> = vec![None; it.ids.len()];
+                        let mut err_code: Option<u8> = None;
+                        for (target_beads, group_items) in groups {
+                            let Some(parent) = target_beads.parent() else {
+                                err_code = Some(fail(RULED, 7));
+                                break;
+                            };
+                            if env::set_current_dir(parent).is_err() {
+                                err_code = Some(fail(RULED, 7));
+                                break;
+                            }
+                            let mut sub_target = dbpath::Target {
+                                start: target.start.clone(),
+                                has_cli_db: false,
+                                derived_from_cli: false,
+                                is_standard: true,
+                                db_spec: None,
+                                jsonl_path: PathBuf::from(setup::beads_path("issues.jsonl")),
+                                jsonl_dir: PathBuf::from(setup::beads_dir()),
+                                jsonl_valid: true,
+                            };
+                            dbpath::refresh_jsonl(&mut sub_target);
+                            let mut sub_no_db = it.no_db;
+                            let mut sub_no_import = it.no_import;
+                            let mut sub_no_flush = it.no_flush;
+                            let mut sub_lt = it.lock_timeout;
+                            if setup::apply_config_flags(&mut sub_no_db, &mut sub_no_import, &mut sub_no_flush, &mut sub_lt).is_err() {
+                                err_code = Some(fail(SET_UP_OTHERWISE, 7));
+                                break;
+                            }
+                            if !sub_target.jsonl_valid
+                                || setup::is_set_up_otherwise_db(setup::Kind::Show, false, false, Some(&sub_target.jsonl_dir))
+                                || setup::is_prefix_unusable()
+                            {
+                                err_code = Some(fail(SET_UP_OTHERWISE, 7));
+                                break;
+                            }
+                            if setup::is_ruled(false) {
+                                err_code = Some(fail(RULED, 7));
+                                break;
+                            }
+                            if store::is_shared() {
+                                err_code = Some(fail(SHUT, 7));
+                                break;
+                            }
+                            let db_name = if !sub_no_db {
+                                let Some(name) = dbpath::db_name_of(&sub_target) else {
+                                    err_code = Some(fail(SHUT, 7));
+                                    break;
+                                };
+                                if write::is_shut_to_a_read_at(name.as_str(), &sub_target.jsonl_path) {
+                                    err_code = Some(fail(SHUT, 7));
+                                    break;
+                                }
+                                Some(name)
+                            } else {
+                                None
+                            };
+                            let file = match dbpath::read_jsonl_for(&sub_target, false) {
+                                Ok(f) => f,
+                                Err(code) => {
+                                    err_code = Some(code);
+                                    break;
+                                }
+                            };
+                            let info = match db_name {
+                                Some(name) => match dbpath::source_named_for(
+                                    name.as_str(),
+                                    &sub_target.jsonl_path,
+                                    file.as_deref(),
+                                    store::Use::Show,
+                                    sub_no_import,
+                                    it.is_fixed && sub_no_flush,
+                                    false,
+                                    true,
+                                    true,
+                                ) {
+                                    Ok(i) => i,
+                                    Err(why) => {
+                                        err_code = Some(fail(why, 7));
+                                        break;
+                                    }
+                                },
+                                None => SourceInfo {
+                                    source: Source::File(Vec::new()),
+                                    waits: None,
+                                    show_fallback: false,
+                                    has_passing: false,
+                                    has_unclosed_tomb: false,
+                                    null_orig_ids: Vec::new(),
+                                    damaged: damaged_rest::DamagedRead::none(),
+                                },
+                            };
+                            let (sub_text, sub_own) = match info.source {
+                                Source::File(o) => (file.unwrap_or(Vec::new()), o),
+                                Source::Rows(t, o) => (t, o),
+                            };
+                            let sub_inh = setup::is_inherited_enabled();
+                            for (orig_idx, gid) in group_items {
+                                let one = vec![gid.clone()];
+                                let base = if sub_no_db {
+                                    beads_rattle::setup_more::show_no_db(&one, &sub_text)
+                                } else if info.show_fallback {
+                                    dbread::show_jsonl_fallback(&one, &sub_text)
+                                } else if info.has_passing {
+                                    dbread::show_all_rows(&sub_own, &sub_text, &one)
+                                } else {
+                                    show(&sub_own, &one, &sub_text)
+                                };
+                                match base {
+                                    Ok(o) => {
+                                        let stripped = if !info.null_orig_ids.is_empty() {
+                                            dbread::strip_null_orig_in_json(&o, &info.null_orig_ids)
+                                        } else {
+                                            o
+                                        };
+                                        let final_one = if sub_inh {
+                                            let rid = beads_rattle::edge_misc::resolve_in_text(&gid, &sub_text)
+                                                .unwrap_or_else(|| gid.clone());
+                                            splice_inherited_json(&stripped, &[rid], &sub_text)
+                                        } else {
+                                            stripped
+                                        };
+                                        if let Some(slot) = slots.get_mut(orig_idx) {
+                                            *slot = Some(final_one);
+                                        }
+                                    }
+                                    Err(0) => {
+                                        err_code = Some(fail("error: there is no such issue or status, or the question can't be answered. Ids have to be whole\n", 7));
+                                        break;
+                                    }
+                                    Err(line) => {
+                                        err_code = Some(fail(&format!("error: line {line} of {} is refused\n", sub_target.jsonl_path.display()), 7));
+                                        break;
+                                    }
+                                }
+                            }
+                            if err_code.is_some() {
+                                break;
+                            }
+                        }
+                        let _ = env::set_current_dir(&orig_cwd);
+                        if let Some(code) = err_code {
+                            return code;
+                        }
+                        if it.silent {
+                            return 0;
+                        }
+                        let mut out = Vec::new();
+                        out.push(91);
+                        for (i, slot) in slots.into_iter().enumerate() {
+                            if i > 0 {
+                                out.push(44);
+                            }
+                            let bytes = slot.unwrap_or(Vec::new());
+                            let inner = bytes.strip_prefix(b"[").unwrap_or(&bytes);
+                            let inner = inner.strip_suffix(b"]\n").or_else(|| inner.strip_suffix(b"]")).unwrap_or(inner);
+                            out.extend_from_slice(inner);
+                        }
+                        out.push(93);
+                        out.push(10);
+                        if it.toon {
+                            return toon::print(&out, it.stats);
+                        }
+                        return match io::stdout().write_all(&out) {
+                            Ok(()) => 0,
+                            Err(_) => 1,
+                        };
+                    }
+                    Ok(None) => {}
+                }
+            }
             match setup::switch_to_route(&it.ids) {
                 Ok(true) => dbpath::refresh_jsonl(&mut target),
                 Ok(false) => {}
@@ -5597,7 +6225,7 @@ where
     );
     let silent = it.silent;
     let show_ids_opt = if command == Command::Show { Some(it.ids.as_slice()) } else { None };
-    let (path, text, own, waits, show_fallback, has_passing, has_unclosed_tomb, damaged, disk_file, read_db_name) = if let Some(ref target) = target_opt {
+    let (path, text, own, waits, show_fallback, has_passing, has_unclosed_tomb, null_orig_ids, damaged, disk_file, read_db_name) = if let Some(ref target) = target_opt {
         if !target.jsonl_valid {
             return doctordb::report_setup_failure(
                 kind,
@@ -5613,7 +6241,7 @@ where
             return doctordb::report_ruled_failure(is_routed_read, RULED, it.err_json);
         }
         if it.no_db && command != Command::Show && !write::is_tmpdir_writable() {
-            return fail("error: temporary directory is not writable for --no-db\n", 7);
+            return doctordb::report_nodb_tmpdir_err(it.err_json);
         }
         let shown_path = target.jsonl_path.to_string_lossy().into_owned();
         if store::is_shared() {
@@ -5682,6 +6310,7 @@ where
                 show_fallback: false,
                 has_passing: false,
                 has_unclosed_tomb: false,
+                null_orig_ids: Vec::new(),
                 damaged: damaged_rest::DamagedRead::none(),
             },
         };
@@ -5690,22 +6319,41 @@ where
             Source::File(own) => (file.unwrap_or(Vec::new()), own),
             Source::Rows(text, own) => (text, own),
         };
-        (shown_path, text, own, info.waits, info.show_fallback, info.has_passing, info.has_unclosed_tomb, info.damaged, disk_copy, db_name)
+        (shown_path, text, own, info.waits, info.show_fallback, info.has_passing, info.has_unclosed_tomb, info.null_orig_ids, info.damaged, disk_copy, db_name)
     } else {
         let path = it.path.clone().unwrap_or(format!("{FOLDER}issues.jsonl"));
         let text = match fs::read(path.as_str()) {
             Ok(text) => text,
             Err(_) => return fail(&format!("error: cannot read {path}\n"), 3),
         };
-        (path, text, Vec::new(), None, false, false, false, damaged_rest::DamagedRead::none(), None, None)
+        (path, text, Vec::new(), None, false, false, false, Vec::new(), damaged_rest::DamagedRead::none(), None, None)
     };
     let active_db_name = match &target_opt {
         Some(t) => dbpath::db_name_of(t).unwrap_or_else(|| "beads.db".to_string()),
         None => setup::database_name().unwrap_or_else(|| "beads.db".to_string()),
     };
+    let show_default_prefix = if command == Command::Show {
+        setup::resolved_prefix(
+            if in_folder && !it.no_db { read_db_name.as_deref() } else { None },
+            disk_file.as_deref().or(Some(text.as_slice())),
+        )
+    } else {
+        b"br".to_vec()
+    };
+    let show_resolved_ids = if command == Command::Show {
+        dbread::resolve_show_ids(
+            &it.ids,
+            &text,
+            it.no_db || has_passing || has_unclosed_tomb,
+            it.no_db,
+            &show_default_prefix,
+        )
+    } else {
+        Vec::new()
+    };
     if command == Command::Show {
-        for id in it.ids.iter() {
-            let resolved = beads_rattle::edge_misc::resolve_in_text(id, &text).unwrap_or_else(|| lowered(id));
+        for (id, resolved_raw) in it.ids.iter().zip(show_resolved_ids.iter()) {
+            let resolved = lowered(resolved_raw);
             if let Some(ref seek) = damaged.issues_seek {
                 if !matches!(seek.seek_id(&resolved), Some(damaged_rest::TableSeek::Found(_))) {
                     // br resolves a partial id before it reads the issue: slice 54's ambiguity comes before slice 44's divergence
@@ -5728,7 +6376,7 @@ where
                     );
                 }
             }
-            if damaged.show_labels_broken_ids.contains(&lowered(&resolved)) {
+            if damaged.show_labels_broken_ids.contains(&resolved) {
                 return doctordb::report_read_failure(
                     UNSURE,
                     active_db_name.as_str(),
@@ -5790,22 +6438,31 @@ where
             None => blocked(it.limit.unwrap_or(50), &text),
         },
         Command::Show => {
+            let ext_projs = if in_folder { setup::external_projects() } else { Vec::new() };
             let base = if it.no_db {
-                beads_rattle::setup_more::show_no_db(&it.ids, &text)
+                dbread::show_no_db_json(&it.ids, &text, &show_default_prefix)
             } else if show_fallback {
-                dbread::show_jsonl_fallback(&it.ids, &text)
+                dbread::show_jsonl_fallback_with_prefix(&it.ids, &text, &show_default_prefix)
             } else if has_passing || has_unclosed_tomb {
-                dbread::show_all_rows(&own, &text, &it.ids)
+                dbread::show_all_rows_with_prefix(&own, &text, &it.ids, &show_default_prefix)
             } else {
-                show(&own, &it.ids, &text)
+                show(&own, &show_resolved_ids, &text)
+            };
+            let enriched = match base {
+                Ok(mut out) => {
+                    out = dbread::apply_external_projects_to_show_json(&out, &ext_projs);
+                    out = dbread::apply_policy_rollup_to_show_json(&out, &pol.statuses);
+                    Ok(out)
+                }
+                Err(e) => Err(e),
             };
             if in_folder && setup::is_inherited_enabled() {
-                match base {
-                    Ok(out) => beads_rattle::envkeys::show_json_with_inherited(&it.ids, &text, &out),
+                match enriched {
+                    Ok(out) => beads_rattle::envkeys::show_json_with_inherited(&show_resolved_ids, &text, &out),
                     Err(e) => Err(e),
                 }
             } else {
-                base
+                enriched
             }
         }
         Command::List => {
@@ -5870,6 +6527,9 @@ where
                     out = damaged_rest::patch_json_labels(out, ov);
                 }
             }
+            if !null_orig_ids.is_empty() && matches!(command, Command::List | Command::Ready | Command::Blocked | Command::Show | Command::Search) {
+                out = dbread::strip_null_orig_in_json(&out, &null_orig_ids);
+            }
             Ok(out)
         }
         Err(e) => Err(e),
@@ -5895,7 +6555,17 @@ where
             Err(_) => 1,
         },
         // DISC-001
-        Err(0) => report_run_err0(&it, command, show_fallback, active_db_name.as_str(), path.as_str(), disk_file.as_deref(), &text),
+        Err(0) => report_run_err0(
+            &it,
+            command,
+            show_fallback,
+            active_db_name.as_str(),
+            path.as_str(),
+            disk_file.as_deref(),
+            &text,
+            has_passing || has_unclosed_tomb,
+            &show_default_prefix,
+        ),
         Err(line) => jsonlerr::report_read_jsonl_err(found, path.as_str(), &text, it.no_db, in_folder, line),
     }
 }

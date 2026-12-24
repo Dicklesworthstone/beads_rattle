@@ -594,52 +594,34 @@ fn ensure_doctor_in_gitignore(repo_root: &Path) -> bool {
     f.write_all(b"# br doctor per-run artifacts\n.doctor/\n").is_ok()
 }
 
+/// Shared WP1 refuse gates (schema downgrade + recovery fingerprints on both live/dry-run,
+/// plus `sync.merge_pending` on live runs only) for `--repair` and `--repair-indexes`.
 #[unconfined]
 #[partial]
-pub fn run_doctor_repair(
-    is_json: bool,
-    err_json: bool,
-    is_quiet: bool,
+pub(crate) fn check_refuse_gates(
+    beads_dir: &Path,
+    db_path: &Path,
+    op: &str,
     dry_run: bool,
-    asked_now: Option<write::Moment>,
-    cli_db: Option<&Path>,
+    is_json: bool,
 ) -> Option<u8> {
-    let Some((beads_dir, _db_name, db_path, _ws_lock, _db_lock)) =
-        examining::prepare_for_migrate_plan(asked_now, cli_db)
-    else {
-        // Distinguish missing workspace (exit 66) from broken config/metadata.
-        if !examining::has_workspace_with_db(cli_db) {
-            let input = beads_rattle::examining::ReportInput {
-                is_json,
-                is_quiet,
-                is_quick: false,
-                no_workspace: true,
-                engine: None,
-                file_anomalies: Vec::new(),
-                checks: Vec::new(),
-            };
-            let ans = beads_rattle::examining::doctor_report(&input);
-            return Some(write_out_status(&ans.text, ans.status));
-        }
-        return Some(fail(DISC_069, 7));
-    };
-
     // Gate 1: schema_version_downgrade (both live and --dry-run)
-    if let Some(on_disk) = read_hdr_user_version(&db_path) {
+    if let Some(on_disk) = read_hdr_user_version(db_path) {
         if on_disk > 19 {
             if is_json {
-                let out = refuse_schema_downgrade_json(path_str(&db_path).as_bytes(), u64::from(on_disk), 19);
+                let out = refuse_schema_downgrade_json(path_str(db_path).as_bytes(), u64::from(on_disk), 19);
                 return Some(write_out_status(&out, 4));
             }
+            // br's emit_refused_unsafe: "Refusing {operation}: {reason} (gate={gate})", exit 4 (join-40's text for --repair).
             let msg = format!(
-                "Error: Refusing --repair: doctor: database schema_version={on_disk} > binary schema_version=19 (running an older br against a newer db is unsafe; upgrade br first) (gate=schema_version_downgrade)\n"
+                "Error: Refusing {op}: doctor: database schema_version={on_disk} > binary schema_version=19 (running an older br against a newer db is unsafe; upgrade br first) (gate=schema_version_downgrade)\n"
             );
             return Some(fail(msg.as_str(), 4));
         }
     }
 
     // Gate 2: recovery_fingerprint_integrity (both live and --dry-run)
-    let rec_dir = recovery_dir_for_db(&beads_dir, &db_path);
+    let rec_dir = recovery_dir_for_db(beads_dir, db_path);
     if rec_dir.exists() {
         let mut mismatches: Vec<FpMismatch> = Vec::new();
         if scan_fingerprints_dir(&rec_dir, &mut mismatches).is_err() {
@@ -650,8 +632,9 @@ pub fn run_doctor_repair(
                 let out = refuse_fp_integrity_json(path_str(&rec_dir).as_bytes(), &mismatches);
                 return Some(write_out_status(&out, 4));
             }
+            // br's reason says "refusing --repair" whatever the operation (refuse_gates.rs).
             let msg = format!(
-                "Error: Refusing --repair: doctor: {} recovery backup(s) diverged from recorded fingerprints; refusing --repair (gate=recovery_fingerprint_integrity)\n",
+                "Error: Refusing {op}: doctor: {} recovery backup(s) diverged from recorded fingerprints; refusing --repair (gate=recovery_fingerprint_integrity)\n",
                 mismatches.len()
             );
             return Some(fail(msg.as_str(), 4));
@@ -660,20 +643,103 @@ pub fn run_doctor_repair(
 
     // Gate 3: sync.merge_pending (live only, i.e., !dry_run)
     if !dry_run {
-        if let Some((reason, ev_inner)) = mutation_merge_pending_refusal(&db_path) {
+        if let Some((reason, ev_inner)) = mutation_merge_pending_refusal(db_path) {
             if is_json {
                 let out = refuse_merge_pending_json(reason.as_bytes(), ev_inner.as_bytes());
                 return Some(write_out_status(&out, 4));
             }
-            let msg = format!("Error: Refusing --repair: {reason} (gate=sync.merge_pending)\n");
+            let msg = format!("Error: Refusing {op}: {reason} (gate=sync.merge_pending)\n");
             return Some(fail(msg.as_str(), 4));
         }
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+fn json_str_list(items: &[String]) -> String {
+    let mut out = String::from("[");
+    let mut first = true;
+    for s in items {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(&json_str(s));
+    }
+    out.push(']');
+    out
+}
+
+#[unconfined]
+#[partial]
+pub fn run_doctor_repair(
+    is_json: bool,
+    err_json: bool,
+    is_quiet: bool,
+    dry_run: bool,
+    no_db_flag: bool,
+    allow_repeated_repair: bool,
+    asked_now: Option<write::Moment>,
+    cli_db: Option<&Path>,
+) -> Option<u8> {
+    // Slice 76's prelude (prepare_for_doctor_mutation) and gates (check_refuse_gates, shared with --repair-indexes), with join-40's
+    // Option<u8> and br's texts at exit 4 (join-42).
+    let (beads_dir, _db_name, db_path, _ws_lock, _db_lock) =
+        match examining::prepare_for_doctor_mutation(asked_now, cli_db, "--repair", is_json, is_quiet) {
+            Ok(v) => v,
+            Err(code) => return Some(code),
+        };
+
+    if let Some(code) = check_refuse_gates(&beads_dir, &db_path, "--repair", dry_run, is_json) {
+        return Some(code);
     }
 
     // Gate 4: preservation failure marker (text mode renders flat doctor report in examining::run_flat first)
     if has_preservation_marker(&beads_dir, &db_path) {
         if !is_json {
             return None;
+        }
+        if let Ok(pr) = examining::build_repair_preservation_report(no_db_flag, asked_now, cli_db) {
+            if !pr.markers.is_empty() && (pr.no_db || !allow_repeated_repair) {
+                let reason = if pr.no_db {
+                    "Cannot verify previous repair preservation in --no-db (JSONL-only) mode. Database-mode verification is required after reviewing the retained recovery evidence; --allow-repeated-repair cannot waive this requirement.".to_string()
+                } else {
+                    let first_m = match pr.markers.first() {
+                        Some(s) => s.as_str(),
+                        None => "",
+                    };
+                    format!(
+                        "Cannot repair: previous JSONL rebuild verification failed: prior failed recovery evidence remains at '{}' among {} preserved database-family artifact(s). Inspect and preserve the recovery evidence before rerunning with --allow-repeated-repair.",
+                        first_m,
+                        pr.artifact_count
+                    )
+                };
+                let marker_json = match pr.markers.first() {
+                    Some(m) => json_str(m),
+                    None => "null".to_string(),
+                };
+                let reason_json = json_str(&reason);
+                let mut out: Vec<u8> = Vec::new();
+                out.extend_from_slice(b"{\"ok\":false,\"exit_code\":4,\"code\":\"refused_unsafe\",\"report\":");
+                out.extend_from_slice(&pr.report_json);
+                out.extend_from_slice(b",\"post_repair\":");
+                out.extend_from_slice(&pr.report_json);
+                out.extend_from_slice(b",\"repaired\":false,\"database_verified\":");
+                out.extend_from_slice(if pr.db_verified { b"true" } else { b"false" });
+                out.extend_from_slice(b",\"preservation_verified\":false,\"verified\":false,\"dirty_preservation_warnings\":");
+                out.extend_from_slice(json_str_list(&pr.dirty_warnings).as_bytes());
+                out.extend_from_slice(b",\"history_preservation_warnings\":");
+                out.extend_from_slice(json_str_list(&pr.history_warnings).as_bytes());
+                out.extend_from_slice(b",\"recovery_audit\":{\"phase\":\"doctor.jsonl_rebuild\",\"action\":\"jsonl_rebuild\",\"outcome\":\"refused\",\"reason\":");
+                out.extend_from_slice(reason_json.as_bytes());
+                out.extend_from_slice(b"},\"recovery_failure_marker\":");
+                out.extend_from_slice(marker_json.as_bytes());
+                out.extend_from_slice(b",\"message\":");
+                out.extend_from_slice(reason_json.as_bytes());
+                out.extend_from_slice(b"}\n");
+                return Some(write_out_status(&out, 4));
+            }
         }
         return Some(fail(DISC_069, 7));
     }

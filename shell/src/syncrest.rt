@@ -4,12 +4,12 @@
 
 use crate::{brerror, dbpath, doctordb, jsonlerr, setup, sqlwrite, store, write};
 use crate::{fail, file_there, LOCKED, RULED, SET_UP_OTHERWISE, SHUT, UNSURE};
-use beads_rattle::answer::push_quoted;
+use beads_rattle::answer::{push_number, push_quoted};
 use beads_rattle::dates::{date, is_earlier};
-use beads_rattle::dbwrite::{import_full_answer, import_recovery_answer};
+use beads_rattle::dbwrite::{import_full_answer_ex, import_recovery_answer, PrefixRename};
 use beads_rattle::fields::{find, flag_in};
 use beads_rattle::importing::{import_current, reconcile_seeds};
-use beads_rattle::issues::kept;
+use beads_rattle::issues::{is_terminal, kept};
 use beads_rattle::json::parts_of;
 use beads_rattle::record::parts_of_line;
 use beads_rattle::sync::has_mark;
@@ -18,7 +18,7 @@ use beads_rattle::syncrest::{
     merge_full_answer, merge_one, migrate_answer, reconcile_json, salvage_backup_meta, salvage_lines,
     witness_json, witness_text, IdCollisionRec, MergeEntry, WitnessChunk,
 };
-use beads_rattle::text::{is_same, lowered};
+use beads_rattle::text::{is_same, lowered, starts};
 use beads_rattle::{Date, Named, Part, Token};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -228,8 +228,8 @@ fn format_date_field(d: &Date) -> Vec<u8> {
 pub fn run_import_skip_invalid(
     use_json: bool,
     quiet: bool,
-    no_db: bool,
-    wait: u64,
+    mut no_db: bool,
+    mut wait: u64,
     asked_now: Option<write::Moment>,
     db_arg: Option<&Path>,
 ) -> u8 {
@@ -239,6 +239,16 @@ pub fn run_import_skip_invalid(
     };
     if !target.is_standard {
         return fail(SET_UP_OTHERWISE, 7);
+    }
+    let mut cfg_no_import = false;
+    let mut cfg_no_flush = false;
+    let mut cfg_wait = Some(wait);
+    if setup::apply_config_flags(&mut no_db, &mut cfg_no_import, &mut cfg_no_flush, &mut cfg_wait).is_err() {
+        // br's own error for a config it can't read (YAML error, exit 8), as before slice 62's check (join-42)
+        return doctordb::report_sync_setup_err(SET_UP_OTHERWISE, no_db, ".beads/issues.jsonl", err_json);
+    }
+    if let Some(w) = cfg_wait {
+        wait = w;
     }
     if setup::is_unloadable_db(setup::Kind::Write, target.has_cli_db, target.derived_from_cli, None) {
         return doctordb::report_sync_setup_err(SET_UP_OTHERWISE, no_db, ".beads/issues.jsonl", err_json);
@@ -418,113 +428,31 @@ pub fn run_import_skip_invalid(
         return write_out(&import_recovery_answer(use_json, quiet, created));
     };
 
-    // Case 2: Existing DB -> incremental import + count preserved DB records missing from recovered JSONL
+    // Case 2: Existing DB -> direct incremental import + count preserved DB records missing from recovered JSONL
     let mut db = if !store::is_replaced(state) && state.olds.is_none() && !state.is_empty_db {
         sqlwrite::db_from_state(state)
     } else {
         sqlwrite::db_empty()
     };
-    let mut existing_by_id: HashMap<Vec<u8>, (Date, bool, Vec<u8>)> = HashMap::new();
-    let mut existing_by_ref: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
-    let mut existing_by_hash: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
-    let mut exportable_db_ids: HashSet<Vec<u8>> = HashSet::new();
-    for r in sqlwrite::db_rows(&db, "issues").iter() {
-        let Some(id) = store::text_of(&r.values, 0) else { continue; };
-        if sqlwrite::is_row_exportable(&r.values, at.seconds, None) == Some(true) {
-            exportable_db_ids.insert(id.to_vec());
-        }
-        let is_tomb = store::text_of(&r.values, 7) == Some(b"tombstone".as_slice());
-        let upd_raw = store::text_of(&r.values, 15).unwrap_or(b"");
-        let upd = match store::date_shown(&store::date_written(upd_raw)).and_then(|s| date(&s)) {
-            Some(d) => d,
-            None => continue,
-        };
-        let chash = store::text_of(&r.values, 1).unwrap_or(b"").to_vec();
-        existing_by_id.insert(id.to_vec(), (upd, is_tomb, chash.clone()));
-        if let Some(ext) = store::text_of(&r.values, 21) {
-            if !ext.is_empty() {
-                existing_by_ref.insert(ext.to_vec(), id.to_vec());
-            }
-        }
-        if !is_tomb && !chash.is_empty() {
-            existing_by_hash.insert(chash, id.to_vec());
-        }
-    }
-
-    let (mut created, mut updated, mut skipped, mut tomb_skipped) = (0u64, 0u64, 0u64, 0u64);
-    let mut covered_ids: HashSet<Vec<u8>> = HashSet::new();
-    let mut idx = 0usize;
-    for it in all.iter() {
-        let seed_hash = match seeds.get(idx) {
-            Some(s) => write::sha256(s),
-            None => Vec::new(),
-        };
-        idx = idx.wrapping_add(1);
-        if it.wisp {
-            skipped = skipped.saturating_add(1);
-            continue;
-        }
-        let matched_id = if !it.external.is_empty() && existing_by_ref.contains_key(&it.external) {
-            existing_by_ref.get(&it.external).cloned()
-        } else if existing_by_id.contains_key(&it.id) {
-            Some(it.id.clone())
-        } else if !seed_hash.is_empty() && existing_by_hash.contains_key(&seed_hash) {
-            existing_by_hash.get(&seed_hash).cloned()
-        } else {
-            None
-        };
-        if let Some(mid) = &matched_id {
-            covered_ids.insert(mid.clone());
-        } else {
-            covered_ids.insert(it.id.clone());
-        }
-        match matched_id.and_then(|mid| existing_by_id.get(&mid)) {
-            None => created = created.saturating_add(1),
-            Some((_, true, _)) => {
-                if is_same(&it.status, b"tombstone") {
-                    skipped = skipped.saturating_add(1);
-                } else {
-                    tomb_skipped = tomb_skipped.saturating_add(1);
-                }
-            }
-            Some((db_upd, false, _)) => {
-                if is_earlier(db_upd, &it.updated) {
-                    updated = updated.saturating_add(1);
-                } else {
-                    skipped = skipped.saturating_add(1);
-                }
-            }
-        }
-    }
-    let mut db_export = 0u64;
-    for eid in exportable_db_ids.iter() {
-        if !covered_ids.contains(eid) {
-            db_export = db_export.saturating_add(1);
-        }
-    }
-    let needs_flush = did_salvage && db_export > 0;
-
-    let merged_src = match store::merge::source(state, Some(&work_text), store::Use::Read, false) {
-        Some(store::merge::Source::Rows(rows_jsonl, _)) => rows_jsonl,
-        _ => work_text.clone(),
+    let retention = setup::retention_days();
+    let imp = match apply_direct_db_import(
+        &mut db,
+        &work_text,
+        &now_db,
+        at.seconds,
+        cfg_prefix.as_deref(),
+        retention,
+        false,
+        false,
+        None,
+        true,
+    ) {
+        Ok(res) => res,
+        Err(msg) => return fail(msg, 7),
     };
-    let old_events = sqlwrite::db_rows(&db, "events").to_vec();
-    let old_gates = sqlwrite::db_rows(&db, "gate_results").to_vec();
-    let old_ghist = sqlwrite::db_rows(&db, "gate_result_history").to_vec();
-    let old_cexs = sqlwrite::db_rows(&db, "capacity_exemptions").to_vec();
-    let old_chist = sqlwrite::db_rows(&db, "capacity_exemption_history").to_vec();
-    let old_cfg = sqlwrite::db_rows(&db, "config").to_vec();
-    let _ = sqlwrite::populate_from_jsonl(&mut db, &merged_src, &now_db, cfg_prefix.as_deref(), false);
-    sqlwrite::db_set_rows(&mut db, "events", old_events);
-    sqlwrite::db_set_rows(&mut db, "gate_results", old_gates);
-    sqlwrite::db_set_rows(&mut db, "gate_result_history", old_ghist);
-    sqlwrite::db_set_rows(&mut db, "capacity_exemptions", old_cexs);
-    sqlwrite::db_set_rows(&mut db, "capacity_exemption_history", old_chist);
-    if !old_cfg.is_empty() {
-        sqlwrite::db_set_rows(&mut db, "config", old_cfg);
-    }
-    sqlwrite::db_set_metadata(&mut db, b"jsonl_content_hash", &store::file_hash(&work_text));
-    sqlwrite::db_set_metadata(&mut db, b"last_import_time", &now_db);
+    let (created, updated, skipped, tomb_skipped) = (imp.created, imp.updated, imp.skipped, imp.tombstone_skipped);
+    let db_export = imp.db_only;
+    let needs_flush = did_salvage && db_export > 0;
     if needs_flush {
         sqlwrite::db_set_metadata(&mut db, b"needs_flush", b"true");
     }
@@ -547,7 +475,7 @@ pub fn run_import_skip_invalid(
         );
         return write_out(&out);
     }
-    write_out(&import_full_answer(use_json, quiet, created, updated, skipped, tomb_skipped, &[]))
+    write_out(&import_full_answer_ex(use_json, quiet, created, updated, skipped, tomb_skipped, imp.exact_dup_comments, &[]))
 }
 
 // ---- S59.3: `sync --flush-only [--force] --manifest`
@@ -606,8 +534,8 @@ pub fn finish_manifest_export(
 #[partial]
 pub fn run_reconcile_json_mode(
     dry_run: bool,
-    no_db: bool,
-    wait: u64,
+    mut no_db: bool,
+    mut wait: u64,
     asked_now: Option<write::Moment>,
     db_arg: Option<&Path>,
 ) -> u8 {
@@ -617,6 +545,16 @@ pub fn run_reconcile_json_mode(
     };
     if !target.is_standard {
         return fail(SET_UP_OTHERWISE, 7);
+    }
+    let mut cfg_no_import = false;
+    let mut cfg_no_flush = false;
+    let mut cfg_wait = Some(wait);
+    if setup::apply_config_flags(&mut no_db, &mut cfg_no_import, &mut cfg_no_flush, &mut cfg_wait).is_err() {
+        // br's own error for a config it can't read (YAML error, exit 8), as before slice 62's check (join-42)
+        return doctordb::report_sync_setup_err(SET_UP_OTHERWISE, no_db, ".beads/issues.jsonl", err_json);
+    }
+    if let Some(w) = cfg_wait {
+        wait = w;
     }
     let kind = if dry_run { setup::Kind::Show } else { setup::Kind::Write };
     if !dry_run && setup::is_unloadable_db(setup::Kind::Write, target.has_cli_db, target.derived_from_cli, None) {
@@ -826,15 +764,17 @@ pub fn run_reconcile_json_mode(
     } else {
         rows.len() as u64
     };
-    let needs_flush = older > 0 || db_only > 0;
-    let export_hashes = created.saturating_add(updated).saturating_add(equal).saturating_add(tomb);
+    let at = write::now(asked_now);
+    let state_opt = _locks.as_ref().and_then(|l| l.state.as_ref());
+    let mut uncertified_local_wins = older;
+    let mut export_hashes = created.saturating_add(updated).saturating_add(equal).saturating_add(tomb);
+    let mut orphan_deps = 0u64;
+    let mut needs_flush = older > 0 || db_only > 0;
 
-    if !dry_run && !no_db {
-        let at = write::now(asked_now);
+    if !dry_run {
         let Some(now_db) = write::stamp_of(at) else {
             return fail("error: the clock doesn't give a date\n", 7);
         };
-        let state_opt = _locks.as_ref().and_then(|l| l.state.as_ref());
         let cfg_prefix = match write::prefix(state_opt) {
             Ok(p) => p,
             Err(()) => None,
@@ -843,26 +783,41 @@ pub fn run_reconcile_json_mode(
             Some(st) if !store::is_replaced(st) && st.olds.is_none() && !st.is_empty_db => sqlwrite::db_from_state(st),
             _ => sqlwrite::db_empty(),
         };
-        if created > 0 || updated > 0 || from_file {
-            let merged_src = match state_opt.and_then(|st| store::merge::source(st, Some(&text), store::Use::Read, false)) {
-                Some(store::merge::Source::Rows(rows_jsonl, _)) => rows_jsonl,
-                _ => text.clone(),
-            };
-            let old_events = sqlwrite::db_rows(&db, "events").to_vec();
-            let old_cfg = sqlwrite::db_rows(&db, "config").to_vec();
-            let _ = sqlwrite::populate_from_jsonl(&mut db, &merged_src, &now_db, cfg_prefix.as_deref(), false);
-            sqlwrite::db_set_rows(&mut db, "events", old_events);
-            if !old_cfg.is_empty() {
-                sqlwrite::db_set_rows(&mut db, "config", old_cfg);
+        if !no_db {
+            if from_file {
+                let _ = sqlwrite::populate_from_jsonl(&mut db, &text, &now_db, cfg_prefix.as_deref(), false);
+                uncertified_local_wins = 0;
+                needs_flush = false;
+                export_hashes = created.saturating_add(updated).saturating_add(equal).saturating_add(tomb);
+            } else {
+                let imp = match apply_direct_db_import(
+                    &mut db,
+                    &text,
+                    &now_db,
+                    at.seconds,
+                    cfg_prefix.as_deref(),
+                    None,
+                    true,
+                    false,
+                    None,
+                    false,
+                ) {
+                    Ok(res) => res,
+                    Err(msg) => return fail(msg, 7),
+                };
+                uncertified_local_wins = imp.uncertified_local_wins;
+                export_hashes = imp.export_hashes_recorded;
+                orphan_deps = imp.orphan_deps_cleaned;
+                needs_flush = uncertified_local_wins > 0 || db_only > 0;
             }
-        }
-        sqlwrite::db_set_metadata(&mut db, b"jsonl_content_hash", &fhash);
-        sqlwrite::db_set_metadata(&mut db, b"last_import_time", &now_db);
-        if needs_flush {
-            sqlwrite::db_set_metadata(&mut db, b"needs_flush", b"true");
-        }
-        if !sqlwrite::db_save(&mut db, "beads.db") {
-            return fail("error: failed to write .beads/beads.db\n", 7);
+            sqlwrite::db_set_metadata(&mut db, b"jsonl_content_hash", &fhash);
+            sqlwrite::db_set_metadata(&mut db, b"last_import_time", &now_db);
+            if needs_flush {
+                sqlwrite::db_set_metadata(&mut db, b"needs_flush", b"true");
+            }
+            if !sqlwrite::db_save(&mut db, "beads.db") {
+                return fail("error: failed to write .beads/beads.db\n", 7);
+            }
         }
     }
 
@@ -893,8 +848,8 @@ pub fn run_reconcile_json_mode(
         events,
         events,
         export_hashes,
-        older,
-        0,
+        uncertified_local_wins,
+        orphan_deps,
         0,
         0,
         needs_flush,
@@ -1083,7 +1038,12 @@ pub fn run_witness(
             return fail("error: beads.base.jsonl must be a regular file\n", 7);
         }
         match fs::read(".beads/beads.base.jsonl") {
-            Ok(b) => base_bytes = Some(b),
+            Ok(b) => {
+                if has_mark(&b) {
+                    return fail("error: .beads/beads.base.jsonl contains conflict markers\n", 7);
+                }
+                base_bytes = Some(b);
+            }
             Err(e) => return brerror::report(&brerror::io_error(e.to_string().as_bytes()), err_json, false),
         }
     }
@@ -1160,69 +1120,72 @@ pub fn run_witness(
 // ---- Rich JSONL issue model for 3-way merge, migrate, and additive reconcile
 
 #[derive(Clone, Drop)]
-struct MergeComment {
-    id: i64,
-    issue_id: Vec<u8>,
-    author: Vec<u8>,
-    text: Vec<u8>,
-    created_at: Date,
-    created_raw: Vec<u8>,
+pub(crate) struct MergeComment {
+    pub(crate) id: i64,
+    pub(crate) issue_id: Vec<u8>,
+    pub(crate) author: Vec<u8>,
+    pub(crate) text: Vec<u8>,
+    pub(crate) created_at: Date,
+    pub(crate) created_raw: Vec<u8>,
 }
 
 #[derive(Clone, Drop)]
-struct MergeDep {
-    issue_id: Vec<u8>,
-    depends_on_id: Vec<u8>,
-    dep_type: Vec<u8>,
-    created_at: Date,
-    created_raw: Vec<u8>,
-    created_by: Option<Vec<u8>>,
-    metadata: Option<Vec<u8>>,
-    thread_id: Option<Vec<u8>>,
+pub(crate) struct MergeDep {
+    pub(crate) issue_id: Vec<u8>,
+    pub(crate) depends_on_id: Vec<u8>,
+    pub(crate) dep_type: Vec<u8>,
+    pub(crate) created_at: Date,
+    pub(crate) created_raw: Vec<u8>,
+    pub(crate) created_by: Option<Vec<u8>>,
+    pub(crate) metadata: Option<Vec<u8>>,
+    pub(crate) thread_id: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Drop)]
-struct RichIssue {
-    id: Vec<u8>,
-    title: Vec<u8>,
-    description: Option<Vec<u8>>,
-    design: Option<Vec<u8>>,
-    acceptance_criteria: Option<Vec<u8>>,
-    prerequisites: Option<Vec<u8>>,
-    notes: Option<Vec<u8>>,
-    status: Vec<u8>,
-    priority: u64,
-    issue_type: Vec<u8>,
-    assignee: Option<Vec<u8>>,
-    owner: Option<Vec<u8>>,
-    estimated_minutes: Option<i64>,
-    created_at: Date,
-    created_by: Option<Vec<u8>>,
-    updated_at: Date,
-    closed_at: Option<Vec<u8>>,
-    close_reason: Option<Vec<u8>>,
-    closed_by_session: Option<Vec<u8>>,
-    due_at: Option<Vec<u8>>,
-    defer_until: Option<Vec<u8>>,
-    external_ref: Option<Vec<u8>>,
-    source_system: Option<Vec<u8>>,
-    source_repo: Option<Vec<u8>>,
-    deleted_at: Option<Vec<u8>>,
-    deleted_by: Option<Vec<u8>>,
-    delete_reason: Option<Vec<u8>>,
-    original_type: Option<Vec<u8>>,
-    compaction_level: u64,
-    compacted_at: Option<Vec<u8>>,
-    compacted_at_commit: Option<Vec<u8>>,
-    original_size: Option<i64>,
-    sender: Option<Vec<u8>>,
-    ephemeral: bool,
-    pinned: bool,
-    is_template: bool,
-    agent_context: Option<Vec<u8>>,
-    labels: Vec<Vec<u8>>,
-    dependencies: Vec<MergeDep>,
-    comments: Vec<MergeComment>,
+pub(crate) struct RichIssue {
+    pub(crate) id: Vec<u8>,
+    pub(crate) title: Vec<u8>,
+    pub(crate) description: Option<Vec<u8>>,
+    pub(crate) design: Option<Vec<u8>>,
+    pub(crate) acceptance_criteria: Option<Vec<u8>>,
+    pub(crate) prerequisites: Option<Vec<u8>>,
+    pub(crate) notes: Option<Vec<u8>>,
+    pub(crate) status: Vec<u8>,
+    pub(crate) priority: u64,
+    pub(crate) issue_type: Vec<u8>,
+    pub(crate) assignee: Option<Vec<u8>>,
+    pub(crate) owner: Option<Vec<u8>>,
+    pub(crate) estimated_minutes: Option<i64>,
+    pub(crate) created_at: Date,
+    pub(crate) created_by: Option<Vec<u8>>,
+    pub(crate) updated_at: Date,
+    pub(crate) closed_at: Option<Vec<u8>>,
+    pub(crate) close_reason: Option<Vec<u8>>,
+    pub(crate) closed_by_session: Option<Vec<u8>>,
+    pub(crate) bypassed_policy: bool,
+    pub(crate) bypass_reason: Option<Vec<u8>>,
+    pub(crate) policy_gates_fired: Option<Vec<u8>>,
+    pub(crate) due_at: Option<Vec<u8>>,
+    pub(crate) defer_until: Option<Vec<u8>>,
+    pub(crate) external_ref: Option<Vec<u8>>,
+    pub(crate) source_system: Option<Vec<u8>>,
+    pub(crate) source_repo: Option<Vec<u8>>,
+    pub(crate) deleted_at: Option<Vec<u8>>,
+    pub(crate) deleted_by: Option<Vec<u8>>,
+    pub(crate) delete_reason: Option<Vec<u8>>,
+    pub(crate) original_type: Option<Vec<u8>>,
+    pub(crate) compaction_level: u64,
+    pub(crate) compacted_at: Option<Vec<u8>>,
+    pub(crate) compacted_at_commit: Option<Vec<u8>>,
+    pub(crate) original_size: Option<i64>,
+    pub(crate) sender: Option<Vec<u8>>,
+    pub(crate) ephemeral: bool,
+    pub(crate) pinned: bool,
+    pub(crate) is_template: bool,
+    pub(crate) agent_context: Option<Vec<u8>>,
+    pub(crate) labels: Vec<Vec<u8>>,
+    pub(crate) dependencies: Vec<MergeDep>,
+    pub(crate) comments: Vec<MergeComment>,
 }
 
 #[unconfined]
@@ -1349,14 +1312,55 @@ fn parse_comments_part(parts: &[Part], default_id: &[u8], fallback_date: &Date) 
 
 #[unconfined]
 #[partial]
-fn parse_rich_jsonl(data: &[u8]) -> Option<BTreeMap<Vec<u8>, RichIssue>> {
-    let parsed_fast = beads_rattle::fast::read(data).ok()?;
-    let mut fast_by_id: HashMap<Vec<u8>, &beads_rattle::Issue> = HashMap::new();
-    for it in parsed_fast.iter() {
-        fast_by_id.insert(it.id.clone(), it);
+fn tokens_to_raw_json(toks: &[Token]) -> Option<Vec<u8>> {
+    if toks.is_empty() || matches!(toks, [Token::Null]) {
+        return None;
     }
-    let mut out: BTreeMap<Vec<u8>, RichIssue> = BTreeMap::new();
-    for raw_line in data.split(|&b| b == 10) {
+    let mut buf = Vec::new();
+    for t in toks.iter() {
+        match t {
+            Token::Mark(m) => buf.push(*m),
+            Token::Text(s) => push_quoted(&mut buf, s),
+            Token::Number(n) => buf.extend_from_slice(n),
+            Token::Yes => buf.extend_from_slice(b"true"),
+            Token::No => buf.extend_from_slice(b"false"),
+            Token::Null => buf.extend_from_slice(b"null"),
+        }
+    }
+    Some(buf)
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn parse_rich_jsonl_list(
+    data: &[u8],
+    keep_ephemeral: bool,
+    dedup_exact_comments: bool,
+    allow_dup_extref: bool,
+) -> Option<(Vec<RichIssue>, u64)> {
+    let mut fast_by_id: HashMap<Vec<u8>, beads_rattle::Issue> = HashMap::new();
+    if !allow_dup_extref {
+        let parsed_fast = beads_rattle::fast::read(data).ok()?;
+        for it in parsed_fast.into_iter() {
+            fast_by_id.insert(it.id.clone(), it);
+        }
+    }
+    let mut seen_ids: HashSet<Vec<u8>> = HashSet::new();
+    let mut out: Vec<RichIssue> = Vec::new();
+    let mut exact_dedup_total = 0u64;
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let line_start = pos;
+        while let Some(&b) = data.get(pos) {
+            if b == 10 {
+                break;
+            }
+            pos = pos.wrapping_add(1);
+        }
+        let raw_line = data.get(line_start..pos).unwrap_or(b"");
+        if pos < data.len() {
+            pos = pos.wrapping_add(1);
+        }
         let trimmed = write::trimmed(raw_line);
         if trimmed.is_empty() {
             continue;
@@ -1366,40 +1370,70 @@ fn parse_rich_jsonl(data: &[u8]) -> Option<BTreeMap<Vec<u8>, RichIssue>> {
             return None;
         }
         let id = opt_text_part(&parts, b"id")?;
-        let fi = fast_by_id.get(&id)?;
-        if fi.wisp {
+        if !seen_ids.insert(id.clone()) {
+            return None;
+        }
+        let fi = if allow_dup_extref {
+            let mut one = beads_rattle::fast::read(trimmed).ok()?;
+            if one.len() != 1 {
+                return None;
+            }
+            one.pop()?
+        } else {
+            fast_by_id.get(&id)?.clone()
+        };
+        if !keep_ephemeral && fi.wisp {
             continue;
         }
-        let title = opt_text_part(&parts, b"title").unwrap_or_else(|| fi.title.clone());
+        let title = match opt_text_part(&parts, b"title") {
+            Some(t) => t,
+            None => fi.title.clone(),
+        };
         let status = fi.status.clone();
         let priority = fi.priority;
         let issue_type = fi.kind.clone();
         let labels = parse_labels_part(&parts);
         let dependencies = parse_deps_part(&parts, &id, &fi.created);
-        let comments = parse_comments_part(&parts, &id, &fi.created);
+        let mut comments = parse_comments_part(&parts, &id, &fi.created);
+        if dedup_exact_comments && comments.len() > 1 {
+            let before = comments.len();
+            let mut unique: Vec<MergeComment> = Vec::with_capacity(before);
+            for c in comments.into_iter() {
+                let mut dup = false;
+                for u in unique.iter() {
+                    if u.id == c.id
+                        && u.issue_id == c.issue_id
+                        && u.author == c.author
+                        && u.text == c.text
+                        && u.created_at.at == c.created_at.at
+                        && u.created_at.nanos == c.created_at.nanos
+                    {
+                        dup = true;
+                        break;
+                    }
+                }
+                if !dup {
+                    unique.push(c);
+                }
+            }
+            exact_dedup_total = exact_dedup_total.saturating_add(before.saturating_sub(unique.len()) as u64);
+            comments = unique;
+        }
         let comp_lvl = match opt_i64_part(&parts, b"compaction_level") {
             Some(n) if n >= 0 => n as u64,
             _ => 0,
         };
-        let ac_toks = find(b"agent_context", &parts);
-        let agent_ctx = if ac_toks.is_empty() || matches!(ac_toks, [Token::Null]) {
-            None
-        } else {
-            let mut buf = Vec::new();
-            for t in ac_toks.iter() {
-                match t {
-                    Token::Mark(m) => buf.push(*m),
-                    Token::Text(s) => push_quoted(&mut buf, s),
-                    Token::Number(n) => buf.extend_from_slice(n),
-                    Token::Yes => buf.extend_from_slice(b"true"),
-                    Token::No => buf.extend_from_slice(b"false"),
-                    Token::Null => buf.extend_from_slice(b"null"),
-                }
+        let agent_ctx = tokens_to_raw_json(find(b"agent_context", &parts));
+        let gates_fired = tokens_to_raw_json(find(b"policy_gates_fired", &parts));
+        let ext_ref = match opt_text_part(&parts, b"external_ref") {
+            Some(v) => {
+                let t = write::trimmed(&v);
+                if t.is_empty() { None } else { Some(t.to_vec()) }
             }
-            Some(buf)
+            None => None,
         };
         let rich = RichIssue {
-            id: id.clone(),
+            id,
             title,
             description: opt_text_part(&parts, b"description"),
             design: opt_text_part(&parts, b"design"),
@@ -1418,9 +1452,12 @@ fn parse_rich_jsonl(data: &[u8]) -> Option<BTreeMap<Vec<u8>, RichIssue>> {
             closed_at: opt_text_part(&parts, b"closed_at"),
             close_reason: opt_text_part(&parts, b"close_reason"),
             closed_by_session: opt_text_part(&parts, b"closed_by_session"),
+            bypassed_policy: flag_in(b"bypassed_policy", &parts),
+            bypass_reason: opt_text_part(&parts, b"bypass_reason"),
+            policy_gates_fired: gates_fired,
             due_at: opt_text_part(&parts, b"due_at"),
             defer_until: opt_text_part(&parts, b"defer_until"),
-            external_ref: opt_text_part(&parts, b"external_ref"),
+            external_ref: ext_ref,
             source_system: opt_text_part(&parts, b"source_system"),
             source_repo: opt_text_part(&parts, b"source_repo"),
             deleted_at: opt_text_part(&parts, b"deleted_at"),
@@ -1432,7 +1469,7 @@ fn parse_rich_jsonl(data: &[u8]) -> Option<BTreeMap<Vec<u8>, RichIssue>> {
             compacted_at_commit: opt_text_part(&parts, b"compacted_at_commit"),
             original_size: opt_i64_part(&parts, b"original_size"),
             sender: opt_text_part(&parts, b"sender"),
-            ephemeral: flag_in(b"ephemeral", &parts),
+            ephemeral: fi.wisp || flag_in(b"ephemeral", &parts),
             pinned: flag_in(b"pinned", &parts),
             is_template: flag_in(b"is_template", &parts),
             agent_context: agent_ctx,
@@ -1440,7 +1477,18 @@ fn parse_rich_jsonl(data: &[u8]) -> Option<BTreeMap<Vec<u8>, RichIssue>> {
             dependencies,
             comments,
         };
-        out.insert(id, rich);
+        out.push(rich);
+    }
+    Some((out, exact_dedup_total))
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn parse_rich_jsonl(data: &[u8]) -> Option<BTreeMap<Vec<u8>, RichIssue>> {
+    let (list, _) = parse_rich_jsonl_list(data, false, false, false)?;
+    let mut out: BTreeMap<Vec<u8>, RichIssue> = BTreeMap::new();
+    for it in list.into_iter() {
+        out.insert(it.id.clone(), it);
     }
     Some(out)
 }
@@ -1497,7 +1545,7 @@ fn push_sig_opt_date(buf: &mut Vec<u8>, v: &Option<Vec<u8>>) {
 /// Canonical byte signature equivalent to `Issue::sync_equals` in `br-src/src/model/mod.rs`.
 #[unconfined]
 #[partial]
-fn sync_equals_sig(it: &RichIssue) -> Vec<u8> {
+pub(crate) fn sync_equals_sig(it: &RichIssue) -> Vec<u8> {
     let mut buf = Vec::new();
     push_sig_bytes(&mut buf, &it.id);
     push_sig_bytes(&mut buf, &it.title);
@@ -1590,6 +1638,1129 @@ fn sync_equals_sig(it: &RichIssue) -> Vec<u8> {
 
 #[unconfined]
 #[partial]
+fn clear_if_empty(slot: &mut Option<Vec<u8>>) {
+    if slot.as_deref() == Some(b"".as_slice()) {
+        *slot = None;
+    }
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn canonicalize_rich_defaults(it: &mut RichIssue) {
+    clear_if_empty(&mut it.description);
+    clear_if_empty(&mut it.design);
+    clear_if_empty(&mut it.acceptance_criteria);
+    clear_if_empty(&mut it.prerequisites);
+    clear_if_empty(&mut it.notes);
+    clear_if_empty(&mut it.assignee);
+    clear_if_empty(&mut it.owner);
+    clear_if_empty(&mut it.created_by);
+    clear_if_empty(&mut it.close_reason);
+    clear_if_empty(&mut it.closed_by_session);
+    clear_if_empty(&mut it.source_system);
+    clear_if_empty(&mut it.source_repo);
+    clear_if_empty(&mut it.deleted_by);
+    clear_if_empty(&mut it.delete_reason);
+    clear_if_empty(&mut it.original_type);
+    clear_if_empty(&mut it.sender);
+    if it.source_repo.is_none() {
+        it.source_repo = Some(b".".to_vec());
+    }
+    if it.original_size.is_none() {
+        it.original_size = Some(0);
+    }
+    if is_terminal(&it.status) && it.closed_at.is_none() {
+        it.closed_at = Some(format_date_field(&it.updated_at));
+    } else if !is_terminal(&it.status) {
+        it.closed_at = None;
+    }
+    for d in it.dependencies.iter_mut() {
+        if d.created_by.is_none() {
+            d.created_by = Some(b"".to_vec());
+        }
+        if d.metadata.is_none() {
+            d.metadata = Some(b"{}".to_vec());
+        }
+        if d.thread_id.is_none() {
+            d.thread_id = Some(b"".to_vec());
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn sync_equals_with_defaults(stored: &RichIssue, incoming: &RichIssue) -> bool {
+    let mut a = stored.clone();
+    let mut b = incoming.clone();
+    b.id = a.id.clone();
+    canonicalize_rich_defaults(&mut a);
+    canonicalize_rich_defaults(&mut b);
+    // Normalize dependency created_by ("import" vs "") when comparing persisted rows with sparse JSONL
+    for d in a.dependencies.iter_mut() {
+        if d.created_by.as_deref() == Some(b"".as_slice()) {
+            d.created_by = Some(b"import".to_vec());
+        }
+    }
+    for d in b.dependencies.iter_mut() {
+        if d.created_by.as_deref() == Some(b"".as_slice()) {
+            d.created_by = Some(b"import".to_vec());
+        }
+    }
+    sync_equals_sig(&a) == sync_equals_sig(&b)
+}
+
+#[unconfined]
+#[partial]
+fn push_sized_u64_le(key: &mut Vec<u8>, text: &[u8]) {
+    key.extend_from_slice(&(text.len() as u64).to_le_bytes());
+    key.extend_from_slice(text);
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn rich_content_hash(it: &RichIssue) -> Vec<u8> {
+    let mut key = Vec::new();
+    push_sized_u64_le(&mut key, &it.title);
+    push_sized_u64_le(&mut key, it.description.as_deref().unwrap_or(b""));
+    push_sized_u64_le(&mut key, it.design.as_deref().unwrap_or(b""));
+    push_sized_u64_le(&mut key, it.acceptance_criteria.as_deref().unwrap_or(b""));
+    push_sized_u64_le(&mut key, it.notes.as_deref().unwrap_or(b""));
+    push_sized_u64_le(&mut key, &it.status);
+    let mut digits = Vec::new();
+    push_number(&mut digits, it.priority);
+    push_sized_u64_le(&mut key, &digits);
+    push_sized_u64_le(&mut key, &it.issue_type);
+    push_sized_u64_le(&mut key, it.assignee.as_deref().unwrap_or(b""));
+    push_sized_u64_le(&mut key, it.owner.as_deref().unwrap_or(b""));
+    push_sized_u64_le(&mut key, it.created_by.as_deref().unwrap_or(b""));
+    push_sized_u64_le(&mut key, it.external_ref.as_deref().unwrap_or(b""));
+    push_sized_u64_le(&mut key, it.source_system.as_deref().unwrap_or(b""));
+    push_sized_u64_le(&mut key, if it.pinned { b"pinned".as_slice() } else { b"".as_slice() });
+    push_sized_u64_le(&mut key, if it.is_template { b"template".as_slice() } else { b"".as_slice() });
+    for unused in ["", "", "", "", "0", "", "", "", "", "", "", "", "", "", "", "", ""] {
+        push_sized_u64_le(&mut key, unused.as_bytes());
+    }
+    let prereq = it.prerequisites.as_deref().unwrap_or(b"");
+    if !prereq.is_empty() {
+        push_sized_u64_le(&mut key, b"prerequisites");
+        push_sized_u64_le(&mut key, prereq);
+    }
+    write::sha256(&key)
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn parse_id_valid(id: &[u8]) -> Option<(Vec<u8>, Vec<u8>, Vec<u32>)> {
+    let dash = id.iter().rposition(|&b| b == 45)?;
+    let prefix = id.get(..dash)?;
+    let rem = id.get(dash.wrapping_add(1)..)?;
+    if prefix.is_empty() || prefix.len() > 64 || rem.is_empty() {
+        return None;
+    }
+    for &b in prefix.iter() {
+        let ok = (97 <= b && b <= 122)
+            || (48 <= b && b <= 57)
+            || b == 95 || b == 45 || b == 46 || b == 58 || b == 35;
+        if !ok {
+            return None;
+        }
+    }
+    let mut parts = rem.split(|&b| b == 46);
+    let hash = parts.next()?;
+    if hash.is_empty() || hash.len() > 40 {
+        return None;
+    }
+    for &b in hash.iter() {
+        let ok = (97 <= b && b <= 122) || (48 <= b && b <= 57);
+        if !ok {
+            return None;
+        }
+    }
+    let mut child_path: Vec<u32> = Vec::new();
+    for seg in parts {
+        if seg.is_empty() {
+            return None;
+        }
+        for &b in seg.iter() {
+            if !(48 <= b && b <= 57) {
+                return None;
+            }
+        }
+        let s = std::str::from_utf8(seg).ok()?;
+        let n = s.parse::<u32>().ok()?;
+        child_path.push(n);
+    }
+    Some((prefix.to_vec(), hash.to_vec(), child_path))
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn id_matches_expected_prefix(id: &[u8], expected_prefix: &[u8]) -> bool {
+    let mut end = expected_prefix.len();
+    while end > 0 && expected_prefix.get(end.wrapping_sub(1)) == Some(&45) {
+        end = end.wrapping_sub(1);
+    }
+    let norm = expected_prefix.get(..end).unwrap_or(b"");
+    if norm.is_empty() {
+        return false;
+    }
+    let Some((parsed_prefix, _, _)) = parse_id_valid(id) else {
+        return false;
+    };
+    if parsed_prefix.as_slice() == norm {
+        return true;
+    }
+    if let Some(tail) = parsed_prefix.strip_prefix(norm) {
+        return tail.first() == Some(&45);
+    }
+    false
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn prefix_preserving_rename(old_id: &[u8], new_prefix: &[u8]) -> Option<Vec<u8>> {
+    let dash = old_id.iter().position(|&b| b == 45)?;
+    let old_prefix = old_id.get(..dash)?;
+    let mut remainder = old_id.get(dash.wrapping_add(1)..)?;
+    if old_prefix.is_empty() || remainder.is_empty() {
+        return None;
+    }
+    if let Some(after_old) = remainder.strip_prefix(old_prefix) {
+        if let Some(deduped) = after_old.strip_prefix(b"-") {
+            if !deduped.is_empty() {
+                remainder = deduped;
+            }
+        }
+    }
+    if remainder.is_empty() {
+        return None;
+    }
+    let mut cand = new_prefix.to_vec();
+    cand.push(45);
+    cand.extend_from_slice(remainder);
+    Some(cand)
+}
+
+#[unconfined]
+#[partial]
+fn optimal_id_hash_length(issue_count: usize) -> usize {
+    if issue_count <= 163 {
+        3
+    } else if issue_count <= 983 {
+        4
+    } else if issue_count <= 5898 {
+        5
+    } else if issue_count <= 35389 {
+        6
+    } else if issue_count <= 212339 {
+        7
+    } else {
+        8
+    }
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn generate_fallback_id(
+    prefix: &[u8],
+    it: &RichIssue,
+    record_count: usize,
+    occupied: &HashSet<Vec<u8>>,
+    generated: &HashSet<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    let ts = date_to_unix_nanos(&it.created_at).to_string();
+    let desc = it.description.as_deref().unwrap_or(b"");
+    let creator = it.created_by.as_deref().unwrap_or(b"");
+    let mut length = optimal_id_hash_length(record_count);
+    while length <= 8 {
+        let mut nonce = 0u32;
+        while nonce < 10 {
+            let nonce_s = nonce.to_string();
+            let mut seed = Vec::new();
+            append_seed_part(&mut seed, &it.title);
+            append_seed_part(&mut seed, desc);
+            append_seed_part(&mut seed, creator);
+            append_seed_part(&mut seed, ts.as_bytes());
+            append_seed_part(&mut seed, nonce_s.as_bytes());
+            let h = compute_id_hash(&seed, length);
+            let mut cand = prefix.to_vec();
+            cand.push(45);
+            cand.extend_from_slice(&h);
+            if !occupied.contains(&cand) && !generated.contains(&cand) {
+                return Some(cand);
+            }
+            nonce = nonce.wrapping_add(1);
+        }
+        length = length.wrapping_add(1);
+    }
+    let mut nonce = 0u32;
+    while nonce <= 2000 {
+        let nonce_s = nonce.to_string();
+        let mut seed = Vec::new();
+        append_seed_part(&mut seed, &it.title);
+        append_seed_part(&mut seed, desc);
+        append_seed_part(&mut seed, creator);
+        append_seed_part(&mut seed, ts.as_bytes());
+        append_seed_part(&mut seed, nonce_s.as_bytes());
+        let h = compute_id_hash(&seed, 12);
+        let mut cand = prefix.to_vec();
+        cand.push(45);
+        cand.extend_from_slice(&h);
+        if !occupied.contains(&cand) && !generated.contains(&cand) {
+            return Some(cand);
+        }
+        nonce = nonce.wrapping_add(1);
+    }
+    None
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn build_prefix_renames_for_issues(
+    issues: &[RichIssue],
+    expected_prefix: &[u8],
+    extra_occupied: &HashSet<Vec<u8>>,
+) -> Option<(HashMap<Vec<u8>, Vec<u8>>, Vec<PrefixRename>)> {
+    let mut occupied = extra_occupied.clone();
+    let mut mismatches: Vec<usize> = Vec::new();
+    let mut idx = 0usize;
+    for it in issues.iter() {
+        let is_mismatch = !is_same(&it.status, b"tombstone")
+            && !id_matches_expected_prefix(&it.id, expected_prefix);
+        if is_mismatch {
+            mismatches.push(idx);
+        } else {
+            occupied.insert(it.id.clone());
+        }
+        idx = idx.wrapping_add(1);
+    }
+    if mismatches.is_empty() {
+        return Some((HashMap::new(), Vec::new()));
+    }
+    let record_count = issues.len();
+    let mut generated: HashSet<Vec<u8>> = HashSet::new();
+    let mut map: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    let mut receipt: Vec<PrefixRename> = Vec::new();
+    for mi in mismatches.into_iter() {
+        let Some(it) = issues.get(mi) else { continue; };
+        let preserved = prefix_preserving_rename(&it.id, expected_prefix)
+            .filter(|cand| id_matches_expected_prefix(cand, expected_prefix));
+        let (new_id, fallback) = match preserved {
+            Some(cand) if !occupied.contains(&cand) && !generated.contains(&cand) => (cand, None),
+            pres => {
+                let reason = if pres.is_some() {
+                    b"regenerated-on-collision".to_vec()
+                } else {
+                    b"regenerated-unparseable-id".to_vec()
+                };
+                let regen = generate_fallback_id(expected_prefix, it, record_count, &occupied, &generated)?;
+                (regen, Some(reason))
+            }
+        };
+        generated.insert(new_id.clone());
+        receipt.push(PrefixRename {
+            old_id: it.id.clone(),
+            new_id: new_id.clone(),
+            fallback,
+        });
+        map.insert(it.id.clone(), new_id);
+    }
+    Some((map, receipt))
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn apply_prefix_renames_to_issue(it: &mut RichIssue, renames: &HashMap<Vec<u8>, Vec<u8>>) {
+    if let Some(new_id) = renames.get(&it.id) {
+        if it.external_ref.is_none() {
+            it.external_ref = Some(it.id.clone());
+        }
+        it.id = new_id.clone();
+    }
+    for d in it.dependencies.iter_mut() {
+        if let Some(new_t) = renames.get(&d.depends_on_id) {
+            d.depends_on_id = new_t.clone();
+        }
+        if let Some(new_s) = renames.get(&d.issue_id) {
+            d.issue_id = new_s.clone();
+        }
+    }
+    for c in it.comments.iter_mut() {
+        if let Some(new_s) = renames.get(&c.issue_id) {
+            c.issue_id = new_s.clone();
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn parse_metadata_id_set(db: &sqlwrite::Database, key: &[u8]) -> Result<HashSet<Vec<u8>>, ()> {
+    let Some(raw) = sqlwrite::db_get_metadata(db, key) else {
+        return Ok(HashSet::new());
+    };
+    let trimmed = write::trimmed(&raw);
+    if trimmed.is_empty() {
+        return Err(());
+    }
+    let Some(toks) = beads_rattle::json::scan(trimmed) else {
+        return Err(());
+    };
+    if toks.len() < 2 || !matches!(toks.first(), Some(Token::Mark(91))) || !matches!(toks.last(), Some(Token::Mark(93))) {
+        return Err(());
+    }
+    let mut ids: HashSet<Vec<u8>> = HashSet::new();
+    let mut expect_val = true;
+    let mut i = 1usize;
+    let end = toks.len().saturating_sub(1);
+    while i < end {
+        let Some(tok) = toks.get(i) else { return Err(()); };
+        if expect_val {
+            match tok {
+                Token::Text(s) => {
+                    if write::trimmed(s).is_empty() || !ids.insert(s.clone()) {
+                        return Err(());
+                    }
+                    expect_val = false;
+                }
+                _ => return Err(()),
+            }
+        } else if matches!(tok, Token::Mark(44)) {
+            expect_val = true;
+        } else {
+            return Err(());
+        }
+        i = i.wrapping_add(1);
+    }
+    if expect_val && !ids.is_empty() {
+        return Err(());
+    }
+    Ok(ids)
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn write_metadata_id_set(db: &mut sqlwrite::Database, key: &[u8], ids: &BTreeSet<Vec<u8>>) {
+    if ids.is_empty() {
+        sqlwrite::db_delete_metadata(db, key);
+        return;
+    }
+    let mut out = vec![91u8];
+    let mut first = true;
+    for id in ids.iter() {
+        if !first {
+            out.push(44);
+        }
+        first = false;
+        push_quoted(&mut out, id);
+    }
+    out.push(93);
+    sqlwrite::db_set_metadata(db, key, &out);
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn union_import_comments(a: &[MergeComment], b: &[MergeComment], target_id: &[u8]) -> Vec<MergeComment> {
+    let mut remaining: HashMap<(Vec<u8>, u64, u32, Vec<u8>, Vec<u8>), usize> = HashMap::new();
+    let mut out: Vec<MergeComment> = Vec::new();
+    for c in a.iter() {
+        let mut cc = c.clone();
+        cc.issue_id = target_id.to_vec();
+        let e = remaining.entry(comment_key(&cc)).or_insert(0);
+        *e = e.saturating_add(1);
+        out.push(cc);
+    }
+    for c in b.iter() {
+        let mut cc = c.clone();
+        cc.issue_id = target_id.to_vec();
+        let k = comment_key(&cc);
+        match remaining.get_mut(&k) {
+            Some(cnt) if *cnt > 0 => *cnt = cnt.saturating_sub(1),
+            _ => out.push(cc),
+        }
+    }
+    out.sort_by(|x, y| {
+        x.created_at.at.cmp(&y.created_at.at)
+            .then_with(|| x.created_at.nanos.cmp(&y.created_at.nanos))
+            .then_with(|| x.author.cmp(&y.author))
+            .then_with(|| x.text.cmp(&y.text))
+            .then_with(|| x.id.cmp(&y.id))
+    });
+    let mut seen_ids: HashSet<i64> = HashSet::new();
+    for c in out.iter_mut() {
+        if c.id > 0 && !seen_ids.insert(c.id) {
+            c.id = 0;
+        }
+    }
+    out
+}
+
+#[derive(Drop)]
+pub(crate) struct SavedDbExtras {
+    paths: HashMap<Vec<u8>, Vec<u8>>,
+    own_comments: HashMap<(u64, Vec<u8>), Vec<u8>>,
+    dirty: Vec<store::Row>,
+    events: Vec<store::Row>,
+    gates: Vec<store::Row>,
+    ghist: Vec<store::Row>,
+    cexs: Vec<store::Row>,
+    chist: Vec<store::Row>,
+    cocc: Vec<store::Row>,
+    cfg: Vec<store::Row>,
+    eph_issues: Vec<store::Row>,
+    eph_labels: Vec<store::Row>,
+    eph_deps: Vec<store::Row>,
+    eph_comments: Vec<store::Row>,
+    eph_blocked: Vec<store::Row>,
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn save_db_extras(db: &sqlwrite::Database) -> SavedDbExtras {
+    let mut eph_ids: HashSet<Vec<u8>> = HashSet::new();
+    let mut eph_issues = Vec::new();
+    for r in sqlwrite::db_rows(db, "issues").iter() {
+        let Some(id) = store::text_of(&r.values, 0) else { continue; };
+        let is_eph = matches!(r.values.get(store::ISSUE_EPHEMERAL), Some(store::Value::Number(1)))
+            || beads_rattle::text::contains(b"-wisp-", &lowered(id));
+        if is_eph {
+            eph_ids.insert(id.to_vec());
+            eph_issues.push(r.clone());
+        }
+    }
+    let mut eph_labels = Vec::new();
+    let mut eph_deps = Vec::new();
+    let mut eph_comments = Vec::new();
+    let mut eph_blocked = Vec::new();
+    if !eph_ids.is_empty() {
+        for r in sqlwrite::db_rows(db, "labels").iter() {
+            if let Some(id) = store::text_of(&r.values, 0) {
+                if eph_ids.contains(id) { eph_labels.push(r.clone()); }
+            }
+        }
+        for r in sqlwrite::db_rows(db, "dependencies").iter() {
+            let h0 = store::text_of(&r.values, 0).is_some_and(|id| eph_ids.contains(id));
+            let h1 = store::text_of(&r.values, 1).is_some_and(|id| eph_ids.contains(id));
+            if h0 || h1 { eph_deps.push(r.clone()); }
+        }
+        for r in sqlwrite::db_rows(db, "comments").iter() {
+            if let Some(id) = store::text_of(&r.values, 1) {
+                if eph_ids.contains(id) { eph_comments.push(r.clone()); }
+            }
+        }
+        for r in sqlwrite::db_rows(db, "blocked_issues_cache").iter() {
+            if let Some(id) = store::text_of(&r.values, 0) {
+                if eph_ids.contains(id) { eph_blocked.push(r.clone()); }
+            }
+        }
+    }
+    SavedDbExtras {
+        paths: sqlwrite::collect_existing_source_paths(db),
+        own_comments: sqlwrite::collect_own_comment_dates(db),
+        dirty: sqlwrite::db_rows(db, "dirty_issues").to_vec(),
+        events: sqlwrite::db_rows(db, "events").to_vec(),
+        gates: sqlwrite::db_rows(db, "gate_results").to_vec(),
+        ghist: sqlwrite::db_rows(db, "gate_result_history").to_vec(),
+        cexs: sqlwrite::db_rows(db, "capacity_exemptions").to_vec(),
+        chist: sqlwrite::db_rows(db, "capacity_exemption_history").to_vec(),
+        cocc: sqlwrite::db_rows(db, "capacity_occupancy").to_vec(),
+        cfg: sqlwrite::db_rows(db, "config").to_vec(),
+        eph_issues,
+        eph_labels,
+        eph_deps,
+        eph_comments,
+        eph_blocked,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn append_extra_rows(db: &mut sqlwrite::Database, tbl: &str, extras: &[store::Row], preserve_rowid: bool) {
+    if extras.is_empty() {
+        return;
+    }
+    let mut rows = sqlwrite::db_rows(db, tbl).to_vec();
+    let mut max_n = 0u64;
+    let mut used_n: HashSet<u64> = HashSet::new();
+    for r in rows.iter() {
+        if r.number > max_n { max_n = r.number; }
+        used_n.insert(r.number);
+    }
+    for e in extras.iter() {
+        let mut r = e.clone();
+        if !preserve_rowid || used_n.contains(&r.number) {
+            max_n = max_n.saturating_add(1);
+            r.number = max_n;
+        } else if r.number > max_n {
+            max_n = r.number;
+        }
+        used_n.insert(r.number);
+        rows.push(r);
+    }
+    sqlwrite::db_set_rows(db, tbl, rows);
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn restore_db_extras(db: &mut sqlwrite::Database, extras: &SavedDbExtras, keep_dirty: bool) {
+    append_extra_rows(db, "issues", &extras.eph_issues, false);
+    append_extra_rows(db, "labels", &extras.eph_labels, false);
+    append_extra_rows(db, "dependencies", &extras.eph_deps, false);
+    append_extra_rows(db, "comments", &extras.eph_comments, true);
+    append_extra_rows(db, "blocked_issues_cache", &extras.eph_blocked, false);
+    sqlwrite::apply_source_repo_paths(db, &extras.paths, &[], None);
+    sqlwrite::restore_own_comment_dates(db, &extras.own_comments);
+    sqlwrite::db_set_rows(db, "events", extras.events.clone());
+    sqlwrite::db_set_rows(db, "gate_results", extras.gates.clone());
+    sqlwrite::db_set_rows(db, "gate_result_history", extras.ghist.clone());
+    sqlwrite::db_set_rows(db, "capacity_exemptions", extras.cexs.clone());
+    sqlwrite::db_set_rows(db, "capacity_exemption_history", extras.chist.clone());
+    sqlwrite::db_set_rows(db, "capacity_occupancy", extras.cocc.clone());
+    if !extras.cfg.is_empty() {
+        sqlwrite::db_set_rows(db, "config", extras.cfg.clone());
+    }
+    if keep_dirty && !extras.dirty.is_empty() {
+        let mut existing_ids: HashSet<Vec<u8>> = HashSet::new();
+        for r in sqlwrite::db_rows(db, "issues").iter() {
+            if let Some(id) = store::text_of(&r.values, 0) {
+                existing_ids.insert(id.to_vec());
+            }
+        }
+        let mut dirty_rows: Vec<store::Row> = Vec::new();
+        let mut rid = 1u64;
+        for r in extras.dirty.iter() {
+            if let Some(id) = store::text_of(&r.values, 0) {
+                if existing_ids.contains(id) {
+                    dirty_rows.push(store::Row { number: rid, values: r.values.clone() });
+                    rid = rid.saturating_add(1);
+                }
+            }
+        }
+        sqlwrite::db_set_rows(db, "dirty_issues", dirty_rows);
+    }
+}
+
+#[derive(Drop)]
+pub(crate) struct DirectImportOut {
+    pub(crate) created: u64,
+    pub(crate) updated: u64,
+    pub(crate) skipped: u64,
+    pub(crate) tombstone_skipped: u64,
+    pub(crate) db_only: u64,
+    pub(crate) uncertified_local_wins: u64,
+    pub(crate) export_hashes_recorded: u64,
+    pub(crate) orphan_deps_cleaned: u64,
+    pub(crate) exact_dup_comments: u64,
+    pub(crate) prefix_renames: Vec<PrefixRename>,
+}
+
+#[unconfined]
+#[partial]
+fn issue_fp(it: &RichIssue) -> (u64, u32, Option<Vec<u8>>, Vec<u8>) {
+    let creator = it.created_by.as_ref().filter(|c| !c.is_empty()).cloned();
+    (it.created_at.at, it.created_at.nanos, creator, it.title.clone())
+}
+
+#[unconfined]
+#[partial]
+fn assign_comment_ids_for_rows(db: &sqlwrite::Database, rows: &mut [RichIssue]) {
+    let mut next_cid = 1i64;
+    for r in sqlwrite::db_rows(db, "sqlite_sequence").iter() {
+        if store::text_of(&r.values, 0) == Some(b"comments".as_slice()) {
+            if let Some(store::Value::Number(n)) = r.values.get(1) {
+                if let Ok(v) = i64::try_from(*n) {
+                    if v >= next_cid {
+                        next_cid = v.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+    let mut held: HashSet<i64> = HashSet::new();
+    for row in rows.iter_mut() {
+        for c in row.comments.iter_mut() {
+            if c.id > 0 && held.insert(c.id) {
+                if c.id >= next_cid {
+                    next_cid = c.id.saturating_add(1);
+                }
+            } else {
+                c.id = next_cid;
+                held.insert(next_cid);
+                next_cid = next_cid.saturating_add(1);
+            }
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn parse_db_date_pair(raw: Option<&[u8]>) -> Option<(u64, u32)> {
+    let bytes = raw?;
+    let d = date(bytes)?;
+    Some((d.at, d.nanos))
+}
+
+#[unconfined]
+#[partial]
+fn drop_rows_by_id(rows: &mut Vec<store::Row>, col: usize, target: &[u8]) {
+    let mut kept = Vec::new();
+    for r in rows.iter() {
+        if store::text_of(&r.values, col) != Some(target) {
+            kept.push(r.clone());
+        }
+    }
+    *rows = kept;
+}
+
+#[unconfined]
+#[partial]
+fn drop_eph_id(extras: &mut SavedDbExtras, target: &[u8]) {
+    drop_rows_by_id(&mut extras.eph_issues, 0, target);
+    drop_rows_by_id(&mut extras.eph_labels, 0, target);
+    drop_rows_by_id(&mut extras.eph_deps, 0, target);
+    drop_rows_by_id(&mut extras.eph_comments, 1, target);
+    drop_rows_by_id(&mut extras.eph_blocked, 0, target);
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn apply_direct_db_import(
+    db: &mut sqlwrite::Database,
+    disk_jsonl: &[u8],
+    now_db: &[u8],
+    now_secs: u64,
+    cfg_prefix: Option<&[u8]>,
+    retention: Option<u64>,
+    is_reconcile: bool,
+    rename_prefix: bool,
+    expected_prefix: Option<&[u8]>,
+    record_omissions: bool,
+) -> Result<DirectImportOut, &'static str> {
+    let (mut incoming, exact_dup_comments) = parse_rich_jsonl_list(disk_jsonl, true, true, rename_prefix)
+        .ok_or("error: cannot parse .beads/issues.jsonl\n")?;
+
+    // Hydrate current non-ephemeral DB issues
+    let Some(db_exp) = sqlwrite::export_db_jsonl(db, now_secs, None) else {
+        return Err(UNSURE);
+    };
+    let Some(mut final_map) = parse_rich_jsonl(&db_exp.file) else {
+        return Err(UNSURE);
+    };
+    let mut extras = save_db_extras(db);
+
+    // Prefix renames if requested
+    let mut prefix_renames_receipt: Vec<PrefixRename> = Vec::new();
+    if rename_prefix {
+        let pref = expected_prefix.unwrap_or(b"br");
+        let mut db_all_ids: HashSet<Vec<u8>> = HashSet::new();
+        for r in sqlwrite::db_rows(db, "issues").iter() {
+            if let Some(id) = store::text_of(&r.values, 0) {
+                db_all_ids.insert(id.to_vec());
+            }
+        }
+        let Some((rmap, receipt)) = build_prefix_renames_for_issues(&incoming, pref, &db_all_ids) else {
+            return Err("error: could not generate fallback ID during --rename-prefix\n");
+        };
+        prefix_renames_receipt = receipt;
+        for it in incoming.iter_mut() {
+            apply_prefix_renames_to_issue(it, &rmap);
+        }
+    }
+
+    // Handle external_ref uniqueness (clear duplicates if rename_prefix, else reject)
+    let mut seen_ext: HashSet<Vec<u8>> = HashSet::new();
+    for it in incoming.iter_mut() {
+        if it.ephemeral {
+            continue;
+        }
+        if let Some(ext) = it.external_ref.clone() {
+            if !seen_ext.insert(ext) {
+                if rename_prefix {
+                    it.external_ref = None;
+                } else {
+                    return Err("error: .beads/issues.jsonl has duplicate external_ref\n");
+                }
+            }
+        }
+    }
+
+    // Validate same-issue duplicate positive comment IDs and ownership
+    for it in incoming.iter() {
+        if it.ephemeral {
+            continue;
+        }
+        let mut seen_cids: HashSet<i64> = HashSet::new();
+        for c in it.comments.iter() {
+            if c.issue_id != it.id {
+                return Err("error: comment issue_id does not match import issue\n");
+            }
+            if c.id > 0 && !seen_cids.insert(c.id) {
+                return Err("error: duplicate import comment id\n");
+            }
+        }
+    }
+
+    // Build DB lookup maps (including ephemeral DB rows, matching br load_import_metadata_maps)
+    let mut db_by_ref: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    let mut db_by_hash: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    let mut db_chash_by_id: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    let mut db_all_meta: HashMap<Vec<u8>, ((u64, u32), (u64, u32), bool)> = HashMap::new();
+    for r in sqlwrite::db_rows(db, "issues").iter() {
+        let Some(id) = store::text_of(&r.values, 0) else { continue; };
+        let is_tomb = store::text_of(&r.values, 7) == Some(b"tombstone".as_slice());
+        let chash = store::text_of(&r.values, 1).unwrap_or(b"").to_vec();
+        let created_pair = parse_db_date_pair(store::text_of(&r.values, 13)).unwrap_or((0, 0));
+        let updated_pair = parse_db_date_pair(store::text_of(&r.values, 15)).unwrap_or(created_pair);
+        db_all_meta.insert(id.to_vec(), (created_pair, updated_pair, is_tomb));
+        db_chash_by_id.insert(id.to_vec(), chash.clone());
+        if let Some(ext) = store::text_of(&r.values, 21) {
+            if !ext.is_empty() && !db_by_ref.contains_key(ext) {
+                db_by_ref.insert(ext.to_vec(), id.to_vec());
+            }
+        }
+        if !is_tomb && !chash.is_empty() && !db_by_hash.contains_key(&chash) {
+            db_by_hash.insert(chash, id.to_vec());
+        }
+    }
+
+    // Incoming identity maps for ID collision detection (import only, not reconcile)
+    let mut incoming_created_by_id: HashMap<Vec<u8>, (u64, u32)> = HashMap::new();
+    let mut incoming_fp_to_id: HashMap<(u64, u32, Option<Vec<u8>>, Vec<u8>), Vec<u8>> = HashMap::new();
+    let mut incoming_hash_by_id: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    for it in incoming.iter() {
+        let fp = issue_fp(it);
+        incoming_fp_to_id.entry(fp).or_insert_with(|| it.id.clone());
+        incoming_created_by_id.insert(it.id.clone(), (it.created_at.at, it.created_at.nanos));
+        incoming_hash_by_id.insert(it.id.clone(), rich_content_hash(it));
+    }
+
+    let mut displaced: HashMap<Vec<u8>, bool> = HashMap::new();
+    if !is_reconcile {
+        for (id, inc_c) in incoming_created_by_id.iter() {
+            if let Some((db_c, _, _)) = db_all_meta.get(id) {
+                if *db_c != *inc_c {
+                    let mut is_disp = false;
+                    if let Some(local) = final_map.get(id) {
+                        let fp = issue_fp(local);
+                        if let Some(reloc_id) = incoming_fp_to_id.get(&fp) {
+                            let local_h = db_chash_by_id.get(id).cloned().unwrap_or_else(|| rich_content_hash(local));
+                            if incoming_hash_by_id.get(reloc_id) == Some(&local_h) {
+                                is_disp = true;
+                            }
+                        }
+                    }
+                    displaced.insert(id.clone(), is_disp);
+                }
+            }
+        }
+    }
+
+    let mut created = 0u64;
+    let mut updated = 0u64;
+    let mut skipped = 0u64;
+    let mut tombstone_skipped = 0u64;
+    let mut uncertified_local_wins = 0u64;
+    let mut export_hash_ids: HashSet<Vec<u8>> = HashSet::new();
+    let mut source_target_ids: HashSet<Vec<u8>> = HashSet::new();
+    let mut applied_incoming_deps: Vec<(Vec<u8>, Vec<MergeDep>)> = Vec::new();
+    let mut changed_any = false;
+
+    // Pre-collect incoming comments by target_id and collision renames
+    let mut collision_renames: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    let mut incoming_cmts_by_target: HashMap<Vec<u8>, Vec<MergeComment>> = HashMap::new();
+    let mut actions: Vec<(usize, u8, Vec<u8>)> = Vec::new(); // (idx, kind: 0=insert, 1=update, 2=displaced, 3=skip, 4=tomb_skip, target_id)
+
+    for (i, it) in incoming.iter().enumerate() {
+        if it.ephemeral {
+            skipped = skipped.saturating_add(1);
+            continue;
+        }
+        let chash = incoming_hash_by_id.get(&it.id).cloned().unwrap_or_else(|| rich_content_hash(it));
+        // Detect collision: external_ref -> id -> content_hash
+        let (match_kind, matched_id) = if let Some(ext) = &it.external_ref {
+            if let Some(eid) = db_by_ref.get(ext) {
+                (1u8, Some(eid.clone()))
+            } else if db_all_meta.contains_key(&it.id) {
+                (2u8, Some(it.id.clone()))
+            } else if let Some(eid) = db_by_hash.get(&chash) {
+                (3u8, Some(eid.clone()))
+            } else {
+                (0u8, None)
+            }
+        } else if db_all_meta.contains_key(&it.id) {
+            (2u8, Some(it.id.clone()))
+        } else if let Some(eid) = db_by_hash.get(&chash) {
+            (3u8, Some(eid.clone()))
+        } else {
+            (0u8, None)
+        };
+
+        let mut is_displaced = false;
+        let resolved_id: Option<Vec<u8>> = match (match_kind, matched_id) {
+            (2, Some(eid)) if !is_reconcile => {
+                if let Some(&disp) = displaced.get(&eid) {
+                    if disp {
+                        is_displaced = true;
+                        Some(eid)
+                    } else {
+                        return Err("error: ID collision: JSONL issue has different created_at than local issue\n");
+                    }
+                } else {
+                    Some(eid)
+                }
+            }
+            (3, Some(eid)) if !is_reconcile && eid != it.id => {
+                if let (Some((db_c, _, _)), Some(&inc_c)) = (db_all_meta.get(&eid), incoming_created_by_id.get(&eid)) {
+                    if *db_c != inc_c {
+                        None
+                    } else {
+                        Some(eid)
+                    }
+                } else {
+                    Some(eid)
+                }
+            }
+            (_, other) => other,
+        };
+
+        let target_id = resolved_id.clone().unwrap_or_else(|| it.id.clone());
+        if target_id != it.id {
+            collision_renames.insert(it.id.clone(), target_id.clone());
+        }
+        if !it.comments.is_empty() {
+            let entry = incoming_cmts_by_target.entry(target_id.clone()).or_insert_with(Vec::new);
+            *entry = union_import_comments(entry, &it.comments, &target_id);
+        }
+
+        if is_displaced {
+            if let Some(local) = final_map.get(&target_id) {
+                if !local.comments.is_empty() {
+                    return Err("error: ID collision: local issue has comments that cannot be assigned to replacement\n");
+                }
+            }
+            actions.push((i, 2, target_id));
+        } else if let Some(local) = final_map.get(&target_id) {
+            if is_same(&local.status, b"tombstone") {
+                if is_same(&it.status, b"tombstone") {
+                    actions.push((i, 3, target_id));
+                } else {
+                    actions.push((i, 4, target_id));
+                }
+            } else if is_earlier(&local.updated_at, &it.updated_at) {
+                actions.push((i, 1, target_id));
+            } else {
+                actions.push((i, 3, target_id));
+            }
+        } else if let Some((_, db_upd, is_tomb)) = db_all_meta.get(&target_id) {
+            if *is_tomb {
+                if is_same(&it.status, b"tombstone") {
+                    actions.push((i, 3, target_id));
+                } else {
+                    actions.push((i, 4, target_id));
+                }
+            } else if *db_upd < (it.updated_at.at, it.updated_at.nanos) {
+                actions.push((i, 1, target_id));
+            } else {
+                actions.push((i, 3, target_id));
+            }
+        } else {
+            actions.push((i, 0, target_id));
+        }
+    }
+
+    let original_db_map = final_map.clone();
+    for (i, kind, target_id) in actions.into_iter() {
+        let Some(orig_inc) = incoming.get(i) else { continue; };
+        let mut inc = orig_inc.clone();
+        // Apply collision renames
+        if let Some(nid) = collision_renames.get(&inc.id) {
+            inc.id = nid.clone();
+        }
+        for d in inc.dependencies.iter_mut() {
+            if let Some(nt) = collision_renames.get(&d.depends_on_id) {
+                d.depends_on_id = nt.clone();
+            }
+            if let Some(ns) = collision_renames.get(&d.issue_id) {
+                d.issue_id = ns.clone();
+            }
+        }
+        for c in inc.comments.iter_mut() {
+            if let Some(ns) = collision_renames.get(&c.issue_id) {
+                c.issue_id = ns.clone();
+            }
+        }
+        source_target_ids.insert(target_id.clone());
+
+        match kind {
+            0 => {
+                // Insert
+                created = created.saturating_add(1);
+                changed_any = true;
+                applied_incoming_deps.push((target_id.clone(), inc.dependencies.clone()));
+                final_map.insert(target_id.clone(), inc);
+                export_hash_ids.insert(target_id);
+            }
+            1 | 2 => {
+                // Update or DisplacedId
+                updated = updated.saturating_add(1);
+                changed_any = true;
+                drop_eph_id(&mut extras, &target_id);
+                let source_before = inc.clone();
+                if kind == 1 {
+                    let mut merged_cmts = inc.comments.clone();
+                    if let Some(existing) = original_db_map.get(&target_id) {
+                        merged_cmts = union_import_comments(&merged_cmts, &existing.comments, &target_id);
+                    }
+                    if let Some(alias_cmts) = incoming_cmts_by_target.get(&target_id) {
+                        merged_cmts = union_import_comments(&merged_cmts, alias_cmts, &target_id);
+                    }
+                    inc.comments = merged_cmts;
+                }
+                inc.id = target_id.clone();
+                applied_incoming_deps.push((target_id.clone(), inc.dependencies.clone()));
+                if sync_equals_with_defaults(&inc, &source_before) {
+                    export_hash_ids.insert(target_id.clone());
+                } else {
+                    uncertified_local_wins = uncertified_local_wins.saturating_add(1);
+                }
+                final_map.insert(target_id, inc);
+            }
+            3 | 4 => {
+                if kind == 3 {
+                    skipped = skipped.saturating_add(1);
+                } else {
+                    tombstone_skipped = tombstone_skipped.saturating_add(1);
+                }
+                // For non-reconcile import, union incoming comments onto skipped target if new comments exist
+                if !is_reconcile && !inc.comments.is_empty() {
+                    if let Some(local) = final_map.get_mut(&target_id) {
+                        let before_len = local.comments.len();
+                        let u = union_import_comments(&local.comments, &inc.comments, &target_id);
+                        if u.len() > before_len {
+                            local.comments = u;
+                            changed_any = true;
+                        }
+                    }
+                }
+                // Certify skipped row against full synced payload
+                if let Some(local) = final_map.get(&target_id) {
+                    if sync_equals_with_defaults(local, &inc)
+                        && local.bypassed_policy == inc.bypassed_policy
+                        && local.bypass_reason == inc.bypass_reason
+                        && local.policy_gates_fired == inc.policy_gates_fired
+                    {
+                        export_hash_ids.insert(target_id);
+                    } else {
+                        uncertified_local_wins = uncertified_local_wins.saturating_add(1);
+                    }
+                } else {
+                    uncertified_local_wins = uncertified_local_wins.saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Count DB-only exportable issues
+    let mut db_only = 0u64;
+    for (id, _) in original_db_map.iter() {
+        if !source_target_ids.contains(id) {
+            db_only = db_only.saturating_add(1);
+        }
+    }
+
+    // Count dangling dependencies on Created/Updated rows (non-external targets absent from final_map)
+    let mut orphan_deps_cleaned = 0u64;
+    for (_, deps) in applied_incoming_deps.iter() {
+        let mut seen_dep_keys: HashSet<(Vec<u8>, Vec<u8>, Vec<u8>)> = HashSet::new();
+        for d in deps.iter() {
+            let dk = (d.issue_id.clone(), d.depends_on_id.clone(), d.dep_type.clone());
+            if !seen_dep_keys.insert(dk) {
+                continue;
+            }
+            let target_ok = final_map.contains_key(&d.depends_on_id)
+                || starts(b"external:", &d.depends_on_id);
+            if !target_ok {
+                orphan_deps_cleaned = orphan_deps_cleaned.saturating_add(1);
+            }
+        }
+    }
+
+    if changed_any || !final_map.is_empty() {
+        let mut final_rows: Vec<RichIssue> = final_map.values().cloned().collect();
+        final_rows.sort_by(|a, b| a.id.cmp(&b.id));
+        assign_comment_ids_for_rows(db, &mut final_rows);
+        let mut merged_jsonl = Vec::new();
+        for row in final_rows.iter() {
+            merged_jsonl.extend_from_slice(&serialize_rich_issue_line(row));
+        }
+        let _ = sqlwrite::populate_from_jsonl(db, &merged_jsonl, now_db, cfg_prefix, false);
+        restore_db_extras(db, &extras, true);
+    }
+
+    // Filter export_hashes to only certified targets
+    let mut kept_hashes = Vec::new();
+    for r in sqlwrite::db_rows(db, "export_hashes").iter() {
+        if let Some(id) = store::text_of(&r.values, 0) {
+            if export_hash_ids.contains(id) {
+                kept_hashes.push(r.clone());
+            }
+        }
+    }
+    sqlwrite::db_set_rows(db, "export_hashes", kept_hashes);
+
+    // Sync metadata against disk JSONL
+    sqlwrite::sync_jsonl_receipt(db, disk_jsonl);
+    sqlwrite::db_set_metadata(db, b"last_import_time", now_db);
+    sqlwrite::db_set_metadata(db, b"jsonl_row_receipt_version", b"1");
+    sqlwrite::db_set_metadata(db, b"jsonl_unimported_source", b"false");
+
+    if record_omissions {
+        let prev_omitted = parse_metadata_id_set(db, b"import_omitted_ids").unwrap_or_default();
+        let mut dirty_set: HashSet<Vec<u8>> = HashSet::new();
+        for r in sqlwrite::db_rows(db, "dirty_issues").iter() {
+            if let Some(id) = store::text_of(&r.values, 0) {
+                dirty_set.insert(id.to_vec());
+            }
+        }
+        let mut omitted: BTreeSet<Vec<u8>> = BTreeSet::new();
+        for r in sqlwrite::db_rows(db, "issues").iter() {
+            let Some(id) = store::text_of(&r.values, 0) else { continue; };
+            let is_eph = matches!(r.values.get(store::ISSUE_EPHEMERAL), Some(store::Value::Number(1)))
+                || beads_rattle::text::contains(b"-wisp-", &lowered(id));
+            if is_eph {
+                continue;
+            }
+            let is_expired = store::text_of(&r.values, store::ISSUE_STATUS) == Some(b"tombstone".as_slice())
+                && sqlwrite::is_row_exportable(&r.values, now_secs, retention) == Some(false);
+            if !source_target_ids.contains(id) && !dirty_set.contains(id) && (!is_expired || prev_omitted.contains(id)) {
+                omitted.insert(id.to_vec());
+            }
+        }
+        write_metadata_id_set(db, b"import_omitted_ids", &omitted);
+        let purged_empty = parse_metadata_id_set(db, b"purged_ids_pending_export").map(|s| s.is_empty()).unwrap_or(true);
+        if uncertified_local_wins > 0 {
+            sqlwrite::db_set_metadata(db, b"needs_flush", b"true");
+        } else if sqlwrite::db_get_metadata(db, b"needs_flush").as_deref() == Some(b"true".as_slice()) && purged_empty {
+            sqlwrite::db_set_metadata(db, b"needs_flush", b"false");
+        }
+    }
+
+    Ok(DirectImportOut {
+        created,
+        updated,
+        skipped,
+        tombstone_skipped,
+        db_only,
+        uncertified_local_wins,
+        export_hashes_recorded: export_hash_ids.len() as u64,
+        orphan_deps_cleaned,
+        exact_dup_comments,
+        prefix_renames: prefix_renames_receipt,
+    })
+}
+
+#[unconfined]
+#[partial]
 fn to_merge_entry(it: &RichIssue) -> MergeEntry {
     MergeEntry {
         id: it.id.clone(),
@@ -1601,7 +2772,7 @@ fn to_merge_entry(it: &RichIssue) -> MergeEntry {
 
 #[unconfined]
 #[partial]
-fn serialize_rich_issue_line(it: &RichIssue) -> Vec<u8> {
+pub(crate) fn serialize_rich_issue_line(it: &RichIssue) -> Vec<u8> {
     let mut out = Vec::new();
     out.push(123);
     out.extend_from_slice(b"\"id\":");
@@ -1665,6 +2836,17 @@ fn serialize_rich_issue_line(it: &RichIssue) -> Vec<u8> {
     if let Some(v) = &it.closed_by_session {
         out.extend_from_slice(b",\"closed_by_session\":");
         push_quoted(&mut out, v);
+    }
+    if it.bypassed_policy {
+        out.extend_from_slice(b",\"bypassed_policy\":true");
+    }
+    if let Some(v) = &it.bypass_reason {
+        out.extend_from_slice(b",\"bypass_reason\":");
+        push_quoted(&mut out, v);
+    }
+    if let Some(v) = &it.policy_gates_fired {
+        out.extend_from_slice(b",\"policy_gates_fired\":");
+        out.extend_from_slice(v);
     }
     if let Some(v) = &it.due_at {
         out.extend_from_slice(b",\"due_at\":");
@@ -1870,8 +3052,8 @@ pub fn run_reconcile_additive(
     apply: bool,
     expect_sha: Option<&str>,
     resolve_ids: &[String],
-    no_db: bool,
-    wait: u64,
+    mut no_db: bool,
+    mut wait: u64,
     asked_now: Option<write::Moment>,
     db_arg: Option<&Path>,
 ) -> u8 {
@@ -1881,6 +3063,16 @@ pub fn run_reconcile_additive(
     };
     if !target.is_standard {
         return fail(SET_UP_OTHERWISE, 7);
+    }
+    let mut cfg_no_import = false;
+    let mut cfg_no_flush = false;
+    let mut cfg_wait = Some(wait);
+    if setup::apply_config_flags(&mut no_db, &mut cfg_no_import, &mut cfg_no_flush, &mut cfg_wait).is_err() {
+        // br's own error for a config it can't read (YAML error, exit 8), as before slice 62's check (join-42)
+        return doctordb::report_sync_setup_err(SET_UP_OTHERWISE, no_db, ".beads/issues.jsonl", err_json);
+    }
+    if let Some(w) = cfg_wait {
+        wait = w;
     }
     let db_abs = doctordb::canonical_db_path("beads.db");
     let jp_abs = doctordb::canonical_jsonl_path(".beads/issues.jsonl");
@@ -1922,7 +3114,7 @@ pub fn run_reconcile_additive(
     }
 
     // Dry-run / read-only planning (0 write locks!)
-    if no_db || !store::is_there("beads.db") {
+    if no_db || !store::is_there("beads.db") || store::is_empty_db_file("beads.db") {
         let desc = doctordb::path_descriptor(&db_abs, "database-authority");
         let msg = format!("Could not inspect reviewed database {desc}: No such file or directory (os error 2)");
         return brerror::report(&brerror::config(msg.as_bytes()), err_json, false);
@@ -1952,7 +3144,7 @@ pub fn run_reconcile_additive(
     let Some(state) = store::facts("beads.db", store::Use::Read) else {
         return fail(UNSURE, 7);
     };
-    if state.is_aged {
+    if state.is_aged || state.is_empty_db {
         return fail("error: database schema must be current for --reconcile-additive\n", 7);
     }
     let db = sqlwrite::db_from_state(&state);
@@ -2037,8 +3229,8 @@ pub fn run_migrate_source_repo_path(
     quiet: bool,
     apply: bool,
     expect_sha: Option<&str>,
-    no_db: bool,
-    wait: u64,
+    mut no_db: bool,
+    mut wait: u64,
     asked_now: Option<write::Moment>,
     db_arg: Option<&Path>,
 ) -> u8 {
@@ -2048,6 +3240,16 @@ pub fn run_migrate_source_repo_path(
     };
     if !target.is_standard {
         return fail(SET_UP_OTHERWISE, 7);
+    }
+    let mut cfg_no_import = false;
+    let mut cfg_no_flush = false;
+    let mut cfg_wait = Some(wait);
+    if setup::apply_config_flags(&mut no_db, &mut cfg_no_import, &mut cfg_no_flush, &mut cfg_wait).is_err() {
+        // br's own error for a config it can't read (YAML error, exit 8), as before slice 62's check (join-42)
+        return doctordb::report_sync_setup_err(SET_UP_OTHERWISE, no_db, ".beads/issues.jsonl", err_json);
+    }
+    if let Some(w) = cfg_wait {
+        wait = w;
     }
     if setup::is_unloadable_db(setup::Kind::Write, target.has_cli_db, target.derived_from_cli, None) {
         return doctordb::report_sync_setup_err(SET_UP_OTHERWISE, no_db, ".beads/issues.jsonl", err_json);
@@ -2084,17 +3286,24 @@ pub fn run_migrate_source_repo_path(
         st
     };
 
-    let Ok(Some(text)) = file_there() else {
-        return fail("error: .beads/issues.jsonl not found\n", 7);
+    let Ok(file_opt) = file_there() else {
+        return fail("error: cannot read .beads/issues.jsonl\n", 7);
     };
+    let text = file_opt.unwrap_or_default();
     if has_mark(&text) {
         return jsonlerr::report_jsonl_err_mode(err_json, ".beads/issues.jsonl", &text, false, 1);
     }
     if let Some(err) = diagnose_migrate_invalid_jsonl(&text) {
         return brerror::report(&err, err_json, false);
     }
-    let Some(right_map) = parse_rich_jsonl(&text) else {
-        return jsonlerr::report_jsonl_err_mode(err_json, ".beads/issues.jsonl", &text, false, 1);
+    // An empty file is no issues (slice 62), not one that can't be parsed
+    let right_map = if text.is_empty() {
+        BTreeMap::new()
+    } else {
+        let Some(m) = parse_rich_jsonl(&text) else {
+            return jsonlerr::report_jsonl_err_mode(err_json, ".beads/issues.jsonl", &text, false, 1);
+        };
+        m
     };
     let at = write::now(asked_now);
     let Some(now_db) = write::stamp_of(at) else {
@@ -2127,11 +3336,13 @@ pub fn run_migrate_source_repo_path(
 
     let (mut src_only, mut src_newer, mut db_newer, mut equal, mut tombs) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut changed_ids: Vec<Vec<u8>> = Vec::new();
+    let mut final_by_id = left_map.clone();
     for (id, right) in right_map.iter() {
         match left_map.get(id) {
             None => {
                 src_only = src_only.saturating_add(1);
                 changed_ids.push(id.clone());
+                final_by_id.insert(id.clone(), right.clone());
             }
             Some(left) => {
                 if is_same(&left.status, b"tombstone") && !is_same(&right.status, b"tombstone") {
@@ -2141,6 +3352,7 @@ pub fn run_migrate_source_repo_path(
                 if is_earlier(&left.updated_at, &right.updated_at) {
                     src_newer = src_newer.saturating_add(1);
                     changed_ids.push(id.clone());
+                    final_by_id.insert(id.clone(), right.clone());
                 } else if is_earlier(&right.updated_at, &left.updated_at) {
                     db_newer = db_newer.saturating_add(1);
                 } else {
@@ -2156,10 +3368,23 @@ pub fn run_migrate_source_repo_path(
             }
         }
     }
+    // Check duplicate external_ref across final projection (matching br-src/src/cli/commands/sync.rs:4973)
+    let mut ext_owners: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    for (id, issue) in final_by_id.iter() {
+        if let Some(ext) = &issue.external_ref {
+            if !ext.is_empty() {
+                if let Some(prev_id) = ext_owners.insert(ext.clone(), id.clone()) {
+                    if prev_id != *id {
+                        return fail("error: source_repo_path migration projection contains duplicate external_ref\n", 7);
+                    }
+                }
+            }
+        }
+    }
     let mut paths_norm = 0u64;
     for r in sqlwrite::db_rows(&db, "issues").iter() {
         let Some(id) = store::text_of(&r.values, 0) else { continue; };
-        let cur_path = store::text_of(&r.values, 23);
+        let cur_path = store::text_of(&r.values, store::ISSUE_PATH);
         if cur_path != Some(target_root.as_slice()) {
             paths_norm = paths_norm.saturating_add(1);
             if !changed_ids.iter().any(|c| c.as_slice() == id) {
@@ -2405,6 +3630,144 @@ fn strict_maps_equal(a: &BTreeMap<Vec<u8>, RichIssue>, b: &BTreeMap<Vec<u8>, Ric
 
 #[unconfined]
 #[partial]
+fn rekey_issue_map(map: &mut BTreeMap<Vec<u8>, RichIssue>, renames: &HashMap<Vec<u8>, Vec<u8>>, drops: &HashSet<Vec<u8>>) {
+    if renames.is_empty() && drops.is_empty() {
+        return;
+    }
+    let old: Vec<(Vec<u8>, RichIssue)> = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    map.clear();
+    for (orig_id, mut issue) in old.into_iter() {
+        if drops.contains(&orig_id) {
+            continue;
+        }
+        if let Some(nid) = renames.get(&issue.id) {
+            issue.id = nid.clone();
+        }
+        for d in issue.dependencies.iter_mut() {
+            if let Some(nt) = renames.get(&d.depends_on_id) {
+                d.depends_on_id = nt.clone();
+            }
+            if let Some(ns) = renames.get(&d.issue_id) {
+                d.issue_id = ns.clone();
+            }
+        }
+        for c in issue.comments.iter_mut() {
+            if let Some(ns) = renames.get(&c.issue_id) {
+                c.issue_id = ns.clone();
+            }
+        }
+        map.insert(issue.id.clone(), issue);
+    }
+}
+
+#[derive(Clone, Drop)]
+struct MergeCollGroup {
+    local: Option<RichIssue>,
+    external: Option<RichIssue>,
+}
+
+#[unconfined]
+#[partial]
+fn group_created_at(g: &MergeCollGroup) -> (u64, u32) {
+    match (&g.local, &g.external) {
+        (Some(l), Some(r)) => {
+            let lt = (l.created_at.at, l.created_at.nanos);
+            let rt = (r.created_at.at, r.created_at.nanos);
+            if lt <= rt { lt } else { rt }
+        }
+        (Some(l), None) => (l.created_at.at, l.created_at.nanos),
+        (None, Some(r)) => (r.created_at.at, r.created_at.nanos),
+        (None, None) => (0, 0),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn group_claimed_ids(g: &MergeCollGroup) -> BTreeSet<Vec<u8>> {
+    let mut s = BTreeSet::new();
+    if let Some(l) = &g.local { s.insert(l.id.clone()); }
+    if let Some(r) = &g.external { s.insert(r.id.clone()); }
+    s
+}
+
+#[unconfined]
+#[partial]
+fn group_holds(g: &MergeCollGroup, id: &[u8]) -> bool {
+    g.local.as_ref().is_some_and(|i| i.id.as_slice() == id)
+        || g.external.as_ref().is_some_and(|i| i.id.as_slice() == id)
+}
+
+#[unconfined]
+#[partial]
+fn group_rep<'a>(g: &'a MergeCollGroup) -> Option<&'a RichIssue> {
+    match (&g.local, &g.external) {
+        (Some(l), Some(r)) => {
+            let ord = l.title.cmp(&r.title)
+                .then_with(|| l.description.cmp(&r.description))
+                .then_with(|| l.id.cmp(&r.id));
+            if ord == std::cmp::Ordering::Greater { Some(r) } else { Some(l) }
+        }
+        (Some(l), None) => Some(l),
+        (None, Some(r)) => Some(r),
+        (None, None) => None,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn id_key_of(it: &RichIssue) -> (u64, u32, Option<Vec<u8>>) {
+    (it.created_at.at, it.created_at.nanos, it.created_by.as_ref().filter(|c| !c.is_empty()).cloned())
+}
+
+#[unconfined]
+#[partial]
+fn find_counterpart<'a>(
+    side_is_local: bool,
+    issue: &RichIssue,
+    left_map: &'a BTreeMap<Vec<u8>, RichIssue>,
+    right_map: &'a BTreeMap<Vec<u8>, RichIssue>,
+    local_unpaired: &HashMap<(u64, u32, Option<Vec<u8>>), Vec<Vec<u8>>>,
+    ext_unpaired: &HashMap<(u64, u32, Option<Vec<u8>>), Vec<Vec<u8>>>,
+) -> Option<&'a RichIssue> {
+    let (other, own_map, own_idx, other_idx) = if side_is_local {
+        (right_map, left_map, local_unpaired, ext_unpaired)
+    } else {
+        (left_map, right_map, ext_unpaired, local_unpaired)
+    };
+    if let Some(twin) = other.get(&issue.id) {
+        if twin.created_at.at == issue.created_at.at && twin.created_at.nanos == issue.created_at.nanos {
+            return Some(twin);
+        }
+    }
+    let key = id_key_of(issue);
+    let other_cands = other_idx.get(&key)?;
+    let mut matches: Vec<&'a RichIssue> = Vec::new();
+    for cid in other_cands.iter() {
+        if let Some(cand) = other.get(cid) {
+            if cand.title == issue.title {
+                matches.push(cand);
+            }
+        }
+    }
+    let mut own_matches = 0usize;
+    if let Some(own_cands) = own_idx.get(&key) {
+        for cid in own_cands.iter() {
+            if let Some(cand) = own_map.get(cid) {
+                if cand.title == issue.title {
+                    own_matches = own_matches.saturating_add(1);
+                }
+            }
+        }
+    }
+    if matches.len() == 1 && own_matches == 1 {
+        matches.first().copied()
+    } else {
+        None
+    }
+}
+
+#[unconfined]
+#[partial]
 fn conflict_kind_name(kind: u64) -> &'static str {
     match kind {
         4 => "AmbiguousBase",
@@ -2544,12 +3907,12 @@ pub fn run_merge_full(
     json: bool,
     quiet: bool,
     no_color: bool,
-    no_db: bool,
+    mut no_db: bool,
     force: bool,
     force_db: bool,
     force_jsonl: bool,
     actor_opt: Option<&str>,
-    wait: u64,
+    mut wait: u64,
     asked_now: Option<write::Moment>,
     db_arg: Option<&Path>,
 ) -> u8 {
@@ -2559,6 +3922,16 @@ pub fn run_merge_full(
     };
     if !target.is_standard {
         return fail(SET_UP_OTHERWISE, 7);
+    }
+    let mut cfg_no_import = false;
+    let mut cfg_no_flush = false;
+    let mut cfg_wait = Some(wait);
+    if setup::apply_config_flags(&mut no_db, &mut cfg_no_import, &mut cfg_no_flush, &mut cfg_wait).is_err() {
+        // br's own error for a config it can't read (YAML error, exit 8), as before slice 62's check (join-42)
+        return doctordb::report_sync_setup_err(SET_UP_OTHERWISE, no_db, ".beads/issues.jsonl", err_json);
+    }
+    if let Some(w) = cfg_wait {
+        wait = w;
     }
     if setup::is_unloadable_db(setup::Kind::Write, target.has_cli_db, target.derived_from_cli, None) {
         return doctordb::report_sync_setup_err(SET_UP_OTHERWISE, no_db, ".beads/issues.jsonl", err_json);
@@ -2573,6 +3946,20 @@ pub fn run_merge_full(
         return doctordb::report_sync_setup_err(SET_UP_OTHERWISE, no_db, ".beads/issues.jsonl", err_json);
     }
     let Some(mut locks) = write::locked(workspace, wait, no_db, true, false, false) else {
+        // When the DB has a pending merge receipt (`merging == true`), br acquires the JSONL and base
+        // family write locks before inspecting the pending receipt and failing/resuming.
+        if !no_db {
+            let db_name = match setup::database_name() {
+                Some(n) => n,
+                None => "beads.db".to_string(),
+            };
+            if let Some(st) = store::facts(db_name.as_str(), store::Use::FlushMeta) {
+                if st.merging {
+                    take_jsonl_family_lock("issues.jsonl");
+                    write::take_base_lock(wait);
+                }
+            }
+        }
         return doctordb::report_write_failure(LOCKED, "beads.db", ".beads/issues.jsonl", no_db, false, err_json);
     };
     if store::is_no_file(".beads/issues.jsonl") || setup::is_ruled(false) {
@@ -2613,8 +4000,13 @@ pub fn run_merge_full(
     };
     let retention = setup::retention_days();
     let actor = match actor_opt {
-        Some(a) if !a.is_empty() => a.as_bytes().to_vec(),
-        _ => b"br".to_vec(),
+        Some(a) => {
+            if a.trim().is_empty() || a.trim() != a {
+                return fail("error: sync merge actor must be nonblank and trimmed\n", 7);
+            }
+            a.as_bytes().to_vec()
+        }
+        None => b"br".to_vec(),
     };
 
     // 1. Load base snapshot
@@ -2651,6 +4043,7 @@ pub fn run_merge_full(
             fresh
         }
     };
+    let mut extras = save_db_extras(&db);
     let Some(left_exp) = sqlwrite::export_db_jsonl(&db, at.seconds, None) else {
         return fail(UNSURE, 7);
     };
@@ -2666,9 +4059,17 @@ pub fn run_merge_full(
             if has_mark(right_bytes) {
                 return jsonlerr::report_jsonl_err_mode(err_json, ".beads/issues.jsonl", right_bytes, false, 1);
             }
-            let Some(m) = parse_rich_jsonl(right_bytes) else {
+            let Some(mut m) = parse_rich_jsonl(right_bytes) else {
                 return jsonlerr::report_jsonl_err_mode(err_json, ".beads/issues.jsonl", right_bytes, false, 1);
             };
+            // Default missing dependency created_by to "import" (br-src/src/storage/sqlite.rs:21411)
+            for issue in m.values_mut() {
+                for d in issue.dependencies.iter_mut() {
+                    if d.created_by.is_none() {
+                        d.created_by = Some(b"import".to_vec());
+                    }
+                }
+            }
             m
         }
     };
@@ -2692,7 +4093,9 @@ pub fn run_merge_full(
             false,
         );
     }
-    if base_opt.is_none() && !strict_maps_equal(&left_map, &right_map) && !force_db && !force_jsonl {
+    // `br` compares `left != right` on full `Issue` structs (where SQLite rows carry `content_hash: Some(...)`
+    // and JSONL rows carry `content_hash: None`), so missing `beads.base.jsonl` fails whenever either side is non-empty.
+    if base_opt.is_none() && !(left_map.is_empty() && right_map.is_empty()) && !force_db && !force_jsonl {
         return brerror::report(
             &brerror::sync_conflict(b"beads.base.jsonl is missing and the database differs from JSONL; choose --force-db or --force-jsonl explicitly instead of guessing a merge ancestor"),
             err_json,
@@ -2700,84 +4103,280 @@ pub fn run_merge_full(
         );
     }
 
-    // 5. ID collision detection (same ID, differing created_at)
+    // 5. ID collision detection & CounterpartIndex/CollisionGroups rekeying (br-src/src/sync/mod.rs:17850-18300)
     let mut collisions: Vec<IdCollisionRec> = Vec::new();
-    let mut collided_ids: Vec<Vec<u8>> = Vec::new();
+    let mut collided_ids: BTreeSet<Vec<u8>> = BTreeSet::new();
     for (id, l) in left_map.iter() {
         if let Some(r) = right_map.get(id) {
             if l.created_at.at != r.created_at.at || l.created_at.nanos != r.created_at.nanos {
-                collided_ids.push(id.clone());
+                collided_ids.insert(id.clone());
             }
         }
     }
     if !collided_ids.is_empty() {
+        // Build unpaired index per side
+        let mut local_unpaired: HashMap<(u64, u32, Option<Vec<u8>>), Vec<Vec<u8>>> = HashMap::new();
+        for (id, issue) in left_map.iter() {
+            let paired = match right_map.get(id) {
+                Some(t) => t.created_at.at == issue.created_at.at && t.created_at.nanos == issue.created_at.nanos,
+                None => false,
+            };
+            if !paired {
+                local_unpaired.entry(id_key_of(issue)).or_insert(Vec::new()).push(id.clone());
+            }
+        }
+        let mut ext_unpaired: HashMap<(u64, u32, Option<Vec<u8>>), Vec<Vec<u8>>> = HashMap::new();
+        for (id, issue) in right_map.iter() {
+            let paired = match left_map.get(id) {
+                Some(t) => t.created_at.at == issue.created_at.at && t.created_at.nanos == issue.created_at.nanos,
+                None => false,
+            };
+            if !paired {
+                ext_unpaired.entry(id_key_of(issue)).or_insert(Vec::new()).push(id.clone());
+            }
+        }
+
+        let mut groups: Vec<MergeCollGroup> = Vec::new();
+        let mut group_of: HashMap<(bool, Vec<u8>), usize> = HashMap::new();
+        let mut component_ids: BTreeSet<Vec<u8>> = BTreeSet::new();
+        let mut queue: Vec<Vec<u8>> = collided_ids.iter().cloned().collect();
+        queue.reverse();
+        while let Some(id) = queue.pop() {
+            if !component_ids.insert(id.clone()) {
+                continue;
+            }
+            for &side_is_local in &[true, false] {
+                let side_map = if side_is_local { &left_map } else { &right_map };
+                let Some(issue) = side_map.get(&id) else { continue; };
+                if group_of.contains_key(&(side_is_local, id.clone())) {
+                    continue;
+                }
+                let partner = match find_counterpart(
+                    side_is_local, issue, &left_map, &right_map, &local_unpaired, &ext_unpaired,
+                ) {
+                    Some(p) if !group_of.contains_key(&(!side_is_local, p.id.clone())) => Some(p),
+                    _ => None,
+                };
+                let gi = groups.len();
+                group_of.insert((side_is_local, id.clone()), gi);
+                let mut grp = MergeCollGroup { local: None, external: None };
+                if side_is_local { grp.local = Some(issue.clone()); } else { grp.external = Some(issue.clone()); }
+                if let Some(p) = partner {
+                    group_of.insert((!side_is_local, p.id.clone()), gi);
+                    if !side_is_local { grp.local = Some(p.clone()); } else { grp.external = Some(p.clone()); }
+                    queue.push(p.id.clone());
+                }
+                groups.push(grp);
+            }
+        }
+
+        // Assign IDs earliest-created first (insertion sort, avoiding closure indexing)
+        let mut order: Vec<usize> = Vec::new();
+        let mut gi_init = 0usize;
+        while gi_init < groups.len() {
+            order.push(gi_init);
+            gi_init = gi_init.wrapping_add(1);
+        }
+        let mut si = 1usize;
+        while si < order.len() {
+            let mut sj = si;
+            while sj > 0 {
+                let prev_i = sj.wrapping_sub(1);
+                let (Some(&a), Some(&b)) = (order.get(prev_i), order.get(sj)) else { break; };
+                let (Some(ga), Some(gb)) = (groups.get(a), groups.get(b)) else { break; };
+                let ka = (group_created_at(ga), group_claimed_ids(ga));
+                let kb = (group_created_at(gb), group_claimed_ids(gb));
+                if kb < ka {
+                    if let Some(slot) = order.get_mut(prev_i) { *slot = b; }
+                    if let Some(slot) = order.get_mut(sj) { *slot = a; }
+                    sj = prev_i;
+                } else {
+                    break;
+                }
+            }
+            si = si.wrapping_add(1);
+        }
+
         let mut taken: HashSet<Vec<u8>> = HashSet::new();
         for k in base_map.keys() { taken.insert(k.clone()); }
         for k in left_map.keys() { taken.insert(k.clone()); }
         for k in right_map.keys() { taken.insert(k.clone()); }
-        for cid in collided_ids.into_iter() {
-            let Some(l) = left_map.get(&cid).cloned() else { continue; };
-            let Some(r) = right_map.get(&cid).cloned() else { continue; };
-            // Earlier created_at keeps original ID (tie -> local keeps)
-            let local_keeps = !is_earlier(&r.created_at, &l.created_at);
-            if local_keeps {
-                let Some(new_id) = mint_relocated_id(&cid, &r, &taken) else {
+        let mut assigned_claims: HashSet<Vec<u8>> = HashSet::new();
+        let mut assigned: Vec<Vec<u8>> = vec![Vec::new(); groups.len()];
+        let mut pos = 0usize;
+        while pos < order.len() {
+            let Some(&gi) = order.get(pos) else { break; };
+            let Some(grp) = groups.get(gi) else { break; };
+            let claims = group_claimed_ids(grp);
+            let mut free: Vec<Vec<u8>> = Vec::new();
+            for cid in claims.iter() {
+                if !assigned_claims.contains(cid) {
+                    free.push(cid.clone());
+                }
+            }
+            let mut choice: Option<Vec<u8>> = None;
+            for cand in free.iter() {
+                let mut later_has = false;
+                let mut j = pos.wrapping_add(1);
+                while j < order.len() {
+                    if let Some(&lgi) = order.get(j) {
+                        if let Some(lg) = groups.get(lgi) {
+                            if group_holds(lg, cand) {
+                                later_has = true;
+                                break;
+                            }
+                        }
+                    }
+                    j = j.wrapping_add(1);
+                }
+                if !later_has {
+                    choice = Some(cand.clone());
+                    break;
+                }
+            }
+            if choice.is_none() {
+                choice = free.first().cloned();
+            }
+            let new_id = if let Some(cid) = choice {
+                assigned_claims.insert(cid.clone());
+                cid
+            } else {
+                let Some(orig) = claims.iter().next() else {
+                    return fail("error: empty collision group\n", 7);
+                };
+                let Some(rep) = group_rep(grp) else {
+                    return fail("error: empty collision group\n", 7);
+                };
+                let Some(minted) = mint_relocated_id(orig, rep, &taken) else {
                     return fail("error: could not mint relocated ID for collision\n", 7);
                 };
-                taken.insert(new_id.clone());
-                let mut moved = r.clone();
-                moved.id = new_id.clone();
-                for c in moved.comments.iter_mut() {
-                    c.issue_id = new_id.clone();
-                }
-                for d in moved.dependencies.iter_mut() {
-                    d.issue_id = new_id.clone();
-                }
-                right_map.remove(&cid);
-                right_map.insert(new_id.clone(), moved);
-                // Drop base entry if it belonged to neither side in both maps
-                if let Some(b) = base_map.get(&cid) {
-                    if b.created_at.at != l.created_at.at || b.created_at.nanos != l.created_at.nanos {
-                        base_map.remove(&cid);
-                    } else {
-                        // local has it, external no longer has cid -> base stays dropped so local isn't seen as external-deleted
-                        base_map.remove(&cid);
+                minted
+            };
+            taken.insert(new_id.clone());
+            if let Some(slot) = assigned.get_mut(gi) {
+                *slot = new_id;
+            }
+            pos = pos.wrapping_add(1);
+        }
+
+        let mut local_renames: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+        let mut external_renames: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+        let mut base_renames: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+        let mut base_drops: HashSet<Vec<u8>> = HashSet::new();
+
+        let mut gi_r = 0usize;
+        for grp in groups.iter() {
+            if let Some(new_id) = assigned.get(gi_r) {
+                if let Some(l) = &grp.local {
+                    if &l.id != new_id {
+                        local_renames.insert(l.id.clone(), new_id.clone());
+                        if let Some(p) = extras.paths.get(&l.id).cloned() {
+                            extras.paths.insert(new_id.clone(), p);
+                        }
                     }
                 }
-                collisions.push(IdCollisionRec {
-                    id: cid,
-                    kept_side: b"local".to_vec(),
-                    relocated_side: b"external".to_vec(),
-                    relocated_id: new_id,
-                    relocated_title: r.title,
-                    already_relocated: false,
-                });
-            } else {
-                let Some(new_id) = mint_relocated_id(&cid, &l, &taken) else {
-                    return fail("error: could not mint relocated ID for collision\n", 7);
-                };
-                taken.insert(new_id.clone());
-                let mut moved = l.clone();
-                moved.id = new_id.clone();
-                for c in moved.comments.iter_mut() {
-                    c.issue_id = new_id.clone();
+                if let Some(r) = &grp.external {
+                    if &r.id != new_id {
+                        external_renames.insert(r.id.clone(), new_id.clone());
+                    }
                 }
-                for d in moved.dependencies.iter_mut() {
-                    d.issue_id = new_id.clone();
+            }
+            gi_r = gi_r.wrapping_add(1);
+        }
+
+        // Plan base renames and drops
+        let mut base_targets: HashSet<Vec<u8>> = HashSet::new();
+        for cid in component_ids.iter() {
+            let Some(b) = base_map.get(cid) else { continue; };
+            let mut owner: Option<usize> = None;
+            for &side_is_local in &[true, false] {
+                if let Some(&gi) = group_of.get(&(side_is_local, cid.clone())) {
+                    if let Some(g) = groups.get(gi) {
+                        let m_loc = match &g.local {
+                            Some(i) => i.id == *cid && i.created_at.at == b.created_at.at && i.created_at.nanos == b.created_at.nanos,
+                            None => false,
+                        };
+                        let m_ext = match &g.external {
+                            Some(i) => i.id == *cid && i.created_at.at == b.created_at.at && i.created_at.nanos == b.created_at.nanos,
+                            None => false,
+                        };
+                        if m_loc || m_ext {
+                            owner = Some(gi);
+                            break;
+                        }
+                    }
                 }
-                left_map.remove(&cid);
-                left_map.insert(new_id.clone(), moved);
-                base_map.remove(&cid);
-                collisions.push(IdCollisionRec {
-                    id: cid,
-                    kept_side: b"external".to_vec(),
-                    relocated_side: b"local".to_vec(),
-                    relocated_id: new_id,
-                    relocated_title: l.title,
-                    already_relocated: false,
-                });
+            }
+            if owner.is_none() {
+                let bk = id_key_of(b);
+                let mut gi_b = 0usize;
+                for g in groups.iter() {
+                    let m_loc = match &g.local {
+                        Some(i) => id_key_of(i) == bk && i.title == b.title,
+                        None => false,
+                    };
+                    let m_ext = match &g.external {
+                        Some(i) => id_key_of(i) == bk && i.title == b.title,
+                        None => false,
+                    };
+                    if m_loc || m_ext {
+                        owner = Some(gi_b);
+                        break;
+                    }
+                    gi_b = gi_b.wrapping_add(1);
+                }
+            }
+            let mut keep = false;
+            if let Some(oi) = owner {
+                if let Some(asgn) = assigned.get(oi) {
+                    if asgn != cid {
+                        base_renames.insert(cid.clone(), asgn.clone());
+                    }
+                    if let Some(g) = groups.get(oi) {
+                        if g.local.is_some() && g.external.is_some() && base_targets.insert(asgn.clone()) {
+                            keep = true;
+                        }
+                    }
+                }
+            }
+            if !keep {
+                base_drops.insert(cid.clone());
             }
         }
+
+        for cid in collided_ids.iter() {
+            let Some(&lg) = group_of.get(&(true, cid.clone())) else { continue; };
+            let Some(&eg) = group_of.get(&(false, cid.clone())) else { continue; };
+            let (Some(a_lg), Some(a_eg), Some(g_lg), Some(g_eg)) = (
+                assigned.get(lg), assigned.get(eg), groups.get(lg), groups.get(eg),
+            ) else { continue; };
+            let (kept_local, reloc_gi) = if a_lg == cid {
+                (true, eg)
+            } else if a_eg == cid || group_created_at(g_eg) < group_created_at(g_lg) {
+                (false, lg)
+            } else {
+                (true, eg)
+            };
+            let (Some(reloc_id), Some(reloc_grp)) = (assigned.get(reloc_gi), groups.get(reloc_gi)) else { continue; };
+            let already_reloc = group_holds(reloc_grp, reloc_id);
+            let reloc_title = match group_rep(reloc_grp) {
+                Some(r) => r.title.clone(),
+                None => Vec::new(),
+            };
+            collisions.push(IdCollisionRec {
+                id: cid.clone(),
+                kept_side: if kept_local { b"local".to_vec() } else { b"external".to_vec() },
+                relocated_side: if kept_local { b"external".to_vec() } else { b"local".to_vec() },
+                relocated_id: reloc_id.clone(),
+                relocated_title: reloc_title,
+                already_relocated: already_reloc,
+            });
+        }
+
+        let empty_drops: HashSet<Vec<u8>> = HashSet::new();
+        rekey_issue_map(&mut left_map, &local_renames, &empty_drops);
+        rekey_issue_map(&mut right_map, &external_renames, &empty_drops);
+        rekey_issue_map(&mut base_map, &base_renames, &base_drops);
     }
 
     // 6. Run 3-way merge over sorted union of IDs
@@ -2905,6 +4504,9 @@ pub fn run_merge_full(
                 prev.deleted_at = Some(now_z.clone());
                 prev.deleted_by = Some(actor.clone());
                 prev.delete_reason = Some(b"merge deletion".to_vec());
+                prev.bypassed_policy = false;
+                prev.bypass_reason = None;
+                prev.policy_gates_fired = None;
                 prev.updated_at = now_clock.clone();
             }
             final_rows.push(prev);
@@ -2968,22 +4570,9 @@ pub fn run_merge_full(
         merged_jsonl.extend_from_slice(&serialize_rich_issue_line(row));
     }
 
-    let old_events = sqlwrite::db_rows(&db, "events").to_vec();
-    let old_gates = sqlwrite::db_rows(&db, "gate_results").to_vec();
-    let old_ghist = sqlwrite::db_rows(&db, "gate_result_history").to_vec();
-    let old_cexs = sqlwrite::db_rows(&db, "capacity_exemptions").to_vec();
-    let old_chist = sqlwrite::db_rows(&db, "capacity_exemption_history").to_vec();
-    let old_cfg = sqlwrite::db_rows(&db, "config").to_vec();
     // The tombstones of accepted deletions keep their `closed_at` (NULL if the issue was open), as br's UPDATE leaves it
-    let _ = sqlwrite::populate_from_jsonl_keeping(&mut db, &merged_jsonl, &now_db, cfg_prefix.as_deref(), false, &merge_tombs);
-    sqlwrite::db_set_rows(&mut db, "events", old_events);
-    sqlwrite::db_set_rows(&mut db, "gate_results", old_gates);
-    sqlwrite::db_set_rows(&mut db, "gate_result_history", old_ghist);
-    sqlwrite::db_set_rows(&mut db, "capacity_exemptions", old_cexs);
-    sqlwrite::db_set_rows(&mut db, "capacity_exemption_history", old_chist);
-    if !old_cfg.is_empty() {
-        sqlwrite::db_set_rows(&mut db, "config", old_cfg);
-    }
+    let _ = sqlwrite::populate_from_jsonl_keeping(&mut db, &merged_jsonl, &now_db, cfg_prefix.as_deref(), false, &merge_tombs, false);
+    restore_db_extras(&mut db, &extras, false);
 
     let Some(final_exp) = sqlwrite::export_db_jsonl(&db, at.seconds, retention) else {
         return fail(UNSURE, 7);
@@ -2999,7 +4588,9 @@ pub fn run_merge_full(
     if !no_db {
         sqlwrite::db_set_rows(&mut db, "dirty_issues", Vec::new());
         sqlwrite::db_set_metadata(&mut db, b"needs_flush", b"false");
-        sqlwrite::db_set_metadata(&mut db, b"jsonl_content_hash", &store::file_hash(&final_exp.file));
+        sqlwrite::db_delete_metadata(&mut db, b"purged_ids_pending_export");
+        sqlwrite::db_delete_metadata(&mut db, b"import_omitted_ids");
+        sqlwrite::sync_jsonl_receipt(&mut db, &final_exp.file);
         sqlwrite::set_row_hashes_from_jsonl(&mut db, &final_exp.file);
         sqlwrite::db_set_metadata(&mut db, b"last_export_time", &now_db);
         if !sqlwrite::db_save(&mut db, "beads.db") {
