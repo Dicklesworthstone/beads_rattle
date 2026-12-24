@@ -1,22 +1,34 @@
 # State of the port of beads_rattle
 
-Phase: the join of all seventeen slices of a fleet (`slices/01` to `17`: text output, the options of the reads, settings, gates, links,
-figures, lint, labels, the swarm's commands, the options of `update` and `create`, the modes of `sync`, `init`, `history`, `agents`,
-`completions`, `capabilities`, `schema`, `query`, `doctor` without writing, TOON, help), at phase 4: all cases pass. Their planted wrong
-versions were stopped on the owner's order and only partly run (CHANGELOG). A second round of slices (18 to 39) works on what is still
-refused, by number: 18 (TOON for the other reads), 19 (the format variables), 20 (more of the database read), 21 (damaged databases),
-23 (the writer of `br`'s database), 24 (`doctor` beside a database),
-25 (git read by the port), 26 (text beyond ASCII), 27 (edge numbers and dates), 28 (ids, external dependencies, partial close, YAML),
-29 (every filter), 30 (`--db PATH`), 31 (`init`, `history` and `agents` in TOON and in a terminal), 33 (text beyond ASCII in `query run`, and `query save` with
-all its options), 34 (the rare options of `doctor`, `status` and `scheduler`), 22 (a folder's setup: `inherited_context`, most of
-`metadata.json`, `redirect` and the worktrees of DISC-020, the rules of `policy.yaml`), 35 (the rare writes of `audit` and
-`capacity`), 38 (`doctor`'s writes: `--repair`, `undo`, `migrate-schema apply|recover|heal|undo`) and 39 (the rest of `sync`:
-`--skip-invalid-records`, `--reconcile-additive`, `--manifest`, `--witness`, `--migrate-source-repo-path`, three-way `--merge`), 42
-(environment variables and keys of `config.yaml` that no case had named), 46 (`br`'s errors of writes), 45 (its errors of
-`issues.jsonl`) and 43 (wrong use, as clap prints it) are in. Since this join an error is compared twice: as a refusal by the main gate, now on both sides, and for what it says
-by the errors gate (`legacy/errors_gate.py`, docs/PARITY.md). Slices 43 to 49 make the port's errors `br`'s.
+Phase: join-37 of a fleet of slices, at phase 4. Of 21,947 cases, 21,936 are answered as `br` answers them and 11 are refused as
+agreed (DISC-041 7, DISC-025 3, DISC-022 1); none differs. Of the 101 commands, 95 are answered in all their cases (39 at join-25), and
+of the 472 options 469 (438 then) (`docs/SURFACE.tsv`). Since join-25, the last version here, it has joined slices 32 (panels on a
+terminal), 36 (the rest of damaged databases), 37 (what was left), 44 (`br`'s errors of conflicts), 48 (of the database), 49 (of
+links), 50 (`source_repo_path` of new issues), 51 (the rest of a folder's setup), 53 (reads after `doctor`'s writes), 54 (errors of
+b-tree pages), 55 (of the schema), 56 (the oracle's environment: `TZ`, `COLUMNS`, `HOME`, `PATH`, `TMPDIR`, `XDG_CACHE_HOME`,
+`GIT_CONFIG_*`, and local time zones), 57 (reads after a merge), 58 (smaller cases), 59 and 60 (reviews of the errors of writes and
+of wrong use), 66 (errors of the workspace) and 67 (of issues). Each passed its gates on its own base first. Where two met, the join
+was made by hand (CHANGELOG). Slices of reviews and of the last refusals (61 to 87) are at work on later joins.
 
-Gates of the join, on the build host, on the code of the commit that wrote these lines:
+Gates of join-37, on the build host, on the code of the commit that wrote these lines:
+
+```
+cases:               21947; those new or changed since the base captured again, each 3 times with equal results
+check-spec:          ADMITTED, 137 modules, 15524 declarations, 0 refused; 9366 equations from goldens (4311 in Vectors.antt,
+                     5055 in 47 slices' modules), and 52 facts
+build:               bazel build //...  exit 0 (588 s)
+conform (beads):     {"verdict": "PASS", "passed": 21936, "refused_as_agreed": 11, "failed": 0, "unclear": 0, "pending": 0, "cases": 21947}
+conform (beads.o3):  the same
+agreed refusals:     11 (DISC-041 7, DISC-025 3, DISC-022 1), of which the joined program answers 0
+errors:              legacy/errors_gate.py check: {"verdict": "FAIL", "cases": 7033, "same": 7002, "differ": 31, "answered": 6974,
+                     "answered_differ": 1, "answered_not_captured": 0, "not_captured": 56}. The one answered that differs is
+                     dmgr_alias_show_later_json: slice 67 answers it on its own base, the join of the
+                     slices of errors changed it, and slice 78 mends it. Of the other 30, slice 78
+                     answers 19; 8 start a program (upgrade, version --check: DISC-042, DISC-062); in 3 br panics (DISC-301)
+```
+
+The lines of the gates of join-25 (the version before this one), kept as they were; those of the writes, the real calls and the real
+trackers below were not run again on join-37:
 
 ```
 cases:               20566, of which the slices' new ones captured again in the joined tree, each 3 times with equal results

@@ -5,6 +5,56 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Eighteen slices of the second round: panels, damaged databases, setups, the oracle's environment, and `br`'s errors (2026-12-24)
+
+Join-37, made on join-25 (1d386a8) in twelve joins, and checked again as one port: the spec admitted (137 modules, 15,524
+declarations, 0 refused, 9,366 equations from goldens and 52 facts), `bazel build //...` exit 0, and all 21,947 cases with both
+programs: 21,936 equal to `br`, 11 refused as agreed (DISC-041 7, DISC-025 3, DISC-022 1), 0 different. Of the 101 commands 95 are
+now answered in all their cases (39 before), and of the 472 options 469 (438). The errors gate compares 7,033 of `br`'s errors: the
+port prints 7,002 the same, and of the 6,974 that slices answered, 6,973. The one is `dmgr_alias_show_later_json` (below).
+
+The code, the slices and the generated proofs of join-37 went in ahead of these documents, in twelve automatic commits (1ef4628
+to 5692dd1, "record cold … work already in the tree") by a tool outside this project that commits the files of a working tree left
+unchanged for a while. Their 235 files are join-37's, compared byte for byte with the joined tree; this entry, the documents, `cases.tsv`
+and `goldens.json` complete it.
+
+- Slice 32, panels on a terminal (`rich_rust`'s colors, panels, tables and trees): 137 new cases, and 77 older ones answered
+- Slice 36, the rest of damaged databases: the 40 cases of DISC-026, and 92 new
+- Slice 37, what was left: 11 refused cases answered, and 66 new
+- Slice 50, `source_repo_path` of new issues in `br`'s database: 25 cases
+- Slice 51, the rest of a folder's setup: 13 refused cases (12 of DISC-020, 1 of DISC-025), and 60 new
+- Slices 53 and 57, what a read finds after `doctor`'s writes (91 cases) and after a merge (49)
+- Slice 56, the environment that the oracle used to fix: `TZ` (local zones, from `/usr/share/zoneinfo` or a POSIX rule: DISC-068
+  now holds only where no zone can be read), `COLUMNS`, `HOME`, `PATH`, `TMPDIR`, `XDG_CACHE_HOME` and `GIT_CONFIG_*`: 127 cases.
+  `legacy/oracle.py` takes them (`@HOME=REL` gives a case a home of its own), and every golden was captured again with it, three
+  times each
+- Slice 58, smaller cases: `cases.tsv` had grown past GitHub's 100 MB for a file (140 MB at join-32). A file of a case's input
+  over 4 KB is now written compressed (`zhex:`, zlib's output in hex), and `cases.tsv` is 30.6 MB, with no case renamed, added or
+  dropped
+- The errors of `br`, in its words, by slices that list cases and answer them (`errors.txt`): 44, conflicts (898); 48, the database
+  (1,214); 49, links, comments, queries and capacity (666); 54, b-tree pages (140); 55, the schema (158); 66, the workspace (554);
+  67, issues (531)
+- Slices 59 and 60, reviews of the errors of writes and of wrong use: 238 and 496 new cases, of which 231 and 496 answered
+- DISCREPANCIES: rows for DISC-068 (narrowed), DISC-243 (`br`'s hint for a status or type varies from run to run) and DISC-301
+  (`br` panics on an environment variable that isn't UTF-8)
+
+Made by hand at the joins, where two slices met:
+
+- Two slices split `read_target_issues` two ways (48: a wrapper and `_err`; 36: the body into `read_target_info`): `_err` takes
+  `err_json`, and the read reports a missing workspace as 48 does
+- `err_json` was declared twice in `Asked` (48 and 49 each added it, beside 45's `json_err`): one field, 49's initializer
+- One slice taught the database's writer the import's rule for a closed issue without a close date, and another taught the readers
+  the merge's: the merge's tombstones went through the import's rule, and nine cases failed. The writer now takes the merge's
+  tombstones (`populate_from_jsonl_keeping`)
+- Three slices of errors each put their check first. They are now in `br`'s order: a read checks the schema's pages before its rows,
+  a write a private recovery before a conflict, and `show`'s own branch runs the checks too. 15 answered errors had failed; 1 still
+  does, which slice 78 mends
+- Slices 66 and 67 each wrote a `diagnose_jsonl_leaf_err`, with other arguments: 66's stays, and answers the cases of both
+- Where slice 56 finds no local date for `changelog --since`, it gave its plain refusal, and 8 of slice 66's answered errors failed:
+  that branch runs 66's check first
+
+**Not planted** (the owner's order).
+
 ### `br`'s errors in its own words: wrong use, writes and `issues.jsonl`, slices 46, 45 and 43 (2026-12-23)
 
 Joined on 0cb356c, one after the other, and checked again as one port: the spec admitted (124 modules, 14,532 declarations, 0
