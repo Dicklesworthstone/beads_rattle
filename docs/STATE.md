@@ -32,10 +32,24 @@ share of real calls: join-56's program on the forms of 473,966 calls of 30 days:
                      error of input or output, 0.94 % an issue that isn't on the tracker, each the same in br; none refused for its form
 ```
 
-Known and not yet answered, found since join-42 by probes of the build host: where a write finds its database damaged (a WAL
-certificate, or a page that only a write reads) beside a file, `br` moves the database's files into `.br_recovery`, makes it again
-from the file, and goes on (`create`, `update`, `close`) or fails with CONFIG_ERROR (`comments add`, `label add`, `defer`); the port
-fails with the write's DATABASE_ERROR. 35 cases of `comments add` show it, in what a read finds after them. Later joins are at work on it.
+Known and not yet answered, found since join-42 by probes of the build host: where a write finds its database damaged only as it
+writes (a WAL certificate, or an index of a table that it writes in) beside a file, `br` moves the database's files into
+`.br_recovery`, makes it again from the file, and goes on (`create`, `update`, `close`) or fails with CONFIG_ERROR (`comments add`,
+`label add`, `defer`); the port fails with the write's DATABASE_ERROR. 35 cases of `comments add` show it, in what a read finds after
+them. Later joins are at work on it.
+
+Found after these gates, by the same check on all of join-62's writes: 40 writes whose next reads were the same on join-41's program
+differ on this one, 37 of them again in a second run (3 were `br`'s own reads varying). This version makes a database from the file
+where none was (slice 40), and in each the new database differs from `br`'s so that the port's next read refuses it or reads
+otherwise: `update --claim --status X` stores X where `br` stores `in_progress` (10), a dependency without `created_by` or with blank
+`metadata` and the blocked cache's time in another form than `br`'s (4), the old database's stray files (`-fsqlite-ns-gate`, `-shm`, …),
+which `br` moves aside first and the port leaves (13), and a file that is a fifo, which the port's `config list` then waits on (10).
+None is in a case of the gates. Later joins mend them.
+
+ubs on the Python changed since join-42: slices 40, 79 and 80 nothing; slice 74 five warnings and slice 75 four (`sha1` of git's own
+objects, `json.loads` without a `try` on the port's own case tables), kept. `cases.py` (391 KB): ubs's Python scanner didn't finish,
+in an hour on the build host or in twice 30 minutes here, so it is not scanned. Slice 75's `random.py` shadows Python's own `random`
+for ubs's helper, which runs in the scanned folder; it was scanned under another name.
 
 The lines of the gates of join-42 (the version before this one), kept as they were. Its paragraph:
 
