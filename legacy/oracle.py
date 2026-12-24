@@ -14,10 +14,14 @@ call with @bundle or @in, whose files another call may not find.
 Words before the command, for both:
     @NAME=VALUE   an environment variable that `br` reads: as ENVIRONMENT, below, says. The value may not begin with `/`
                   or hold `..`, since some name a place for `br`'s files. A value that begins with `hex:` is its bytes in
-                  hex, so that it needn't be UTF-8
+                  hex, so that it needn't be UTF-8. A path in one (HOME, PATH, TMPDIR, XDG_CACHE_HOME, GIT_CONFIG_GLOBAL…)
+                  counts from the folder that `br` starts in, so it stays in the case's. `@HOME=REL` gives the case a home
+                  of its own there, and a path of the bundle that begins with `~/` is in it. Without it, HOME, PATH and TZ
+                  are as below
     @bundle       standard input is a JSON object of files in the folder (path to text), instead of issues.jsonl alone,
                   such as .beads/config.yaml, or a .git that makes the folder a git worktree. A text that begins with
-                  `hex:` is the file's bytes in hex, as after a write: so a file needn't be UTF-8. One that begins with
+                  `hex:` is the file's bytes in hex, as after a write: so a file needn't be UTF-8, and `zhex:` the hex of
+                  its bytes compressed by zlib, for a large file such as a database. One that begins with
                   `stored:` is a file of a database that `br` made (`stored`, below), and `|AT=HEX` behind it
                   puts other bytes at that place, or, with none, ends the file there. A path that begins
                   with `~/` is in a home folder of the call's own, instead of the shared one. `link:PATH` makes
@@ -67,6 +71,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import zlib
 
 NOW = "1790000000"  # 2026-09-21T14:13:20Z
 WITHOUT_DATABASE = ("ready", "blocked")
@@ -81,6 +86,7 @@ OLD = 978307200  # 2001-01-01
 SETTLED = ("ready", "blocked", "show", "list", "comments", "search", "sync", "update", "close", "reopen", "create")
 SETTLED_DEP = ("cycles", "add", "remove")
 ENVIRONMENT = re.compile(r"USER|LOGNAME|USERNAME|NO_COLOR|TERM|TOON_DEFAULT_FORMAT|FSQLITE_TRUSTED_UNIX_(DATABASE|GID)|"
+                         r"TZ|COLUMNS|HOME|PATH|TMPDIR|XDG_CACHE_HOME|GIT_CONFIG_(SYSTEM|GLOBAL|NOSYSTEM)|"
                          r"(BD|BEADS|BR)_[A-Za-z0-9_.-]*")
 DATABASE = re.compile(r"\.beads/(beads\.db.*|\.br_recovery(/.*)?|\.br-db-openers-[0-9a-f]{24}(\.transition)?\.lock|\.sync\.lock)")
 LOCKS = {"jsonl": (b"beads-rust-jsonl-write-authority-v1\0", ".beads/issues.jsonl", ".br-jsonl-write-%s.lock"),
@@ -308,6 +314,7 @@ def main():
     given = None
     inside = "."
     now = NOW
+    set_here = set()
     for word in words:
         name, _, value = word[1:].partition("=")
         if ENVIRONMENT.fullmatch(name) and "=" in word:
@@ -316,6 +323,7 @@ def main():
             if value[:1] in ("/", b"/") or (".." if isinstance(value, str) else b"..") in value:
                 sys.exit(f"oracle: {name} may not leave the folder")
             env[name] = value
+            set_here.add(name)
         elif word == "@bundle":
             bundle = json.loads(sys.stdin.buffer.read())
         elif word == "@tty":
@@ -339,10 +347,13 @@ def main():
     os.umask(0o022)
     if bundle is None:
         bundle = {".beads/issues.jsonl": sys.stdin.buffer.read(), ".beads/config.yaml": b"issue_prefix: zz\n"}
-    homed = any(path.startswith("~/") for path in bundle)
+    homed = any(path.startswith("~/") for path in bundle) and "HOME" not in set_here
     with tempfile.TemporaryDirectory(dir=ws) if fresh else only_one(ws) as place, \
             tempfile.TemporaryDirectory(dir=ws) if homed else contextlib.nullcontext(env["HOME"]) as home:
-        env["HOME"] = home
+        if "HOME" in set_here:
+            home = os.path.join(place, inside, os.fsdecode(env["HOME"]))
+        else:
+            env["HOME"] = home
         if ".beads" not in bundle:
             os.makedirs(os.path.join(place, ".beads"), exist_ok=True)
         modes, hard, old, others = [], [], [], [group for group in os.getgroups() if group != os.getgid()]
@@ -383,6 +394,8 @@ def main():
             if isinstance(data, str):
                 if data.startswith("hex:"):
                     data = bytes.fromhex(data[4:])
+                elif data.startswith("zhex:"):
+                    data = zlib.decompress(bytes.fromhex(data[5:]))
                 elif data.startswith("stored:"):
                     name, *changes = data[7:].split("|")
                     data = bytearray(stored(name))

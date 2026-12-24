@@ -21,7 +21,7 @@ def shown(data, cwd, home):
     pairs = []
     for path in {cwd, os.path.realpath(cwd)}:
         pairs.append((path, "<folder>"))
-    if home:
+    if home and os.path.isabs(home):  # a case's own home (`@HOME=REL`) counts from its folder, and is shown as it is
         pairs += [(home, "<home>"), (os.path.realpath(home), "<home>")]
     for real, name in sorted(pairs, key=lambda p: -len(p[0])):
         if real and real != "/":
