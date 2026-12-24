@@ -37,6 +37,8 @@ def _r_bundle_files(arguments, text):
                 _, _, b = b[5:].partition(":")
             if b.startswith("hex:"):
                 out[k] = bytes.fromhex(b[4:])
+            elif b.startswith("zhex:"):
+                out[k] = _r_zlib.decompress(bytes.fromhex(b[5:]))
             else:
                 out[k] = b.encode("utf-8")
         else:

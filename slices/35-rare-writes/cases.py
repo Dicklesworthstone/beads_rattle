@@ -3,6 +3,7 @@
 # `capacity revoke --group --reason --robot`).
 import sqlite3 as _s35_sqlite3
 import tempfile as _s35_tempfile
+import zlib as _s35_zlib
 
 
 def _s35_with_sql(base_kind, orders, text=None, **more):
@@ -20,7 +21,8 @@ def _s35_with_sql(base_kind, orders, text=None, **more):
         for name in sorted(DATABASES[base_kind].keys()):
             if name in ("beads.db-wal", "beads.db-shm"):
                 continue
-            files[name] = "hex:" + (p / name).read_bytes().hex()
+            raw = (p / name).read_bytes()
+            files[name] = "zhex:" + _s35_zlib.compress(raw, 9).hex() if len(raw) > 4096 else "hex:" + raw.hex()
     if text is not None:
         files["issues.jsonl"] = text
     files.update(more)

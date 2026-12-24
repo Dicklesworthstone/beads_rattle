@@ -3,6 +3,7 @@
 # and full 3-way `sync --merge` including both-sides-modified conflicts).
 import sqlite3 as _s39_sqlite3
 import tempfile as _s39_tempfile
+import zlib as _s39_zlib
 
 
 def _s39_with_sql(base_kind, orders, text=None, **more):
@@ -21,7 +22,8 @@ def _s39_with_sql(base_kind, orders, text=None, **more):
         for name in sorted(DATABASES[base_kind].keys()):
             if name in ("beads.db-wal", "beads.db-shm"):
                 continue
-            files[name] = "hex:" + (p / name).read_bytes().hex()
+            raw = (p / name).read_bytes()
+            files[name] = "zhex:" + _s39_zlib.compress(raw, 9).hex() if len(raw) > 4096 else "hex:" + raw.hex()
     if text is not None:
         files["issues.jsonl"] = text
     files.update(more)

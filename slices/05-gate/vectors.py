@@ -1,5 +1,6 @@
 PREFIXES = ("gated_",)
 MODULE = "VectorsGate"
+import zlib as _s05_v_zlib
 HEAD = """
 from Prim.Native.Nat use ℕ
 from Rattle.beads_rattle.specs.Dates use date, or_no_date
@@ -80,6 +81,8 @@ def _read_bundle_gates(bundle_bytes, no_db):
         jsonl_bytes = gzip.decompress(base64.b64decode(DATABASES[kind][fname].removeprefix("gz:")))
     elif jsonl_entry.startswith("hex:"):
         jsonl_bytes = bytes.fromhex(jsonl_entry[4:])
+    elif jsonl_entry.startswith("zhex:"):
+        jsonl_bytes = _s05_v_zlib.decompress(bytes.fromhex(jsonl_entry[5:]))
     else:
         jsonl_bytes = jsonl_entry.encode("utf-8")
     if no_db or ".beads/beads.db" not in files:
@@ -96,6 +99,8 @@ def _read_bundle_gates(bundle_bytes, no_db):
                 raw = gzip.decompress(base64.b64decode(DATABASES[kind][src].removeprefix("gz:")))
             elif data.startswith("hex:"):
                 raw = bytes.fromhex(data[4:])
+            elif data.startswith("zhex:"):
+                raw = _s05_v_zlib.decompress(bytes.fromhex(data[5:]))
             else:
                 raw = data.encode("utf-8")
             (p / fname).write_bytes(raw)

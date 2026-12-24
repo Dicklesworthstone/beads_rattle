@@ -175,7 +175,7 @@ def case(rng, folder):
     edges_text = _make_import_edges(rng, ids)
     try:
         issues_val = data.decode("utf-8")
-        if issues_val.startswith(("hex:", "stored:", "link:", "hard:", "fifo:", "mode:", "old:", "group:")):
+        if issues_val.startswith(("hex:", "zhex:", "stored:", "link:", "hard:", "fifo:", "mode:", "old:", "group:")):
             issues_val = "hex:" + data.hex()
     except UnicodeDecodeError:
         issues_val = "hex:" + data.hex()
