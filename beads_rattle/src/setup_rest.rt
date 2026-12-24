@@ -1,0 +1,658 @@
+//! S72.3: `br gate list` with `.beads/policy.yaml` `workflow.gates` evaluation and rendering.
+
+use crate::answer::{push_always, push_name, push_plain, push_quoted};
+use crate::fast::issues_in;
+use crate::gate::{
+    gate_text, is_none_items, push_history_json_rows, push_legacy_json_rows, push_truth, sorted_history, sorted_legacy,
+    GateListed, GateRecord, LegacyGate,
+};
+use crate::graph::position;
+use crate::relations::resolve_or;
+use crate::text::{is_same, lowered, starts};
+use crate::update::push_clean;
+use crate::{Issue, Item};
+
+ghost { use Rattle.beads_rattle.specs.SetupRest as twin };
+ghost { from native.List use get_elem? };
+
+#[derive(Clone, Drop)]
+pub struct PolicyGateSpec {
+    pub gate_id: Vec<u8>,
+    pub min_reviewers: Option<u64>,
+}
+
+#[derive(Clone, Drop)]
+pub struct PolicyCondGate {
+    pub label: Option<Vec<u8>>,
+    pub priorities: Vec<u64>,
+    pub spec: PolicyGateSpec,
+}
+
+#[derive(Clone, Drop)]
+pub struct PolicyTransitionRule {
+    pub from_status: Vec<u8>,
+    pub to_status: Vec<u8>,
+    pub require_all: Vec<PolicyGateSpec>,
+    pub require_if: Vec<PolicyCondGate>,
+}
+
+#[derive(Drop)]
+pub struct GateStatus {
+    pub gate: Vec<u8>,
+    pub satisfied: bool,
+}
+
+#[derive(Drop)]
+pub struct TransitionStatus {
+    pub from: Vec<u8>,
+    pub to: Vec<u8>,
+    pub gates: Vec<GateStatus>,
+    pub satisfied: bool,
+}
+
+#[derive(Clone, Drop)]
+pub struct EffectiveVerdict {
+    pub gate: Vec<u8>,
+    pub provider: Vec<u8>,
+    pub passed: bool,
+}
+
+// ---- Small helpers
+
+fn clone_spec(s: &PolicyGateSpec) -> PolicyGateSpec
+    ensures { result ≡ s.now }
+{
+    PolicyGateSpec { gate_id: s.gate_id.to_vec(), min_reviewers: s.min_reviewers }
+}
+
+fn clone_verdict(v: &EffectiveVerdict) -> EffectiveVerdict
+    ensures { result ≡ v.now }
+{
+    EffectiveVerdict { gate: v.gate.to_vec(), provider: v.provider.to_vec(), passed: v.passed }
+}
+
+fn eq_ascii_ci(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ twin.eq_ascii_ci a.now b.now }
+{
+    is_same(&lowered(a), &lowered(b))
+}
+
+fn is_reviewer_provider(prov: &[u8]) -> bool
+    ensures { result ≡ twin.is_reviewer_provider prov.now }
+{
+    let lp = lowered(prov);
+    is_same(&lp, b"reviewer") || starts(b"reviewer:", &lp) || starts(b"reviewer-", &lp)
+}
+
+// ---- Conditional gate matching (`require_if`)
+
+fn has_label_ci(need: &[u8], labels: &[Vec<u8>]) -> bool
+    ensures { result ≡ twin.has_label_ci need.now labels.now }
+{
+    for lbl in labels {
+        if eq_ascii_ci(lbl, need) {
+            return true;
+        }
+    }
+    false
+}
+
+fn label_matches(need: &Option<Vec<u8>>, labels: &[Vec<u8>]) -> bool
+    ensures { result ≡ twin.label_matches need.now labels.now }
+{
+    match need {
+        None => true,
+        Some(n) => has_label_ci(n, labels),
+    }
+}
+
+fn has_priority(p: u64, ps: &[u64]) -> bool
+    ensures { result ≡ twin.has_priority p ps.now }
+{
+    for &x in ps {
+        if p == x {
+            return true;
+        }
+    }
+    false
+}
+
+fn priority_matches(ps: &[u64], p: u64) -> bool
+    ensures { result ≡ twin.priority_matches ps.now p }
+{
+    if ps.len() == 0 {
+        return true;
+    }
+    has_priority(p, ps)
+}
+
+fn cond_matches(c: &PolicyCondGate, labels: &[Vec<u8>], prio: u64) -> bool
+    ensures { result ≡ twin.cond_matches c.now labels.now prio }
+{
+    label_matches(&c.label, labels) && priority_matches(&c.priorities, prio)
+}
+
+// ---- Merging required `PolicyGateSpec` list
+
+fn has_spec_id(gid: &[u8], specs: &[PolicyGateSpec]) -> bool
+    ensures { result ≡ twin.has_spec_id gid.now specs.now }
+{
+    for cur in specs {
+        if eq_ascii_ci(&cur.gate_id, gid) {
+            return true;
+        }
+    }
+    false
+}
+
+fn max_nat(a: u64, b: u64) -> u64
+    ensures { result ≡ twin.max_nat a b }
+{
+    if a < b { b } else { a }
+}
+
+fn merge_opt_nat(cur: Option<u64>, spec: Option<u64>) -> Option<u64>
+    ensures { result ≡ twin.merge_opt_nat cur spec }
+{
+    match cur {
+        Some(a) => match spec {
+            Some(b) => Some(max_nat(a, b)),
+            None => Some(a),
+        },
+        None => None,
+    }
+}
+
+fn merge_pair(cur: &PolicyGateSpec, spec: &PolicyGateSpec) -> PolicyGateSpec
+    ensures { result ≡ twin.merge_pair cur.now spec.now }
+{
+    PolicyGateSpec {
+        gate_id: cur.gate_id.to_vec(),
+        min_reviewers: merge_opt_nat(cur.min_reviewers, spec.min_reviewers),
+    }
+}
+
+fn update_spec(spec: &PolicyGateSpec, specs: &[PolicyGateSpec]) -> Vec<PolicyGateSpec>
+    ensures { result ≡ twin.update_spec spec.now specs.now }
+{
+    let mut out = Vec::new();
+    for cur in specs {
+        if eq_ascii_ci(&cur.gate_id, &spec.gate_id) {
+            out.push(merge_pair(cur, spec));
+        } else {
+            out.push(clone_spec(cur));
+        }
+    }
+    out
+}
+
+fn merge_spec(mut acc: Vec<PolicyGateSpec>, spec: &PolicyGateSpec) -> Vec<PolicyGateSpec>
+    ensures { result ≡ twin.merge_spec acc spec.now }
+{
+    if has_spec_id(&spec.gate_id, &acc) {
+        update_spec(spec, &acc)
+    } else {
+        acc.push(clone_spec(spec));
+        acc
+    }
+}
+
+fn merge_all_specs(mut acc: Vec<PolicyGateSpec>, specs: &[PolicyGateSpec]) -> Vec<PolicyGateSpec>
+    ensures { result ≡ twin.merge_all_specs acc specs.now }
+{
+    for s in specs {
+        acc = merge_spec(acc, s);
+    }
+    acc
+}
+
+fn merge_if_specs(
+    mut acc: Vec<PolicyGateSpec>,
+    labels: &[Vec<u8>],
+    prio: u64,
+    conds: &[PolicyCondGate],
+) -> Vec<PolicyGateSpec>
+    ensures { result ≡ twin.merge_if_specs acc labels.now prio conds.now }
+{
+    for c in conds {
+        if cond_matches(c, labels, prio) {
+            acc = merge_spec(acc, &c.spec);
+        }
+    }
+    acc
+}
+
+fn required_specs(
+    from: &[u8],
+    to: &[u8],
+    labels: &[Vec<u8>],
+    prio: u64,
+    rules: &[PolicyTransitionRule],
+) -> Vec<PolicyGateSpec>
+    ensures { result ≡ twin.required_specs from.now to.now labels.now prio rules.now }
+{
+    for r in rules {
+        if eq_ascii_ci(&r.from_status, from) && eq_ascii_ci(&r.to_status, to) {
+            return merge_if_specs(merge_all_specs(Vec::new(), &r.require_all), labels, prio, &r.require_if);
+        }
+    }
+    Vec::new()
+}
+
+// ---- Effective latest scoped verdicts
+
+fn has_verdict(g: &[u8], p: &[u8], verdicts: &[EffectiveVerdict]) -> bool
+    ensures { result ≡ twin.has_verdict g.now p.now verdicts.now }
+{
+    for v in verdicts {
+        if is_same(&v.gate, g) && is_same(&v.provider, p) {
+            return true;
+        }
+    }
+    false
+}
+
+fn replace_verdict(nv: &EffectiveVerdict, verdicts: &[EffectiveVerdict]) -> Vec<EffectiveVerdict>
+    ensures { result ≡ twin.replace_verdict nv.now verdicts.now }
+{
+    let mut out = Vec::new();
+    for v in verdicts {
+        if is_same(&v.gate, &nv.gate) && is_same(&v.provider, &nv.provider) {
+            out.push(clone_verdict(nv));
+        } else {
+            out.push(clone_verdict(v));
+        }
+    }
+    out
+}
+
+fn upsert_verdict(mut acc: Vec<EffectiveVerdict>, nv: EffectiveVerdict) -> Vec<EffectiveVerdict>
+    ensures { result ≡ twin.upsert_verdict acc nv }
+{
+    if has_verdict(&nv.gate, &nv.provider, &acc) {
+        replace_verdict(&nv, &acc)
+    } else {
+        acc.push(nv);
+        acc
+    }
+}
+
+fn step_verdict_row(
+    acc: Vec<EffectiveVerdict>,
+    history: &[GateRecord],
+    from_lo: &[u8],
+    to_lo: &[u8],
+    rev: u64,
+    at: usize,
+) -> Vec<EffectiveVerdict>
+    ensures { result ≡ twin.step_verdict_row acc from_lo.now to_lo.now rev (get_elem? history.now at) }
+{
+    if history.len() <= at {
+        return acc;
+    }
+    let row = &history[at];
+    if is_same(&row.from_status, from_lo) && is_same(&row.to_status, to_lo) && row.status_revision == rev {
+        upsert_verdict(
+            acc,
+            EffectiveVerdict {
+                gate: row.gate.to_vec(),
+                provider: row.provider.to_vec(),
+                passed: row.passed,
+            },
+        )
+    } else {
+        acc
+    }
+}
+
+fn effective_verdicts(
+    history: &[GateRecord],
+    from_lo: &[u8],
+    to_lo: &[u8],
+    rev: u64,
+    h_items: &[Item],
+) -> Vec<EffectiveVerdict>
+    ensures { result ≡ twin.effective_verdicts [] history.now from_lo.now to_lo.now rev h_items.now }
+{
+    let mut acc = Vec::new();
+    for item in h_items {
+        acc = step_verdict_row(acc, history, from_lo, to_lo, rev, item.at);
+    }
+    acc
+}
+
+// ---- Satisfaction evaluation
+
+fn any_named_pass(name: &[u8], verdicts: &[EffectiveVerdict]) -> bool
+    ensures { result ≡ twin.any_named_pass name.now verdicts.now }
+{
+    for v in verdicts {
+        if eq_ascii_ci(&v.gate, name) && v.passed {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_bytes(x: &[u8], list: &[Vec<u8>]) -> bool
+    ensures { result ≡ twin.has_bytes x.now list.now }
+{
+    for cur in list {
+        if is_same(cur, x) {
+            return true;
+        }
+    }
+    false
+}
+
+fn add_unique_bytes(mut acc: Vec<Vec<u8>>, x: Vec<u8>) -> Vec<Vec<u8>>
+    ensures { result ≡ twin.add_unique_bytes acc x }
+{
+    if has_bytes(&x, &acc) {
+        acc
+    } else {
+        acc.push(x);
+        acc
+    }
+}
+
+fn distinct_reviewers(verdicts: &[EffectiveVerdict]) -> Vec<Vec<u8>>
+    ensures { result ≡ twin.distinct_reviewers [] verdicts.now }
+{
+    let mut acc = Vec::new();
+    for v in verdicts {
+        if v.passed && is_reviewer_provider(&v.provider) {
+            acc = add_unique_bytes(acc, lowered(&v.provider));
+        }
+    }
+    acc
+}
+
+fn spec_satisfied(spec: &PolicyGateSpec, verdicts: &[EffectiveVerdict]) -> bool
+    ensures { result ≡ twin.spec_satisfied spec.now verdicts.now }
+{
+    match spec.min_reviewers {
+        None => any_named_pass(&spec.gate_id, verdicts),
+        Some(n) => !((distinct_reviewers(verdicts).len() as u64) < n),
+    }
+}
+
+fn eval_specs(verdicts: &[EffectiveVerdict], specs: &[PolicyGateSpec]) -> Vec<GateStatus>
+    ensures { result ≡ twin.eval_specs verdicts.now specs.now }
+{
+    let mut out = Vec::new();
+    for s in specs {
+        out.push(GateStatus {
+            gate: s.gate_id.to_vec(),
+            satisfied: spec_satisfied(s, verdicts),
+        });
+    }
+    out
+}
+
+fn all_gates_satisfied(gates: &[GateStatus]) -> bool
+    ensures { result ≡ twin.all_gates_satisfied gates.now }
+{
+    for g in gates {
+        if !g.satisfied {
+            return false;
+        }
+    }
+    true
+}
+
+fn eval_transitions(
+    it: &Issue,
+    rev: u64,
+    history: &[GateRecord],
+    h_items: &[Item],
+    all_rules: &[PolicyTransitionRule],
+    rules: &[PolicyTransitionRule],
+) -> Vec<TransitionStatus>
+    ensures { result ≡ twin.eval_transitions it.now rev history.now h_items.now all_rules.now rules.now }
+{
+    let mut out = Vec::new();
+    for r in rules {
+        if eq_ascii_ci(&r.from_status, &it.status) {
+            let from_lo = lowered(&it.status);
+            let to_lo = lowered(&r.to_status);
+            let verdicts = effective_verdicts(history, &from_lo, &to_lo, rev, h_items);
+            let specs = required_specs(&it.status, &r.to_status, &it.labels, it.priority, all_rules);
+            let gates = eval_specs(&verdicts, &specs);
+            let sat = all_gates_satisfied(&gates);
+            out.push(TransitionStatus {
+                from: it.status.to_vec(),
+                to: r.to_status.to_vec(),
+                gates,
+                satisfied: sat,
+            });
+        }
+    }
+    out
+}
+
+// ---- JSON and plain text rendering for `gated_transitions`
+
+fn push_gate_status_json(out: &mut Vec<u8>, g: &GateStatus)
+    ensures { out.new ≡ out.old ++ twin.gate_status_json g.now }
+{
+    out.push(123);
+    push_name(out, b"gate");
+    push_quoted(out, &g.gate);
+    push_truth(out, b"satisfied", g.satisfied);
+    out.push(125);
+}
+
+fn push_gate_status_json_rows(out: &mut Vec<u8>, gates: &[GateStatus])
+    ensures { out.new ≡ out.old ++ twin.gate_status_json_rows true gates.now }
+{
+    let mut is_first = true;
+    for g in gates {
+        if !is_first {
+            out.push(44);
+        }
+        is_first = false;
+        push_gate_status_json(out, g);
+    }
+}
+
+fn push_transition_json(out: &mut Vec<u8>, t: &TransitionStatus)
+    ensures { out.new ≡ out.old ++ twin.transition_json t.now }
+{
+    out.push(123);
+    push_name(out, b"from");
+    push_quoted(out, &t.from);
+    push_always(out, b"to", &t.to);
+    push_plain(out, b"gates", b"[");
+    push_gate_status_json_rows(out, &t.gates);
+    out.push(93);
+    push_truth(out, b"satisfied", t.satisfied);
+    out.push(125);
+}
+
+fn push_transition_json_rows(out: &mut Vec<u8>, transitions: &[TransitionStatus])
+    ensures { out.new ≡ out.old ++ twin.transition_json_rows true transitions.now }
+{
+    let mut is_first = true;
+    for t in transitions {
+        if !is_first {
+            out.push(44);
+        }
+        is_first = false;
+        push_transition_json(out, t);
+    }
+}
+
+fn gate_json_pol(
+    it: &Issue,
+    history: &[GateRecord],
+    h_items: &[Item],
+    legacy: &[LegacyGate],
+    l_items: &[Item],
+    transitions: &[TransitionStatus],
+) -> Vec<u8>
+    ensures { result ≡ twin.gate_json_pol it.now history.now h_items.now legacy.now l_items.now transitions.now }
+{
+    let mut out = Vec::new();
+    out.push(123);
+    push_name(&mut out, b"issue_id");
+    push_quoted(&mut out, &it.id);
+    push_always(&mut out, b"current_status", &it.status);
+    push_plain(&mut out, b"history", b"[");
+    push_history_json_rows(&mut out, history, h_items);
+    out.push(93);
+    push_plain(&mut out, b"legacy_results", b"[");
+    push_legacy_json_rows(&mut out, legacy, l_items);
+    out.push(93);
+    push_plain(&mut out, b"gated_transitions", b"[");
+    push_transition_json_rows(&mut out, transitions);
+    out.push(93);
+    out.push(125);
+    out.push(10);
+    out
+}
+
+fn push_gate_status_text(out: &mut Vec<u8>, g: &GateStatus)
+    ensures { out.new ≡ out.old ++ twin.gate_status_text g.now }
+{
+    out.extend_from_slice(b"    ");
+    push_clean(out, &g.gate);
+    out.extend_from_slice(b": ");
+    if g.satisfied {
+        out.extend_from_slice(b"satisfied");
+    } else {
+        out.extend_from_slice(b"missing");
+    }
+    out.push(10);
+}
+
+fn push_gate_status_text_rows(out: &mut Vec<u8>, gates: &[GateStatus])
+    ensures { out.new ≡ out.old ++ twin.gate_status_text_rows gates.now }
+{
+    for g in gates {
+        push_gate_status_text(out, g);
+    }
+}
+
+fn push_transition_text(out: &mut Vec<u8>, t: &TransitionStatus)
+    ensures { out.new ≡ out.old ++ twin.transition_text t.now }
+{
+    out.extend_from_slice(b"  ");
+    push_clean(out, &t.from);
+    out.extend_from_slice(b" -> ");
+    push_clean(out, &t.to);
+    out.extend_from_slice(b" [");
+    if t.satisfied {
+        out.extend_from_slice(b"OK");
+    } else {
+        out.extend_from_slice(b"BLOCKED");
+    }
+    out.push(93);
+    out.push(10);
+    push_gate_status_text_rows(out, &t.gates);
+}
+
+fn push_transition_text_rows(out: &mut Vec<u8>, transitions: &[TransitionStatus])
+    ensures { out.new ≡ out.old ++ twin.transition_text_rows transitions.now }
+{
+    for t in transitions {
+        push_transition_text(out, t);
+    }
+}
+
+fn push_transitions_text_section(out: &mut Vec<u8>, transitions: &[TransitionStatus])
+    ensures { out.new ≡ out.old ++ twin.transitions_text_section transitions.now }
+{
+    if transitions.len() != 0 {
+        out.extend_from_slice(b"\nRequired gates for next transitions:\n");
+        push_transition_text_rows(out, transitions);
+    }
+}
+
+fn gate_text_pol(
+    it: &Issue,
+    history: &[GateRecord],
+    h_items: &[Item],
+    legacy: &[LegacyGate],
+    l_items: &[Item],
+    transitions: &[TransitionStatus],
+) -> Vec<u8>
+    ensures { result ≡ twin.gate_text_pol it.now history.now h_items.now legacy.now l_items.now transitions.now }
+{
+    let mut out = gate_text(it, history, h_items, legacy, l_items);
+    push_transitions_text_section(&mut out, transitions);
+    out
+}
+
+fn gate_shown_pol(
+    is_json: bool,
+    it: &Issue,
+    rev: u64,
+    rules: &[PolicyTransitionRule],
+    history: &[GateRecord],
+    h_items: &[Item],
+    legacy: &[LegacyGate],
+    l_items: &[Item],
+) -> GateListed
+    ensures { result ≡ twin.gate_shown_pol is_json it.now rev rules.now history.now h_items.now legacy.now l_items.now }
+{
+    let transitions = eval_transitions(it, rev, history, h_items, rules, rules);
+    let out = if is_json {
+        gate_json_pol(it, history, h_items, legacy, l_items, &transitions)
+    } else {
+        gate_text_pol(it, history, h_items, legacy, l_items, &transitions)
+    };
+    GateListed { out, warned: !is_json && !is_none_items(l_items) }
+}
+
+fn gate_at_pol(
+    is_json: bool,
+    rev: u64,
+    rules: &[PolicyTransitionRule],
+    history: &[GateRecord],
+    legacy: &[LegacyGate],
+    issues: &[Issue],
+    at: usize,
+) -> Result<GateListed, usize>
+    ensures { result ≡ twin.gate_for_pol is_json rev rules.now history.now legacy.now (get_elem? issues.now at) }
+{
+    if issues.len() <= at {
+        return Err(0);
+    }
+    let it = &issues[at];
+    let h_items = sorted_history(&it.id, history);
+    let l_items = sorted_legacy(&it.id, history, legacy);
+    Ok(gate_shown_pol(is_json, it, rev, rules, history, &h_items, legacy, &l_items))
+}
+
+fn gate_page_pol(
+    is_json: bool,
+    id: &[u8],
+    rev: u64,
+    rules: &[PolicyTransitionRule],
+    history: &[GateRecord],
+    legacy: &[LegacyGate],
+    issues: &[Issue],
+) -> Result<GateListed, usize>
+    ensures { result ≡ twin.gate_page_pol is_json id.now rev rules.now history.now legacy.now issues.now }
+{
+    gate_at_pol(is_json, rev, rules, history, legacy, issues, position(id, issues))
+}
+
+/// To end, reading needs room below its caller's lock limit.
+pub fn gate_list_with_policy(
+    is_json: bool,
+    id: &[u8],
+    rev: u64,
+    rules: &[PolicyTransitionRule],
+    history: &[GateRecord],
+    legacy: &[LegacyGate],
+    text: &[u8],
+) -> Result<GateListed, usize>
+    ensures { result ≡ twin.gate_list_with_policy is_json id.now rev rules.now history.now legacy.now text.now }
+    total_if { 34 < this-call.lock_limit }
+    panics_only_if { ⊥ }
+{
+    let issues = issues_in(text)?;
+    gate_page_pol(is_json, &resolve_or(&issues, id), rev, rules, history, legacy, &issues)
+}
