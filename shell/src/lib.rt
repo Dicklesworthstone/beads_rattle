@@ -385,6 +385,227 @@ pub fn words() -> Result<Line, u8> {
     Ok(found)
 }
 
+/// What `br` does at its start, before the command of `line` (`main.rs` 170–272). Each command that opens the database first
+/// heals an older schema, where its audit lets it rebuild the database from the file (`doctordb::heal_at_start`). A read then
+/// looks whether a sync merge is pending, and warns where it can't tell (`doctordb::startup_merge_warning`); `config list` and
+/// `get` say it themselves (`setting::startup_probe_warning`). And each command that opens the database under its authority, a
+/// write too, mends the modes of its loose sidecars (`store::needs_mend`; 12-24: a read of br's on 5 of 129 real trackers). Each
+/// thing the command decides depends on the modes as they were, so the port mends only at the end (`mend_after`), and this gives
+/// the database to mend then, by a path that doesn't depend on the folder that the command goes to.
+#[unconfined]
+#[partial]
+pub fn startup(line: &Line) -> Option<String> {
+    let (warns, mends, heals) = opens_db(line);
+    let observes = is_observing_sync(line);
+    if !warns && !mends && !heals && !observes {
+        return None;
+    }
+    let here = env::current_dir().ok()?;
+    let found = startup_in(line, warns, mends, heals, observes);
+    let _ = env::set_current_dir(&here);
+    found
+}
+
+/// The rest of `startup`, in the tracker's folder.
+#[unconfined]
+#[partial]
+fn startup_in(line: &Line, warns: bool, mends: bool, heals: bool, observes: bool) -> Option<String> {
+    let target = dbpath::enter(dbpath::db_arg(line).as_deref())?;
+    let name = dbpath::db_name_of(&target)?;
+    // Beside an older schema, br warns with its refusal and reads the file as with `--no-db`, which then has no storage to
+    // inspect or mend (12-25: 112 cases of the warnings gate, `sync --status` and `--reconcile --dry-run`, where the port said
+    // nothing)
+    // Where br's read-only open can't read the version (a catalog it can't parse, a WAL without its index, ...), the startup goes
+    // on, and its inspection warns as the port's read then does (sync_status_db_version_0_index_column, _aged_unindexed_big)
+    let is_version_read = |name: &str| match target.jsonl_path.to_str() {
+        Some(jsonl) => doctordb::classify_read_failure(name, jsonl, false, false, true).0.is_none(),
+        None => false,
+    };
+    if observes && store::is_there(name.as_str()) && is_version_read(name.as_str()) {
+        if let Some(reason) = observational_refusal(name.as_str()) {
+            let said = format!("warning: {reason}. This read-only command reads issues.jsonl directly instead (as with --no-db).\n");
+            let _ = io::stderr().write_all(said.as_bytes());
+            return None;
+        }
+    }
+    let mut asked_now: Option<write::Moment> = None;
+    for one in line.given.iter() {
+        if one.opt.key == Key::Now {
+            if let Some((seconds, nanos)) = line::moment_in(one.value.as_str()) {
+                asked_now = Some(write::Moment { seconds, nanos });
+            }
+        }
+    }
+    let now = write::now(asked_now);
+    // A command that opens the database under its authority, and that may heal, first moves a torn WAL aside
+    if heals && mends {
+        doctordb::quarantine_torn_wal(name.as_str(), now, error_json(line));
+    }
+    if heals {
+        if let Some(notice) = doctordb::heal_at_start(name.as_str(), &target.jsonl_path, now) {
+            let _ = io::stderr().write_all(notice.as_bytes());
+        } else if warns && mends {
+            // A read that opens the database warns where a lock stops the heal, and reads the file instead
+            if let Some(err) = doctordb::heal_refusal_at_start(name.as_str(), &target.jsonl_path) {
+                let mut said = b"warning: ".to_vec();
+                said.extend_from_slice(&err.message);
+                said.extend_from_slice(b". This read-only command reads issues.jsonl directly instead (as with --no-db).\n");
+                let _ = io::stderr().write_all(&said);
+            }
+        }
+    }
+    if warns {
+        // `config list` and `get` warn of an inspection that fails themselves (`setting::startup_probe_warning`), and only of
+        // that: a merge that is pending they go on past silently (12-25: afterdoc_cfg_empty_db_json said it twice)
+        let says_own = matches!(line.level, Level::More(line::More::ConfigList | line::More::ConfigGet));
+        if let Some(err) = doctordb::startup_merge_warning(name.as_str()) {
+            if !says_own {
+                doctordb::emit_pending_merge_warning(&err, error_json(line));
+            }
+        } else if store::is_there(name.as_str()) {
+            doctordb::warn_pending_merge(name.as_str(), error_json(line));
+        }
+    }
+    if mends && store::needs_mend(name.as_str()) {
+        return Some(doctordb::canonical_db_path(name.as_str()).to_string_lossy().into_owned());
+    }
+    None
+}
+
+/// Whether `line` is a `sync` that is read only by its options, and that `br`'s start doesn't let heal an older schema:
+/// `--status`, and `--reconcile` with `--dry-run` (`observational_startup`, `main.rs` 123).
+#[unconfined]
+#[partial]
+fn is_observing_sync(line: &Line) -> bool {
+    line.level == Level::Sync
+        && !is_given(line, "--no-db")
+        && (is_given(line, "--status") || (is_given(line, "--reconcile") && is_given(line, "--dry-run")))
+}
+
+/// After the command: `br`'s mend of the database that `startup` gave.
+#[unconfined]
+#[partial]
+pub fn mend_after(db: &str) {
+    store::mend_sidecars(db);
+}
+
+/// Whether `br` inspects a pending merge at its start for the command of `line`, whether it mends the sidecars, and whether it
+/// heals an older schema. Each read that opens the database does the three, `where`, `info`, `config list` and `get` and `sync
+/// --reconcile` the first and the third, and each write the second and the third; with `--no-db` a write only mends, and a read
+/// does nothing (`needs_write_lock`, `pending_merge_startup_disposition`; their run on a loose tracker, 12-24; a pending merge,
+/// 12-25). And an invocation that is read
+/// only by its options doesn't heal (`observational_startup`): `sync --status`, `sync --reconcile --dry-run`, and a read that
+/// opens fast (`supports_read_only_fast_open`) with `--no-auto-import` and `--no-auto-flush`. Another command with those two
+/// options heals (12-25: `config list --no-auto-import --no-auto-flush`, afterdoc_cfg_v12_obs_json, where the port didn't).
+#[unconfined]
+#[partial]
+fn opens_db(line: &Line) -> (bool, bool, bool) {
+    let (warns, mends) = opens_db_for(line);
+    let has_db = !is_given(line, "--no-db");
+    let is_slow_read = matches!(
+        line.level,
+        Level::More(
+            line::More::GateList | line::More::CapacityExemptions | line::More::AuditLog | line::More::AuditSummary
+        )
+    );
+    let opens_fast = warns && mends && !is_slow_read;
+    let is_sync_watch =
+        line.level == Level::Sync && (is_given(line, "--status") || (is_given(line, "--reconcile") && is_given(line, "--dry-run")));
+    let is_watching = (opens_fast
+        && is_given(line, "--no-auto-import")
+        && is_given(line, "--no-auto-flush")
+        && !write::is_fast_open_disabled_env())
+        || is_sync_watch;
+    (warns, mends, has_db && !is_watching && (warns || mends))
+}
+
+/// The first two of `opens_db`.
+#[unconfined]
+#[partial]
+fn opens_db_for(line: &Line) -> (bool, bool) {
+    let has_db = !is_given(line, "--no-db");
+    let read = (has_db, has_db);
+    let write = (false, true);
+    match line.level {
+        Level::Ready | Level::Blocked | Level::Show | Level::List | Level::Search | Level::Comments | Level::Said | Level::Cycles => read,
+        Level::Add | Level::Link | Level::Unlink | Level::Update | Level::Close | Level::Reopen | Level::Create => write,
+        Level::Sync if is_given(line, "--flush-only") => write,
+        Level::Sync if is_given(line, "--status") => read,
+        // Each mode of `sync` that opens the database takes the write lock (`sync_mode_opens_storage`; 12-25: br healed an
+        // older schema at the start of `sync --import-only`, fetched_imp_version_12, and the port didn't)
+        Level::Sync
+            if is_given(line, "--import-only")
+                || is_given(line, "--merge")
+                || (is_given(line, "--reconcile") && !is_given(line, "--dry-run")) =>
+        {
+            write
+        }
+        // These take the write lock too, and only read: a pending merge draws br's warning (`main.rs` 242–272; 12-25:
+        // dbread_merging_reconcile, afterdoc_cfg_merge_json, afterdoc_get_merge_af_json)
+        Level::Sync if is_given(line, "--reconcile") => (has_db, false),
+        Level::More(more) => match more {
+            line::More::Where | line::More::Info | line::More::ConfigList | line::More::ConfigGet => (has_db, false),
+            line::More::Orphans => if is_given(line, "--fix") { write } else { read },
+            line::More::EpicCloseEligible => if is_given(line, "--dry-run") { read } else { write },
+            line::More::Coordination
+            | line::More::CoordinationStatus
+            | line::More::Count
+            | line::More::DepList
+            | line::More::DepTree
+            | line::More::EpicStatus
+            | line::More::Graph
+            | line::More::LabelList
+            | line::More::LabelListAll
+            | line::More::Lint
+            | line::More::QueryList
+            | line::More::QueryRun
+            | line::More::Scheduler
+            | line::More::Stale
+            | line::More::Stats
+            | line::More::Status
+            | line::More::Changelog
+            | line::More::GateList
+            | line::More::CapacityExemptions
+            | line::More::AuditLog
+            | line::More::AuditSummary => read,
+            line::More::Defer
+            | line::More::Undefer
+            | line::More::Delete
+            | line::More::DepImport
+            | line::More::LabelAdd
+            | line::More::LabelRemove
+            | line::More::LabelRename
+            | line::More::Q
+            | line::More::GateReport
+            | line::More::CapacityExempt
+            | line::More::CapacityRenew
+            | line::More::CapacityRevoke
+            | line::More::QuerySave
+            | line::More::QueryDelete
+            | line::More::ConfigSet
+            | line::More::ConfigDelete
+            | line::More::HistoryRestore
+            | line::More::HistoryPrune
+            | line::More::AuditRecord
+            | line::More::AuditCoordination
+            | line::More::AuditLabel => write,
+            _ => (false, false),
+        },
+        _ => (false, false),
+    }
+}
+
+/// Whether the option named `name` is on the line.
+#[partial]
+fn is_given(line: &Line, name: &str) -> bool {
+    for one in line.given.iter() {
+        if one.opt.name == name {
+            return true;
+        }
+    }
+    false
+}
+
 /// What the line asks, or 7 where the port refuses (DISC-024).
 #[unconfined]
 #[partial]
@@ -1516,6 +1737,29 @@ fn jsonl_comment_basis(text: &[u8]) -> Option<u64> {
     Some(max)
 }
 
+/// `br`'s warning where a write succeeded and its export of JSONL failed with ERR (`doctordb::report_auto_flush_failure`), or
+/// the port's own line where it can't name the error.
+#[unconfined]
+#[partial]
+pub(crate) fn say_flush_failed(it: &Asked, jsonl: &str, err: Option<brerror::BrError>) {
+    match err {
+        Some(e) => doctordb::report_auto_flush_failure(it.json || it.toon, it.quiet && !it.json, jsonl, &e),
+        None => {
+            let _ = io::stderr().write_all(b"Warning: Auto-flush failed; changes remain in database\n");
+        }
+    }
+}
+
+/// `br`'s warning where a write couldn't open `.sync.lock` for its export (`main.rs` 1048–1074), after the write: nothing
+/// where the port can't name the error.
+#[unconfined]
+#[partial]
+pub(crate) fn say_sync_lock_failed(it: &Asked, jsonl: &str) {
+    if let Some(e) = doctordb::check_sync_lock_err() {
+        say_flush_failed(it, jsonl, Some(e));
+    }
+}
+
 /// The last steps: the history and the file, if there is a new one, then `last-touched`, and the answer.
 #[unconfined]
 #[partial]
@@ -1566,6 +1810,9 @@ pub(crate) fn finished_db(
                 }
             }
         }
+        if sync_shut {
+            say_sync_lock_failed(it, opened.jsonl.as_str());
+        }
     } else if !it.no_db && opened.locks.state.as_ref().is_some_and(|s| s.auto_flush_fail) {
         if let Some(plan) = &opened.plan {
             let is_add_json = it.command == Some(Command::Add) && (it.json || it.toon);
@@ -1607,7 +1854,14 @@ pub(crate) fn finished_db(
         };
         let mut deferred_db_wrote = false;
         let mut flushed_disk: Option<Vec<u8>> = None;
-        let export_declined = matches!(outcome, dbread::FlushOutcome::Skipped | dbread::FlushOutcome::BackupOnly);
+        let export_declined = matches!(
+            outcome,
+            dbread::FlushOutcome::Skipped | dbread::FlushOutcome::Refused(_) | dbread::FlushOutcome::BackupOnly(_)
+        );
+        let refusal = match &outcome {
+            dbread::FlushOutcome::Refused(msg) => Some(brerror::sync_conflict(msg)),
+            _ => None,
+        };
         match outcome {
             dbread::FlushOutcome::Write(new_bytes) => {
                 let wait = it.lock_timeout.unwrap_or(30000);
@@ -1626,7 +1880,7 @@ pub(crate) fn finished_db(
                         if let Err(code) = commit_deferred_db(it, opened, target_jsonl, id) {
                             return code;
                         }
-                        let _ = io::stderr().write_all(b"Warning: Auto-flush failed; changes remain in database\n");
+                        say_flush_failed(it, opened.jsonl.as_str(), doctordb::flush_write_err(opened.jsonl.as_str(), lock_ok));
                         deferred_db_wrote = true;
                     } else if !lock_ok {
                         let db_name = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
@@ -1641,7 +1895,7 @@ pub(crate) fn finished_db(
                     flushed_disk = Some(new_bytes);
                 }
             }
-            dbread::FlushOutcome::BackupOnly => {
+            dbread::FlushOutcome::BackupOnly(guard) => {
                 if needs_lock {
                     let wait = it.lock_timeout.unwrap_or(30000);
                     let locked_ok = if plan_has_disk {
@@ -1654,11 +1908,15 @@ pub(crate) fn finished_db(
                         return doctordb::report_write_failure(LOCKED, db_name.as_str(), opened.jsonl.as_str(), it.no_db, false, it.err_json);
                     }
                 }
-                if plan_has_disk {
-                    let _ = write::back_up_at(opened.at, &opened.disk, opened.jsonl.as_str());
+                // br backs up before its guards against losing issues: a backup that fails is the export's error then
+                let is_backed = !plan_has_disk || write::back_up_at(opened.at, &opened.disk, opened.jsonl.as_str());
+                if !it.no_db {
+                    let err = if is_backed { Some(brerror::config(&guard)) } else { doctordb::flush_write_err(opened.jsonl.as_str(), true) };
+                    say_flush_failed(it, opened.jsonl.as_str(), err);
                 }
             }
-            dbread::FlushOutcome::NoChange | dbread::FlushOutcome::Skipped => {
+            dbread::FlushOutcome::NoChange | dbread::FlushOutcome::Skipped | dbread::FlushOutcome::Refused(_) => {
+                let mut is_locked = true;
                 if needs_lock {
                     let wait = it.lock_timeout.unwrap_or(30000);
                     let locked_ok = if plan_has_disk {
@@ -1667,18 +1925,23 @@ pub(crate) fn finished_db(
                         write::takes_file_at(&mut opened.locks, wait, opened.jsonl.as_str())
                     };
                     if !locked_ok {
+                        is_locked = false;
                         if !it.no_db {
                             let target_jsonl = shifted_file.as_deref().unwrap_or(&opened.text);
                             if let Err(code) = commit_deferred_db(it, opened, target_jsonl, id) {
                                 return code;
                             }
-                            let _ = io::stderr().write_all(b"Warning: Auto-flush failed; changes remain in database\n");
+                            say_flush_failed(it, opened.jsonl.as_str(), doctordb::flush_write_err(opened.jsonl.as_str(), false));
                             deferred_db_wrote = true;
                         } else {
                             let db_name = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
                             return doctordb::report_write_failure(LOCKED, db_name.as_str(), opened.jsonl.as_str(), it.no_db, false, it.err_json);
                         }
                     }
+                }
+                // br takes the file's lock before it refuses the export: a lock it can't take is the error then
+                if let (true, Some(err)) = (is_locked, refusal) {
+                    say_flush_failed(it, opened.jsonl.as_str(), Some(err));
                 }
             }
         }
@@ -1752,10 +2015,16 @@ pub(crate) fn finished_db(
                 let db_name = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
                 return doctordb::report_write_failure(LOCKED, db_name.as_str(), opened.jsonl.as_str(), it.no_db, false, it.err_json);
             }
-            if opened.had_file {
-                let _ = write::back_up_at(opened.at, &opened.disk, opened.jsonl.as_str());
-            }
+            let is_backed = !opened.had_file || write::back_up_at(opened.at, &opened.disk, opened.jsonl.as_str());
             let _ = dbmade::persist_new_db(it, opened, None, id, extra, false);
+            // br backs up, and then its guard refuses the export: the write warns with the guard's error
+            let err = match extra {
+                Some(dbmade::Extra::Delete { deleted, .. }) if is_backed => dbmade::delete_loss_err(deleted, &opened.disk),
+                _ => doctordb::flush_write_err(opened.jsonl.as_str(), true),
+            };
+            if err.is_some() {
+                say_flush_failed(it, opened.jsonl.as_str(), err);
+            }
         } else {
             let unchanged_on_disk = !it.no_db && opened.had_file && is_same(file, &opened.disk);
             let mut write_ok = lock_ok;
@@ -1773,7 +2042,7 @@ pub(crate) fn finished_db(
                     } else if let Err(code) = commit_deferred_db(it, opened, file, id) {
                         return code;
                     }
-                    let _ = io::stderr().write_all(b"Warning: Auto-flush failed; changes remain in database\n");
+                    say_flush_failed(it, opened.jsonl.as_str(), doctordb::flush_write_err(opened.jsonl.as_str(), lock_ok));
                     deferred_db_wrote = true;
                 } else if !lock_ok {
                     let db_name = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
@@ -3672,6 +3941,27 @@ fn read_create_desc_file(it: &Asked, opened: &Opened, start: &Path, path: &str) 
     Ok(raw_bytes)
 }
 
+/// `br`'s `stale_schema_observational_refusal`, beside the database NAME on an older schema, for an invocation that is read only
+/// by its options. None where the database isn't older, or its version can't be read: br reads it through a read-only open
+/// (`effective_database_user_version`), and where that fails, as beside a WAL without its index, the startup goes on and the
+/// read fails later (db_fixed_aged_unindexed: 7).
+#[unconfined]
+#[partial]
+pub(crate) fn observational_refusal(name: &str) -> Option<String> {
+    if store::is_unindexed(name) {
+        return None;
+    }
+    let (main_v, eff_v) = store::effective_schema_version(name, true, false)?;
+    if 19 <= main_v || 19 <= eff_v {
+        return None;
+    }
+    Some(format!(
+        "the tracker database is on schema {eff_v} and explicitly read-only invocations never upgrade it; any ordinary br \
+         command upgrades it automatically when nothing exists only in the database, or run `br doctor migrate-schema heal`: \
+         Schema version mismatch: expected 19, found {eff_v}"
+    ))
+}
+
 /// br's startup (`main.rs` 170-235): beside a database on an old schema, a read-only command that the automatic upgrade doesn't
 /// serve warns, and reads issues.jsonl as with `--no-db`. The upgrade is refused where the audit finds issues only in the database
 /// (`check_automatic_stale_heal`), fails where the rebuild's import refuses the file (`diagnose_jsonl`), and isn't tried with
@@ -3686,20 +3976,7 @@ fn stale_read_warning(it: &Asked, target: &dbpath::Target) -> Option<String> {
         return None;
     }
     let reason = if it.is_fixed && it.no_flush && !write::is_fast_open_disabled_env() {
-        // br reads the version through a read-only open (`effective_database_user_version`); where that fails, as beside a WAL
-        // without its index, the startup goes on and the read fails later (db_fixed_aged_unindexed: 7)
-        if store::is_unindexed(name.as_str()) {
-            return None;
-        }
-        let (main_v, eff_v) = store::effective_schema_version(name.as_str(), true, false)?;
-        if 19 <= main_v || 19 <= eff_v {
-            return None;
-        }
-        format!(
-            "the tracker database is on schema {eff_v} and explicitly read-only invocations never upgrade it; any ordinary br \
-             command upgrades it automatically when nothing exists only in the database, or run `br doctor migrate-schema heal`: \
-             Schema version mismatch: expected 19, found {eff_v}"
-        )
+        observational_refusal(name.as_str())?
     } else {
         let db_path_str = store::db_file(name.as_str());
         let shown = target.jsonl_path.to_string_lossy().into_owned();
@@ -4173,6 +4450,9 @@ where
     };
     match res {
         Ok(mut updated) => {
+            if !structured && !it.quiet {
+                changing::say_overwrite_advisories(&it.change, &it.ids, &opened.text);
+            }
             if let Ok(pol) = setup::load_policy() {
                 if pol.capacity.active {
                     let target_status: Option<Vec<u8>> = if it.change.claim {
@@ -4282,6 +4562,7 @@ where
                 }
             }
             if !structured && !it.quiet && setup::is_inherited_enabled() && beads_rattle::update::is_start(&it.change) {
+                saidshow::say_inherit_cycles(&resolved_ids, &opened.text, true);
                 if let Ok(suffix) = beads_rattle::envkeys::update_inherited_suffix(&it.ids, true, &opened.text) {
                     updated.out.extend_from_slice(&suffix);
                 }
@@ -4835,6 +5116,9 @@ where
                             if let Err(code) = commit_deferred_db(&it, &opened, file, &done.last_id) {
                                 return code;
                             }
+                            if sync_shut {
+                                say_sync_lock_failed(&it, opened.jsonl.as_str());
+                            }
                         } else {
                             let wait = it.lock_timeout.unwrap_or(30000);
                             let lock_ok = write::file_locked_at(&mut opened.locks, wait, &opened.disk, opened.jsonl.as_str());
@@ -4845,7 +5129,8 @@ where
                                     if let Err(code) = commit_deferred_db(&it, &opened, file, &done.last_id) {
                                         return code;
                                     }
-                                    let _ = io::stderr().write_all(b"Warning: Auto-flush failed; changes remain in database\n");
+                                    let jsonl = opened.jsonl.as_str();
+                                    say_flush_failed(&it, jsonl, doctordb::flush_write_err(jsonl, lock_ok));
                                 } else if !lock_ok {
                                     let db_name = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
                                     return doctordb::report_write_failure(LOCKED, db_name.as_str(), opened.jsonl.as_str(), it.no_db, false, it.err_json);
@@ -5791,6 +6076,9 @@ where
                                 &now_db,
                                 cfg_prefix.as_deref(),
                             );
+                            if sync_shut {
+                                say_sync_lock_failed(&it, opened.jsonl.as_str());
+                            }
                         } else {
                             let _ = sqlwrite::apply_flushed_source_paths_ordered(
                                 opened.locks.state.as_ref(),
@@ -7229,6 +7517,9 @@ where
                 Err(e) => Err(e),
             };
             if in_folder && setup::is_inherited_enabled() {
+                if enriched.is_ok() && !it.quiet {
+                    saidshow::say_inherit_cycles(&show_resolved_ids, &text, false);
+                }
                 match enriched {
                     Ok(out) => beads_rattle::envkeys::show_json_with_inherited(&show_resolved_ids, &text, &out),
                     Err(e) => Err(e),

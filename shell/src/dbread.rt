@@ -1080,15 +1080,93 @@ pub fn has_unportable_open_child(ids: &[Vec<u8>], plan: &WritePlan) -> bool {
     false
 }
 
+/// `br`'s guards against an export that loses issues (`export_to_jsonl_with_policy_expected_authority`, `sync/mod.rs`
+/// 11559–11616), after its backup: an empty database over a file with issues, and a database without some of the file's
+/// issues. JSONL_IDS are the file's, DB_IDS the database's (neither ephemeral nor wisps), PURGED those deleted for good,
+/// which may go. The message of `br`'s configuration error (`brerror::config` makes it), or None where neither refuses.
+pub(crate) fn export_loss_message(
+    jsonl_ids: &BTreeSet<Vec<u8>>,
+    db_ids: &BTreeSet<Vec<u8>>,
+    purged: &BTreeSet<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    let mut missing: Vec<Vec<u8>> = Vec::new();
+    let mut has_kept = false;
+    for id in jsonl_ids.iter() {
+        if !purged.contains(id) {
+            has_kept = true;
+            if !db_ids.contains(id) {
+                missing.push(id.clone());
+            }
+        }
+    }
+    let mut msg: Vec<u8> = Vec::new();
+    if db_ids.is_empty() && has_kept {
+        msg.extend_from_slice(b"Refusing to export empty database over non-empty JSONL file.\nDatabase has 0 issues, JSONL has ");
+        push_number(&mut msg, jsonl_ids.len() as u64);
+        msg.extend_from_slice(b" lines.\nThis would result in data loss!\nHint: Use --force to override this safety check.");
+        return Some(msg);
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    msg.extend_from_slice(b"Refusing to export stale database that would lose issues.\nDatabase has ");
+    push_number(&mut msg, db_ids.len() as u64);
+    msg.extend_from_slice(b" issues, JSONL has ");
+    push_number(&mut msg, jsonl_ids.len() as u64);
+    msg.extend_from_slice(b" unique issues.\nExport would lose ");
+    push_number(&mut msg, missing.len() as u64);
+    msg.extend_from_slice(b" issue(s): ");
+    let mut shown = 0usize;
+    for id in missing.iter() {
+        if shown == 10 {
+            break;
+        }
+        if shown > 0 {
+            msg.extend_from_slice(b", ");
+        }
+        msg.extend_from_slice(id);
+        shown = shown.saturating_add(1);
+    }
+    if missing.len() > 10 {
+        msg.extend_from_slice(b" ... and ");
+        push_number(&mut msg, missing.len().saturating_sub(10) as u64);
+        msg.extend_from_slice(b" more");
+    }
+    msg.extend_from_slice(b"\nHint: Run import first, or use --force to override.");
+    Some(msg)
+}
+
+/// `br`'s refusal of an incremental export where the file's row ID changed since the database last exported it
+/// (`certify_incremental_source_changes`, `sync/mod.rs` 13729–13735): the message of its sync conflict.
+fn changed_row_conflict(id: &[u8]) -> Vec<u8> {
+    let mut msg = b"JSONL changed for issue '".to_vec();
+    msg.extend_from_slice(id);
+    msg.extend_from_slice(b"'; refusing automatic export. Run `br sync --merge` to preserve local and peer changes");
+    msg
+}
+
+/// `br`'s refusal of a full export that would publish again the rows its last import left out
+/// (`ensure_full_export_preserves_imported_omissions`, `sync/mod.rs` 12161–12185): the message of its sync conflict.
+const OMISSION_CONFLICT: &[u8] = b"Full export would republish rows omitted by the imported JSONL. Run `br sync --merge` to reconcile branch-local issues and peer purges";
+
+/// `br`'s refusal of a full export where the file's hash isn't the one the database last exported (`sync/mod.rs`
+/// 11505–11516): the message of its sync conflict.
+const STALE_REPLACEMENT_CONFLICT: &[u8] =
+    b"JSONL changed on disk since the exporting session loaded it; refusing a stale atomic replacement";
+
 /// What `plan_flush` decides to do with `.beads/issues.jsonl` after a write succeeds.
 #[derive(Drop)]
 pub enum FlushOutcome {
     /// Nothing to write (no dirty rows / unchanged bytes).
     NoChange,
-    /// Auto-flush declined or hit `SyncConflict` / merge-conflict markers before backup (exit 0, no backup, file untouched).
+    /// Auto-flush declined or hit merge-conflict markers before backup (exit 0, no backup, file untouched).
     Skipped,
-    /// Full export backed up `.beads/issues.jsonl` to `.br_history/`, then refused on stale-DB/empty-DB safety guard (exit 0, file untouched).
-    BackupOnly,
+    /// Auto-flush refused with `br`'s `SyncConflict` of this message, before backup (exit 0, no backup, file untouched): the
+    /// write warns with it (`brerror::sync_conflict`, `doctordb::report_auto_flush_failure`).
+    Refused(Vec<u8>),
+    /// Full export backed up `.beads/issues.jsonl` to `.br_history/`, then refused on stale-DB/empty-DB safety guard (exit 0,
+    /// file untouched), with the message of that guard's configuration error (`brerror::config`).
+    BackupOnly(Vec<u8>),
     /// Replace `.beads/issues.jsonl` with these bytes after backing up the original disk file (if `has_disk`).
     Write(Vec<u8>),
 }
@@ -2492,17 +2570,19 @@ pub fn plan_flush(
             raw_by_id_opt = Some(raw_by_id);
         }
         // `certify_incremental_source_changes`
+        // (`sync/mod.rs` 13713–13737: a row that is gone from the file, and that the export removes, isn't a conflict)
         let current_hashes = compute_row_hashes(raw_file);
         for (id, repl) in replacement_lines.iter() {
             let already = sha256(without_space(repl));
             let cur = current_hashes.get(id);
             if cur != plan.row_hashes.get(id) && cur != Some(&already) {
-                return (true, FlushOutcome::Skipped);
+                return (true, FlushOutcome::Refused(changed_row_conflict(id)));
             }
         }
         for id in removed_hash_ids.iter() {
-            if current_hashes.get(id) != plan.row_hashes.get(id) {
-                return (true, FlushOutcome::Skipped);
+            let cur = current_hashes.get(id);
+            if cur != plan.row_hashes.get(id) && cur.is_some() {
+                return (true, FlushOutcome::Refused(changed_row_conflict(id)));
             }
         }
         // Try in-place line replacement when no tombstones exist, no removals, and every replacement ID is in `raw_file`.
@@ -2572,14 +2652,14 @@ pub fn plan_flush(
     if plan.has_disk && has_conflict_markers(raw_file) {
         return (false, FlushOutcome::Skipped);
     }
+    // `ensure_full_export_preserves_imported_omissions`
     if plan.unportable_omitted {
-        return (false, FlushOutcome::Skipped);
+        return (false, FlushOutcome::Refused(OMISSION_CONFLICT.to_vec()));
     }
     if plan.needs_flush {
-        // `ensure_full_export_preserves_imported_omissions`
         for id in non_ephemeral_ids.iter() {
             if plan.omitted_ids.contains(id) && !all_dirty.contains(id) && !plan.export_hashes.contains(id) {
-                return (false, FlushOutcome::Skipped);
+                return (false, FlushOutcome::Refused(OMISSION_CONFLICT.to_vec()));
             }
         }
     }
@@ -2592,31 +2672,14 @@ pub fn plan_flush(
             return (false, FlushOutcome::Skipped);
         }
         if stored_nonempty && plan.stored_content_hash.as_deref() != Some(file_hash(raw_file).as_slice()) {
-            return (true, FlushOutcome::Skipped);
+            return (true, FlushOutcome::Refused(STALE_REPLACEMENT_CONFLICT.to_vec()));
         }
         // In `export_to_jsonl_with_policy_expected_authority`, `.br_history` backup happens BEFORE the
         // empty-DB and stale-DB data-loss guards. Check whether any JSONL ID is missing from `non_ephemeral_ids`
         // (including an `"ephemeral":true` line in `issues.jsonl`) and not intentionally purged (`hard_deleted_ids`).
-        let raw_by_id = lines_map_of(raw_file, None);
-        let mut loses_issue = false;
-        if non_ephemeral_ids.is_empty() && !raw_by_id.is_empty() {
-            for id in raw_by_id.keys() {
-                if !hard_deleted_ids.contains(id) {
-                    loses_issue = true;
-                    break;
-                }
-            }
-        }
-        if !loses_issue {
-            for id in raw_by_id.keys() {
-                if !non_ephemeral_ids.contains(id) && !hard_deleted_ids.contains(id) {
-                    loses_issue = true;
-                    break;
-                }
-            }
-        }
-        if loses_issue {
-            return (true, FlushOutcome::BackupOnly);
+        let raw_ids: BTreeSet<Vec<u8>> = lines_map_of(raw_file, None).into_keys().collect();
+        if let Some(msg) = export_loss_message(&raw_ids, &non_ephemeral_ids, &hard_deleted_ids) {
+            return (true, FlushOutcome::BackupOnly(msg));
         }
     }
     let mut out: Vec<u8> = Vec::new();

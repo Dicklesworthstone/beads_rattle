@@ -5,6 +5,21 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Joins 75 to 78: `br`'s start, and what it says where a command succeeds (2026-12-25)
+
+Join-78, made on join-74 by hand, with the same gates: the spec admitted, `bazel build //...` exit 0, conform 25,671 equal, 9 refused
+as agreed and the 6 of `config path` as before, the errors gate 7,483 of 7,517 the same, and a new gate of standard error where
+`br` succeeds (`legacy/errors_gate.py --warnings`, 18,083 cases): 167 differed on join-74's program, 17 on join-78's (STATE.md).
+
+- At its start, for a read too: the heal of an older schema with its notice, its lock warnings and refusals; a torn WAL moved aside;
+  loose sidecars made 0600; the warning of a pending or unknown sync merge. New databases are 0600 (the port's writes made 0644)
+- `AUTO_FLUSH_FAILED` in `br`'s words where the export after a write fails, refuses (a sync conflict, an empty or stale database)
+  or can't take its lock
+- The notes of a cut `list`, `ready`, `blocked`, `query run` and CSV `search`; `q`'s skipped labels; `update`'s advisory where a
+  text field is rewritten; a cycle in a chain of parents; `sync --merge`'s ID collisions; `agents --add`'s backup that can't be made
+- `q` no longer gives an invalid label as the reason it failed: `br` skips such a label
+- `config list` beside a main file that isn't SQLite warns as `br` does, and said the inspection of an empty database once only
+
 ### Join-74: `show` of an id held in two cases, and one case that took the clock (2026-12-24)
 
 Join-74, made on join-72 by hand, with the same gates: the spec admitted, `bazel build //...` exit 0, conform 25,671 equal, 9

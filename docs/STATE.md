@@ -1,5 +1,55 @@
 # State of the port of beads_rattle
 
+Phase: join-78, at phase 4. Of 25,686 cases, 25,671 are answered as `br` answers them, 9 are refused as agreed (DISC-115 6,
+DISC-069 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Since join-74, joins 75 to 78 by hand:
+what `br` does at its start and says on standard error where a command succeeds, which no gate had compared. A new gate compares it
+(`legacy/errors_gate.py --warnings`, PARITY.md): on join-74's program 167 of its 18,083 cases differed, on join-78's 17.
+
+Gates of join-78, on the build host, on the code of the commit that wrote these lines:
+
+```
+cases:               25686; none new
+check-spec:          ADMITTED, 151 modules, 17242 declarations, 0 refused
+build:               bazel build //...  exit 0
+conform (beads):     {"verdict": "FAIL", "passed": 25671, "refused_as_agreed": 9, "failed": 6, "unclear": 0, "pending": 0, "cases": 25686}
+conform (beads.o3):  the same
+the 6 that fail:     those of join-42 below: the 3-byte user config is still in the build host's shared oracle home
+agreed refusals:     9 (DISC-115 6, DISC-069 2, DISC-022 1)
+errors:              legacy/errors_gate.py check: {"verdict": "PASS", "cases": 7517, "same": 7483, "differ": 34, "answered": 6995,
+                     "answered_differ": 0, "answered_not_captured": 0, "not_captured": 68}. The 34 as at join-62
+warnings:            legacy/errors_gate.py check --warnings: {"verdict": "FAIL", "cases": 18083, "same": 18066, "differ": 17,
+                     "answered": 18083, "answered_differ": 17, "answered_not_captured": 0, "not_captured": 9}
+plant-bugs:          not run on joins 75 to 78; no bug was planted in their new code of the shell, which only the warnings gate tests
+real trackers:       not run again since join-73 (below)
+```
+
+What `br` does at its start, now ported (`lib::startup`, `doctordb`), each where it opens the database, for a read too:
+
+- It heals a database of an older schema (a rebuild from the file, with the old one kept in `.beads/.br_recovery`, or a migration
+  in place), and says so. Where a lock stops it, a read warns and reads the file; where the workspace's lock, the database family's
+  or the database's write authority stops it, it refuses, a read too (its `?`s, `main.rs` 186–192). Where its audit refuses a
+  rebuild that would lose rows, a read of `br`'s warns with the audit; join-78's says nothing there (2 of the 17 below)
+- It moves a torn WAL aside, and makes the modes of loose sidecars 0600. New databases are 0600; the port's writes had made them 0644
+- It warns where a sync merge is pending, or can't tell, as JSON or text
+
+What it says after a command that succeeds, now ported: `AUTO_FLUSH_FAILED` where the export after a write fails or refuses (its
+three sync conflicts and its guards of an empty or stale database, in its words), the notes where a limit cut `list`, `ready`,
+`blocked`, `query run` or a CSV `search`, the labels that `q` skips (the port's diagnosis of a failed `q` had refused them), the
+advisory of `update` where a text field is replaced by one that keeps fewer than half its words, the cycle in a chain of parents,
+the ID collisions of `sync --merge`, and the backup of `agents --add` that can't be made.
+
+The 17 that still differ in the warnings gate, by what `br` says there:
+
+- 8 are answered as `br` answers them in the tree after join-78 (not yet a join): its engine's error where the export after
+  `comments add` reads a damaged index (6, `add_db_page_*`, `dmgr_autoflush_*`), and the audit's refusal on a read (2)
+- 5 of `create --file`: its line for each item that it can't create or each label, parent or dependency that it skips. The port
+  creates and skips the same, and says nothing: the core's import returns no outcome for each item
+- 4 where `br` heals a damaged database of an older schema: 2 with its engine's error of a damaged page, 2 where a table's root is
+  the schema's own page and its audit counts the schema's rows as 13 labels. The port reads the file there, as `br` does, and
+  says nothing
+
+The lines of the gates of join-74 (the version before this one), kept as they were. Its paragraph:
+
 Phase: join-74 of a fleet of slices, at phase 4. Of 25,686 cases, 25,671 are answered as `br` answers them, 9 are refused as
 agreed (DISC-115 6, DISC-069 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Since join-72:
 `show A-9` beside a database that has both `A-9` and `a-9` (join-73), and the input of one case, which took the clock (join-74).

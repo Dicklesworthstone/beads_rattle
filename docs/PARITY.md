@@ -1,9 +1,9 @@
 # Parity of beads_rattle
 
-Programs: `tool/beads` (SHA-256 `98c0191a…d981`) and `tool/beads.o3` (`faeb802d…cb29`), built by `bazel build` from the tree of the
-commit that wrote this page (join-74). Both pass the same goldens, but for the 6 cases of `config path` that the build host's
-shared oracle home makes fail (docs/STATE.md); the errors gate runs `beads.o3`, and so did the random files and `merge_check.py`
-(1,000 pairs, none differs). `store_check.py` and `corpus_check.py` were not run again on them: they ran on the programs of 1d386a8
+Programs: `tool/beads` (SHA-256 `4393696f…b23d`) and `tool/beads.o3` (`8b70fcc9…9ee4`), built by `bazel build` from the tree of the
+commit that wrote this page (join-78). Both pass the same goldens, but for the 6 cases of `config path` that the build host's
+shared oracle home makes fail (docs/STATE.md); the errors and warnings gates run `beads.o3`. The random files and `merge_check.py`
+(1,000 pairs, none differs) ran on join-72's programs, and were not run again since. `store_check.py` and `corpus_check.py` were not run again on them: they ran on the programs of 1d386a8
 (`8d084bdc…98d1` and `3ae7e80b…57e8`) or before, as each line below says. Where a line says "before", it was a program before those.
 
 | Clause | Function | Evidence | Status |
@@ -62,6 +62,13 @@ the errors gate's: `legacy/errors_gate.py` compares status, standard output and 
 the run's folder, a process or thread id, a temporary name). A case listed in a slice's `errors.txt` has to be the same, or the gate
 fails. So a wrong error passes the main gate, and the errors gate catches it only where a slice has answered it. At join-68, slices have answered
 6,995, and the port prints 7,483 of the 7,517 the same: all that slices answered (STATE.md).
+
+**Warnings, since join-78.** Neither gate above compared standard error where a command succeeds, and there `br` warns and notes
+much: where a limit cut a list, where an export after a write failed, where a sync merge is pending, where it skips a label or
+replaces a text field, where it heals an older schema at its start. `legacy/errors_gate.py --warnings` captures status and standard
+error of each case that `br` doesn't end with 2 or 7 (18,083 cases, three runs each, in `warnings-goldens.json`; what varies between
+runs in `warnings-varying.tsv`) and compares the port's, with the same masks. Its first run, on join-74's program, found 167 that
+differ. What still differs is listed in STATE.md, each with why.
 
 The real trackers are private, and are read where they are. Only counts are recorded. Each was compared in a new folder with
 `br` and a database that has just read the file, which the port then checks as it does in place. In place `br` answers from

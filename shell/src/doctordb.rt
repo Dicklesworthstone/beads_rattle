@@ -3328,6 +3328,108 @@ pub(crate) fn emit_pending_merge_warning(err: &BrError, json_mode: bool) {
     }
 }
 
+/// `br`'s warning at the start of a read where a sync merge is pending in the database `name` (`emit_pending_sync_merge_warning`,
+/// `main.rs` 1667–1693): the read goes on with automatic sync disabled. True where it warned. The port warned only where the
+/// inspection failed (12-25: 21 cases of the warnings gate, db_list_merging, afterdoc_cfg_merge_json, sync_status_db_merging).
+#[unconfined]
+#[partial]
+pub(crate) fn warn_pending_merge(name: &str, json_mode: bool) -> bool {
+    let Some((condition, key, diagnostic)) = crate::conflict::pending_merge_state(&canonical_db_path(name)) else {
+        return false;
+    };
+    let mut line = if json_mode {
+        let state = brerror::object(&[
+            ("condition", &brerror::jtext(condition.as_bytes())),
+            ("metadata_key", &brerror::jtext(key.as_bytes())),
+            ("diagnostic", &brerror::jtext(diagnostic.as_bytes())),
+        ]);
+        brerror::object(&[
+            ("level", &brerror::jtext(b"warning")),
+            ("code", &brerror::jtext(b"sync_merge_pending")),
+            (
+                "message",
+                &brerror::jtext(b"Read-only command is proceeding with auto-import and auto-flush disabled because a sync merge is pending"),
+            ),
+            ("pending_sync_merge", &state),
+            ("remediation", &brerror::jtext(b"Run `br sync --merge` before any tracker mutation.")),
+        ])
+    } else {
+        format!(
+            "warning: pending sync merge is {condition} (phase=unknown, receipt=unvalidated): {diagnostic}. Read-only command will proceed with automatic sync disabled; run `br sync --merge` before mutating."
+        )
+        .into_bytes()
+    };
+    line.push(b'\n');
+    let _ = io::stderr().write_all(&line);
+    true
+}
+
+/// Why `br`'s inspection at its start can't tell whether a sync merge is pending, for a database `db` of no schema it knows.
+#[unconfined]
+#[partial]
+pub(crate) fn schema_unknown(db: &Path) -> BrError {
+    brerror::sync_conflict(
+        format!("Pending sync-merge state is unknown because database '{}' does not have the current supported schema", db.display())
+            .as_bytes(),
+    )
+}
+
+/// The same, for a database beside which a sidecar is loose (`store::is_loose`).
+#[unconfined]
+#[partial]
+fn loose_unknown(db: &Path) -> BrError {
+    brerror::sync_conflict(
+        format!(
+            "Pending sync-merge state is unknown because an fsqlite namespace sidecar beside database '{}' is group/other accessible; the repair to owner-only (0600) runs once the database-family authority is held",
+            db.display()
+        )
+        .as_bytes(),
+    )
+}
+
+/// What `br`'s inspection at its start (`main.rs` 236–272, `inspect_pending_sync_merge_at_path`) can't see past, before a read
+/// command that opens the database, where nothing else in the port says it: a loose sidecar beside a database of this schema or
+/// an empty one, or else an empty database without a WAL, which has no schema yet (db_list_empty, db_list_nothing_wal_gone).
+/// `br` warns with it, and reads with automatic sync disabled. The other reasons, a schema older or newer than this one, a file
+/// that isn't SQLite's, a database that can't be opened to write, ..., the reads' own diagnosis gives (`classify_read_failure`).
+/// None: nothing to say.
+#[unconfined]
+#[partial]
+pub(crate) fn startup_merge_warning(name: &str) -> Option<BrError> {
+    let main = store::db_file(name);
+    let info = fs::symlink_metadata(main.as_str()).ok()?;
+    if !info.file_type().is_file() {
+        return None;
+    }
+    let is_empty = info.len() == 0;
+    // `br`'s inspection meets these first, and the read's diagnosis warns with them (12-25, join-75: a loose sidecar beside a
+    // database of mode 0, or beside a sidecar that is a link or a folder, drew both warnings: db_list_nothing_none,
+    // db_list_fsqlite_ns_gate_dead)
+    let is_met_before = check_hidden_err(name, true).is_some()
+        || File::open(main.as_str()).is_err()
+        || check_ns_sidecar_err(name).is_some()
+        || crate::conflict::namespace_sidecar_err(&canonical_db_path(name)).is_some()
+        || info.nlink() != 1;
+    if is_met_before {
+        return None;
+    }
+    if store::is_loose(name) {
+        let is_now = match store::effective_schema_version(name, true, false) {
+            Some((_, now)) => now == store::SCHEMA,
+            None => false,
+        };
+        if is_empty || is_now {
+            return Some(loose_unknown(&canonical_db_path(name)));
+        }
+        return None;
+    }
+    // Beside a WAL, the read fails, and its diagnosis warns (`conflict::diagnose_read_non_sqlite`, db_list_main_empty)
+    if is_empty && store::wal_len_bytes(name) == 0 && OpenOptions::new().read(true).write(true).open(main.as_str()).is_ok() {
+        return Some(schema_unknown(&canonical_db_path(name)));
+    }
+    None
+}
+
 /// `BeadsError::reviewed_schema_migration_required(SchemaMismatch { expected: 19, found })`.
 #[unconfined]
 #[partial]
@@ -4854,17 +4956,8 @@ pub(crate) fn classify_read_failure(
         let e = brerror::database(b"attempt to write a readonly database");
         return (Some(e.clone()), None, Some(e));
     }
-    let schema_warn = brerror::sync_conflict(
-        format!("Pending sync-merge state is unknown because database '{}' does not have the current supported schema", db.display())
-            .as_bytes(),
-    );
-    let loose_warn = brerror::sync_conflict(
-        format!(
-            "Pending sync-merge state is unknown because an fsqlite namespace sidecar beside database '{}' is group/other accessible; the repair to owner-only (0600) runs once the database-family authority is held",
-            db.display()
-        )
-        .as_bytes(),
-    );
+    let schema_warn = schema_unknown(&db);
+    let loose_warn = loose_unknown(&db);
     if store::wal_len_bytes(name) < 32 {
         if let Some(cert_err) = store::diagnose_wal_cert_err(name, false) {
             return (None, None, Some(brerror::database(cert_err.as_bytes())));
@@ -5205,6 +5298,174 @@ fn move_family(name: &str, jsonl: &str, now: write::Moment) -> Option<PathBuf> {
         moved.push((from, to));
     }
     Some(rec)
+}
+
+/// `br`'s quarantine of a torn WAL at its start (`main.rs` 123–160, `quarantine_torn_wal_for_startup`), before each command that
+/// opens the database and isn't read only by its options: a WAL of 1 to 31 bytes, shorter than its header, holds no committed
+/// frame, so it and its `-shm` move to `.br_recovery/NAME-wal.STAMP.truncated-wal` (and `-shm`), and `br` warns. The port left
+/// both in place and said nothing, except in the text of a few flushes (12-25: 42 cases of the warnings gate; no gate compares
+/// the sidecars). True where it moved them.
+#[unconfined]
+#[partial]
+pub(crate) fn quarantine_torn_wal(name: &str, now: write::Moment, json_mode: bool) -> bool {
+    let db = canonical_db_path(name);
+    let Ok(info) = fs::symlink_metadata(&db) else {
+        return false;
+    };
+    let wal = sidecar_path(&db, "-wal");
+    let Ok(wal_info) = fs::symlink_metadata(&wal) else {
+        return false;
+    };
+    let wal_len = wal_info.len();
+    if !info.file_type().is_file() || !wal_info.file_type().is_file() || wal_len == 0 || 32 <= wal_len {
+        return false;
+    }
+    let Some(_lock) = write::database_locked(0) else {
+        return false;
+    };
+    let (Some(stamp), Some(base), Some(parent)) = (
+        crate::syncrest::format_backup_stamp(now),
+        db.file_name().map(|b| b.to_string_lossy().into_owned()),
+        db.parent(),
+    ) else {
+        return false;
+    };
+    let rec = parent.join(".br_recovery");
+    if fs::symlink_metadata(&rec).is_err() && fs::create_dir(&rec).is_err() {
+        return false;
+    }
+    let mut kept: Vec<Vec<u8>> = Vec::new();
+    for suffix in ["-wal", "-shm"] {
+        let from = sidecar_path(&db, suffix);
+        if fs::symlink_metadata(&from).is_err() {
+            continue;
+        }
+        let to = rec.join(format!("{base}{suffix}.{stamp}.truncated-wal"));
+        if fs::symlink_metadata(&to).is_ok() || fs::rename(&from, &to).is_err() {
+            break;
+        }
+        kept.push(to.to_string_lossy().into_owned().into_bytes());
+    }
+    if kept.is_empty() {
+        return false;
+    }
+    let message = format!(
+        "Moved a torn {wal_len}-byte WAL sidecar (shorter than its 32-byte header, so it held no committed frames) out of the \
+         database family; the database file is intact"
+    );
+    let mut line = if json_mode {
+        brerror::object(&[
+            ("level", &brerror::jtext(b"warning")),
+            ("code", &brerror::jtext(b"torn_wal_quarantined")),
+            ("message", &brerror::jtext(message.as_bytes())),
+            ("retained_paths", &brerror::jtexts(&kept)),
+        ])
+    } else {
+        let mut said = format!("warning: {message}. Original bytes retained at: ").into_bytes();
+        for (i, path) in kept.iter().enumerate() {
+            if 0 < i {
+                said.extend_from_slice(b", ");
+            }
+            said.extend_from_slice(path);
+        }
+        said
+    };
+    line.push(b'\n');
+    let _ = io::stderr().write_all(&line);
+    true
+}
+
+/// The lock or the file that stops `br`'s heal of an older schema at its start: of the workspace, the database family, its
+/// write authority, the file's family, the openers' lease and its transition, or a database family that can't be made.
+#[unconfined]
+#[partial]
+fn heal_lock_err(name: &str, jsonl: &str) -> Option<BrError> {
+    check_workspace_lock_err()
+        .or_else(|| check_db_family_lock_err(name))
+        .or_else(|| check_db_write_authority_err(name))
+        .or_else(|| check_jsonl_family_lock_err(jsonl))
+        .or_else(|| check_opener_lease_err(name, true))
+        .or_else(|| check_unmakeable_err(name, true, true).map(|(_, e)| e))
+}
+
+/// The error of `br`'s heal of an older schema at its start where the file's lock, the openers' lease or `.br_recovery` stops
+/// it: a read then warns with it and reads the file as with `--no-db` (`main.rs` 208–231; 12-25: 21 cases of the warnings gate,
+/// db_list_rich_aged_12_lock_*, and setup_list_aged_recovery_file, where the port said nothing). None where `br` doesn't try to
+/// heal, where nothing stops it, and where the workspace's lock, the database family's or the database's write authority (a
+/// database of mode 0444) stops it first: `br` refuses with that error then, as a read too (its lock of the database family is
+/// taken with `?`, `main.rs` 186–192; 34 cases of the errors gate, db_list_version_18_lock_db_read, db_list_version_18_read and
+/// db_show_version_18_lock_write_read_too, where a first trial warned).
+#[unconfined]
+#[partial]
+pub(crate) fn heal_refusal_at_start(name: &str, jsonl: &Path) -> Option<BrError> {
+    let db = canonical_db_path(name);
+    match crate::doctor_writes::check_automatic_stale_heal(&db, jsonl) {
+        crate::doctor_writes::StaleHealCheck::RebuiltFromJsonl | crate::doctor_writes::StaleHealCheck::MigratedInPlace => {}
+        _ => return None,
+    }
+    let is_refused_first =
+        check_workspace_lock_err().is_some() || check_db_family_lock_err(name).is_some() || check_db_write_authority_err(name).is_some();
+    if is_refused_first {
+        return None;
+    }
+    let jsonl_text = jsonl.to_str()?;
+    check_jsonl_family_lock_err(jsonl_text)
+        .or_else(|| check_opener_lease_err(name, true))
+        .or_else(|| check_unmakeable_err(name, true, true).map(|(_, e)| e))
+}
+
+/// `br`'s heal of an older schema at its start (`main.rs` 170–235, `heal_stale_schema` in its automatic mode), where it rebuilds
+/// the database from the file: the database's family moves to `.br_recovery`, a database of this schema is made from the file,
+/// and `br` says so. The port did it only in its writes, without the backup and mostly without the notice, and never in a read
+/// (12-25: 412 cases of the warnings gate, where `br` printed this notice and the port nothing; after them `br`'s database was
+/// of schema 19, and the port's of the old one). The notice, where it healed. None, with nothing changed, where `br` doesn't
+/// rebuild: no older schema, a migration in place, a refusal (`check_automatic_stale_heal`), a lock it can't take or a file it
+/// can't make (`heal_lock_err`; `heal_refusal_at_start` says which a read warns with), a file its import refuses, or a step
+/// that fails.
+#[unconfined]
+#[partial]
+pub(crate) fn heal_at_start(name: &str, jsonl: &Path, now: write::Moment) -> Option<String> {
+    let db = canonical_db_path(name);
+    if crate::doctor_writes::check_automatic_stale_heal(&db, jsonl) != crate::doctor_writes::StaleHealCheck::RebuiltFromJsonl {
+        return None;
+    }
+    let jsonl_text = jsonl.to_str()?;
+    if heal_lock_err(name, jsonl_text).is_some() {
+        return None;
+    }
+    // A database that `br`'s read refuses isn't healed, and `br` refuses it (12-25, 136 of 152 cases of the first trial:
+    // db_list_aged_schema_letter, db_list_version_0_index_column, db_list_version_0_loose): a catalog or a schema that it
+    // can't open, loose sidecars, or a WAL that changes the version (as in `classify_read_failure`, which a read only asks
+    // where it failed, and which refuses more: aged_unindexed, which `br` heals).
+    if store::diagnose_sqlite_master(name, true, false).is_some() || store::diagnose_btree_schema_open(name, true, false).is_some() {
+        return None;
+    }
+    let (main, from) = store::effective_schema_version(name, true, false)?;
+    if main != from || store::is_loose(name) {
+        return None;
+    }
+    // `br` heals under the write authority of the workspace, the database and the file, whose lock files stay
+    // (add_db_old_plain_missing: the port's later refusal took none of them).
+    let _locks = write::heal_locks(0, jsonl_text)?;
+    let text = fs::read(jsonl).ok()?;
+    if crate::jsonlerr::diagnose_jsonl(&text, jsonl_text, false).is_some() {
+        return None;
+    }
+    let now_db = write::stamp_of(now)?;
+    let prefix = write::prefix(None).ok()?;
+    let mut fresh = crate::sqlwrite::db_empty();
+    if !crate::sqlwrite::populate_from_jsonl(&mut fresh, &text, &now_db, prefix.as_deref(), false) {
+        return None;
+    }
+    crate::sqlwrite::db_set_metadata(&mut fresh, b"jsonl_content_hash", &store::file_hash(&text));
+    let rec = move_family(name, jsonl_text, now)?;
+    if !crate::sqlwrite::db_save_path(&mut fresh, &db) {
+        return None;
+    }
+    Some(format!(
+        "br: tracker database was on schema {from} (this br uses 19); rebuilt it from the JSONL \u{2014} backup at {}\n",
+        rec.display()
+    ))
 }
 
 /// Whether `br`'s write recovers from the file after CAUSE (`should_attempt_jsonl_recovery`): an engine error of damage, a
@@ -6609,6 +6870,58 @@ pub(crate) fn diagnose_history_dir_err() -> Option<BrError> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Some(brerror::io_error(format!("{e}").as_bytes())),
         _ => None,
     }
+}
+
+/// `br`'s warning where a write succeeded and its automatic export failed (`report_auto_flush_failure`, `commands/mod.rs`
+/// 87–140): nothing when QUIET, one line of JSON in JSON_MODE (JSON or TOON output), and one line of text otherwise. The port
+/// declined those exports in silence, or with a line `br` never prints (12-25: 58 cases of the warnings gate, AUTO_FLUSH_FAILED
+/// after a sync conflict, a lock, a history folder or a guard against losing issues).
+#[unconfined]
+#[partial]
+pub(crate) fn report_auto_flush_failure(json_mode: bool, quiet: bool, jsonl: &str, err: &BrError) {
+    if quiet {
+        return;
+    }
+    let message: &[u8] = b"Mutation succeeded, but automatic JSONL export failed. Fix the export problem, run `br sync --flush-only`, then commit the updated .beads/issues.jsonl.";
+    let path = format!("{}", canonical_jsonl_path(jsonl).display());
+    let mut said = if json_mode {
+        let beads = format!("{}", canonical_beads_dir().display());
+        let warning = brerror::object(&[
+            ("code", &brerror::jtext(b"AUTO_FLUSH_FAILED")),
+            ("message", &brerror::jtext(message)),
+            ("beads_dir", &brerror::jtext(beads.as_bytes())),
+            ("jsonl_path", &brerror::jtext(path.as_bytes())),
+            ("error", &brerror::jtext(&err.message)),
+            (
+                "recovery",
+                &brerror::jtext(b"Run br sync --flush-only after fixing the export problem before committing .beads/issues.jsonl"),
+            ),
+        ]);
+        brerror::object(&[("warning", &warning)])
+    } else {
+        brerror::cat(&[b"Warning: ", message, b" JSONL path: ", path.as_bytes(), b". Error: ", &err.message])
+    };
+    said.push(10);
+    let _ = io::stderr().write_all(&said);
+}
+
+/// The error of `br`'s automatic export where the port's write of the file failed: the lock of the file's family where it
+/// wasn't taken, else the history folder's (`must not be a symlink`, `must be a directory`, or `Permission denied` where it
+/// can't be written: add_setup_mode_history_read). None where the port can't name it.
+#[unconfined]
+#[partial]
+pub(crate) fn flush_write_err(jsonl: &str, is_locked: bool) -> Option<BrError> {
+    if !is_locked {
+        return check_jsonl_family_lock_err(jsonl);
+    }
+    if let Some(err) = diagnose_history_dir_err() {
+        return Some(err);
+    }
+    let hist = canonical_beads_dir().join(".br_history");
+    if store::is_folder_shut_path(&hist) {
+        return Some(brerror::io_error(b"Permission denied (os error 13)"));
+    }
+    None
 }
 
 /// Parses `.beads/policy.yaml` for `workflow.capacity.scopes.session.statuses.<target>` `(key_name, soft, hard)`.
