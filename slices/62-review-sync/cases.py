@@ -576,7 +576,9 @@ _S62_M_DEL_CLOSED_BYPASS = _s62_with_sql(
     "clean",
     [
         "UPDATE issues SET status = 'closed', closed_at = '2026-02-01T00:00:00+00:00', updated_at = '2026-02-01T00:00:00+00:00' WHERE id = 'a-1'",
-        "INSERT INTO close_metadata (issue_id, bypassed_policy, bypass_reason) VALUES ('a-1', 1, 'emergency')",
+        # `recorded_at` is given: its default, CURRENT_TIMESTAMP, put the hour of each build of cases.tsv into the bundle, so that
+        # each join asked br again for this case (30 of the first 64 repins)
+        "INSERT INTO close_metadata (issue_id, bypassed_policy, bypass_reason, recorded_at) VALUES ('a-1', 1, 'emergency', '2026-02-01 00:00:00')",
     ],
     text="",
     **{"beads.base.jsonl": jsonl(_s62_canon("a-1", title="A-1", status="closed", closed_at=_S62_T2, updated_at=_S62_T2, bypassed_policy=True, bypass_reason="emergency"))},

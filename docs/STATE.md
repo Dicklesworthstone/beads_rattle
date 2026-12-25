@@ -1,5 +1,45 @@
 # State of the port of beads_rattle
 
+Phase: join-74 of a fleet of slices, at phase 4. Of 25,686 cases, 25,671 are answered as `br` answers them, 9 are refused as
+agreed (DISC-115 6, DISC-069 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Since join-72:
+`show A-9` beside a database that has both `A-9` and `a-9` (join-73), and the input of one case, which took the clock (join-74).
+The programs of join-73 and join-74 are the same bytes.
+
+Gates of join-74, on the build host, on the code of the commit that wrote these lines:
+
+```
+cases:               25686; none new. One asked again, since its input had changed (join-72's section)
+check-spec:          ADMITTED, 151 modules, 17242 declarations, 0 refused; 10858 equations from goldens in 62 Vectors files
+build:               bazel build //...  exit 0
+conform (beads):     {"verdict": "FAIL", "passed": 25671, "refused_as_agreed": 9, "failed": 6, "unclear": 0, "pending": 0, "cases": 25686}
+conform (beads.o3):  the same
+the 6 that fail:     those of join-42 below: the 3-byte user config is still in the build host's shared oracle home
+agreed refusals:     9 (DISC-115 6, DISC-069 2, DISC-022 1)
+errors:              legacy/errors_gate.py check: {"verdict": "PASS", "cases": 7517, "same": 7483, "differ": 34, "answered": 6995,
+                     "answered_differ": 0, "answered_not_captured": 0, "not_captured": 68}. The 34 as at join-62
+real trackers:       corpus_check.py on join-73's beads.o3, json and text: 140 files, 11,010 questions, 0 wrong, 0 refused
+                     without a number
+```
+
+The case asked again, `revsync_merge_del_ext_check_db`, was asked in join-73 with its input still taking the hour, and in join-74
+with the date that its recipe now gives (66 repins, 32 of them of this case). Two builds of `cases.tsv` now give it the same bytes.
+
+Found after these gates, on copies of real trackers **with their own databases**. `corpus_check.py` gives each program a new
+database that `br` fills from the file, so it never meets a database that `br` has used for months:
+
+- 5 of the 129 real trackers that have a database have a FrankenSQLite namespace sidecar open to the group (`-fsqlite-ns-use` or
+  `-ns-gate` 0664 beside a database of 0600). There `br`'s read warns `sync_merge_pending_unknown` on standard error ("an fsqlite
+  namespace sidecar ... is group/other accessible"), imports nothing, answers from the database, and makes the sidecars 0600, so
+  that its next read imports. The port answers the same (S13.3.8, `store::is_loose`), but doesn't warn and doesn't mend the modes.
+  No gate could see it: the goldens keep no standard error where a case succeeds (`legacy/oracle.py` passes `br`'s on only with
+  `ORACLE_SAY`), and the errors gate takes only the cases that end with status 2 or 7. The `*_loose` cases are of this state
+- On a copy of one of the 5, after `br`'s import (216 s, the database from 75 to 149 MB), SQLite's `integrity_check` finds a row of
+  `comments` out of order ("Rowid out of order"), twice on two copies, at the same page and cell. The port then refuses `count`
+  and `ready` (status 7), since its reader checks that table for them, and answers `list`. `br` answers all three. Of the 129 live
+  databases, 127 pass SQLite's check, and 2 have only pages that are never used
+
+The lines of the gates of join-72 (the version before this one), kept as they were. Its paragraph:
+
 Phase: join-72 of a fleet of slices, at phase 4. Of 25,686 cases, 25,671 are answered as `br` answers them, 9 are refused as
 agreed (DISC-115 6, DISC-069 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Of the 101
 commands 92 are answered in all their cases, and of the 472 options 470, as at join-68. Since join-68, fixes by hand to what
@@ -60,7 +100,7 @@ Fixed after these gates, on join-73 (gated: the spec admitted, `bazel build //..
 beside the database's `A-9` and `a-9` shows `a-9`, as `br` does (`shell/src/dbmade.rt`'s direct read had kept one row of each
 lowered id). The 3 `show A-9` reads after writes are the same there.
 
-The lines of the gates of join-68 (the version before this one), kept as they were. Its paragraph:
+The lines of the gates of join-68 (the version before join-72), kept as they were. Its paragraph:
 
 Phase: join-68 of a fleet of slices, at phase 4. Of 25,686 cases, 25,671 are answered as `br` answers them, 9 are refused as
 agreed (DISC-115 6, DISC-069 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Of the 101

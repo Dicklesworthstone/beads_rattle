@@ -5,6 +5,19 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Join-74: `show` of an id held in two cases, and one case that took the clock (2026-12-24)
+
+Join-74, made on join-72 by hand, with the same gates: the spec admitted, `bazel build //...` exit 0, conform 25,671 equal, 9
+refused as agreed and the 6 of `config path` as before, and the errors gate 7,483 of 7,517 the same, all 6,995 that slices answered.
+The real trackers: 140 files, 11,010 questions, 0 wrong.
+
+- `show A-9` beside a database that holds both `A-9` and `a-9` shows `a-9`, as `br` does: the direct read from the database had
+  kept one row of each lowered id
+- `revsync_merge_del_ext_check_db`'s recipe gives `close_metadata.recorded_at`, which had taken the hour of each build of
+  `cases.tsv` and so asked the case again at every join (30 of 64 repins)
+- Found on copies of real trackers with their own databases, not yet mended (STATE.md): where a FrankenSQLite sidecar is open to
+  the group, `br`'s read warns, and makes it 0600, and the port does neither. No gate compares standard error where a case succeeds
+
 ### Joins by hand: what random pairs of a database and a changed file found (2026-12-24)
 
 Join-72, made on join-68 by hand, and checked again as one port: the spec admitted (151 modules, 17,242 declarations, 0 refused,
