@@ -16,6 +16,12 @@ check: runs the port on each case that has br's answer, and compares status, sta
 show: br's answer for case NAME, and with PORT the port's too, each as JSON.
 Both sides are compared with the tokens that a run makes of its own masked (MASKS): a hash of the run's folder, a process or thread id, the
 random part of a temporary name, the run's temporary folder where the oracle didn't put <folder>. No program could print those twice.
+
+--warnings (after the mode): the other cases instead, those whose golden ends with another status than 2 or 7, and of each run only its
+  status and standard error, kept in warnings-goldens.json and warnings-varying.tsv (the same places). The goldens keep no standard
+  error where br answers (legacy/oracle.py passes it on only with ORACLE_SAY), so this is the only check of br's warnings there: a
+  sidecar open to the group (12-24) had br warn on 5 of 129 real trackers, and the port didn't. Its output is conform's. With
+  --warnings every captured case has to be the same: check prints each that isn't ("differs NAME"), and fails.
 """
 import concurrent.futures
 import json
@@ -55,6 +61,9 @@ args = sys.argv[1:]
 if not args or args[0] not in ("capture", "check", "show"):
     wrong_use()
 mode = args.pop(0)
+warnings = "--warnings" in args
+args = [a for a in args if a != "--warnings"]
+kind = "warnings" if warnings else "errors"
 into = pathlib.Path(".")
 if mode == "capture":
     if len(args) < 2:
@@ -100,7 +109,7 @@ for line in pathlib.Path("cases.tsv").read_text(encoding="utf-8").splitlines():
     cells = line.split("\t")
     name = cells[0]
     golden = goldens.get(name)
-    if golden is None or golden.get("exit") not in (2, 7) or name in refused or not chosen(name):
+    if golden is None or (golden.get("exit") in (2, 7)) == warnings or name in refused or not chosen(name):
         continue
     stdin = cells[2].strip() if len(cells) > 2 else ""
     given = json.loads(stdin).encode("utf-8") if stdin.startswith('"') else bytes.fromhex(stdin[4:]) if stdin.startswith("hex:") else (
@@ -112,7 +121,7 @@ if into not in places:
     places.append(into)
 known, unstable = {}, set()
 for place in places:
-    g, v = place / "errors-goldens.json", place / "errors-varying.tsv"
+    g, v = place / f"{kind}-goldens.json", place / f"{kind}-varying.tsv"
     if g.exists():
         known.update(json.loads(g.read_text(encoding="utf-8")))
     if v.exists():
@@ -128,7 +137,8 @@ def play(command, run_args, given):
     tail = run.stdout.rsplit(b"\x1d", 1)
     if len(tail) != 2:
         return {"status": "no record", "out": "", "err": run.stderr.decode("utf-8", "replace")[-300:]}
-    return masked(json.loads(tail[1]))
+    record = masked(json.loads(tail[1]))
+    return {"status": record["status"], "err": record["err"]} if warnings else record
 
 
 if mode == "show":
@@ -138,7 +148,7 @@ if mode == "show":
     sys.exit(0)
 
 if mode == "capture":
-    target = into / "errors-goldens.json"
+    target = into / f"{kind}-goldens.json"
     own = json.loads(target.read_text(encoding="utf-8")) if target.exists() else {}
     todo = [c for c in cases if c[0] not in known and c[0] not in unstable]
 
@@ -152,7 +162,7 @@ if mode == "capture":
         return name, [play([br, clock], run_args, given) for _ in range(3)]
 
     added = varied = 0
-    with concurrent.futures.ThreadPoolExecutor(jobs) as pool, open(into / "errors-varying.tsv", "a", encoding="utf-8") as bad:
+    with concurrent.futures.ThreadPoolExecutor(jobs) as pool, open(into / f"{kind}-varying.tsv", "a", encoding="utf-8") as bad:
         for name, runs in pool.map(thrice, todo):
             if any(isinstance(r["status"], str) for r in runs):
                 bad.write(f"{name}\tno answer\t{json.dumps(runs[0])}\n")
@@ -167,13 +177,15 @@ if mode == "capture":
                 save()
                 bad.flush()
     save()
-    print(json.dumps({"tool": "errors_gate capture", "into": str(into), "cases": len(cases), "added": added, "varied": varied,
-                      "goldens_here": len(own)}))
+    print(json.dumps({"tool": f"errors_gate capture{' --warnings' if warnings else ''}", "into": str(into), "cases": len(cases),
+                      "added": added, "varied": varied, "goldens_here": len(own)}))
     sys.exit(0)
 
 answered = set()
 for listed in sorted(pathlib.Path("slices").glob("*/errors.txt")):
     answered |= {line.strip() for line in listed.read_text(encoding="utf-8").splitlines() if line.strip() and not line.startswith("#")}
+if warnings:
+    answered = {c[0] for c in cases}  # with --warnings, every case
 todo = [c for c in cases if c[0] in known]
 missing = sorted(n for n in answered if n not in known and n not in unstable and chosen(n))
 
@@ -199,7 +211,12 @@ if prefixes or named:
     if len(open_differ) > 30:
         print(f"... and {len(open_differ) - 30} more that differ")
 for name in sorted(answered_differ):
-    print(f"FAIL {name}: answered in an errors.txt, and the port's status, output or standard error differs from br's (show {name} PORT)")
+    if warnings:
+        print(f"differs {name}: the port's status or standard error differs from br's (show {name} PORT --warnings)")
+    else:
+        print(f"FAIL {name}: answered in an errors.txt, and the port's status, output or standard error differs from br's (show {name} PORT)")
+if warnings:
+    missing = []  # a case whose runs varied, or that has no capture yet, is counted in not_captured
 for name in missing:
     print(f"FAIL {name}: answered in an errors.txt, and no answer of br's is captured for it (run capture first)")
 listed_here = sum(1 for c in todo if c[0] in answered)
