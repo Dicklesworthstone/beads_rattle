@@ -5,6 +5,20 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Joins 82 and 83: workflow transitions (2026-12-25)
+
+Join-83, slice 81 (144 cases): the spec admitted, `bazel build //...` exit 0, conform 25,824 of 25,843 equal, 13 refused as agreed
+(4 new, DISC-025) and the 6 of `config path` as before, the errors gate 7,554 of 7,598 the same with none answered otherwise, the
+warnings gate 18,146 of 18,155 (the 9 known).
+
+- `workflow.transitions`, `class_transitions`, `entry_routes` and `statuses` of `.beads/policy.yaml` at every change of status
+  (`update`, `--claim`, `close`, `reopen`, `defer`, `undefer`, `epic close-eligible`) and where an issue is made (`create`, `q`),
+  with `br`'s reasons word for word
+- Only the issues that a command moves are checked, as in `br`: `reopen`, `undefer`, `defer` and `close` pass over the others first
+- A status in `statuses` matches but for case in Unicode, with blanks kept, and is said as `br` parsed it
+- `policy_diff.py` (random policies with one command each, through both programs) and `fuzz_cases.py` (random trackers with one
+  command each, as cases): 64 answers wrong of 4,000 on a trial program, none on join-83's code; 2,000 of 2,000 the same
+
 ### Joins 79 to 81: real trackers with the databases that `br` left beside them (2026-12-25)
 
 Join-81, made on join-78 by hand, with the same gates: the spec admitted, `bazel build //...` exit 0, conform 25,684 equal, 9

@@ -1,5 +1,50 @@
 # State of the port of beads_rattle
 
+Phase: join-83, at phase 4. Of 25,843 cases, 25,824 are answered as `br` answers them, 13 are refused as agreed (DISC-115 6,
+DISC-025 4, DISC-069 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Joins 82 and 83 are
+slice 81: `workflow.transitions`, `class_transitions`, `entry_routes` and `statuses` of `.beads/policy.yaml`, checked at every
+change of status and where an issue is made, as `br`'s store checks them. Before, the port refused `update` and `close` under them,
+and let the other commands through unchecked.
+
+Gates of join-83, on the build host, on the code of the commit that wrote these lines:
+
+```
+cases:               25843; 144 new, all of slice 81 (128 in join-82, 16 in join-83)
+check-spec:          ADMITTED, 153 modules, 17342 declarations, 0 refused
+build:               bazel build //...  exit 0
+conform (beads):     {"verdict": "FAIL", "passed": 25824, "refused_as_agreed": 13, "failed": 6, "unclear": 0, "pending": 0, "cases": 25843}
+conform (beads.o3):  the same
+the 6 that fail:     those of join-42 below: the 3-byte user config is still in the build host's shared oracle home
+agreed refusals:     13 (DISC-115 6, DISC-025 4, DISC-069 2, DISC-022 1)
+errors:              legacy/errors_gate.py check: {"verdict": "PASS", "cases": 7598, "same": 7554, "differ": 44, "answered": 7063,
+                     "answered_differ": 0, "answered_not_captured": 0, "not_captured": 68}. The 34 as at join-62, and 10 of slice 81
+                     that the port refuses: a move that a gate or a rule of `required_fields` guards
+warnings:            legacy/errors_gate.py check --warnings: {"verdict": "FAIL", "cases": 18155, "same": 18146, "differ": 9,
+                     "answered": 18155, "answered_differ": 9, "answered_not_captured": 0, "not_captured": 9}. The 9 as at join-81
+plant-bugs:          slice 81's 17 wrong specs, all caught; none planted in its new code of the shell
+real trackers:       the aged check not yet run on join-83's program
+```
+
+What slice 81 answers (docs/SPEC.md, S100): each change of status under `strict` against the graph (its own key, then `any`, and
+the rules of the issue's type), with `br`'s reason word for word; the first status of a new issue against `initial`, unless an entry
+route admits it; `statuses` at every change and every new issue. Only the issues that a command moves are checked: `reopen` passes
+over one that isn't closed, `undefer` over one that isn't deferred, `defer` and `close` over a closed one or a tombstone, and `defer`
+over one deferred already to the same time.
+
+Two random checks against `br`, new in the repository:
+
+- `policy_diff.py`: random policies (`strict`, `statuses`, `transitions`, `class_transitions`, `entry_routes`, `required_fields`,
+  `gates`), each with one random command, through both programs. On a trial program before the last fixes, 64 of 4,000 were answered
+  otherwise than `br` answers them: `reopen`, `undefer` and `defer` checked issues that `br` passes over, a status with a blank
+  (`' in_progress'`) was let through, and a status was said as it was typed (`Triage`, where `br` says `triage`). On join-83's code,
+  on two seeds of 4,000 each: none, and 38 and 33 refused, each a move that a gate or `required_fields` guards, or a field that `br`
+  can't read in `required_fields`.
+- `fuzz_cases.py`: random trackers (2 to 8 issues, with dependencies, labels, comments, dates and checklists) with one random command
+  each, through golden-capture and conform: 2,000 of 2,000 the same. A first run had 881 of 1,500 that `br` refused: a label of the
+  trackers that `br` doesn't take (`über`), so most cases tested only a refusal. Wrong labels now go only to `label add`.
+
+The version before this one, kept as it was:
+
 Phase: join-81, at phase 4. Of 25,699 cases, 25,684 are answered as `br` answers them, 9 are refused as agreed (DISC-115 6,
 DISC-069 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Joins 79 to 81, by hand, came from
 the real trackers asked again on aged copies (PARITY.md, "Aged trackers"): what an older `br` left in a database, which a fresh copy

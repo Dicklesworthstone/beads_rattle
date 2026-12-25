@@ -1,7 +1,7 @@
 # Parity of beads_rattle
 
-Programs: `tool/beads` (SHA-256 `54bd92ec…bf3c`) and `tool/beads.o3` (`82f37b1b…5046`), built by `bazel build` from the tree of the
-commit that wrote this page (join-81). Both pass the same goldens, but for the 6 cases of `config path` that the build host's
+Programs: `tool/beads` (SHA-256 `4e7058c9…d19a`) and `tool/beads.o3` (`2b85cbf3…b5cb`), built by `bazel build` from the tree of the
+commit that wrote this page (join-83). Both pass the same goldens, but for the 6 cases of `config path` that the build host's
 shared oracle home makes fail (docs/STATE.md); the errors and warnings gates run `beads.o3`. The random files and `merge_check.py`
 (1,000 pairs, none differs) ran on join-72's programs, and were not run again since. `store_check.py` and `corpus_check.py` were not run again on them: they ran on the programs of 1d386a8
 (`8d084bdc…98d1` and `3ae7e80b…57e8`) or before, as each line below says. Where a line says "before", it was a program before those.
@@ -78,6 +78,12 @@ counts after each). `aged_check.py` asks them: each program in its own copy of t
 `corpus_check.py` in the same order. The port's reader of `policy.yaml` was also compared with `br` on made-up policies in flow
 style (JSON-like, over several lines, with tabs and comments), by `flow_diff.py`: 700 files, and no answer of the port's that
 `br` doesn't give; the port refuses `config.yaml` in flow style (DISC-104).
+
+**Random policies and trackers, since join-83.** `policy_diff.py` makes random workflow policies, each with one random command, and
+runs both programs: 64 of 4,000 differed on a trial program of slice 81, none on join-83's code (two seeds of 4,000; the port refuses
+what DISC-025 says). `fuzz_cases.py` writes random trackers with one command each as cases, for golden-capture and conform: 2,000 of
+2,000 the same on join-83's code. Both count first how many of `br`'s answers are refusals, since conform compares two refusals by
+their status alone.
 
 The real trackers are private, and are read where they are. Only counts are recorded. Each was compared in a new folder with
 `br` and a database that has just read the file, which the port then checks as it does in place. In place `br` answers from

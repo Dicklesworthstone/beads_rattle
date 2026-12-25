@@ -1561,7 +1561,17 @@ pub struct Policy {
     pub ready_group: Vec<Vec<u8>>,
     pub has_workflow_gates: bool,
     pub workflow_gates: Vec<beads_rattle::setup_rest::PolicyTransitionRule>,
+    // A block of `workflow` that the port can't decide: `required_fields` that `br` may refuse as it loads (or written otherwise
+    // than the port reads), or a gate's key outside ASCII. `update` and `close` refuse under it
     pub has_workflow_other: bool,
+    // The rules of `workflow.required_fields`, as written: each key and how many fields it names. A move that one of them, or a
+    // gate, guards is refused (`move_guarded`), since the port doesn't evaluate what they require
+    pub required_rules: Vec<(Vec<u8>, usize)>,
+    // S100: `workflow.transitions` (its keys in byte order, a key written twice once with its later list), `class_transitions`, and
+    // `entry_routes` as (label, to)
+    pub transitions: Vec<beads_rattle::transitions::Edges>,
+    pub class_transitions: Vec<beads_rattle::transitions::ClassEdge>,
+    pub entry_routes: Vec<(Vec<u8>, Vec<u8>)>,
     pub capacity: CapPolicy,
     pub has_workflow_capacity: bool,
     pub require_close_reason: bool,
@@ -1584,6 +1594,10 @@ impl Policy {
             has_workflow_gates: false,
             workflow_gates: Vec::new(),
             has_workflow_other: false,
+            required_rules: Vec::new(),
+            transitions: Vec::new(),
+            class_transitions: Vec::new(),
+            entry_routes: Vec::new(),
             capacity: CapPolicy::empty(),
             has_workflow_capacity: false,
             require_close_reason: false,
@@ -2479,6 +2493,10 @@ fn parse_policy_bytes(text: &[u8]) -> Result<Policy, Option<crate::brerror::BrEr
                                     if gm.len() != 0 {
                                         pol.has_workflow_gates = true;
                                     }
+                                    // `br` trims a key in Unicode, the port's reader of keys in ASCII
+                                    if gm.iter().any(|(k, _)| k.iter().any(|b| *b >= 128)) {
+                                        pol.has_workflow_other = true;
+                                    }
                                     pol.workflow_gates = parsed;
                                 }
                                 _ => return Err(None),
@@ -2497,16 +2515,22 @@ fn parse_policy_bytes(text: &[u8]) -> Result<Policy, Option<crate::brerror::BrEr
                                 }
                                 _ => return Err(None),
                             }
-                        } else if is_same(wk, b"required_fields") || is_same(wk, b"transitions") {
+                        } else if is_same(wk, b"required_fields") {
                             match wv {
                                 YamlVal::Null => {}
-                                YamlVal::Map(gm) => {
-                                    if gm.len() != 0 {
-                                        pol.has_workflow_other = true;
-                                    }
-                                }
+                                YamlVal::Map(gm) => pol.required_rules = required_rules_of(gm).ok_or(None)?,
                                 _ => return Err(None),
                             }
+                        } else if is_same(wk, b"transitions") {
+                            match wv {
+                                YamlVal::Null => {}
+                                YamlVal::Map(gm) => pol.transitions = parse_transitions(gm).ok_or(None)?,
+                                _ => return Err(None),
+                            }
+                        } else if is_same(wk, b"class_transitions") {
+                            pol.class_transitions = parse_class_transitions(wv).ok_or(None)?;
+                        } else if is_same(wk, b"entry_routes") {
+                            pol.entry_routes = parse_entry_routes(wv).ok_or(None)?;
                         } else if is_same(wk, b"status_groups") {
                             match wv {
                                 YamlVal::Null => {}
@@ -2531,12 +2555,463 @@ fn parse_policy_bytes(text: &[u8]) -> Result<Policy, Option<crate::brerror::BrEr
                     // Slice 74's check of the capacity's shape, after slice 79's in br's words (join-44: the join had put it in
                     // load_capacity_snapshot_policy, where neither `pol` nor `wf` is)
                     crate::figures::validate_workflow_capacity(&pol.statuses, wf).map_err(|_| None)?;
+                    // S100.5, S100.6: after the capacity and `required_fields`, as `load_for_beads_dir`
+                    required_rules_err(&pol)?;
+                    validate_class_transitions(&pol).map_err(Some)?;
+                    validate_entry_routes(&pol).map_err(Some)?;
                 }
                 _ => return Err(None),
             }
         }
     }
     Ok(pol)
+}
+
+// ---- S100: `workflow.transitions`, `class_transitions`, `entry_routes`
+
+/// `workflow.transitions` as `br`'s BTreeMap holds it: the keys in byte order, a key written twice once, with its later list. None
+/// where a value isn't a list of words, which `br` refuses to parse (the port refuses there).
+#[partial]
+fn parse_transitions(gm: &[(Vec<u8>, YamlVal)]) -> Option<Vec<beads_rattle::transitions::Edges>> {
+    let mut out: Vec<beads_rattle::transitions::Edges> = Vec::new();
+    for (k, v) in gm {
+        let targets = yaml_string_list(v)?;
+        let mut replaced = false;
+        for e in out.iter_mut() {
+            if is_same(&e.from_status, k) {
+                e.targets = targets.clone();
+                replaced = true;
+            }
+        }
+        if !replaced {
+            out.push(beads_rattle::transitions::Edges { from_status: k.clone(), targets });
+        }
+    }
+    out.sort_by(|a, b| a.from_status.cmp(&b.from_status));
+    Some(out)
+}
+
+/// The items of a list of rules (none for null); None for another value.
+#[partial]
+fn rule_items(v: &YamlVal) -> Option<&[YamlVal]> {
+    match v {
+        YamlVal::Null => Some(&[]),
+        YamlVal::Seq(items) => Some(items.as_slice()),
+        _ => None,
+    }
+}
+
+/// Each rule a map of the three words, each once; None for another key or value (`deny_unknown_fields`), or a word left out.
+#[partial]
+fn parse_class_transitions(v: &YamlVal) -> Option<Vec<beads_rattle::transitions::ClassEdge>> {
+    let mut out = Vec::new();
+    for item in rule_items(v)? {
+        let YamlVal::Map(fields) = item else {
+            return None;
+        };
+        let (mut kind, mut from, mut to): (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>) = (None, None, None);
+        for (fk, fv) in fields {
+            let YamlVal::Scalar(text) = fv else {
+                return None;
+            };
+            if is_same(fk, b"issue_type") && kind.is_none() {
+                kind = Some(text.clone());
+            } else if is_same(fk, b"from") && from.is_none() {
+                from = Some(text.clone());
+            } else if is_same(fk, b"to") && to.is_none() {
+                to = Some(text.clone());
+            } else {
+                return None;
+            }
+        }
+        out.push(beads_rattle::transitions::ClassEdge { issue_type: kind?, from_status: from?, to_status: to? });
+    }
+    Some(out)
+}
+
+/// Each route a map of `label` and `to`, each once, as `parse_class_transitions`.
+#[partial]
+fn parse_entry_routes(v: &YamlVal) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut out = Vec::new();
+    for item in rule_items(v)? {
+        let YamlVal::Map(fields) = item else {
+            return None;
+        };
+        let (mut label, mut to): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
+        for (fk, fv) in fields {
+            let YamlVal::Scalar(text) = fv else {
+                return None;
+            };
+            if is_same(fk, b"label") && label.is_none() {
+                label = Some(text.clone());
+            } else if is_same(fk, b"to") && to.is_none() {
+                to = Some(text.clone());
+            } else {
+                return None;
+            }
+        }
+        out.push((label?, to?));
+    }
+    Some(out)
+}
+
+/// Not empty, without white space at either end (`str::trim`), without a control character (`char::is_control`: C0, DEL, C1), and,
+/// with NO_WILD, without `*?[]`.
+#[partial]
+fn is_literal_name(value: &[u8], no_wild: bool) -> bool {
+    let Ok(text) = std::str::from_utf8(value) else {
+        return false;
+    };
+    let (Some(first), Some(last)) = (text.chars().next(), text.chars().last()) else {
+        return false;
+    };
+    if first.is_whitespace() || last.is_whitespace() {
+        return false;
+    }
+    for (at, &b) in value.iter().enumerate() {
+        if b < 32 || b == 127 || (b == 0xC2 && matches!(value.get(at.saturating_add(1)), Some(&n) if (0x80..=0x9F).contains(&n))) {
+            return false;
+        }
+        if no_wild && matches!(b, b'*' | b'?' | b'[' | b']') {
+            return false;
+        }
+    }
+    true
+}
+
+/// `Workflow::allows`: a status among `statuses`, compared in Unicode lowercase.
+#[partial]
+fn status_declared(pol: &Policy, status: &[u8]) -> bool {
+    let target = beads_rattle::edgetext::uni_lower(status);
+    pol.statuses.iter().any(|s| is_same(&beads_rattle::edgetext::uni_lower(s), &target))
+}
+
+/// `validate_class_transitions` (S100.5), in `br`'s words.
+#[unconfined]
+#[partial]
+fn validate_class_transitions(pol: &Policy) -> Result<(), crate::brerror::BrError> {
+    if pol.class_transitions.is_empty() {
+        return Ok(());
+    }
+    let invalid = |reason: String| crate::brerror::validation(b"workflow.class_transitions", reason.as_bytes());
+    if pol.transitions.is_empty() {
+        return Err(invalid("class transitions require a non-empty workflow.transitions graph".to_string()));
+    }
+    let said = |w: &[u8]| String::from_utf8_lossy(w).into_owned();
+    let mut seen: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
+    for (index, rule) in pol.class_transitions.iter().enumerate() {
+        for (field, value) in [("issue_type", &rule.issue_type), ("from", &rule.from_status), ("to", &rule.to_status)] {
+            if !is_literal_name(value, true) {
+                return Err(invalid(format!(
+                    "rule {index} {field} must be a non-empty literal name without outer whitespace, control characters, or wildcards"
+                )));
+            }
+        }
+        if is_same(&lowered(&rule.from_status), b"initial") || is_same(&lowered(&rule.from_status), b"any") {
+            return Err(invalid(format!("rule {index} source '{}' is reserved for workflow.transitions", said(&rule.from_status))));
+        }
+        if pol.strict && !pol.statuses.is_empty() {
+            for status in [&rule.from_status, &rule.to_status] {
+                if !status_declared(pol, status) {
+                    return Err(invalid(format!("rule {index} status '{}' is not declared in workflow.statuses", said(status))));
+                }
+            }
+        }
+        let key = (
+            beads_rattle::edgetext::uni_lower(&rule.issue_type),
+            beads_rattle::edgetext::uni_lower(&rule.from_status),
+            beads_rattle::edgetext::uni_lower(&rule.to_status),
+        );
+        if seen.contains(&key) {
+            return Err(invalid(format!(
+                "rule {index} duplicates class transition '{}' '{}' -> '{}' (case-insensitive)",
+                said(&rule.issue_type),
+                said(&rule.from_status),
+                said(&rule.to_status)
+            )));
+        }
+        seen.push(key);
+    }
+    Ok(())
+}
+
+/// `validate_entry_routes` (S100.6), in `br`'s words.
+#[unconfined]
+#[partial]
+fn validate_entry_routes(pol: &Policy) -> Result<(), crate::brerror::BrError> {
+    let invalid = |reason: String| crate::brerror::validation(b"workflow.entry_routes", reason.as_bytes());
+    if !pol.entry_routes.is_empty()
+        && (!(pol.strict && !pol.transitions.is_empty())
+            || beads_rattle::transitions::targets_of(b"initial", &pol.transitions).is_none())
+    {
+        return Err(invalid(
+            "entry routes require strict workflow transition enforcement and an explicit non-empty transitions.initial rule; without that gate there is no initial admission to narrow"
+                .to_string(),
+        ));
+    }
+    let mut seen: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for (index, (label, to)) in pol.entry_routes.iter().enumerate() {
+        for (field, value) in [("label", label), ("to", to)] {
+            if !is_literal_name(value, false) {
+                return Err(invalid(format!(
+                    "rule {index} {field} must be a non-empty literal without outer whitespace or control characters"
+                )));
+            }
+        }
+        if pol.strict && !pol.statuses.is_empty() && !status_declared(pol, to) {
+            return Err(invalid(format!(
+                "rule {index} target '{}' is not declared in workflow.statuses",
+                String::from_utf8_lossy(to)
+            )));
+        }
+        let key = (beads_rattle::edgetext::uni_lower(label), beads_rattle::edgetext::uni_lower(to));
+        if seen.contains(&key) {
+            return Err(invalid(format!("rule {index} duplicates the same label/target pair case-insensitively")));
+        }
+        seen.push(key);
+    }
+    Ok(())
+}
+
+/// `br`'s status of a word (`Status::from_str`): lowercase in Unicode, `inprogress` as `in_progress`.
+#[partial]
+pub fn br_status(word: &[u8]) -> Vec<u8> {
+    let low = beads_rattle::edgetext::uni_lower(word);
+    if is_same(&low, b"inprogress") { b"in_progress".to_vec() } else { low }
+}
+
+/// Each issue's status (as `br` parses it, `open` where left out) and type (`task` where left out), by its id, from the lines of TEXT.
+#[partial]
+pub fn states_by_id(text: &[u8]) -> std::collections::HashMap<Vec<u8>, (Vec<u8>, Vec<u8>)> {
+    let mut out = std::collections::HashMap::new();
+    for raw in text.split(|&b| b == 10) {
+        let line = crate::write::trimmed(raw);
+        if line.is_empty() {
+            continue;
+        }
+        let parts = beads_rattle::record::parts_of_line(line);
+        let id = beads_rattle::fields::text_in(b"id", &parts);
+        if id.is_empty() {
+            continue;
+        }
+        let status = beads_rattle::fields::text_in(b"status", &parts);
+        let kind = beads_rattle::fields::text_in(b"issue_type", &parts);
+        out.insert(
+            id.to_vec(),
+            (if status.is_empty() { b"open".to_vec() } else { br_status(status) }, if kind.is_empty() { b"task".to_vec() } else { kind.to_vec() }),
+        );
+    }
+    out
+}
+
+/// What `br`'s storage says before it writes a change of status to TO for each of IDS (S100.1, S100.3): the target under `strict`
+/// with `statuses`, then the graph for each issue in order, with KIND the type after the change where one is given. Issues that
+/// are already closed or tombstones are left out where SKIP_DONE, as `br close` leaves them out before. None: the change may be
+/// written. The caller skips this under `--bypass-policy`.
+#[unconfined]
+#[partial]
+pub fn status_change_err(pol: &Policy, text: &[u8], ids: &[Vec<u8>], to: &[u8], kind: Option<&[u8]>, skip_done: bool) -> Option<crate::brerror::BrError> {
+    let states = states_by_id(text);
+    let mut changes: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for id in ids {
+        let Some((from, ty)) = states.get(id) else {
+            continue;
+        };
+        if skip_done && (is_same(from, b"closed") || is_same(from, b"tombstone")) {
+            continue;
+        }
+        changes.push((from.clone(), kind.map(|k| k.to_vec()).unwrap_or_else(|| ty.clone())));
+    }
+    if changes.is_empty() {
+        return None;
+    }
+    if let Some(e) = crate::asking::validate_policy_status_err(pol, to) {
+        return Some(e);
+    }
+    for (from, ty) in changes {
+        let reason = beads_rattle::transitions::transition_refusal(
+            pol.strict,
+            &pol.transitions,
+            &pol.class_transitions,
+            &Some(from),
+            to,
+            &Some(ty),
+        );
+        if let Some(reason) = reason {
+            return Some(crate::brerror::validation(b"status", &reason));
+        }
+    }
+    None
+}
+
+/// The rules of `workflow.required_fields`, each key with how many fields it names, where each rule is a list of `br`'s fields
+/// (`TransitionRequiredField`, in snake case); None where `br` can't read one, and refuses the policy as it parses it.
+#[partial]
+fn required_rules_of(gm: &[(Vec<u8>, YamlVal)]) -> Option<Vec<(Vec<u8>, usize)>> {
+    let mut rules = Vec::new();
+    for (key, value) in gm {
+        let YamlVal::Seq(items) = value else {
+            return None;
+        };
+        for item in items {
+            let YamlVal::Scalar(word) = item else {
+                return None;
+            };
+            let known = is_same(word, b"acceptance_criteria")
+                || is_same(word, b"acceptance_criteria_present")
+                || is_same(word, b"prerequisites_complete")
+                || is_same(word, b"transition_comment");
+            if !known {
+                return None;
+            }
+        }
+        rules.push((key.clone(), items.len()));
+    }
+    Some(rules)
+}
+
+/// `validate_required_fields`, in `br`'s words: the rules in the order of its map (keys in byte order, a key written twice once,
+/// with its later list), and the first that it refuses as it loads the policy: an empty key or list, more than one `->`, a side of
+/// `->` empty, or under `strict` with `statuses` a status that isn't declared. Err(None) for a key with a byte outside printable
+/// ASCII, which `br` trims in Unicode, as the port doesn't: the port refuses.
+#[unconfined]
+#[partial]
+fn required_rules_err(pol: &Policy) -> Result<(), Option<crate::brerror::BrError>> {
+    let invalid = |reason: String| Some(crate::brerror::validation(b"workflow.required_fields", reason.as_bytes()));
+    let enforced = pol.strict && !pol.statuses.is_empty();
+    let allowed = pol.statuses.iter().map(|s| String::from_utf8_lossy(s).into_owned()).collect::<Vec<String>>().join(", ");
+    let mut rules: Vec<(Vec<u8>, usize)> = Vec::new();
+    for (key, count) in pol.required_rules.iter() {
+        match rules.iter().position(|(seen, _)| is_same(seen, key)) {
+            Some(at) => {
+                if let Some(slot) = rules.get_mut(at) {
+                    slot.1 = *count;
+                }
+            }
+            None => rules.push((key.clone(), *count)),
+        }
+    }
+    rules.sort_by(|a, b| a.0.cmp(&b.0));
+    for (raw, count) in rules.iter() {
+        if raw.iter().any(|b| *b != 9 && (*b < 32 || *b >= 127)) {
+            return Err(None);
+        }
+        let key = stripped(raw);
+        let shown = String::from_utf8_lossy(key).into_owned();
+        if key.is_empty() {
+            return Err(invalid("required-field rule keys must not be empty".to_string()));
+        }
+        if *count == 0 {
+            return Err(invalid(format!("required-field rule '{shown}' must name at least one field")));
+        }
+        let mut arrows = 0usize;
+        let mut i = 0usize;
+        while i.saturating_add(1) < key.len() {
+            if byte(key, i) == 45 && byte(key, i.saturating_add(1)) == 62 {
+                arrows = arrows.saturating_add(1);
+            }
+            i = i.saturating_add(1);
+        }
+        if arrows > 1 {
+            return Err(invalid(format!(
+                "malformed required-field transition '{shown}' (expected exactly one 'from -> to' separator or a bare target status)"
+            )));
+        }
+        match split_transition_arrow(key) {
+            Some((from, to)) => {
+                if from.is_empty() || to.is_empty() {
+                    return Err(invalid(format!(
+                        "malformed required-field transition '{shown}' (expected 'from -> to' or a bare target status)"
+                    )));
+                }
+                if enforced && (!status_declared(pol, &from) || !status_declared(pol, &to)) {
+                    return Err(invalid(format!(
+                        "required-field transition '{shown}' references a status outside the configured workflow: {allowed}"
+                    )));
+                }
+            }
+            None => {
+                if enforced && !status_declared(pol, key) {
+                    return Err(invalid(format!("required-field target '{shown}' is outside the configured workflow: {allowed}")));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Does a gate (`gate_rule_for`, under `strict` alone: `gates_enforced`) or a rule of `required_fields` (`required_fields_for`:
+/// `from -> to`, or the bare target) guard the move FROM -> TO, but for case in ASCII?
+#[partial]
+fn move_guarded(pol: &Policy, from: &[u8], to: &[u8]) -> bool {
+    let from = lowered(from);
+    let to = lowered(to);
+    if pol.strict {
+        for g in pol.workflow_gates.iter() {
+            if is_same(&lowered(&g.from_status), &from) && is_same(&lowered(&g.to_status), &to) {
+                return true;
+            }
+        }
+    }
+    for (raw, _) in pol.required_rules.iter() {
+        let key = stripped(raw);
+        let hit = match split_transition_arrow(key) {
+            Some((f, t)) => is_same(&lowered(&f), &from) && is_same(&lowered(&t), &to),
+            None => is_same(&lowered(key), &to),
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
+/// Is a change of status to TO for one of IDS one that the port doesn't decide: a real move (to another status than the issue's,
+/// gathered as `status_change_err`) that a gate or a rule of `required_fields` guards, whose evaluation the port doesn't have
+/// (sqlite.rs 7535-7600), or any real move under `has_workflow_other`. The caller refuses.
+#[partial]
+pub fn status_move_refused(pol: &Policy, text: &[u8], ids: &[Vec<u8>], to: &[u8], skip_done: bool) -> bool {
+    let states = states_by_id(text);
+    let to = br_status(to);
+    for id in ids {
+        let Some((from, _)) = states.get(id) else {
+            continue;
+        };
+        if skip_done && (is_same(from, b"closed") || is_same(from, b"tombstone")) {
+            continue;
+        }
+        if is_same(from, &to) {
+            continue;
+        }
+        if pol.has_workflow_other || move_guarded(pol, from, &to) {
+            return true;
+        }
+    }
+    false
+}
+
+/// What `br` says where it makes an issue of status TO (S100.2, S100.3): the status under `strict` with `statuses`, then the key
+/// `initial`, unless an entry route admits it: one of LABELS is a route's label to TO (but for case), and RELATED says that a parent
+/// or a dependency of the new issue is an issue of the tracker (S100.6). RELATED is None where a parent or dependency is named and
+/// isn't one: with routes `br` resolves it first and says that it doesn't exist, which the caller's own check says.
+#[unconfined]
+#[partial]
+pub fn initial_status_err(pol: &Policy, to: &[u8], labels: &[Vec<u8>], related: Option<bool>) -> Option<crate::brerror::BrError> {
+    if let Some(e) = crate::asking::validate_policy_status_err(pol, to) {
+        return Some(e);
+    }
+    let reason = beads_rattle::transitions::transition_refusal(pol.strict, &pol.transitions, &pol.class_transitions, &None, to, &None)?;
+    if !pol.entry_routes.is_empty() && related.is_none() {
+        return None;
+    }
+    let admitted = related == Some(true)
+        && pol.entry_routes.iter().any(|(label, route_to)| {
+            is_same(&lowered(route_to), &lowered(to)) && labels.iter().any(|l| is_same(&lowered(l), &lowered(label)))
+        });
+    if admitted {
+        return None;
+    }
+    Some(crate::brerror::validation(b"status", &reason))
 }
 
 #[unconfined]
