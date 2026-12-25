@@ -4975,6 +4975,7 @@ pub(crate) fn report_show_read_failure(
     let (warn, raw_err, err) = classify_read_failure(name, jsonl, no_db, is_fixed, false);
     match err {
         Some(e) => {
+            let e = if no_db { e } else { transition_refused_rebuild(name, jsonl, write::now(None), e) };
             if let Some(w) = warn {
                 emit_pending_merge_warning(&w, json_mode);
             }
@@ -5044,6 +5045,7 @@ pub(crate) fn report_write_failure_rec(
 ) -> u8 {
     match write_failure_err(name, jsonl, no_db, is_flush, now, add_issue_id) {
         Some(e) => {
+            let e = if no_db { e } else { transition_refused_rebuild(name, jsonl, write::now(now), e) };
             if let (false, Some((label, id))) = (no_db, recovery) {
                 if let Some(err) = failed_write_recovery(name, jsonl, write::now(now), label, id, &e) {
                     return brerror::report(&err, json_mode, false);
@@ -5333,6 +5335,70 @@ fn failed_write_recovery(
     Some(brerror::with_context(outer.as_bytes(), &brerror::error("CONFIG_ERROR", inner.as_bytes())))
 }
 
+/// `br` beside no database, a file, and an opener transition lock that it can't take (a link, a folder, a file that it can't open
+/// to write: CAUSE is then `check_opener_lease_err`'s WAL_CHECKPOINT_SKIPPED_MSG). It makes its opener lease and the database
+/// from the file, whose checkpoint is refused. Its recovery then moves the database that it made to
+/// `.br_recovery/NAME.STAMP.rebuild-failed` (`restore_database_family_after_failed_rebuild`), and the command fails with CAUSE.
+/// Where that name is taken already, as by the command before under the same clock, the move is refused, the database stays,
+/// and the command fails with SYNC_CONFLICT. The next command reads that database (add_setup_lock_transition_*,
+/// sync_*_alone_lock_transition_*: the port made nothing, and its reads after refused where br's answered). Not made: the other
+/// files of br's family, its WAL and their certificates (DISC-115). CAUSE itself where it is another error, or a file can't be
+/// made.
+#[unconfined]
+#[partial]
+fn transition_refused_rebuild(name: &str, jsonl: &str, now: write::Moment, cause: BrError) -> BrError {
+    let is_it = cause.code.as_slice() == b"CONFIG_ERROR" && cause.message.ends_with(WAL_CHECKPOINT_SKIPPED_MSG);
+    let db = canonical_db_path(name);
+    if !is_it || fs::symlink_metadata(&db).is_ok() || !Path::new(jsonl).is_file() {
+        return cause;
+    }
+    let (Ok(disk), Some(stamp), Some(now_db), Some(base), Some(parent)) = (
+        fs::read(jsonl),
+        crate::syncrest::format_backup_stamp(now),
+        write::stamp_of(now),
+        db.file_name().map(|b| b.to_string_lossy().into_owned()),
+        db.parent().map(Path::to_path_buf),
+    ) else {
+        return cause;
+    };
+    let mut made = crate::sqlwrite::db_empty();
+    let (importable, _) = crate::dbmade::filter_importable_jsonl(&disk);
+    let prefix = crate::dbmade::resolve_bootstrap_prefix(Path::new(crate::setup::beads_dir()), &disk, None);
+    if !crate::sqlwrite::populate_from_jsonl(&mut made, &importable, &now_db, Some(&prefix), false) {
+        return cause;
+    }
+    crate::sqlwrite::db_set_metadata(&mut made, b"jsonl_content_hash", &store::file_hash(&disk));
+    let bytes = crate::sqlwrite::db_to_bytes(&mut made);
+    if let Some(lease) = lock_authority_abs(b"beads-rust-database-openers-v1\0", &db, ".br-db-openers-") {
+        if fs::symlink_metadata(&lease).is_err() && OpenOptions::new().write(true).create_new(true).open(&lease).is_err() {
+            return cause;
+        }
+    }
+    let rec = parent.join(".br_recovery");
+    if fs::symlink_metadata(&rec).is_err() && fs::create_dir(&rec).is_err() {
+        return cause;
+    }
+    let wrote = match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&db) {
+        Ok(mut f) => f.write_all(&bytes).is_ok() && f.sync_all().is_ok(),
+        Err(_) => false,
+    };
+    if !wrote {
+        return cause;
+    }
+    let target = rec.join(format!("{base}.{stamp}.rebuild-failed"));
+    if fs::symlink_metadata(&target).is_ok() {
+        let wrapper = format!(
+            "Automatic database recovery failed ({}); original database restore from '{}' also failed",
+            String::from_utf8_lossy(&cause.message),
+            rec.display()
+        );
+        let said = format!("Refusing to replace recovery namespace target '{}' while moving '{}'", target.display(), db.display());
+        return brerror::with_context(wrapper.as_bytes(), &brerror::sync_conflict(said.as_bytes()));
+    }
+    let _ = fs::rename(&db, &target);
+    cause
+}
+
 /// Reports a classified read failure (emitting any pending-merge warning on stderr first), falling back to `fallback`.
 #[unconfined]
 #[partial]
@@ -5400,6 +5466,7 @@ pub(crate) fn report_read_failure_ex(
     let (warn, raw_err, err) = classify_read_failure(name, jsonl, no_db, is_fixed, is_sync_status);
     match err {
         Some(e) => {
+            let e = if no_db { e } else { transition_refused_rebuild(name, jsonl, write::now(now), e) };
             if let Some(w) = warn {
                 emit_pending_merge_warning(&w, json_mode);
             }

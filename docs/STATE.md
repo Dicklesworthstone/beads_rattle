@@ -1,5 +1,67 @@
 # State of the port of beads_rattle
 
+Phase: join-72 of a fleet of slices, at phase 4. Of 25,686 cases, 25,671 are answered as `br` answers them, 9 are refused as
+agreed (DISC-115 6, DISC-069 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Of the 101
+commands 92 are answered in all their cases, and of the 472 options 470, as at join-68. Since join-68, fixes by hand to what
+`merge_check.py` found (CHANGELOG). Since join-69 that check asks nine reads and every kind of write of each random pair of a
+database and a changed file, and on join-69's program it found 57 wrong answers in 500 pairs, where every case, every error and
+16,000 random commands had passed. On join-72's, none in 1,000 pairs.
+
+Gates of join-72, on the build host, on the code of the commit that wrote these lines:
+
+```
+cases:               25686; none new since join-68. One asked again, since its input had changed (below)
+check-spec:          ADMITTED, 151 modules, 17242 declarations, 0 refused; 10858 equations from goldens (4311 in Vectors.antt,
+                     6547 in 61 other modules), counted as the lines `= refl` of the Vectors files
+build:               bazel build //...  exit 0
+conform (beads):     {"verdict": "FAIL", "passed": 25671, "refused_as_agreed": 9, "failed": 6, "unclear": 0, "pending": 0, "cases": 25686}
+conform (beads.o3):  the same
+the 6 that fail:     those of join-42 below: the 3-byte user config is still in the build host's shared oracle home
+agreed refusals:     9 (DISC-115 6, DISC-069 2, DISC-022 1)
+errors:              legacy/errors_gate.py check: {"verdict": "PASS", "cases": 7517, "same": 7483, "differ": 34, "answered": 6995,
+                     "answered_differ": 0, "answered_not_captured": 0, "not_captured": 68}. The 34 as at join-62
+random files:        on beads.o3, through legacy/oracle_port.py: reads (seed 343) 2,500, writes of all kinds (342) 4,000, `update`
+                     of labels and checklists (341) 4,000, `dep add` (351) 3,000, `dep remove` (352) 1,500, `reopen` (353) 1,000:
+                     all PASS, 0 differ, 0 refused
+merge_check:         on beads.o3, seed 61 and seed 62, 500 pairs each: PASS, no answer differs. 11 `sync --flush-only` equal but
+                     for the order of br's HashSet (DISC-303). Only the port refuses in 9 pairs (4 and 5), as DISC-022 agrees
+                     (below). On join-69's program, seed 61: FAIL, 57 differ
+field table:         on join-69's program: 20,664 reads, 13,776 writes, 20,664 `dep add`: PASS, 0 differ, 0 refused
+reads after writes:  legacy/db_after_check.py on the same 731 writes: 635 the same, 96 not (41 the next `list --json`, 39 `show`,
+                     13 `config list`, 2 `query list`, 1 another). At join-68, 619
+```
+
+What the 57 of join-69 were (22 `show`, 16 `sync --flush-only`, 9 `reopen`, 4 `dep remove`, 2 `comments add`, 2 `close`, 1
+`create`, 1 `update`), by what was fixed (each tried on its pair first, then gated here):
+
+- most of the 22 `show`: beside a database on an old schema whose upgrade `br`'s audit refuses, or whose rebuild from the file
+  fails, `br` warns at its start and reads the file as with `--no-db` (`main.rs` 170-235). The port warned only where its read
+  failed, and a read that succeeded read the old database. No golden had such a read, and goldens keep no standard error where a
+  case succeeds
+- 12 writes that changed nothing beside a missing file (`reopen` of an open issue, `dep remove` of no link): `br`'s flush writes the
+  file where it is missing and the database has issues
+- comments and links that tie on what the port sorted by, exported in another order than `br`'s `normalize_issue_for_export`;
+  an incoming comment dropped as equal to another where `br` drops only one equal as a whole, number too
+- readers of the file where `br` reads it line by line (the audit of an old schema, the check of a false "not found"), and `show
+  --no-db` beside no file; a refused upgrade before the errors of a command's own words
+- 1 pair of the check's own: each program wrote in a folder named for it, and `br` takes a prefix from the folder's name
+
+What is left of the pairs is not the port's: 11 `sync --flush-only` that name the absent ids in `br`'s `HashSet` order (DISC-303:
+six runs of `br` on fresh copies gave both orders), and 9 pairs where only the port refuses. 8 of the 9 have a file whose link,
+in one issue, names another as its `issue_id`: the port's reader refuses the file, and `br` checks it only where its import takes
+that issue again, which its automatic import does only for an issue that has changed. 1 has a recovery folder beside the database,
+not examined further. Both are refusals of DISC-022 ("a file that the port refuses, where it would be imported").
+
+The case asked again: `revsync_merge_del_ext_check_db`, whose database took the hour of each build of `cases.tsv` (`recorded_at` of
+`close_metadata`, which defaults to CURRENT_TIMESTAMP). The gate takes a changed input for a new case, so 30 of the 64 repins in
+`goldens.json` are of it, each with the same answer. Its recipe gives the date after these gates (slice 62).
+
+Fixed after these gates, on join-73 (gated: the spec admitted, `bazel build //...` exit 0, conform as here, errors PASS): `show A-9`
+beside the database's `A-9` and `a-9` shows `a-9`, as `br` does (`shell/src/dbmade.rt`'s direct read had kept one row of each
+lowered id). The 3 `show A-9` reads after writes are the same there.
+
+The lines of the gates of join-68 (the version before this one), kept as they were. Its paragraph:
+
 Phase: join-68 of a fleet of slices, at phase 4. Of 25,686 cases, 25,671 are answered as `br` answers them, 9 are refused as
 agreed (DISC-115 6, DISC-069 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Of the 101
 commands, 92 are answered in all their cases (99 at join-62): the 36 new cases (`dmgw_*`, S13.7.9) found where `create`, `update`,
@@ -49,7 +111,7 @@ ubs on the Python changed since join-62: `vectors.py` (one prefix added to a tup
 was there before (its `exec` of its own spec modules, `json.loads` of its own tables), and ubs's Python scanner ended with an error of
 its own (exit 2), so the scan is partial. The 14 new lines of `cases.py` (the `dmgw_*` cases) are not scanned, as `cases.py` was not.
 
-The lines of the gates of join-62 (the version before this one), kept as they were. Its paragraph:
+The lines of the gates of join-62 (the version before join-68), kept as they were. Its paragraph:
 
 Phase: join-62 of a fleet of slices, at phase 4. Of 25,650 cases, 25,641 are answered as `br` answers them, 3 are refused as
 agreed (DISC-069 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Of the 101 commands, 99 are

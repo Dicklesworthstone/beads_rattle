@@ -5,6 +5,36 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Joins by hand: what random pairs of a database and a changed file found (2026-12-24)
+
+Join-72, made on join-68 by hand, and checked again as one port: the spec admitted (151 modules, 17,242 declarations, 0 refused,
+10,858 equations from goldens), `bazel build //...` exit 0, and all 25,686 cases with both programs: 25,671 equal to `br`, 9 refused
+as agreed (DISC-115 6, DISC-069 2, DISC-022 1), and the 6 of `config path` that fail as at join-42. The errors gate: 7,483 of 7,517
+the same, and all 6,995 that slices answered. 16,000 random commands on `beads.o3` (reads, writes of all kinds, `update` of labels
+and checklists, `dep add`, `dep remove`, `reopen`): 0 differ, 0 refused. `merge_check.py`, which since join-69 asks nine reads and
+every kind of write of each pair, found 57 wrong answers in 500 pairs on join-69's program, where every case had passed. On
+join-72's: none, in the 500 pairs of seed 61 and 500 of a new seed, 62 (STATE.md).
+
+- Beside a database on an old schema whose upgrade `br` refuses, or whose rebuild from the file fails, `ready`, `blocked`, `show`,
+  `list`, `comments`, `dep cycles` and `search` warn and read the file as with `--no-db`, as `br`'s start does (`main.rs` 170-235),
+  and with `--no-auto-import` and `--no-auto-flush` both they warn with `br`'s other message. The port had warned only where its
+  read failed, so that a read that succeeded read the old database. Beside a WAL without its index `br` can't read the version,
+  and neither warns
+- A refused upgrade comes before the errors of a command's own words (`close --suggest-next` of three ids)
+- After a write, the flush writes the file where it is missing and the database has issues, also where the write changed nothing
+  (`reopen` of an open issue, `dep remove` of no link)
+- The export sorts comments by date, author, text and number, and links by target, type, date, author, metadata and thread, as
+  `br`'s `normalize_issue_for_export` does. An incoming comment is dropped only where it equals another as a whole, its number too
+- `show --no-db` beside no file fails with `br`'s I/O error (8). `show` of an id that the file has and the database lacks gives
+  `br`'s divergence (6) also where the file has a line that the port's full reader refuses, and the audit of an old schema reads
+  such a file line by line, its tombstones too
+- The database's own issues that neither file has stay in the database that a write makes from the file, now also for the writes
+  that flush
+- `merge_check.py` runs both programs in folders of one name (`br` takes a prefix from the folder's name where no file has one),
+  compares the ids of DISC-303 sorted, and lists the pairs where only the port refuses
+- DISC-303 (proposed): `sync --flush-only`, refused for a stale database, names the ids that the database lacks in the order of a
+  `HashSet` of `br`'s, which is new in each run
+
 ### Joins by hand: the automatic recovery of a damaged write, a database made as `br` makes it (2026-12-24)
 
 Join-68, made on join-62 by hand, and checked again as one port: the spec admitted (151 modules, 17,242 declarations, 0 refused,

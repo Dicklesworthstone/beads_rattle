@@ -20,6 +20,7 @@ import json
 import os
 import pathlib
 import random
+import re
 import shutil
 import sqlite3
 import sys
@@ -37,6 +38,13 @@ def loaded(name):
 store_check, random_cases, corpus_check = (loaded(name) for name in ("store_check", "random_cases", "corpus_check"))
 NOW = store_check.NOW
 LATER = ["2026-03-01T00:00:00Z", "2026-09-21T14:13:20Z", "2026-09-21T14:13:20.5Z", "2026-09-22T00:00:00Z"]
+# The ids that `sync --flush-only` refuses for, which br collects in a HashSet: their order is new in each run (DISC-303)
+ABSENT = re.compile(rb"(absent from the database: )([^.]*)(\. Run)")
+
+
+def absent_sorted(out):
+    """OUT with each list of ids absent from the database sorted, as no order of br's is the one."""
+    return ABSENT.sub(lambda m: m.group(1) + b", ".join(sorted(m.group(2).split(b", "))) + m.group(3), out)
 
 
 def lines_of(rng, names):
@@ -169,7 +177,7 @@ def main():
         with open(file, "w", encoding="utf-8") as f:
             f.write(written(lines_of(rng, names)))
         if store_check.run([br, "list", "--json"], place, fixed)[0] != 0:
-            return collections.Counter({"br makes no database of the first file": 1}), [], False
+            return collections.Counter({"br makes no database of the first file": 1}), [], False, []
         for _ in range(rng.choice([0, 0, 1, 1, 2, 3])):
             store_check.run([br, *act(rng, names)], place, fixed)
         is_aged = rng.random() < 0.15
@@ -189,7 +197,7 @@ def main():
             with open(file, "w", encoding="utf-8") as f:
                 f.write(text)
         option = rng.choice([[], [], [], [], [], [], ["--no-auto-import"], ["--allow-stale"]])
-        counts, differing, refused = collections.Counter(), [], False
+        counts, differing, refused, refusing = collections.Counter(), [], False, []
         for i, words in enumerate(questions(rng, names)):
             copy = os.path.join(work, str(number), str(i))
             shutil.copytree(place, copy)
@@ -201,6 +209,7 @@ def main():
                 failed = theirs[0] not in (0, 5) or not theirs[1] or theirs[1].startswith(b'{"error"')
                 counts[f"{name}: " + ("both refuse" if failed else "the port refuses")] += 1
                 refused = refused or not failed
+                refusing += [f"{number}: {' '.join(words)}"] * (not failed)
             elif mine[:2] == theirs[:2]:
                 counts[f"{name}: equal"] += 1
             elif name == "search" and corpus_check.by_br_query(pathlib.Path(copy), words, br, env, mine[1]):
@@ -219,7 +228,10 @@ def main():
                    "status": ["sync", "--status", "--json"]}
 
         def write(who, command, own, words, without=()):
-            copy = os.path.join(work, str(number), who)
+            # One name for each program's folder, under a parent of each: br takes a prefix from the folder's name where no file
+            # has one, so `create-br` and `create-port` made `cb-` and `cp-` (seed 61, pair 244)
+            task, _, side = who.rpartition("-")
+            copy = os.path.join(work, str(number), side, task)
             shutil.copytree(place, copy, ignore=shutil.ignore_patterns(*without))
             done, left = store_check.run([*command, *words, *option], copy, own), []
             for name in ("issues.jsonl", "beads.base.jsonl"):
@@ -231,6 +243,10 @@ def main():
             mine = write(f"{name}-port", [port, "--now", NOW], env, words)
             theirs = write(f"{name}-br", [br], fixed, words)
             if mine[0][0] != 7:
+                if mine != theirs and name == "flush" and mine[1] == theirs[1] and mine[0][0] == theirs[0][0] \
+                        and absent_sorted(mine[0][1]) == absent_sorted(theirs[0][1]):
+                    counts["flush: equal but for the order of br's HashSet (DISC-303)"] += 1
+                    continue
                 counts[f"{name}: " + ("equal" if mine == theirs else "DIFFERENT")] += 1
                 differing += [f"{number}: {' '.join(words + option)}"] * (mine != theirs)
             elif os.path.exists(file) and mine[1][0] != pathlib.Path(file).read_bytes():
@@ -242,9 +258,11 @@ def main():
                 counts[f"{name}: both refuse"] += 1
             elif name in ("flush", "status"):
                 counts[f"{name}: the port refuses"] += 1
+                refusing.append(f"{number}: {' '.join(words + option)}")
             else:
                 alone = write(f"{name}-alone", [port, "--now", NOW], env, words, ("beads.db*",))
                 counts[f"{name}: the port refuses" + ", and br answers as with the file alone" * (alone == theirs)] += 1
+                refusing.append(f"{number}: {' '.join(words + option)}")
         could = False
         # A line that the port never takes, such as one of DISC-009, is reason enough.
         is_read = store_check.run([port, "--jsonl", file, "list", "--json"], place, env)[0] == 0
@@ -261,19 +279,20 @@ def main():
                     could = store_check.met(ours, text, os.path.join(work, str(number), "0", ".beads", "beads.db")) == "answer"
             except (sqlite3.Error, ValueError):
                 pass
-        return counts, differing, could
+        return counts, differing, could, refusing
 
-    counts, differing, could = collections.Counter(), [], []
+    counts, differing, could, refusing = collections.Counter(), [], [], []
     numbers = [int(word) for word in sys.argv[7:]] or range(count)
     with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("JOBS", "16"))) as pool:
-        for number, (some, bad, more) in zip(numbers, pool.map(pair, numbers)):
+        for number, (some, bad, more, alone) in zip(numbers, pool.map(pair, numbers)):
             counts += some
             differing += bad
             could += [number] * more
+            refusing += alone
     equal = sum(value for key, value in counts.items() if key.endswith("equal"))
     is_enough = equal > sum(counts.values()) / 2
     print(json.dumps({"verdict": "PASS" if is_enough and not differing else "FAIL", "pairs": len(numbers), "seed": seed, "differing": differing,
-                      "could_answer": could, **dict(sorted(counts.items()))}))
+                      "could_answer": could, "only_the_port_refuses": refusing, **dict(sorted(counts.items()))}))
     return 0 if is_enough and not differing else 1
 
 

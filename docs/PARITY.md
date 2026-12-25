@@ -1,10 +1,10 @@
 # Parity of beads_rattle
 
-Programs: `tool/beads` (SHA-256 `38c09db4…1050`) and `tool/beads.o3` (`291e00ec…a0a2`), built by `bazel build` from the tree of the
-commit that wrote this page (join-68). Both pass the same goldens, but for the 6 cases of `config path` that the build host's
-shared oracle home makes fail (docs/STATE.md); the errors gate runs `beads.o3`. The random files, `store_check.py`,
-`corpus_check.py` and `merge_check.py` were not run again on them: they ran on the programs of 1d386a8 (`8d084bdc…98d1` and
-`3ae7e80b…57e8`) or before, as each line below says. Where a line says "before", it was a program before those.
+Programs: `tool/beads` (SHA-256 `67049c76…8a68`) and `tool/beads.o3` (`939d027f…4f38`), built by `bazel build` from the tree of the
+commit that wrote this page (join-72). Both pass the same goldens, but for the 6 cases of `config path` that the build host's
+shared oracle home makes fail (docs/STATE.md); the errors gate runs `beads.o3`, and so did the random files and `merge_check.py`
+(1,000 pairs, none differs). `store_check.py` and `corpus_check.py` were not run again on them: they ran on the programs of 1d386a8
+(`8d084bdc…98d1` and `3ae7e80b…57e8`) or before, as each line below says. Where a line says "before", it was a program before those.
 
 | Clause | Function | Evidence | Status |
 |---|---|---|---|
