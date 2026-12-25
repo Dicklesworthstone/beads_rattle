@@ -21,7 +21,7 @@ LIMIT = 9000  # bytes of input for one equation
 OF_THE_SHELL = ("show_no_db", "comments_no_id", "add_no_auto_flush", "ready_clock_in_2013", "ready_clock_in_2107")  # it refuses these without asking the core
 # S13, the folder around the file: the configuration, the terminal, `br`'s database. The spec has no clause about them, and the
 # goldens test them on the program alone.
-OF_THE_FOLDER = ("setup_", "add_setup_", "add_format_", "add_tty", "db_", "add_db_", "update_policy", "update_inherited",
+OF_THE_FOLDER = ("setup_", "add_setup_", "add_format_", "add_tty", "db_", "add_db_", "dmgw_", "update_policy", "update_inherited",
                  "update_env_", "update_tty", "update_db_", "update_below", "update_no_file", "update_attribution",
                  "update_label_add_db_", "update_label_set_none_db_", "update_tick_add_db_",
                  "close_env_", "close_tty", "close_policy", "close_inherited", "close_below", "close_no_file", "close_db_",

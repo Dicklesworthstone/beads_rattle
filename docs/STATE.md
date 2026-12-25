@@ -1,5 +1,56 @@
 # State of the port of beads_rattle
 
+Phase: join-68 of a fleet of slices, at phase 4. Of 25,686 cases, 25,671 are answered as `br` answers them, 9 are refused as
+agreed (DISC-115 6, DISC-069 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Of the 101
+commands, 92 are answered in all their cases (99 at join-62): the 36 new cases (`dmgw_*`, S13.7.9) found where `create`, `update`,
+`close`, `label` (`label add`), `defer` and `q` refuse beside a damaged database, one case each (DISC-115), and `doctor` has the 2
+of DISC-069 and `ready` the 1 of DISC-022 as before. Of the 472 options, 470 (471): `--json` and `update --title`, in the same cases
+(`docs/SURFACE.tsv`). Since join-62, joins of fixes by hand (CHANGELOG): `br`'s automatic recovery of a write beside a database that
+is damaged where the write meets it only as it writes (S13.7.9), a database made from the file as `br` makes it, a fifo in place of
+the file, and the database's own issues that neither file has, which a write keeps in the database.
+
+Gates of join-68, on the build host, on the code of the commit that wrote these lines:
+
+```
+cases:               25686; the 36 new since join-62 captured, each 3 times with equal results
+check-spec:          ADMITTED, 151 modules, 17242 declarations, 0 refused; 10858 equations from goldens (4311 in Vectors.antt,
+                     6547 in 61 other modules), counted as the lines `= refl` of the Vectors files
+build:               bazel build //...  exit 0
+conform (beads):     {"verdict": "FAIL", "passed": 25671, "refused_as_agreed": 9, "failed": 6, "unclear": 0, "pending": 0, "cases": 25686}
+conform (beads.o3):  the same
+the 6 that fail:     those of join-42 below: the 3-byte user config is still in the build host's shared oracle home
+agreed refusals:     9 (DISC-115 6, DISC-069 2, DISC-022 1)
+errors:              legacy/errors_gate.py check: {"verdict": "PASS", "cases": 7517, "same": 7483, "differ": 34, "answered": 6995,
+                     "answered_differ": 0, "answered_not_captured": 0, "not_captured": 68}. 34 differ, as at join-62 (their kinds there,
+                     below)
+reads after writes:  legacy/db_after_check.py on the same 731 writes: 619 the same, 112 not (46 the next `list --json`, 39 `show`,
+                     13 `config list`, 13 `query list`, 1 another). At join-62, 586
+```
+
+What the 112 are, by the first read that differs (the shapes named were probed on the build host):
+
+- 20 a `show` of other ids, of an issue that only the database has (`A-9` beside the file's `a-9`: ids are case-sensitive, and
+  `br`'s import keeps it). In 8 writes that flush, the port's database had lost it: fixed in the code after these gates, not yet
+  gated. In 10 `sync --status` or `--flush-only` the port refused the read before the write too (DISC-022). 2 others.
+- 42 reads that `br` refuses after its write and the port answers after its own (23 `list`, 7 `config list`, 2 `query list`, 10
+  `show`). Among them 7 after `comments add --no-db`, where `br`'s next read imports the file into a damaged database and fails
+  (DISCREPANCIES.md, the sixth), and 6 beside an opener lease that the case made unwritable: `br`'s refused write leaves
+  `.br_recovery/beads.db.STAMP.rebuild-failed` and an `-fsqlite-ns-use` that names this file, and its next read moves the database
+  aside and fails to put it back. The port's refused write leaves the folder as it was.
+- 19 the other way (7 `list`, 11 `query list`, 1 `show`). Among them 3 where `br`'s write, refused for the schema, still heals the
+  mode of `-fsqlite-ns-use`, rewrites its identity record and takes its opener lease (`*_loose_write`), so that the port's next
+  read finds a folder it can't tell.
+- 30 where both answer, with other text (16 `list`, 8 `show`, 6 `config list`), and 1 with another number of reads.
+
+Of the 40 that the second check of join-62 had found (below), 35 are the same now. Of the 5, add_setup_ignored is `br`'s own: two
+keys of `config.yaml` name the prefix, and its `config list` says "qq" in 8 runs of 10 and "zz" in 2.
+
+ubs on the Python changed since join-62: `vectors.py` (one prefix added to a tuple): 1 critical and 15 warnings, all in code that
+was there before (its `exec` of its own spec modules, `json.loads` of its own tables), and ubs's Python scanner ended with an error of
+its own (exit 2), so the scan is partial. The 14 new lines of `cases.py` (the `dmgw_*` cases) are not scanned, as `cases.py` was not.
+
+The lines of the gates of join-62 (the version before this one), kept as they were. Its paragraph:
+
 Phase: join-62 of a fleet of slices, at phase 4. Of 25,650 cases, 25,641 are answered as `br` answers them, 3 are refused as
 agreed (DISC-069 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Of the 101 commands, 99 are
 answered in all their cases (94 at join-42): `doctor` has the 2 of DISC-069 and `ready` the 1 of DISC-022. Of the 472 options, 471
@@ -51,7 +102,7 @@ objects, `json.loads` without a `try` on the port's own case tables), kept. `cas
 in an hour on the build host or in twice 30 minutes here, so it is not scanned. Slice 75's `random.py` shadows Python's own `random`
 for ubs's helper, which runs in the scanned folder; it was scanned under another name.
 
-The lines of the gates of join-42 (the version before this one), kept as they were. Its paragraph:
+The lines of the gates of join-42 (the version before join-62), kept as they were. Its paragraph:
 
 Phase: join-42 of a fleet of slices, at phase 4. Of 24,706 cases, 24,687 are answered as `br` answers them, 13 are refused as
 agreed (DISC-041 7, DISC-025 3, DISC-069 2, DISC-022 1), and 6 fail for the build host's shared home, not for the program (below).

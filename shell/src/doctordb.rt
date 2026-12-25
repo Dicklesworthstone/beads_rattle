@@ -3854,6 +3854,12 @@ fn detect_conflict_marker_line(line: &str) -> Option<(&'static str, Option<Strin
 #[unconfined]
 #[partial]
 pub(crate) fn diagnose_jsonl_err(jpath: &str, preflight_mode: bool) -> Option<BrError> {
+    // Only a regular file (or a link to one) is read: a read of a fifo waits for a writer. `br` refuses a file that isn't
+    // regular as it opens it to write ("must be a regular file"), and its `config list` doesn't read it (setup_file_pipe_*:
+    // after the refused write the port's `config list` waited here)
+    if !Path::new(jpath).is_file() {
+        return None;
+    }
     let bytes = fs::read(jpath).ok()?;
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return Some(brerror::io_error(b"stream did not contain valid UTF-8"));
@@ -4944,7 +4950,9 @@ pub(crate) fn classify_read_failure(
     if let Some(jl_err) = diagnose_jsonl_err(jsonl, false) {
         return (None, None, Some(jl_err));
     }
-    if let Ok(jbytes) = fs::read(jsonl) {
+    // a regular file only, as in diagnose_jsonl_err: a fifo's read would wait
+    let jread = if Path::new(jsonl).is_file() { fs::read(jsonl) } else { Err(io::Error::from(io::ErrorKind::InvalidInput)) };
+    if let Ok(jbytes) = jread {
         if store::is_sequence_full(name, &jbytes) {
             return (None, None, Some(brerror::database(b"database is full")));
         }
@@ -5016,24 +5024,66 @@ pub(crate) fn report_write_failure_ex(
     now: Option<write::Moment>,
     add_issue_id: Option<&str>,
 ) -> u8 {
+    report_write_failure_rec(fallback, name, jsonl, no_db, is_flush, json_mode, now, add_issue_id, None)
+}
+
+/// As `report_write_failure_ex`, for a write that `br` recovers after (RECOVERY: the name that `br` gives the write there, and
+/// the issue that it names, if any), where the recovery fails (`failed_write_recovery`).
+#[unconfined]
+#[partial]
+pub(crate) fn report_write_failure_rec(
+    fallback: &str,
+    name: &str,
+    jsonl: &str,
+    no_db: bool,
+    is_flush: bool,
+    json_mode: bool,
+    now: Option<write::Moment>,
+    add_issue_id: Option<&str>,
+    recovery: Option<(&str, Option<&str>)>,
+) -> u8 {
+    match write_failure_err(name, jsonl, no_db, is_flush, now, add_issue_id) {
+        Some(e) => {
+            if let (false, Some((label, id))) = (no_db, recovery) {
+                if let Some(err) = failed_write_recovery(name, jsonl, write::now(now), label, id, &e) {
+                    return brerror::report(&err, json_mode, false);
+                }
+            }
+            brerror::report(&e, json_mode, false)
+        }
+        None => fail(fallback, 7),
+    }
+}
+
+/// The error that a write that took no locks fails with, in `br`'s order; None for the one it falls back to.
+#[unconfined]
+#[partial]
+fn write_failure_err(
+    name: &str,
+    jsonl: &str,
+    no_db: bool,
+    is_flush: bool,
+    now: Option<write::Moment>,
+    add_issue_id: Option<&str>,
+) -> Option<BrError> {
     if !no_db {
         if let Some(err) = check_hidden_err(name, true) {
-            return brerror::report(&err, json_mode, false);
+            return Some(err);
         }
     }
     if let Some(err) = check_workspace_lock_err() {
-        return brerror::report(&err, json_mode, false);
+        return Some(err);
     }
     if let Some(err) = check_db_family_lock_err(name) {
-        return brerror::report(&err, json_mode, false);
+        return Some(err);
     }
     if store::is_there(name) {
         if let Some(err) = check_db_write_authority_err(name) {
-            return brerror::report(&err, json_mode, false);
+            return Some(err);
         }
         if store::is_db_sqlite_header(name) {
             if let Some(err) = check_opener_lease_err(name, false) {
-                return brerror::report(&err, json_mode, false);
+                return Some(err);
             }
         }
     }
@@ -5041,16 +5091,246 @@ pub(crate) fn report_write_failure_ex(
     // inspection of a pending sync merge runs: a failed engine recovery is reported first
     if !no_db && store::is_there(name) && store::is_db_sqlite_header(name) {
         if let Some(rec_err) = classify_private_recovery_failure(name) {
-            return brerror::report(&rec_err, json_mode, false);
+            return Some(rec_err);
         }
     }
     if let Some(err) = crate::conflict::try_write_conflict(name, jsonl, no_db, add_issue_id, now) {
-        return brerror::report(&err, json_mode, false);
+        return Some(err);
     }
-    match classify_write_failure(name, jsonl, no_db, is_flush) {
-        Some(e) => brerror::report(&e, json_mode, false),
-        None => fail(fallback, 7),
+    classify_write_failure(name, jsonl, no_db, is_flush)
+}
+
+/// `br`'s recovery after a write that its database refused, where it succeeds (`create`, `update`, `close`: their storage has
+/// no second connection open, so the checkpoint is taken): the database's family moves to `.br_recovery`, as in
+/// `failed_write_recovery`, and the write goes on as beside no database, which is made from the file (S13.7.9;
+/// dmgw_create_page_events_type: the port refused with the write's error). True where it moved them.
+#[unconfined]
+#[partial]
+pub(crate) fn move_damaged_family(name: &str, jsonl: &str, now: Option<write::Moment>) -> bool {
+    match write_failure_err(name, jsonl, false, false, now, None) {
+        Some(e) if meets_damage(name, &e, "create") => move_family(name, jsonl, write::now(now)).is_some(),
+        _ => false,
     }
+}
+
+/// The tables that `br`'s write named LABEL writes in (each adds an event and marks the issue dirty), which decide whether it
+/// meets a damaged page (`meets_damage`). None for `comment add`: it meets each damage that the goldens give it (add_db_*).
+fn tables_of_write(label: &str) -> Option<&'static [&'static str]> {
+    match label {
+        "comment add" => None,
+        "label add" => Some(&["labels", "issues", "events", "dirty_issues"]),
+        _ => Some(&["issues", "events", "dirty_issues"]),
+    }
+}
+
+/// Whether `br`'s write named LABEL meets the damage of CAUSE (`is_recoverable_damage`), and so recovers: a WAL or its
+/// certificate always, which it meets as it opens; a page only where it is the root of one of the write's tables, or of one of
+/// their indexes (`tables_of_write`). `br` writes past a page that its write doesn't read, and answers there
+/// (dmgw_*_page_comments_created, where the port refuses: DISC-115); a page that is no root, or another text, the port
+/// doesn't know `br` to meet.
+#[unconfined]
+#[partial]
+fn meets_damage(name: &str, cause: &BrError, label: &str) -> bool {
+    if !is_recoverable_damage(cause) {
+        return false;
+    }
+    let Some(tables) = tables_of_write(label) else {
+        return true;
+    };
+    let Some(said) = cause.message.strip_prefix(b"Database error: ".as_slice()) else {
+        return false;
+    };
+    if said.starts_with(b"WAL file is corrupt") {
+        return true;
+    }
+    let mark = b"failed to parse B-tree page ";
+    let Some(at) = said.windows(mark.len()).position(|w| w == mark.as_slice()) else {
+        return false;
+    };
+    let rest = said.get(at.saturating_add(mark.len())..).unwrap_or(&[]);
+    let digits: Vec<u8> = rest.iter().take_while(|b| b.is_ascii_digit()).copied().collect();
+    let Ok(page) = String::from_utf8_lossy(&digits).parse::<usize>() else {
+        return false;
+    };
+    match crate::conflict::table_of_root(&canonical_db_path(name), page) {
+        Some(table) => tables.contains(&table.as_str()),
+        None => false,
+    }
+}
+
+/// Moves the database's family to `.br_recovery/NAME.STAMP.bak`, as `br`'s recovery does before it makes the database again
+/// (`prepare_database_family_backup_for_recovery`), where there are a database and a file. None, with all of it back, where a
+/// file can't be moved; else the folder.
+#[unconfined]
+#[partial]
+fn move_family(name: &str, jsonl: &str, now: write::Moment) -> Option<PathBuf> {
+    let db = canonical_db_path(name);
+    if !db.is_file() || !Path::new(jsonl).is_file() {
+        return None;
+    }
+    let stamp = crate::syncrest::format_backup_stamp(now)?;
+    let base = db.file_name()?.to_string_lossy().into_owned();
+    let rec = db.parent()?.join(".br_recovery");
+    if fs::symlink_metadata(&rec).is_err() {
+        fs::create_dir(&rec).ok()?;
+    }
+    if !fs::symlink_metadata(&rec).ok()?.is_dir() {
+        return None;
+    }
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for suffix in [
+        "",
+        "-wal",
+        "-shm",
+        "-journal",
+        "-wal-cert",
+        "-wal-cert-head",
+        "-fsqlite-ns-gate",
+        "-fsqlite-ns-use",
+        ".fsqlite-migration-state",
+    ] {
+        let from = sidecar_path(&db, suffix);
+        if fs::symlink_metadata(&from).is_err() {
+            continue;
+        }
+        let to = rec.join(format!("{base}{suffix}.{stamp}.bak"));
+        if fs::symlink_metadata(&to).is_ok() || fs::rename(&from, &to).is_err() {
+            for (back, at) in moved.iter().rev() {
+                let _ = fs::rename(at, back);
+            }
+            return None;
+        }
+        moved.push((from, to));
+    }
+    Some(rec)
+}
+
+/// Whether `br`'s write recovers from the file after CAUSE (`should_attempt_jsonl_recovery`): an engine error of damage, a
+/// corrupt WAL or certificate (`WalCorrupt`) or a malformed page or index (`DatabaseCorrupt`, and the texts of
+/// `is_recoverable_database_internal_error`). Not a busy one (add_db_clean_wal_empty_index_done: both refuse with it).
+#[unconfined]
+#[partial]
+fn is_recoverable_damage(cause: &BrError) -> bool {
+    if cause.code.as_slice() != b"DATABASE_ERROR" {
+        return false;
+    }
+    let Some(said) = cause.message.strip_prefix(b"Database error: ".as_slice()) else {
+        return false;
+    };
+    let low = lowered(said);
+    let words: [&[u8]; 3] = [b"database disk image is malformed", b"malformed database disk image", b"missing from index"];
+    said.starts_with(b"WAL file is corrupt") || words.iter().any(|w| low.windows(w.len()).any(|at| at == *w))
+}
+
+/// Before `br` makes a database where there was none, each file of its family that is there moves to `.br_recovery`, as
+/// `NAME-SUFFIX.STAMP.bak`, whatever it is (a link, a fifo, a folder, a file with a second link), and the engine makes its own
+/// (add_setup_fsqlite_ns_*, add_setup_shm_folder: beside them the port's next read refused). One that can't be moved stays.
+#[unconfined]
+#[partial]
+pub(crate) fn set_aside_stray_family(name: &str, now: write::Moment) {
+    let db = canonical_db_path(name);
+    let Some(stamp) = crate::syncrest::format_backup_stamp(now) else {
+        return;
+    };
+    let Some(base) = db.file_name().map(|b| b.to_string_lossy().into_owned()) else {
+        return;
+    };
+    let Some(parent) = db.parent() else {
+        return;
+    };
+    let rec = parent.join(".br_recovery");
+    for suffix in ["-wal", "-shm", "-journal", "-wal-cert", "-wal-cert-head", "-fsqlite-ns-gate", "-fsqlite-ns-use"] {
+        let from = sidecar_path(&db, suffix);
+        if fs::symlink_metadata(&from).is_err() {
+            continue;
+        }
+        if fs::symlink_metadata(&rec).is_err() && fs::create_dir(&rec).is_err() {
+            return;
+        }
+        let _ = fs::rename(&from, rec.join(format!("{base}{suffix}.{stamp}.bak")));
+    }
+}
+
+/// `br`'s automatic recovery after a write that its database refused (`retry_mutation_with_jsonl_recovery`), where it fails:
+/// `comments add`, `label add` and `defer`, whose storage has a second connection open (S13.7.9). Beside a database and a
+/// file, damage (`is_recoverable_damage`) moves the database's family to
+/// `.br_recovery/NAME.STAMP.bak` and makes the database again from the file (`recover_database_from_jsonl`). Its checkpoint
+/// is refused, as the write's own connection is still open (`checkpoint_full`), so the new pages stay in a WAL beside no
+/// SHM. The restore of the old family then stops at the SHM, which that connection wrote to after the move, and the
+/// command fails with CONFIG_ERROR. So the family stays moved and the new database in its place, and the next command
+/// refuses at startup, as a WAL with frames beside no SHM does (add_db_settled_cert_x and 34 more: the port refused with the
+/// write's error and moved nothing, so its next reads answered). Not written: the WAL certificate beside br's frames, nor
+/// the two fingerprints of the SHM that br's message ends with (DISC-115). None where the files can't be moved and made:
+/// then the write's own error stands.
+#[unconfined]
+#[partial]
+fn failed_write_recovery(
+    name: &str,
+    jsonl: &str,
+    now: write::Moment,
+    label: &str,
+    issue_id: Option<&str>,
+    cause: &BrError,
+) -> Option<BrError> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+    if !meets_damage(name, cause, label) {
+        return None;
+    }
+    let db = canonical_db_path(name);
+    if !db.is_file() || !Path::new(jsonl).is_file() {
+        return None;
+    }
+    let disk = fs::read(jsonl).ok()?;
+    let stamp = crate::syncrest::format_backup_stamp(now)?;
+    let now_db = write::stamp_of(now)?;
+    let base = db.file_name()?.to_string_lossy().into_owned();
+    let mut made = crate::sqlwrite::db_empty();
+    let (importable, _) = crate::dbmade::filter_importable_jsonl(&disk);
+    let prefix = crate::dbmade::resolve_bootstrap_prefix(Path::new(crate::setup::beads_dir()), &disk, None);
+    if !crate::sqlwrite::populate_from_jsonl(&mut made, &importable, &now_db, Some(&prefix), false) {
+        return None;
+    }
+    crate::sqlwrite::db_set_metadata(&mut made, b"jsonl_content_hash", &store::file_hash(&disk));
+    let bytes = crate::sqlwrite::db_to_bytes(&mut made);
+    let wal = crate::conflict::wal_of_pages(&bytes, u32::try_from(now.seconds & 0xffff_ffff).unwrap_or(0), now.nanos)?;
+    let rec = move_family(name, jsonl, now)?;
+    let write_new = |path: &Path, mode: Option<u32>, text: &[u8]| -> bool {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        if let Some(m) = mode {
+            opts.mode(m);
+        }
+        match opts.open(path) {
+            Ok(mut f) => f.write_all(text).is_ok() && f.sync_all().is_ok(),
+            Err(_) => false,
+        }
+    };
+    let mut ok = write_new(&db, Some(0o600), &bytes) && write_new(&sidecar_path(&db, "-wal"), None, &wal);
+    ok = ok && write_new(&sidecar_path(&db, "-fsqlite-ns-gate"), Some(0o600), b"");
+    if let (true, Ok(meta)) = (ok, fs::metadata(&db)) {
+        let mut ns = b"FSQLNS01\x01\x01".to_vec();
+        ns.extend_from_slice(&meta.dev().to_be_bytes());
+        ns.extend_from_slice(&meta.ino().to_be_bytes());
+        ns.resize(40, 0);
+        ok = write_new(&sidecar_path(&db, "-fsqlite-ns-use"), Some(0o600), &ns);
+    }
+    let state = format!("{{\n  \"last_upgrade_version\": 1,\n  \"last_run_at\": {},\n  \"repairs_applied\": []\n}}", now.seconds);
+    let _ = ok && write_new(&sidecar_path(&db, ".fsqlite-migration-state"), None, state.as_bytes());
+    let rec_text = rec.display().to_string();
+    let staging = format!("{rec_text}/.{base}-shm.{stamp}.bak.restore-staging.{}-{stamp}.2.bak", std::process::id());
+    let inner = format!(
+        "Automatic database recovery failed (Configuration error: WAL checkpoint skipped: another br process has the database open (FrankenSQLite checkpoints are only safe for a sole opener)); original database restore from '{rec_text}' also failed: Refusing database-family restore because claimed recovery backup '{staging}' no longer matches its recorded fingerprint; the live database was left untouched"
+    );
+    let named = match issue_id {
+        Some(id) => format!(" for issue '{id}'"),
+        None => String::new(),
+    };
+    let outer = format!(
+        "automatic database recovery failed after {label} write{named}; original write error: {}",
+        String::from_utf8_lossy(&cause.message)
+    );
+    Some(brerror::with_context(outer.as_bytes(), &brerror::error("CONFIG_ERROR", inner.as_bytes())))
 }
 
 /// Reports a classified read failure (emitting any pending-merge warning on stderr first), falling back to `fallback`.

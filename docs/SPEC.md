@@ -719,6 +719,20 @@ spec in AnTT has none of them, and only the goldens test them.
     add_setup_journal_*, add_setup_shm_*, add_setup_wal_*, add_setup_fsqlite_*
   - **S13.7.8** With `FSQLITE_TRUSTED_UNIX_DATABASE` or `FSQLITE_TRUSTED_UNIX_GID` alone the engine opens nothing (two locks beside a database or with
     `--no-db`, else three). Cases: setup_*_shared_*, add_setup_shared_*, db_list_shared_*, add_db_shared_*
+  - **S13.7.9** A write that its database refuses with damage that the write meets only as it writes, beside a database and a file
+    and without `--no-db`, has `br` recover: a WAL or certificate that is corrupt, or a malformed index of a table that the write
+    writes in (each write adds an event and marks its issue dirty; `label add` writes labels and `comments add` comments). Not where
+    it fails before it writes, with the write's own error: a malformed page of a table (its reads find it first, add_db_page_events),
+    a file newer than the database (its import comes first, add_db_*_later_write), a malformed index of `dirty_issues` without
+    `--no-auto-import` (it looks for changes that wait first, add_db_page_dirty_index). An index that the write doesn't read it writes
+    past, and answers; the port refuses there (DISC-115). The recovery: it moves the files of the database into `.br_recovery`, each as
+    `NAME.STAMP.bak`, and makes the database again from the file. For `create`, `update` and `close` the write then goes on as beside
+    a database made from the file (S60), with the answer and the file of one. For `comments add`, `label add` and `defer` the new
+    database stays as its WAL has it, beside no SHM, the files stay moved, and the write fails with status 7 (`CONFIG_ERROR`): "automatic
+    database recovery failed after `comment add`, `label add` or `defer` write", for the issue of the first two, and the write's own
+    error after it. The next command finds a WAL with frames beside no SHM, and refuses (S13.7.5.1). `q` refuses with the write's own
+    error. A busy database is no damage. Where nothing is to be changed, as by `reopen` of an open issue, `br` writes nothing and answers,
+    and the port refuses (DISC-115). Cases: dmgw_*
 
 ## S14. `update`, the second command that writes
 

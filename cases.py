@@ -1773,6 +1773,12 @@ def certificate(data, at, new):
     return patched(data, (start, bytes(one)))
 
 
+# Writes besides `comments add` where the damage that a write finds starts br's automatic recovery (S13.7.9): `create`, `update`
+# and `close` go on beside the database that it makes from the file, `label add` and `defer` fail as `comments add` does, and
+# `q` doesn't recover. Beside three certificates and three indexes of tables that a write writes in (below).
+DAMAGED_WRITES = (("create", ["create", "t"]), ("update", ["update", "a-1", "--title", "y"]), ("close", ["close", "a-1"]),
+                  ("label_add", ["label", "add", "a-1", "l"]), ("defer", ["defer", "a-1"]), ("q", ["q", "t"]))
+
 for kind in ("clean", "settled"):
     files = {path: data for path, data in DATABASES[kind].items() if path != "issues.jsonl"}
     shm, wal, cert, head = files[SHM], files[WAL], files[CERT], DATABASES["settled"][HEAD]
@@ -1823,6 +1829,11 @@ for kind in ("clean", "settled"):
         states |= {"cert_fifo": {CERT: "fifo:"}, "head_fifo": {HEAD: "fifo:"}, "wal_fifo": {WAL: "fifo:"}, "index_fifo": {SHM: "fifo:"}}
     for name, change in states.items():
         thrice("db", f"{kind}_{name}", files | change, file=DATABASES[kind].get("issues.jsonl", ONE))
+        if kind == "settled" and name in ("cert_x", "head_x", "wal_header_cert_x"):
+            text = {path: data for path, data in ({"issues.jsonl": DATABASES[kind].get("issues.jsonl", ONE)} | files | change).items()
+                    if data is not ...}
+            for verb, words in DAMAGED_WRITES:
+                case(f"dmgw_{verb}_{kind}_{name}", bundle(**text), ["@bundle", *words, "--json"])
         if name in ("wal_header_cert_x", "wal_gone_cert_x"):  # what an import finds under two locks, a write without one finds under three
             text = {path: data for path, data in (files | change).items() if data is not ...}
             add(f"db_{kind}_{name}_later_no_import", bundle(**text | {"issues.jsonl": newer(DATABASES[kind].get("issues.jsonl", ONE))}),
@@ -1868,6 +1879,9 @@ for name, page in (("issues_updated", 9), ("issues_ready", 17), ("issues_active"
                    ("events_created", 39), ("events_actor", 40), ("dirty_index", 46), ("dirty_marked", 47)):  # br finds the damage as it writes
     text = bundle(**{"issues.jsonl": own} | SETTLED | {MAIN: patched(main, ((page - 1) * 4096, b"\xff"))})
     add(f"db_page_{name}", text, "a-1", "hi", "--json", before=["@bundle"])
+    if name in ("events_type", "issues_updated", "comments_created"):
+        for verb, words in DAMAGED_WRITES:
+            case(f"dmgw_{verb}_page_{name}", text, ["@bundle", *words, "--json"])
     if name in ("dirty_index", "dirty_marked"):  # it looks for changes that wait before it imports, and not at all with the flag
         add(f"db_page_{name}_no_import", text, "a-1", "hi", "--json", "--no-auto-import", before=["@bundle"])
 thrice("db", "page_cells", SETTLED | {MAIN: patched(main, (4096 + 3, b"\1\0"))}, file=own)  # more cells than the page of `issues` holds

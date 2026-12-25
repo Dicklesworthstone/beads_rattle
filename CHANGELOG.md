@@ -5,6 +5,28 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Joins by hand: the automatic recovery of a damaged write, a database made as `br` makes it (2026-12-24)
+
+Join-68, made on join-62 by hand, and checked again as one port: the spec admitted (151 modules, 17,242 declarations, 0 refused,
+10,858 equations from goldens), `bazel build //...` exit 0, and all 25,686 cases with both programs: 25,671 equal to `br`, 9 refused
+as agreed (DISC-115 6, DISC-069 2, DISC-022 1), and the 6 of `config path` that fail as at join-42. The 36 new cases are writes
+beside a damaged database (`dmgw_*`), and 6 of them are refusals agreed: of the 101 commands 92 are answered in all their cases
+(99 before), and of the 472 options 470 (471). The errors gate compares 7,517 of `br`'s errors: the port prints 7,483 the same
+(7,478), and all 6,995 that slices answered. Of the 731 writes whose next reads differed on join-41's program, 619 read the same
+now (586).
+
+- A write beside a database that is damaged where the write meets it only as it writes, a WAL certificate or an index of a table
+  that it writes in, and a file: the port moves the database's files into `.br_recovery` and makes the database again from the
+  file, as `br` does; `create`, `update` and `close` go on, and `comments add`, `label add` and `defer` fail with `br`'s status 7
+  (S13.7.9, `shell/src/doctordb.rt`). Damage that the write meets before it writes (a table, a newer file, the index of
+  `dirty_issues` without `--no-auto-import`) fails with the write's own error, in both. What differs is DISC-115
+- A database made from the file as `br` makes it (`shell/src/dbmade.rt`, `shell/src/sqlwrite.rt`): `update --claim --status X`
+  stores `in_progress`, a dependency without `created_by` or with null has "import", blank `metadata` is `{}`, the blocked cache's
+  time has `br`'s form, and the old database's stray files are moved aside first
+- A fifo in place of `issues.jsonl`: the port's reads of it don't wait on it any more
+- The database's own issues that neither file has (`A-9` beside the file's `a-9`) stay in the database that a write makes from
+  the file, but for the writes that flush (`comments add`, `update`): those still lose them at join-68 (STATE.md)
+
 ### Five slices and twenty joins by hand: a database made from the file, reviews, the last refusals, what a write leaves in the database (2026-12-24)
 
 Join-62, made on join-42 (21c5176) in twenty joins, and checked again as one port: the spec admitted (151 modules, 17,242
