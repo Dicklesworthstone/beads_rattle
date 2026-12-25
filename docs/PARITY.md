@@ -74,9 +74,10 @@ differ. What still differs is listed in STATE.md, each with why.
 just made: 11,010 questions on such copies, none answered wrong. Copied with the database that `br` had left beside each, of every
 age, the same trackers gave 579 answers that differ of 9,248 questions (JSON and text): what an older `br` wrote, a date of SQLite's
 `CURRENT_TIMESTAMP`, a WAL to recover, an older schema with its audit. Joins 79 to 81 answer most of them (STATE.md has the
-counts after each). The port's reader of `policy.yaml` was also compared with `br` on made-up policies in flow style
-(JSON-like, over several lines, with tabs and comments): 700 files, and no answer of the port's that `br` doesn't give; the port
-refuses `config.yaml` in flow style (DISC-104).
+counts after each). `aged_check.py` asks them: each program in its own copy of the tracker's `.beads`, the questions of
+`corpus_check.py` in the same order. The port's reader of `policy.yaml` was also compared with `br` on made-up policies in flow
+style (JSON-like, over several lines, with tabs and comments), by `flow_diff.py`: 700 files, and no answer of the port's that
+`br` doesn't give; the port refuses `config.yaml` in flow style (DISC-104).
 
 The real trackers are private, and are read where they are. Only counts are recorded. Each was compared in a new folder with
 `br` and a database that has just read the file, which the port then checks as it does in place. In place `br` answers from
