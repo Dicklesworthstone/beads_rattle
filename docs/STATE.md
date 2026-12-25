@@ -1,5 +1,50 @@
 # State of the port of beads_rattle
 
+Phase: join-81, at phase 4. Of 25,699 cases, 25,684 are answered as `br` answers them, 9 are refused as agreed (DISC-115 6,
+DISC-069 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Joins 79 to 81, by hand, came from
+the real trackers asked again on aged copies (PARITY.md, "Aged trackers"): what an older `br` left in a database, which a fresh copy
+never shows.
+
+Gates of join-81, on the build host, on the code of the commit that wrote these lines:
+
+```
+cases:               25699; 13 new
+check-spec:          ADMITTED, 151 modules, 17242 declarations, 0 refused
+build:               bazel build //...  exit 0
+conform (beads):     {"verdict": "FAIL", "passed": 25684, "refused_as_agreed": 9, "failed": 6, "unclear": 0, "pending": 0, "cases": 25699}
+conform (beads.o3):  the same
+the 6 that fail:     those of join-42 below: the 3-byte user config is still in the build host's shared oracle home
+agreed refusals:     9 (DISC-115 6, DISC-069 2, DISC-022 1)
+errors:              legacy/errors_gate.py check: {"verdict": "PASS", "cases": 7520, "same": 7486, "differ": 34, "answered": 6995,
+                     "answered_differ": 0, "answered_not_captured": 0, "not_captured": 68}. The 34 as at join-62
+warnings:            legacy/errors_gate.py check --warnings: {"verdict": "FAIL", "cases": 18093, "same": 18084, "differ": 9,
+                     "answered": 18093, "answered_differ": 9, "answered_not_captured": 0, "not_captured": 9}
+plant-bugs:          not run on joins 79 to 81; no bug was planted in their new code of the shell
+real trackers:       the aged check, on trial programs of these joins' code (below); not yet on join-81's own program
+```
+
+What joins 79 to 81 changed, each found by the aged check (`br` and the port asked the same questions of 129 real trackers, each
+copied with the database that `br` had left beside it, of every age):
+
+- A date that SQLite's `CURRENT_TIMESTAMP` wrote (`YYYY-MM-DD HH:MM:SS`) is read, and shown as `br` shows it (RFC 3339)
+- Three more texts that an older `br` gave its tables (`OWN_ROWS`, now 165)
+- `show` answered from the database has the external projects, the policy's rollup and the inherited context, as from the file
+- `--no-db` reads the file before it refuses, so a damaged file gets `br`'s error (also `query save` and `query delete`)
+- `br`'s start refuses a WAL that its engine must recover, under the workspace's lock, then the database's
+- A `policy.yaml` in JSON (flow style over several lines, with tabs or comments) is read as `br` reads it, and no tab error is made up
+- The audit before a rebuild of an older schema is the one of `doctor migrate-schema heal`, as in `br`: on one real tracker the
+  port had listed 1,906 issues that a rebuild would lose, and `br` lists 1,083
+
+The aged check found 579 answers that differ of 9,248 questions (JSON and text) on join-78's code, and 508 after joins 79 and 80.
+On a trial program before join-81's last fix, of 4,601 JSON questions: 133 differ, and 42 more differ only on standard error (the
+audit above, the last fix). Of the 133: 82 on two trackers where `br`'s check of a reviewed migration of its core tables decides,
+which the port doesn't have yet, 38 on one with a damaged WAL, and 13 of `search`.
+
+The 9 that still differ in the warnings gate: the 5 of `create --file` and the 4 heals of a damaged older schema, as at join-78
+(below).
+
+The lines of the gates of join-78 (the version before this one), kept as they were. Its paragraph:
+
 Phase: join-78, at phase 4. Of 25,686 cases, 25,671 are answered as `br` answers them, 9 are refused as agreed (DISC-115 6,
 DISC-069 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Since join-74, joins 75 to 78 by hand:
 what `br` does at its start and says on standard error where a command succeeds, which no gate had compared. A new gate compares it

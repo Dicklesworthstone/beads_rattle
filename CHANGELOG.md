@@ -5,6 +5,21 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Joins 79 to 81: real trackers with the databases that `br` left beside them (2026-12-25)
+
+Join-81, made on join-78 by hand, with the same gates: the spec admitted, `bazel build //...` exit 0, conform 25,684 equal, 9
+refused as agreed and the 6 of `config path` as before, the errors gate 7,486 of 7,520 the same, the warnings gate 18,084 of 18,093.
+The real trackers asked again on aged copies, with `br`'s own databases: 579 answers differed of 9,248 on join-78's code; the
+fixes below take most of them (STATE.md).
+
+- Dates that SQLite's `CURRENT_TIMESTAMP` wrote; three more table texts of an older `br`
+- `show` from the database with the external projects, the policy's rollup and the inherited context
+- `--no-db` reads the file before it refuses (`query save`, `query delete`), so a damaged file gets `br`'s error
+- `br`'s start refuses a WAL that needs its engine's recovery, under the workspace's lock and then the database's
+- `policy.yaml` in JSON style over several lines, with tabs and comments, read as `br` reads it
+- The audit before a rebuild of an older schema is `doctor migrate-schema heal`'s, as in `br` (1,906 issues listed to lose on one
+  real tracker became `br`'s 1,083)
+
 ### Joins 75 to 78: `br`'s start, and what it says where a command succeeds (2026-12-25)
 
 Join-78, made on join-74 by hand, with the same gates: the spec admitted, `bazel build //...` exit 0, conform 25,671 equal, 9 refused

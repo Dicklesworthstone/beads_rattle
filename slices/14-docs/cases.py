@@ -420,3 +420,8 @@ case("told_q_del_text", QDB_LIST, ["@bundle", "query", "delete", "bugs"])
 case("told_q_del_missing", QDB_LIST, ["@bundle", "query", "delete", "nope", "--json"])
 case("told_q_del_no_db", ONE, ["query", "delete", "bugs", "--no-db", "--json"])
 case("told_q_del_no_ws", NO_WS, ["@bundle", "query", "delete", "bugs", "--json"])
+# With --no-db, `br`'s storage reads the file before `query` refuses --no-db, so the file's error comes first, for save and delete as
+# for list (12-25: the port refused --no-db first in both)
+case("told_q_save_no_db_dup", ONE + ONE, ["query", "save", "newq", "--no-db", "--json"])
+case("told_q_save_no_db_dup_text", ONE + ONE, ["query", "save", "newq", "--no-db"])
+case("told_q_del_no_db_dup", ONE + ONE, ["query", "delete", "bugs", "--no-db", "--json"])

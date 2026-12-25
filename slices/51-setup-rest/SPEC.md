@@ -11,3 +11,6 @@
 
 - **S72.4** Global `--db PATH` accepts `_beads` directories and symlinks at `.beads` whose canonical target is named `.beads` or `_beads` (refusing symlinks whose canonical target has another basename), resolving `issues.jsonl` and workspace config inside the canonical beads directory for both reads, writes, and `doctor`.
   Cases: setupr_db_*
+
+- **S72.5** `.beads/policy.yaml` written as one flow collection over several lines, as JSON with indentation is (by blanks or tabs, with comments that end a line), is read as `br`'s serde_yaml reads it: a line break between two tokens is a blank, a tab at the start of a line inside the collection is a blank, and a comment ends its line. Its statuses, status groups and gates rule as they do in block style. The shell joins the lines only where they fail in block style and each break falls between two tokens; elsewhere (a break inside a scalar, a key and its `:` on two lines, `---` or `...` at the start of a line) it refuses the policy as before.
+  Cases: setupr_policy_flow_*

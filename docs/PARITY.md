@@ -1,7 +1,7 @@
 # Parity of beads_rattle
 
-Programs: `tool/beads` (SHA-256 `4393696f…b23d`) and `tool/beads.o3` (`8b70fcc9…9ee4`), built by `bazel build` from the tree of the
-commit that wrote this page (join-78). Both pass the same goldens, but for the 6 cases of `config path` that the build host's
+Programs: `tool/beads` (SHA-256 `54bd92ec…bf3c`) and `tool/beads.o3` (`82f37b1b…5046`), built by `bazel build` from the tree of the
+commit that wrote this page (join-81). Both pass the same goldens, but for the 6 cases of `config path` that the build host's
 shared oracle home makes fail (docs/STATE.md); the errors and warnings gates run `beads.o3`. The random files and `merge_check.py`
 (1,000 pairs, none differs) ran on join-72's programs, and were not run again since. `store_check.py` and `corpus_check.py` were not run again on them: they ran on the programs of 1d386a8
 (`8d084bdc…98d1` and `3ae7e80b…57e8`) or before, as each line below says. Where a line says "before", it was a program before those.
@@ -69,6 +69,14 @@ replaces a text field, where it heals an older schema at its start. `legacy/erro
 error of each case that `br` doesn't end with 2 or 7 (18,083 cases, three runs each, in `warnings-goldens.json`; what varies between
 runs in `warnings-varying.tsv`) and compares the port's, with the same masks. Its first run, on join-74's program, found 167 that
 differ. What still differs is listed in STATE.md, each with why.
+
+**Aged trackers, since join-79.** The real trackers had been compared on copies of their file alone, with a database that `br` had
+just made: 11,010 questions on such copies, none answered wrong. Copied with the database that `br` had left beside each, of every
+age, the same trackers gave 579 answers that differ of 9,248 questions (JSON and text): what an older `br` wrote, a date of SQLite's
+`CURRENT_TIMESTAMP`, a WAL to recover, an older schema with its audit. Joins 79 to 81 answer most of them (STATE.md has the
+counts after each). The port's reader of `policy.yaml` was also compared with `br` on made-up policies in flow style
+(JSON-like, over several lines, with tabs and comments): 700 files, and no answer of the port's that `br` doesn't give; the port
+refuses `config.yaml` in flow style (DISC-104).
 
 The real trackers are private, and are read where they are. Only counts are recorded. Each was compared in a new folder with
 `br` and a database that has just read the file, which the port then checks as it does in place. In place `br` answers from

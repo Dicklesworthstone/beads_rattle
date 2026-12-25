@@ -1,8 +1,9 @@
-# Slice 51-setup-rest (`setupr_`, S72.1-S72.4):
+# Slice 51-setup-rest (`setupr_`, S72.1-S72.5):
 # - S72.1: flush-failure DB-only fallback on mutating commands (`.br_history`, `.br-jsonl-write-*.lock`; `.sync.lock` left to slice 37)
 # - S72.2: `ready` and `blocked` in read-only `.beads/` or beside non-writable `.write.lock`
 # - S72.3: `gate list` with `.beads/policy.yaml` `workflow.gates` (`gated_transitions`, JSON/text/TOON/quiet)
 # - S72.4: `--db` targeting `_beads` or symlinked `.beads` / `_beads`
+# - S72.5: `.beads/policy.yaml` as one flow collection over several lines (JSON)
 import json
 import sqlite3 as _s51_sqlite3
 import tempfile as _s51_tempfile
@@ -275,6 +276,57 @@ _S51_SQL_LEGACY_ONLY = [
 ]
 case("setupr_gate_pol_legacy_unsat_text", _s51_with_sql("clean", _S51_SQL_LEGACY_ONLY, ONE, **{"policy.yaml": _S51_POL_SIMPLE}),
      ["@bundle", "gate", "list", "a-1"])
+
+# ---- S72.5: policy.yaml as one flow collection over several lines (JSON with indentation, by blanks or tabs, with comments).
+# 12-25: a real tracker's policy.yaml of JSON, which the port refused whole while br followed it.
+_S51_POL_FLOW_JSON = (
+    "{\n"
+    "  \"allow_bypass\": true,\n"
+    "  \"workflow\": {\n"
+    "    \"strict\": false,\n"
+    "    \"statuses\": [],\n"
+    "    \"gates\": {}\n"
+    "  }\n"
+    "}\n"
+)
+_S51_POL_FLOW_TABS = "{\n\t\"workflow\": {\n\t\t\"statuses\": [\n\t\t\t\"review\"\n\t\t]\n\t}\n}\n"
+_S51_POL_FLOW_COMMENTS = (
+    "# the team's policy\n"
+    "{ workflow: {   # custom statuses\n"
+    "    statuses: [review, 'qa'],\n"
+    "    # none of them blocks\n"
+    "    status_groups: { ready: [open, review] }\n"
+    "  }\n"
+    "}  # end\n"
+)
+_S51_POL_FLOW_GATES = (
+    "{\"workflow\": {\n"
+    "  \"strict\": true,\n"
+    "  \"gates\": {\n"
+    "    \"open -> closed\": {\n"
+    "      \"require_all\": [\"ci_green\", {\"min_reviewers\": 1}],\n"
+    "      \"require_if\": [{\"label\": \"auth\", \"gate\": \"security_sign_off\"}]\n"
+    "    }\n"
+    "  }\n"
+    "}}\n"
+)
+case("setupr_policy_flow_json_list", bundle(**{"issues.jsonl": ONE, "policy.yaml": _S51_POL_FLOW_JSON}), ["@bundle", "list", "--json"])
+case("setupr_policy_flow_json_show", bundle(**{"issues.jsonl": ONE, "policy.yaml": _S51_POL_FLOW_JSON}), ["@bundle", "show", "a-1", "--json"])
+case("setupr_policy_flow_json_update", bundle(**{"issues.jsonl": ONE, "policy.yaml": _S51_POL_FLOW_JSON}),
+     ["@bundle", "update", "a-1", "--status", "in_progress", "--json"])
+case("setupr_policy_flow_tabs_update", bundle(**{"issues.jsonl": ONE, "policy.yaml": _S51_POL_FLOW_TABS}),
+     ["@bundle", "update", "a-1", "--status", "review", "--json"])
+case("setupr_policy_flow_tabs_bad_status", bundle(**{"issues.jsonl": ONE, "policy.yaml": _S51_POL_FLOW_TABS}),
+     ["@bundle", "update", "a-1", "--status", "nowhere", "--json"])
+case("setupr_policy_flow_comments_ready", bundle(**{"issues.jsonl": ONE, "policy.yaml": _S51_POL_FLOW_COMMENTS}), ["@bundle", "ready", "--json"])
+case("setupr_policy_flow_comments_update", bundle(**{"issues.jsonl": ONE, "policy.yaml": _S51_POL_FLOW_COMMENTS}),
+     ["@bundle", "update", "a-1", "--status", "qa", "--json"])
+case("setupr_policy_flow_gates_json", bundle(**{"issues.jsonl": ONE, "policy.yaml": _S51_POL_FLOW_GATES}),
+     ["@bundle", "gate", "list", "a-1", "--json"])
+case("setupr_policy_flow_gates_text", bundle(**{"issues.jsonl": ONE, "policy.yaml": _S51_POL_FLOW_GATES}),
+     ["@bundle", "gate", "list", "a-1"])
+case("setupr_policy_flow_one_line_update", bundle(**{"issues.jsonl": ONE, "policy.yaml": "{\"workflow\": {\"statuses\": [\"review\"]}}\n"}),
+     ["@bundle", "update", "a-1", "--status", "review", "--json"])
 
 # ---- S72.4: `--db` targeting `_beads` or symlinked `.beads` / `_beads`
 case("setupr_db_underscore_list", json.dumps({".beads": "x", "alt/_beads/issues.jsonl": _S51_ALT_ISSUES, "alt/_beads/config.yaml": _S51_ALT_CFG}),

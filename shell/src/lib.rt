@@ -394,24 +394,30 @@ pub fn words() -> Result<Line, u8> {
 /// the database to mend then, by a path that doesn't depend on the folder that the command goes to.
 #[unconfined]
 #[partial]
-pub fn startup(line: &Line) -> Option<String> {
+pub fn startup(line: &mut Line) -> Result<Option<String>, u8> {
     let (warns, mends, heals) = opens_db(line);
     let observes = is_observing_sync(line);
     if !warns && !mends && !heals && !observes {
-        return None;
+        return Ok(None);
     }
-    let here = env::current_dir().ok()?;
+    let Ok(here) = env::current_dir() else {
+        return Ok(None);
+    };
     let found = startup_in(line, warns, mends, heals, observes);
     let _ = env::set_current_dir(&here);
     found
 }
 
-/// The rest of `startup`, in the tracker's folder.
+/// The rest of `startup`, in the tracker's folder. Err with the status where `br`'s start refuses the command.
 #[unconfined]
 #[partial]
-fn startup_in(line: &Line, warns: bool, mends: bool, heals: bool, observes: bool) -> Option<String> {
-    let target = dbpath::enter(dbpath::db_arg(line).as_deref())?;
-    let name = dbpath::db_name_of(&target)?;
+fn startup_in(line: &mut Line, warns: bool, mends: bool, heals: bool, observes: bool) -> Result<Option<String>, u8> {
+    let Some(target) = dbpath::enter(dbpath::db_arg(line).as_deref()) else {
+        return Ok(None);
+    };
+    let Some(name) = dbpath::db_name_of(&target) else {
+        return Ok(None);
+    };
     // Beside an older schema, br warns with its refusal and reads the file as with `--no-db`, which then has no storage to
     // inspect or mend (12-25: 112 cases of the warnings gate, `sync --status` and `--reconcile --dry-run`, where the port said
     // nothing)
@@ -425,7 +431,7 @@ fn startup_in(line: &Line, warns: bool, mends: bool, heals: bool, observes: bool
         if let Some(reason) = observational_refusal(name.as_str()) {
             let said = format!("warning: {reason}. This read-only command reads issues.jsonl directly instead (as with --no-db).\n");
             let _ = io::stderr().write_all(said.as_bytes());
-            return None;
+            return Ok(None);
         }
     }
     let mut asked_now: Option<write::Moment> = None;
@@ -440,17 +446,30 @@ fn startup_in(line: &Line, warns: bool, mends: bool, heals: bool, observes: bool
     // A command that opens the database under its authority, and that may heal, first moves a torn WAL aside
     if heals && mends {
         doctordb::quarantine_torn_wal(name.as_str(), now, error_json(line));
+        // Then it rebuilds an index that is missing or stale, which it refuses beside a WAL with frames, as a read too
+        // (`main.rs` 128–162: `recover_wal_index_for_startup`, `require_frame_free_engine_recovery`, taken with `?`; 12-25: a
+        // real tracker whose WAL of 10 MB had no index, where the port's `show` warned of a merge and refused with 2)
+        if let Some(err) = conflict::startup_engine_recovery_err(&doctordb::canonical_db_path(name.as_str())) {
+            // under the database family's write lock, which br takes first: the workspace's, then the database's, whose files
+            // stay (`blocking_database_family_write_lock_with_timeout`, `sync/mod.rs` 1740–1753; damaged_shm_blank_add_json)
+            let _workspace = write::workspace_locked(0);
+            let _family = write::database_locked(0);
+            return Err(brerror::report(&err, error_json(line), false));
+        }
     }
     if heals {
         if let Some(notice) = doctordb::heal_at_start(name.as_str(), &target.jsonl_path, now) {
             let _ = io::stderr().write_all(notice.as_bytes());
         } else if warns && mends {
-            // A read that opens the database warns where a lock stops the heal, and reads the file instead
+            // A read that opens the database warns where a lock or the audit stops the heal, and reads the file instead, as
+            // with `--no-db`: no merge to warn of then, and no database to mend (`br` asks both only `!ctx.no_db()`)
             if let Some(err) = doctordb::heal_refusal_at_start(name.as_str(), &target.jsonl_path) {
                 let mut said = b"warning: ".to_vec();
                 said.extend_from_slice(&err.message);
                 said.extend_from_slice(b". This read-only command reads issues.jsonl directly instead (as with --no-db).\n");
                 let _ = io::stderr().write_all(&said);
+                line::read_as_no_db(line);
+                return Ok(None);
             }
         }
     }
@@ -467,9 +486,9 @@ fn startup_in(line: &Line, warns: bool, mends: bool, heals: bool, observes: bool
         }
     }
     if mends && store::needs_mend(name.as_str()) {
-        return Some(doctordb::canonical_db_path(name.as_str()).to_string_lossy().into_owned());
+        return Ok(Some(doctordb::canonical_db_path(name.as_str()).to_string_lossy().into_owned()));
     }
-    None
+    Ok(None)
 }
 
 /// Whether `line` is a `sync` that is read only by its options, and that `br`'s start doesn't let heal an older schema:
@@ -1823,7 +1842,12 @@ pub(crate) fn finished_db(
             if !write::takes_file(&mut opened.locks, it.lock_timeout.unwrap_or(30000)) {
                 return fail(LOCKED, 7);
             }
-            let _ = io::stderr().write_all(b"Warning: AUTO_FLUSH_FAILED: database index is damaged; skipped JSONL export\n");
+            match setup::database_name().and_then(|n| store::auto_flush_index_err(n.as_str())) {
+                Some(msg) => say_flush_failed(it, opened.jsonl.as_str(), Some(brerror::database(msg.as_bytes()))),
+                None => {
+                    let _ = io::stderr().write_all(b"Warning: AUTO_FLUSH_FAILED: database index is damaged; skipped JSONL export\n");
+                }
+            }
         }
     } else if opened.plan.is_some() {
         let is_add_json = it.command == Some(Command::Add) && (it.json || it.toon);
@@ -3996,6 +4020,40 @@ fn stale_read_warning(it: &Asked, target: &dbpath::Target) -> Option<String> {
         }
     };
     Some(format!("warning: {reason}. This read-only command reads issues.jsonl directly instead (as with --no-db).\n"))
+}
+
+/// `show`'s JSON from `dbmade::try_read_from_db`, with what the core's path gives its rows after them (`Command::Show` in
+/// `run`): the external projects, the workflow's order for the rollup, and the inherited context with its cycle warnings, of
+/// the file's issues. Err with the status where the policy can't be read, as there. 12-25: a real tracker that has two links of
+/// two types between one pair of issues, which the port reads from the database, lost all three where br said them (the
+/// inherited context of 10 issues, and the rollup of their epic).
+#[unconfined]
+#[partial]
+fn show_enriched_direct(it: &Asked, out: Vec<u8>, file: Option<&[u8]>, in_folder: bool) -> Result<Vec<u8>, u8> {
+    if !in_folder {
+        return Ok(out);
+    }
+    let pol = match setup::load_policy() {
+        Ok(p) => p,
+        Err(()) => return Err(doctordb::report_ruled_failure(false, RULED, it.err_json)),
+    };
+    let ext_projs = setup::external_projects();
+    let mut out = dbread::apply_external_projects_to_show_json(&out, &ext_projs);
+    out = dbread::apply_policy_rollup_to_show_json(&out, &pol.statuses);
+    if !setup::is_inherited_enabled() {
+        return Ok(out);
+    }
+    let text = file.unwrap_or(&[]);
+    let db_name = setup::database_name();
+    let prefix = setup::resolved_prefix(db_name.as_deref(), Some(text));
+    let ids = dbread::resolve_show_ids(&it.ids, text, false, false, &prefix);
+    if !it.quiet {
+        saidshow::say_inherit_cycles(&ids, text, false);
+    }
+    match beads_rattle::envkeys::show_json_with_inherited(&ids, text, &out) {
+        Ok(inherited) => Ok(inherited),
+        Err(_) => Ok(out),
+    }
 }
 
 #[unconfined]
@@ -6637,7 +6695,16 @@ pub(crate) fn query_source(it: &Asked, allow_unclosed_tomb: bool, list_only: boo
     if setup::is_ruled(false) {
         return Err(doctordb::report_ruled_failure(false, RULED, it.err_json));
     }
+    let shown_path = target.jsonl_path.to_string_lossy().into_owned();
     if no_db {
+        // `br`'s storage without a database reads the file before `query` refuses it, and the file's error comes first
+        // (`open_storage`, then `ensure_query_storage_available`; 12-25: afterdoc_q_v12_dup_jsonl_json, where the start's
+        // fallback had put `--no-db` on the line)
+        if let Ok(bytes) = fs::read(&target.jsonl_path) {
+            if let Some(jerr) = jsonlerr::diagnose_jsonl(&bytes, shown_path.as_str(), false) {
+                return Err(report_it(it, &jerr));
+            }
+        }
         return Err(report_it(
             it,
             &brerror::validation(
@@ -6646,7 +6713,6 @@ pub(crate) fn query_source(it: &Asked, allow_unclosed_tomb: bool, list_only: boo
             ),
         ));
     }
-    let shown_path = target.jsonl_path.to_string_lossy().into_owned();
     if store::is_shared() {
         let name = dbpath::db_name_of(&target).unwrap_or_else(|| "beads.db".to_string());
         return Err(doctordb::report_read_failure_ex(
@@ -7322,6 +7388,13 @@ where
                     it.limit.unwrap_or(0),
                     &it.ids,
                 ) {
+                    let direct = match direct {
+                        Ok(out) if command == Command::Show => match show_enriched_direct(&it, out, file.as_deref(), in_folder) {
+                            Ok(out) => Ok(out),
+                            Err(code) => return code,
+                        },
+                        other => other,
+                    };
                     return match direct {
                         Ok(_) if silent => 0,
                         Ok(out) if it.toon => {
