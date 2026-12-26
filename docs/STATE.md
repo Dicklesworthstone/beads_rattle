@@ -1,8 +1,44 @@
 # State of the port of beads_rattle
 
-Phase: join-89, at phase 4. Of 26,091 cases, 26,074 are answered as `br` answers them, 11 are refused as agreed (DISC-115 6,
-DISC-069 2, DISC-025 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Join 89 changes no code.
-It adds cases that decide what three wrong shells of S101 had passed (a skipped issue's gates, which needs a database whose gate has
+Phase: join-90, at phase 4. Of 26,107 cases, 26,090 are answered as `br` answers them, 11 are refused as agreed (DISC-115 6,
+DISC-069 2, DISC-025 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Join 90 is in S13.3.9.4:
+where a read-only command opens an older database whose heal `br`'s audit refuses, or fails at a table it can't open (a page of
+`issues` that is zeros, a table rooted on a page of the schema), `br` warns and reads `issues.jsonl` instead, and the port did that
+only where its reader of the whole database could read it, so it said the engine's error with status 2. Now it asks as `br` does,
+in `br`'s order: the header, the engine's own recovery of the WAL's index (which fails as a write says it, before any heal), the
+schema, then the tables. The 4 cases of the warnings gate that differed are the same now, and 12 cases more ask `ready`, `blocked`,
+`show`, `search`, `count` and `stats` there. Slice 82 has 4 cases more, of a flow mapping below a top-level key.
+
+Gates of join-90, on the build host, on the code of the commit that wrote these lines:
+
+```
+cases:               26107; 16 new: 4 of slice 82 (viol_spec_flow_below_then_top, viol_spec_close_flow_below, _strict,
+                     viol_spec_gate_list_flow_below) and 12 of the root's, db_{ready,blocked,show,search,count,stats}_aged_
+                     {damaged,schema_root_in_schema}
+check-spec:          ADMITTED, 154 modules, 17420 declarations, 0 refused
+build:               bazel build //...  exit 0
+conform (beads):     {"verdict": "FAIL", "passed": 26090, "refused_as_agreed": 11, "failed": 6, "unclear": 0, "pending": 0, "cases": 26107}
+conform (beads.o3):  the same
+the 6 that fail:     those of join-42 below
+errors:              legacy/errors_gate.py check: {"verdict": "PASS", "cases": 7770, "same": 7731, "differ": 39, "answered": 7730,
+                     "answered_differ": 0, "answered_not_captured": 0, "not_captured": 68}. The 39 of join-87. The one same that no
+                     list names, viol_spec_close_flow_below_strict, is listed for the next join
+warnings:            legacy/errors_gate.py check --warnings: {"verdict": "PASS", "cases": 18249, "same": 18249, "differ": 0,
+                     "answered": 18249, "answered_differ": 0, "answered_not_captured": 0, "not_captured": 9}: db_list_aged_damaged,
+                     _schema_root_in_schema and their _later, join-89's 4, are the same
+the varying cases:   68 errors and 9 warnings whose three runs of br differed, so that no gate compared them (not_captured).
+                     Compared with br's two answers on this code, what both hold as it is and each place where they differ as a gap:
+                     1 error fits, 22 have another status than br's, 45 lack the end of br's recovery message (DISC-115), and none
+                     of the 9 warnings fits: br's --verbose log (DISC-305, proposed). The next join compares them in the gate
+plant-bugs:          join-89's 44 bugs of S101 and S31.9 that join-88's runs left unsettled: those whose runs have ended are each
+                     CAUGHT, and the rest still run (the next commit has the result)
+ubs:                 the changed Python: slices/82-violations/cases.py 0 critical, 0 warnings; cases.py (alone, with
+                     UBS_MODULE_TIMEOUT=3000, as its scan takes some 15 minutes) 2 critical, 5 warnings, all there before this join
+                     (its 8 new lines call neither): the `exec` with which it runs each slice's cases.py, counted by two rules, and
+                     `json.loads` without a try on the lab's own files
+```
+
+Join-89's paragraph, as it was: join 89 adds cases that decide what three wrong shells of S101 had passed (a skipped issue's gates, which needs a database whose gate has
 a result for an issue that another blocks: the new kind `rich_held`; a same-status comment with a later issue that fails a gate, in
 either order), and it lists in the slices' errors.txt the 518 error cases that the port already answered as `br` does and that no list
 named, so that the errors gate fails where their words change. Before, it failed only on 7,210 of the 7,726 that were the same.

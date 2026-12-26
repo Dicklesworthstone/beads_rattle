@@ -5,6 +5,22 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Join 90: a read-only command on an older database it can't heal (2026-12-26)
+
+Conform 26,090 of 26,107 equal with 11 refused as agreed and the 6 of `config path`, the errors gate 7,731 of 7,770 the same with
+none answered otherwise, and the warnings gate all 18,249 the same.
+
+- S13.3.9.4: where `br` opens an older database at a read-only command and its audit refuses the heal, or fails at a table that it
+  can't open (a page of `issues` that is zeros, a table rooted on a page of the schema), it warns on standard error and reads
+  `issues.jsonl` instead (as with `--no-db`). The port did so only where its reader of the whole database could read it, and so said
+  the engine's error, with status 2. It asks as `br` does now, in `br`'s order: the header, the engine's own recovery of the WAL's
+  index (which comes before any heal, and fails as a write says it), the schema, the tables, and the audit. The 4 cases of `list`
+  that the warnings gate had found differ no more, and 12 cases more ask the other read-only commands there
+- Slice 82: 4 cases of a flow mapping below a top-level key in `policy.yaml` (`viol_spec_flow_below_then_top`, `close` with and
+  without `--strict`, `gate list`), which two wrong shells of S10.1 now expect
+- Five wrong shells of the new path, and `add_db_rich_held_missing` listed for the errors gate
+- DISC-305, proposed: `br`'s `--verbose` log on standard error, which differs in each run and which the port doesn't print
+
 ### Join 89: cases for three wrong shells, and the errors gate's lists (2026-12-26)
 
 Join-89 changes no code (its programs are join-88's, byte for byte): 16 cases more, conform 26,074 of 26,091 equal with 11 refused

@@ -2180,6 +2180,14 @@ for name, change in {"broken": {"issues.jsonl": "{\n"}, "no_file": {"issues.json
     thrice("db", f"aged_{name}", aged("settled", 12) | change, file=own)
 for name, change in IN_SCHEMA.items():
     thrice("db", f"aged_schema_{name}", SETTLED | {MAIN: patched(aged("settled", 12)[MAIN], change)}, file=own)
+# Other reads beside the two of these whose heal br's audit fails or refuses, a page of `issues` that is zeros and `labels` rooted on a
+# page of the schema: its start warns and reads the file for each command that opens the database, as for `list`, where the port's
+# reader of the whole database reads neither (12-26: the port had said nothing on `list`)
+for name, change in (("damaged", (4096, bytes(4096))), ("schema_root_in_schema", IN_SCHEMA["root_in_schema"])):
+    text = bundle(**(aged("settled", 12) | {MAIN: patched(aged("settled", 12)[MAIN], change)}))
+    for command, words in (("ready", ["--json", "ready"]), ("blocked", ["--json", "blocked"]), ("show", ["show", "a-1", "--json"]),
+                           ("search", ["search", "A", "--json"]), ("count", ["count", "--json"]), ("stats", ["stats", "--json"])):
+        case(f"db_{command}_aged_{name}", text, ["@bundle", *words])
 for kind in ("extended", "row_twice", "name_twice"):
     thrice("db", f"aged_{kind}", aged(kind, 12), file=own)
 for name, version in (("empty", 12), ("empty_0", 0), ("empty_19", 19)):  # one page, a leaf without a row: no table at all

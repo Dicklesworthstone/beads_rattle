@@ -305,6 +305,9 @@ _S82_SPEC = {
     "flow_below_name": _S82_G + "      {require_all: [ci_green]}\n",
     "flow_below_num": _S82_G + "      {require_all: [5]}\n",
     "flow_below_comment": _S82_G + "      {require_all: [ci_green]}  # c\n",
+    # and a fault after it, whose words the port's check of the lines finds only if it passes over the flow line, inner `: ` and all
+    # (shell_s101_flow_line_as_block_key survived the four above: `br` reads them, and the check is asked only where a reader refuses)
+    "flow_below_then_top": _S82_G + "      {require_all: [{min_reviewers: 2}]}\n" + "allow_bypass: maybe\n",
     "flow_top_line": "{workflow: {gates: {closed: {require_all: [ci_green]}}}}\n",
 }
 for _n, _p in _S82_SPEC.items():
@@ -313,6 +316,14 @@ _s82("spec_text", _S82_SPEC["min_quoted"], ["update", "a-1", "--title", "New tit
 _s82("spec_close", _S82_SPEC["num_item"], ["close", "a-1", "--json"])
 _s82("spec_gate_list", _S82_SPEC["min_quoted"], ["gate", "list", "a-1", "--json"])
 _s82("spec_gate_list_flow", _S82_SPEC["flow_second_unknown"], ["gate", "list", "a-1", "--json"])
+# what a flow map below its key requires, where a move or a list asks it: `update --title` moves no status, so the cases above read
+# the same if the line were the key `{require_all` (shell_s101_flow_indicator_key survived them)
+_s82("spec_close_flow_below", _S82_SPEC["flow_below_name"], ["close", "a-1", "--json"])
+# (a gate under a bare status doesn't stop `close`, even where strict: `br` closed a-1 there; under a move it does)
+_s82("spec_close_flow_below_strict", "workflow:\n  strict: true\n  gates:\n    \"open -> closed\":\n      {require_all: [ci_green]}\n",
+     ["close", "a-1", "--json"])
+_s82("spec_gate_list_flow_below", "workflow:\n  gates:\n    \"open -> closed\":\n      {require_all: [{min_reviewers: 2}]}\n",
+     ["gate", "list", "a-1", "--json"])
 
 # S101.11: the checks of `update.rs` come before storage's rules (its steps 1-3 before the policy's statuses and transitions, 4-11
 # before storage): a blocked issue to start, a parent that isn't there, a priority it can't read, before a violation, a comment of
