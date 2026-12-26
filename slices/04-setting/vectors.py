@@ -287,7 +287,8 @@ def equation(name, arguments, text, case, is_agreed_refusal):
         is_short = "--short" in words or "-s" in words
         if ("--check" in words or "-c" in words) and not is_short:
             return None
-        return f"version_page {str(is_short).lower()} {str(is_json).lower()} {str(is_quiet).lower()} ≡ {listed(out)}"
+        target = listed(b"x86_64-unknown-linux-gnu")  # The goldens are of `br` for Linux
+        return f"version_page {str(is_short).lower()} {str(is_json).lower()} {str(is_quiet).lower()} {target} ≡ {listed(out)}"
 
     # ---- info --whats-new / --thanks
     if words[0] == "info" and ("--whats-new" in words or "--thanks" in words):

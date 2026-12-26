@@ -147,14 +147,15 @@ def equation(name, arguments, text, case, is_agreed_refusal):
 
     # ---- S38.2: `version`, `info --whats-new/--thanks`, `config schema`
     if cmd == "version":
+        target = listed(b"x86_64-unknown-linux-gnu")  # The goldens are of `br` for Linux
         if "--short" in words:
-            return f"version_page true false {str(has_quiet).lower()} ≡ {listed(out)}"
+            return f"version_page true false {str(has_quiet).lower()} {target} ≡ {listed(out)}"
         if has_quiet and not has_json:
             return None
         if outer_toon:
-            return f"toon (version_page false true false) ≡ {listed(out)}"
+            return f"toon (version_page false true false {target}) ≡ {listed(out)}"
         if outer_json:
-            return f"version_page false true false ≡ {listed(out)}"
+            return f"version_page false true false {target} ≡ {listed(out)}"
         return None
 
     if cmd == "info" and ("--whats-new" in words or "--thanks" in words):

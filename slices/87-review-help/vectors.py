@@ -152,8 +152,9 @@ def equation(name, arguments, text, case, is_agreed_refusal):
             mode = "rich"
         else:
             mode = "plain"
+        target = listed(b"x86_64-unknown-linux-gnu")  # The goldens are of `br` for Linux
         if is_short:
-            return f"version_page true false {str(mode == 'quiet').lower()} ≡ {listed(out_lf)}"
+            return f"version_page true false {str(mode == 'quiet').lower()} {target} ≡ {listed(out_lf)}"
         if mode == "toon":
             return None  # TOON encoding checked by conform
         if mode == "rich":
@@ -161,10 +162,10 @@ def equation(name, arguments, text, case, is_agreed_refusal):
             return (
                 f"version_rich {str(color_on).lower()} 80 {listed(b'0.7.6')} {listed(b'release')} "
                 f"(Some {listed(b'ad4212f562ca59864946b8620c1361f0933ee4a8')}) (Some {listed(b'HEAD')}) "
-                f"(Some {listed(b'1.100.0-nightly')}) (Some {listed(b'x86_64-unknown-linux-gnu')}) "
+                f"(Some {listed(b'1.100.0-nightly')}) (Some {target}) "
                 f"[ {listed(b'self_update')} ] ≡ {listed(out_lf)}"
             )
-        return f"version_page false {str(mode == 'json').lower()} {str(mode == 'quiet').lower()} ≡ {listed(out_lf)}"
+        return f"version_page false {str(mode == 'json').lower()} {str(mode == 'quiet').lower()} {target} ≡ {listed(out_lf)}"
 
     # 2. Env substitution equations (exact byte-for-byte on templates <= 3500 B; resolve on larger templates).
     if name.startswith("revhelp_env_"):
