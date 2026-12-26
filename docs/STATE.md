@@ -37,6 +37,8 @@ random policies:     policy_diff.py, seed 861, on the same trial program: 2,000 
 random files:        on join-87's beads.o3, through legacy/oracle_port.py, the seeds of join-72: reads (343) 2,500, writes of all
                      kinds (342) 4,000, `update` of labels and checklists (341) 4,000, `dep add` (351) 3,000, `dep remove` (352)
                      1,500, `reopen` (353) 1,000: all PASS, 0 differ, 0 refused
+merged files:        merge_check.py on join-87's beads.o3, seeds 61 and 62, 500 pairs each: both PASS, no answer differs,
+                     could_answer empty; only the port refuses in 9 pairs (4 and 5), as on join-72 (DISC-022)
 real trackers:       the aged check (aged_check.py) on join-87's beads.o3: 129 trackers, 9,255 questions, 79 answered otherwise, as
                      on join-85: 77 on one tracker whose state `br`'s first read changes, which a port that writes no database
                      can't follow (PARITY.md, "Aged trackers"), all refused by the port; and 2 searches as text on another, whose
