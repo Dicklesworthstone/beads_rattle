@@ -1,7 +1,36 @@
 # State of the port of beads_rattle
 
-Phase: join-88, at phase 4. Of 26,075 cases, 26,058 are answered as `br` answers them, 11 are refused as agreed (DISC-115 6,
-DISC-069 2, DISC-025 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Join 88 is in slice 11
+Phase: join-89, at phase 4. Of 26,091 cases, 26,074 are answered as `br` answers them, 11 are refused as agreed (DISC-115 6,
+DISC-069 2, DISC-025 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Join 89 changes no code.
+It adds cases that decide what three wrong shells of S101 had passed (a skipped issue's gates, which needs a database whose gate has
+a result for an issue that another blocks: the new kind `rich_held`; a same-status comment with a later issue that fails a gate, in
+either order), and it lists in the slices' errors.txt the 518 error cases that the port already answered as `br` does and that no list
+named, so that the errors gate fails where their words change. Before, it failed only on 7,210 of the 7,726 that were the same.
+
+Gates of join-89, on the build host, on the code of the commit that wrote these lines:
+
+```
+cases:               26091; 16 new: 4 of slice 82 (viol_bypass_skip_held, _results, viol_comment_same_then_gate, _gate_then_same)
+                     and 12 that the root cases make of each kind of database, of the new kind rich_held
+check-spec:          ADMITTED, 154 modules, 17420 declarations, 0 refused
+build:               bazel build //...  exit 0; the programs are join-88's, byte for byte
+conform (beads):     {"verdict": "FAIL", "passed": 26074, "refused_as_agreed": 11, "failed": 6, "unclear": 0, "pending": 0, "cases": 26091}
+conform (beads.o3):  the same
+the 6 that fail:     those of join-42 below: the 3-byte user config is still in the build host's shared oracle home
+errors:              legacy/errors_gate.py check: {"verdict": "PASS", "cases": 7768, "same": 7729, "differ": 39, "answered": 7728,
+                     "answered_differ": 0, "answered_not_captured": 0, "not_captured": 68}. The 39 of join-87. Answered: 7,728 of the
+                     7,729 the same (join-88: 7,210 of 7,726); the one left, add_db_rich_held_missing, is listed for the next join
+warnings:            legacy/errors_gate.py check --warnings: {"verdict": "FAIL", "cases": 18235, "same": 18231, "differ": 4,
+                     "answered": 18235, "answered_differ": 4, "answered_not_captured": 0, "not_captured": 9}. The 4 of join-88
+plant-bugs:          see join-88's line; the 44 bugs of S101 and S31.9 that its runs left unsettled are planted again on this code,
+                     each part in a Bazel output base of its own (the next commit has the result)
+ubs:                 the changed Python, slices/82-violations/cases.py and legacy/databases/make.py: 1 critical, 1 warning, both
+                     in make.py and both there before this join: it runs `br`, the original that its command line names (a "command
+                     injection"), and it reads one of its own JSON files without a try
+databases.json:      make.py's new kind rich_held; the 193 kinds before it unchanged, byte for byte
+```
+
+Join-88's paragraph, as it was: join 88 is in slice 11
 (S31.9): what `create --file` says on standard error, in `br`'s order, where the port had said nothing on an answer: each item that
 it doesn't make and why, each label that it skips, each parent and dependency that Phase 2 can't wire (ambiguous, unresolved, the
 issue itself); and on a failure (status 5) its Phase 1 lines and the lookup's own error for an unresolved dependency, where the port

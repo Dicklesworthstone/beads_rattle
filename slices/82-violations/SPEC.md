@@ -28,8 +28,9 @@ guards (DISC-025).
 - **S101.4** `transition_comment`: the move's comment is there and not only white space. Else `... requires a new non-empty
   transition comment for ID`. The comment is `--transition-comment` of `update`, `close`, `defer`, `undefer` and `epic
   close-eligible`, and `Reopened: REASON` for `reopen --reason REASON`. A move to the status that the issue has is no move: nothing
-  of S101 is checked for it, and a comment that `update` gives it is refused in its turn, after the issues before it (`issue ID:
-  transition comments and workflow-policy bypasses cannot be attached to a same-status update`).
+  of S101 is checked for it, and a comment that `update` gives it is refused in its turn, after the issues before it and before
+  those after it, a gate that a later issue's move fails included (`issue ID: transition comments and workflow-policy bypasses
+  cannot be attached to a same-status update`).
   Cases: viol_comment_*
 - **S101.5** Under `strict`, with a gate whose key `from -> to` is the move but for case in ASCII: each gate that its `require_all`
   names, then each of `require_if` whose condition the issue meets as the change leaves it (a label of the issue but for case in

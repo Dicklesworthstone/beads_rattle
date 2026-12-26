@@ -5,6 +5,22 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Join 89: cases for three wrong shells, and the errors gate's lists (2026-12-26)
+
+Join-89 changes no code (its programs are join-88's, byte for byte): 16 cases more, conform 26,074 of 26,091 equal with 11 refused
+as agreed and the 6 of `config path`, the errors gate 7,729 of 7,768 the same with none answered otherwise, the warnings gate 18,231
+of 18,235 (the same 4).
+
+- The errors gate fails only on the cases that some slice's `errors.txt` names. 516 that the port answered as `br` does were in no
+  list, so a change of their words would have passed; with 2 new cases, 518 are listed now: 7,728 of the 7,729 the same. Among them
+  were the 16 cases of `update`'s order of checks, whose wrong shells had survived
+- `viol_bypass_skip_held`: `close --bypass-policy` of two issues where the second is skipped as blocked, with a gate result stored for
+  it, from a new kind of database, `rich_held` (make.py; the other 193 kinds unchanged): the case that the wrong shell
+  `shell_s101_bypass_names_skipped_issue` needed. `viol_bypass_skip_held_results`, the same with the results in `policy.yaml` alone,
+  doesn't reach the skip: `br` reads a-1 from the database, open and unblocked, and closes both
+- `viol_comment_same_then_gate` and `_gate_then_same`: a same-status update with a transition comment and a later issue that fails a
+  gate, in either order (S101.4: each is refused in its turn); `shell_s101_same_status_comment_let_through` expects the first now
+
 ### Join 88: what create --file says on standard error (2026-12-26)
 
 Join-88, slice 11 (18 cases more): the spec admitted, `bazel build //...` exit 0, conform 26,058 of 26,075 equal, 11 refused as

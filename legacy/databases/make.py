@@ -79,6 +79,7 @@ after `ready`, which fills its table of who waits:
     rich_turned_parents  only its two parents
     rich_elsewhere  rows in the tables that these commands don't read, about gates and capacities, and an event without an actor
     rich_config   a row more in `config`, which `br` doesn't look for
+    rich_held     a gate's result and its history for a-2, which a-1 blocks, so that `close` passes over it
     rich_policy   another reason in the row of `close_metadata`, which `br` writes to the file and prints nowhere
     rich_waits    another reason in the table of who waits, `blocked_issues_cache`, which `ready` and `blocked` read
     rich_waits_more   a row more in it, for an issue that waits for nothing
@@ -230,6 +231,10 @@ CHANGES_OF_RICH = {
         "insert or replace into child_counters values ('a-4', 1), ('a-3', 2)",
         "insert into events (issue_id, event_type, actor) values ('a-1', 'x', '')"),
     "rich_config": ("insert into config values ('x', '--')",),
+    # gate results for a-2, which a-1 blocks: `close` passes over a-2 before it weighs any gate (close.rs 1054), S101.7
+    "rich_held": ("insert into gate_results (issue_id, gate, provider) values ('a-2', 'x', 'p')",
+                  "insert into gate_result_history (id, issue_id, from_status, to_status, status_revision, gate, provider) values "
+                  "(3, 'a-2', 'open', 'closed', 1, 'x', 'p')"),
     "rich_policy": ("update close_metadata set bypass_reason = 'DB'",),
     "rich_waits": (WAITS,),
     "rich_waits_more": ("insert into blocked_issues_cache select 'a-4', blocked_by, blocked_at from blocked_issues_cache where issue_id = 'a-2'",),

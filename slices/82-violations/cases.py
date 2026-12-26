@@ -65,6 +65,9 @@ _s82("comment_same_status", _S82_COMMENT, ["update", "a-3", "--status", "deferre
 _s82("comment_same_then", _S82_COMMENT, ["update", "a-1", "a-3", "--status", "deferred", "--transition-comment", "Why", "--json"])
 _s82("comment_same_first", _S82_COMMENT, ["update", "a-3", "a-1", "--status", "deferred", "--transition-comment", "Why", "--json"])
 _s82("comment_blank_then_same", _S82_COMMENT, ["update", "a-1", "a-3", "--status", "deferred", "--transition-comment", " ", "--json"])
+# ... and before what a later issue's own move fails (a gate), or after it: only these tell its turn from storage's later check
+_s82("comment_same_then_gate", _S82_BOTH, ["update", "a-4", "a-1", "--status", "in_progress", "--transition-comment", "Go", "--json"])
+_s82("comment_gate_then_same", _S82_BOTH, ["update", "a-1", "a-4", "--status", "in_progress", "--transition-comment", "Go", "--json"])
 # several requirements, and several issues (the first that fails is said)
 _s82("two_fail", _S82_TWO, ["close", "a-5", "--reason", "Finished the work", "--json"])
 _s82("two_fail_text", _S82_TWO, ["close", "a-5", "--reason", "Finished the work"])
@@ -135,6 +138,16 @@ _s82("bypass_gate_and_reason", _S82_CLOSE_GATE + _S82_CLOSED_COMMENT, ["close", 
 _s82("bypass_two_one_met", _S82_AC, ["close", "a-4", "a-6", *_BYPASS])
 _s82("bypass_none_unmet", _S82_AC, ["close", "a-6", *_BYPASS])
 _s82("bypass_skip_blocked", _S82_CLOSED_COMMENT, ["close", "c-1", "c-5", *_BYPASS], _S82_SKIPS)
+# Beside a database (gate results for a-1) whose file says a-1 is in_progress and blocked, br reads the database, where a-1 is open
+# and blocked by nothing, and closes both (12-26). It was meant to show a skipped issue with gate results unweighed, which it
+# doesn't; viol_bypass_skip_held does, beside a database of its own
+_S82_SKIP_HELD = jsonl(issue("a-1", status="in_progress", dependencies=[dep("a-1", "a-9")]), issue("a-2"), issue("a-9"))
+case("viol_bypass_skip_held_results", stored("rich_elsewhere", _S82_SKIP_HELD, **{"policy.yaml": _S82_GATE_CLOSE}),
+     ["@bundle", "close", "a-2", "a-1", *_BYPASS])
+# The skipped issue's gates aren't weighed at all, even where the port couldn't weigh them: a-1 blocks a-2, whose result the
+# database holds; a-8, neither blocked nor a parent, closes with its gate named
+_S82_GATE_OPEN_CLOSE = "workflow:\n  strict: true\n  gates:\n    \"open -> closed\":\n      require_all: [x]\n"
+case("viol_bypass_skip_held", stored("rich_held", None, **{"policy.yaml": _S82_GATE_OPEN_CLOSE}), ["@bundle", "close", "a-8", "a-2", *_BYPASS])
 _s82("bypass_with_comment", _S82_CLOSED_COMMENT, ["close", "a-1", "--transition-comment", "Why", *_BYPASS])
 # White space beyond ASCII, which br's `trim_start`, `trim` and `char::is_whitespace` take as white: in close_policy's
 # require_acceptance_criteria_satisfied (close_policy.rs 2749-2905; before 12-25 the port's scan took ASCII alone) and in the
