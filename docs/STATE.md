@@ -1,6 +1,31 @@
 # State of the port of beads_rattle
 
-Phase: join-95, at phase 4. Of 26,127 cases, 26,110 are answered as `br` answers them, 11 are refused as agreed (DISC-115 6,
+Phase: join-96, at phase 4. Of 26,130 cases, 26,113 are answered as `br` answers them, 11 are refused as agreed, and the 6 of the
+build host's shared home fail as at join-42 (below). Join 96 adds 3 cases to slice 82, a later key line of a map that is a flow
+collection (`[a]: x`, `{a}: x`), for the wrong shell that survived join-95 (below). `br` refuses each with serde's words, and the
+port as a policy that it doesn't follow (DISC-025).
+
+Gates of join-96, on the build host, on the code of the commit that wrote these lines:
+
+```
+cases:               26130; 3 new
+check-spec:          ADMITTED, 154 modules, 17651 declarations, 0 refused (the 3 have no equation: the shell decides them)
+build:               bazel build //...  exit 0; tool/beads and tool/beads.o3 are join-91's bytes
+conform (beads):     {"verdict": "FAIL", "passed": 26113, "refused_as_agreed": 11, "failed": 6, "unclear": 0, "pending": 0, "cases": 26130}
+conform (beads.o3):  the same
+the 6 that fail:     those of join-42 below
+errors:              legacy/errors_gate.py check (this commit's): {"verdict": "PASS", "cases": 7784, "same": 7740, "differ": 44,
+                     "answered": 7740, "answered_differ": 0, "answered_not_captured": 0, "not_captured": 68, "varying": 68,
+                     "varying_fit": 16}. The 44: join-95's 41 and the 3 new ones
+warnings:            legacy/errors_gate.py check --warnings (this commit's): {"verdict": "PASS", "cases": 18258, "same": 18258,
+                     "differ": 0, "answered": 18258, "answered_differ": 0, "answered_not_captured": 0, "not_captured": 9, "varying": 9,
+                     "varying_fit": 0}
+plant-bugs:          shell_s101_flow_indicator_key with its expect viol_spec_close_flow_key_seq: SURVIVED (787 s), the unchanged copy
+                     passes. With a key `[a]` the port still refuses that policy; why is not yet known
+ubs:                 slices/82-violations/cases.py 0 critical, 0 warnings
+```
+
+Join-95's paragraph, as it was: of 26,127 cases, 26,110 are answered as `br` answers them, 11 are refused as agreed (DISC-115 6,
 DISC-069 2, DISC-025 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Joins 93 to 95 change no
 code: the programs are join-91's, to the byte. 231 more goldens are equations of the spec: 215 that the lists of four slices had
 left to the running program, though their generators could model them, and 16 of 20 new cases. The wrong specs are aimed at

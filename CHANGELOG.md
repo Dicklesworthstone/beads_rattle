@@ -5,6 +5,16 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Join 96: three cases of a key that is a flow collection (2026-12-26)
+
+Conform 26,113 of 26,130 equal with 11 refused as agreed and the 6 of `config path`, the errors gate 7,740 of 7,784 the same with
+none answered otherwise, and the warnings gate all 18,258 the same. The programs are join-91's, to the byte.
+
+- Slice 82: `viol_spec_close_flow_key_top_seq`, `_seq` and `_map`, a later key line of a map that is a flow collection (`[a]: x`,
+  `{a}: x`), which `br` refuses with serde's `expected field identifier`, and the port as a policy that it doesn't follow (DISC-025).
+  They are for `shell_s101_flow_indicator_key`, which survived the flow maps below a key: those are read whole as a value, and never
+  come to the key's reader. Planted on join 96, it survived these too
+
 ### Joins 93 to 95: 231 more goldens as equations, and every wrong spec planted again (2026-12-26)
 
 Conform 26,110 of 26,127 equal with 11 refused as agreed and the 6 of `config path`, the errors gate 7,740 of 7,781 the same with
