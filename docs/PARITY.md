@@ -74,10 +74,16 @@ differ. What still differs is listed in STATE.md, each with why.
 just made: 11,010 questions on such copies, none answered wrong. Copied with the database that `br` had left beside each, of every
 age, the same trackers gave 579 answers that differ of 9,248 questions (JSON and text): what an older `br` wrote, a date of SQLite's
 `CURRENT_TIMESTAMP`, a WAL to recover, an older schema with its audit. Joins 79 to 81 answer most of them (STATE.md has the
-counts after each). On join-85's code, 79 of 9,255 differ: 77 on the one tracker that the port refuses whole, and 2 searches as
-text on another, whose JSON the DISC-017 check couldn't compare. Join-84's 236 were on 3 trackers; two of them were older schemas
+counts after each). On join-87's program, as on join-85's code, 79 of 9,255 differ: 77 on one tracker that the port refuses whole,
+and 2 searches as text on another, whose JSON the DISC-017 check couldn't compare. On that one tracker `br`'s first read changes
+what its later reads meet. The first fails (`Validation failed: jsonl import: orphaned rows in export_hashes.issue_id`, its check of
+foreign keys after it imports the file, which has issues that the database lacks), yet that import has landed, so each later read
+answers from it, with the file's answer (`count` gives what `--no-db` gives). Its WAL decides it: copied without `beads.db-wal`,
+`br` and the port answer alike, and stock SQLite reads the same rows with the WAL or without, and no orphan. The port writes no
+database (DISC-022), so its copy stays as it was, and it can't tell `br`'s first read from the later ones: it refuses each, where
+an answer would be wrong for the first. Join-84's 236 were on 3 trackers; two of them were older schemas
 that `br`'s reviewed migration refuses, where `br` audits the database against the file and reads it, and the port had refused
-them whole (join-85 answers them). 924 searches more are counted apart: `br`'s engine misses what its own query finds by SQLite
+them whole (join-85 answers them). 925 searches more are counted apart: `br`'s engine misses what its own query finds by SQLite
 on `br`'s copy (DISC-017). `aged_check.py` asks
 them: each program in its own copy of the tracker's `.beads`, the questions of `corpus_check.py` in the same order. The port's
 reader of `policy.yaml` was also compared with `br` on made-up policies in flow style (JSON-like, over several lines, with tabs and
