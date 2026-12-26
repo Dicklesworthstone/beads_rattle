@@ -1,7 +1,47 @@
 # State of the port of beads_rattle
 
-Phase: join-87, at phase 4. Of 26,057 cases, 26,040 are answered as `br` answers them, 11 are refused as agreed (DISC-115 6,
-DISC-069 2, DISC-025 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Join 87 is in slice 82
+Phase: join-88, at phase 4. Of 26,075 cases, 26,058 are answered as `br` answers them, 11 are refused as agreed (DISC-115 6,
+DISC-069 2, DISC-025 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Join 88 is in slice 11
+(S31.9): what `create --file` says on standard error, in `br`'s order, where the port had said nothing on an answer: each item that
+it doesn't make and why, each label that it skips, each parent and dependency that Phase 2 can't wire (ambiguous, unresolved, the
+issue itself); and on a failure (status 5) its Phase 1 lines and the lookup's own error for an unresolved dependency, where the port
+had said other words and a line that `br` never prints. The warnings gate's differences go from 9 to 4.
+
+Gates of join-88, on the build host, on the code of the commit that wrote these lines:
+
+```
+cases:               26075; 18 new, all of slice 11 (altered_create_file_*)
+check-spec:          ADMITTED, 154 modules, 17420 declarations, 0 refused
+build:               bazel build //...  exit 0
+conform (beads):     {"verdict": "FAIL", "passed": 26058, "refused_as_agreed": 11, "failed": 6, "unclear": 0, "pending": 0, "cases": 26075}
+conform (beads.o3):  the same
+the 6 that fail:     those of join-42 below: the 3-byte user config is still in the build host's shared oracle home
+agreed refusals:     11, those of join-85
+errors:              legacy/errors_gate.py check: {"verdict": "PASS", "cases": 7765, "same": 7726, "differ": 39, "answered": 7210,
+                     "answered_differ": 0, "answered_not_captured": 0, "not_captured": 68}. The 39 of join-87. Slice 47's errors.txt
+                     names 4 more of `create --file` (status 5), all the same. Of the 7,726 the same, 516 are in no errors.txt, so
+                     that a change of their words would pass: 16 of S101.11's order and 500 of 18 other slices (the review slices
+                     above all). The next join lists them
+warnings:            legacy/errors_gate.py check --warnings: {"verdict": "FAIL", "cases": 18222, "same": 18218, "differ": 4,
+                     "answered": 18222, "answered_differ": 4, "answered_not_captured": 0, "not_captured": 9}. The 4 heals of a
+                     damaged older schema (db_list_aged_damaged and _later, db_list_aged_schema_root_in_schema and _later); the 5 of
+                     `create --file` of join-87 are the same now
+plant-bugs:          wrong shells, each with the gates' check in a copy (bwrap hides the stray config from `config path`'s 6 cases;
+                     with --only, the warnings gate on the bug's case too). 15 of S31.9 and one of S101 aimed again, on join-88's
+                     code: 8 planted, all caught; the other 8 not: their part's unchanged copy failed, because it built in the same
+                     Bazel output base as another plant's copy at the same time (wrapped/bazel gives a copy one of four bases by the
+                     checksum of its path), and read that copy's program. 50 of S101 on join-87's code: 15 planted alone in their
+                     base, 11 caught, 4 survived: shell_s101_bypass_names_skipped_issue (a skipped issue's gates; its case,
+                     viol_bypass_skip_held, comes with the next join), shell_s101_flow_line_as_block_key,
+                     shell_s101_order_status_first and shell_s101_order_duplicate_after_rules (the order cases were in no errors.txt,
+                     above). The other 35 shared a base with another part, and count for nothing: they are planted again
+ubs:                 the changed Python: slices/11-change-options/cases.py 0 critical, 0 warnings
+probes:              on a trial program of join-88's code (the same .rt, specs and BUILD files): the 70 altered_create_file_ cases,
+                     br's standard error captured on each: warnings 52 of 52 the same, errors 18 of 18 (join-87's program: 34 of 51
+                     and 14 of 18); conform on join-87's cases 26,040 and 11 agreed, the 6 above; errors PASS, 7,722 of 7,761
+```
+
+Join-87's paragraph, as it was: join 87 is in slice 82
 (S101.10, S101.11): where `br`'s serde can't read `workflow.gates`, its words at the place where it puts them, where the port had
 refused; a flow map or list on the line below its key, which `br` reads, and where the port's check of the policy's lines had said
 an error of its own (a wrong answer since that check was written); and `update`'s own checks before the store's rules, in `br`'s

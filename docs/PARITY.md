@@ -1,10 +1,12 @@
 # Parity of beads_rattle
 
-Programs: `tool/beads` (SHA-256 `92f87cfb…8f4c`) and `tool/beads.o3` (`61313d4f…2e38`), built by `bazel build` from the tree of the
-commit that wrote this page (join-87). Both pass the same goldens, but for the 6 cases of `config path` that the build host's
-shared oracle home makes fail (docs/STATE.md); the errors and warnings gates run `beads.o3`. The random files ran on join-87's
-`beads.o3` with the seeds of join-72 (16,000 cases, none differs, none refused), and so did `merge_check.py` (1,000 pairs, none
-differs, 9 that only the port refuses, as on join-72's programs). `store_check.py` and `corpus_check.py` were not run again on them: they ran on the programs of 1d386a8
+Programs: `tool/beads` (SHA-256 `5cb3389f…3e6b`) and `tool/beads.o3` (`a7764e09…a89a`), built by `bazel build` from the tree of the
+commit that wrote this page (join-88). Both pass the same goldens, but for the 6 cases of `config path` that the build host's
+shared oracle home makes fail (docs/STATE.md); the errors and warnings gates run `beads.o3`. Join-88 changed only what `create
+--file` says on standard error, and the random files, `merge_check.py` and `db_after_check.py` ran on join-87's `beads.o3`: the
+random files with the seeds of join-72 (16,000 cases, none differs, none refused), `merge_check.py` 1,000 pairs (none differs, 9 that
+only the port refuses, as on join-72's programs), `db_after_check.py` all 15,661 writes of the cases (97 read otherwise after, all
+beside the database that only `br` writes, DISC-022). `store_check.py` and `corpus_check.py` were not run again on them: they ran on the programs of 1d386a8
 (`8d084bdc…98d1` and `3ae7e80b…57e8`) or before, as each line below says. Where a line says "before", it was a program before those.
 
 | Clause | Function | Evidence | Status |

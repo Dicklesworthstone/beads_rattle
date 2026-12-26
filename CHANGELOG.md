@@ -5,6 +5,21 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Join 88: what create --file says on standard error (2026-12-26)
+
+Join-88, slice 11 (18 cases more): the spec admitted, `bazel build //...` exit 0, conform 26,058 of 26,075 equal, 11 refused as
+agreed and the 6 of `config path` as before, the errors gate 7,726 of 7,765 the same with none answered otherwise (4 more of slice
+11 named in slice 47's errors.txt), the warnings gate 18,218 of 18,222 (the 4 heals of a damaged older schema; 9 at join-87).
+
+- `create --file` (S31.9) says on standard error what `br` says, in its order: in Phase 1, for each item in turn, why it isn't
+  made (an empty title, a parent it can't resolve, under `--dry-run` a parent made earlier in the file, a priority, a type, a title
+  too long) or each label of it that it skips, its own before those of `--labels`; then, but under `--dry-run`, each parent that it
+  defers and can't wire (ambiguous, unresolved, the issue itself), then each dependency (ambiguous, unresolved with the lookup's
+  own error, a title of several stored issues, the issue itself). On an answer the port had said none of these, and on a failure
+  (status 5) it had said other words, and a line about a dependency type that `br` never prints (a type it doesn't know makes the
+  whole text the id)
+- 15 wrong shells for these lines in shell-bugs.toml; 8 planted, all caught (docs/STATE.md)
+
 ### Join 87: br's words for gates it can't read, and update's order (2026-12-25)
 
 Join-87, slice 82 (95 cases more): the spec admitted, `bazel build //...` exit 0, conform 26,040 of 26,057 equal, 11 refused as
