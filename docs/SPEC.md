@@ -532,7 +532,11 @@ spec in AnTT has none of them, and only the goldens test them.
       that can't be read, a write fails, and `show` answers as in S13.3.9.4. Cases: add_db_old_*
     - **S13.3.9.4** A read but `show` answers from the file, whatever the tables hold: `br` makes the new database, or goes on without the
       old one. In the second case `show` prints other fields (DISC-015), so there the port refuses it. The same holds where `br` can't
-      put the old database away (S13.7.7). Cases: db_*_aged_*, db_*_old_*, setup_*_aged_recovery_*, setup_show_aged_*
+      put the old database away (S13.7.7). Where its audit refuses the heal, or fails at a table that it can't open, `br` says why on
+      standard error, `warning: WHY. This read-only command reads issues.jsonl directly instead (as with --no-db).`, WHY being the
+      audit's refusal or the engine's error for that table's page (`Database error: internal error: OpenRead failed: could not open
+      storage cursor on root page 2`): also where a table's root is a page of the schema, or a page of `issues` is zeros.
+      Cases: db_*_aged_*, db_*_old_*, setup_*_aged_recovery_*, setup_show_aged_*
     - **S13.3.9.5** Without a file `br` keeps a database below 13 that has issues, and a read without it finds none.
       Cases: db_list_aged_no_file, add_db_aged_no_file*, setup_show_aged_file_none, db_*_version_*_no_file
     - **S13.3.9.6** To put a new database in the place of one below 13, `br` needs the folder's lock and the database's, as a write does, a
