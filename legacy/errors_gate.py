@@ -16,6 +16,11 @@ check: runs the port on each case that has br's answer, and compares status, sta
 show: br's answer for case NAME, and with PORT the port's too, each as JSON.
 Both sides are compared with the tokens that a run makes of its own masked (MASKS): a hash of the run's folder, a process or thread id, the
 random part of a temporary name, the run's temporary folder where the oracle didn't put <folder>. No program could print those twice.
+A case whose runs varied is compared too, with the two answers of br's that the varying file keeps: each of the port's fields has to fit
+both, the tokens that they share as they are and each run of tokens that differs between them as a gap (12-26: of 68 such errors, which
+no gate had compared, the port's fit 1). It counts in "varying" and "varying_fit", and fails the gate where a slice's errors.txt names
+the case, with --warnings too, and it doesn't fit ("FAIL NAME: ... vary"). With WHICH, each that doesn't fit and no list names is
+printed ("differs NAME: varies").
 
 --warnings (after the mode): the other cases instead, those whose golden ends with another status than 2 or 7, and of each run only its
   status and standard error, kept in warnings-goldens.json and warnings-varying.tsv (the same places). The goldens keep no standard
@@ -24,6 +29,7 @@ random part of a temporary name, the run's temporary folder where the oracle did
   --warnings every captured case has to be the same: check prints each that isn't ("differs NAME"), and fails.
 """
 import concurrent.futures
+import difflib
 import json
 import os
 import pathlib
@@ -119,13 +125,78 @@ for line in pathlib.Path("cases.tsv").read_text(encoding="utf-8").splitlines():
 places = [pathlib.Path(".")] + sorted(p.parent for p in pathlib.Path("slices").glob("*/errors-goldens.json"))
 if into not in places:
     places.append(into)
-known, unstable = {}, set()
+known, unstable, two = {}, set(), {}
 for place in places:
     g, v = place / f"{kind}-goldens.json", place / f"{kind}-varying.tsv"
     if g.exists():
         known.update(json.loads(g.read_text(encoding="utf-8")))
     if v.exists():
-        unstable |= {line.split("\t")[0] for line in v.read_text(encoding="utf-8").splitlines() if line.strip()}
+        for line in v.read_text(encoding="utf-8").splitlines():
+            cells = line.split("\t")
+            if line.strip():
+                unstable.add(cells[0])
+            if len(cells) == 3 and cells[1] != "no answer":
+                two[cells[0]] = (json.loads(cells[1]), json.loads(cells[2]))
+# a word of letters and digits is one token: two of br's hashes or random names share digits and letters by chance, and a template
+# that kept them would fit neither a third (12-26: syncr_mig_apply_wrong's two sha256 of 64 letters, where the port's words were br's)
+TOKEN = re.compile(r"[A-Za-z0-9]+|\s+|.", re.S)
+
+
+def shared(first, second):
+    """br's two answers FIRST and SECOND of a field as what both hold, in order, with None for each place where they differ: the lines
+    alike as they are, and in two runs of as many lines that differ, the tokens of each pair of lines alike as they are."""
+    parts = []
+
+    def put(text):
+        if text and parts and parts[-1] is not None:
+            parts[-1] += text
+        elif text:
+            parts.append(text)
+
+    def gap():
+        if not parts or parts[-1] is not None:
+            parts.append(None)
+
+    la, lb = first.splitlines(keepends=True), second.splitlines(keepends=True)
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, la, lb).get_opcodes():
+        if op == "equal":
+            put("".join(la[i1:i2]))
+        elif op == "replace" and i2 - i1 == j2 - j1:
+            for x, y in zip(la[i1:i2], lb[j1:j2]):
+                tx, ty = TOKEN.findall(x), TOKEN.findall(y)
+                for op_line, k1, k2, _, _ in difflib.SequenceMatcher(None, tx, ty, autojunk=False).get_opcodes():
+                    if op_line == "equal":
+                        put("".join(tx[k1:k2]))
+                    else:
+                        gap()
+        else:
+            gap()
+    return parts
+
+
+def fits(text, first, second):
+    """Whether TEXT fits both of br's answers FIRST and SECOND of a field, where its runs varied: what they share, in order, at the start
+    and the end where no difference stands there, and any text at each place where they differ (`shared`). No regular expression: on
+    a text of a megabyte with thousands of such places, one backtracks for hours."""
+    parts = shared(first, second)
+    if all(p is not None for p in parts):
+        return text == "".join(parts)
+    at, end = 0, len(text)
+    if parts[0] is not None:
+        if not text.startswith(parts[0]):
+            return False
+        at = len(parts[0])
+    if parts[-1] is not None:
+        if not text.endswith(parts[-1]) or end - len(parts[-1]) < at:
+            return False
+        end -= len(parts[-1])
+    for part in parts[1:-1]:
+        if part is not None:
+            found = text.find(part, at, end)
+            if found < 0:
+                return False
+            at = found + len(part)
+    return True
 
 
 def play(command, run_args, given):
@@ -142,7 +213,8 @@ def play(command, run_args, given):
 
 
 if mode == "show":
-    print(json.dumps({"br": known.get(shown_name, "no answer of br's captured"), "varies": shown_name in unstable}, indent=1))
+    print(json.dumps({"br": known.get(shown_name, two.get(shown_name, "no answer of br's captured")), "varies": shown_name in unstable},
+                     indent=1))
     if port and cases:
         print(json.dumps({"port": play(["--port", port], cases[0][1], cases[0][2])}, indent=1))
     sys.exit(0)
@@ -184,6 +256,7 @@ if mode == "capture":
 answered = set()
 for listed in sorted(pathlib.Path("slices").glob("*/errors.txt")):
     answered |= {line.strip() for line in listed.read_text(encoding="utf-8").splitlines() if line.strip() and not line.startswith("#")}
+listed = set(answered)  # a varying case fails the gate only where a list names it, with --warnings too
 if warnings:
     answered = {c[0] for c in cases}  # with --warnings, every case
 todo = [c for c in cases if c[0] in known]
@@ -195,6 +268,20 @@ def compare(case):
     return name, play(["--port", port], run_args, given) == known[name]
 
 
+def compare_varying(case):
+    name, run_args, given = case
+    got = play(["--port", port], run_args, given)
+    first, second = two[name]
+    for key, value in first.items():
+        other = second.get(key)
+        if isinstance(value, str) and isinstance(other, str):
+            if not isinstance(got.get(key), str) or not fits(got[key], value, other):
+                return name, False
+        elif got.get(key) not in (value, other):
+            return name, False
+    return name, True
+
+
 same = 0
 answered_differ, open_differ = [], []
 with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
@@ -204,12 +291,24 @@ with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
             answered_differ.append(name)
         elif not ok:
             open_differ.append(name)
+varying = [c for c in cases if c[0] in two and c[0] not in known]
+varying_fit = 0
+varying_differ, varying_open = [], []
+with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+    for name, ok in pool.map(compare_varying, varying):
+        varying_fit += ok
+        if name in listed and not ok:
+            varying_differ.append(name)
+        elif not ok:
+            varying_open.append(name)
 if prefixes or named:
     # A slice's own selection: the cases still to do, the first 30 by name
     for name in sorted(open_differ)[:30]:
         print(f"differs {name}")
     if len(open_differ) > 30:
         print(f"... and {len(open_differ) - 30} more that differ")
+    for name in sorted(varying_open)[:30]:
+        print(f"differs {name}: varies, and doesn't fit br's two answers")
 for name in sorted(answered_differ):
     if warnings:
         print(f"differs {name}: the port's status or standard error differs from br's (show {name} PORT --warnings)")
@@ -219,9 +318,15 @@ if warnings:
     missing = []  # a case whose runs varied, or that has no capture yet, is counted in not_captured
 for name in missing:
     print(f"FAIL {name}: answered in an errors.txt, and no answer of br's is captured for it (run capture first)")
+for name in sorted(varying_differ):
+    if warnings:
+        print(f"differs {name}: its runs of br vary, and the port's status or standard error doesn't fit their two (show {name} PORT --warnings)")
+    else:
+        print(f"FAIL {name}: answered in an errors.txt, and its runs of br vary, and the port's answer doesn't fit their two (show {name} PORT)")
 listed_here = sum(1 for c in todo if c[0] in answered)
-verdict = "PASS" if not answered_differ and not missing else "FAIL"
+verdict = "PASS" if not answered_differ and not missing and not varying_differ else "FAIL"
 print(json.dumps({"verdict": verdict, "cases": len(todo), "same": same, "differ": len(todo) - same, "answered": listed_here,
                   "answered_differ": len(answered_differ),
-                  "answered_not_captured": len(missing), "not_captured": len(cases) - len(todo)}))
+                  "answered_not_captured": len(missing), "not_captured": len(cases) - len(todo),
+                  "varying": len(varying), "varying_fit": varying_fit}))
 sys.exit(0 if verdict == "PASS" else 1)

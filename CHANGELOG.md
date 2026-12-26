@@ -5,6 +5,23 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Join 91: two error messages, and the errors gate's cases that vary (2026-12-26)
+
+Conform 26,090 of 26,107 equal with 11 refused as agreed and the 6 of `config path`, the errors gate 7,731 of 7,770 the same with
+none answered otherwise, and the warnings gate all 18,249 the same.
+
+- S54.1: where `doctor --selftest` can't make its throwaway folder (`--selftest-dir`, or the temporary folder without it: missing, a
+  file, a folder it can't write), the port says `br`'s error, `Validation failed: selftest: cannot create a throwaway workspace: …
+  at path "…"`, with status 4, and as JSON a `VALIDATION_FAILED` error. It said another error, with status 7. The clause said 7 too:
+  it had never been checked, because those cases vary (the folder's name is random)
+- S59.5: `sync --migrate-source-repo-path --apply` with a plan's token that doesn't match says `br`'s `Sync conflict: … plan
+  changed: expected GIVEN, current TOKEN` with status 6, and in JSON a `SYNC_CONFLICT` error
+- The errors gate (`legacy/errors_gate.py`) compares a case that varies between `br`'s own runs with the template of its
+  runs: a word of letters and digits is one token, so that two random hashes don't share single characters by chance. A case that
+  fits is named in a slice's `errors.txt`, and only a named one that doesn't fit fails. Before, these 68 cases were not compared at
+  all. Now 16 fit, and are named: the 12 of `--selftest`, the 2 above, and 2 more
+- 5 wrong shells for those two messages (`shell-bugs.toml`, 1,062 in all)
+
 ### Join 90: a read-only command on an older database it can't heal (2026-12-26)
 
 Conform 26,090 of 26,107 equal with 11 refused as agreed and the 6 of `config path`, the errors gate 7,731 of 7,770 the same with

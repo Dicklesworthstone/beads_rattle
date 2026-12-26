@@ -1,9 +1,11 @@
 # Parity of beads_rattle
 
-Programs: `tool/beads` (SHA-256 `251ffa94…fe50`) and `tool/beads.o3` (`52caac53…7891`), built by `bazel build` from the tree of the
-commit that wrote this page (join-90). Both pass the same goldens, but for the 6 cases
+Programs: `tool/beads` (SHA-256 `14c169ee…38a8`) and `tool/beads.o3` (`c34597a8…406e`), built by `bazel build` from the tree of the
+commit that wrote this page (join-91). Both pass the same goldens, but for the 6 cases
 of `config path` that the build host's shared oracle home makes fail (docs/STATE.md); the errors and warnings gates run `beads.o3`.
-Join-90 changed only where a read-only command on an older database warns and reads the file (S13.3.9.4), and join-88 only what
+Join-91 changed only two error messages, of `--selftest` where it can't make its throwaway folder (S54.1) and of `sync
+--migrate-source-repo-path --apply` with a plan's token that doesn't match (S59.5); join-90 only where a read-only command on an
+older database warns and reads the file (S13.3.9.4), and join-88 only what
 `create --file` says on standard error. The random files, `merge_check.py` and `db_after_check.py` ran on join-87's `beads.o3`: the
 random files with the seeds of join-72 (16,000 cases, none differs, none refused), `merge_check.py` 1,000 pairs (none differs, 9 that
 only the port refuses, as on join-72's programs), `db_after_check.py` all 15,661 writes of the cases (97 read otherwise after, all

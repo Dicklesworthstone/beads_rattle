@@ -1,7 +1,39 @@
 # State of the port of beads_rattle
 
-Phase: join-90, at phase 4. Of 26,107 cases, 26,090 are answered as `br` answers them, 11 are refused as agreed (DISC-115 6,
-DISC-069 2, DISC-025 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Join 90 is in S13.3.9.4:
+Phase: join-91, at phase 4. Of 26,107 cases, 26,090 are answered as `br` answers them, 11 are refused as agreed (DISC-115 6,
+DISC-069 2, DISC-025 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Join 91 changes two
+error messages, and the errors gate. Where `doctor --selftest` can't make its throwaway folder (`--selftest-dir`, or the temporary
+folder: missing, a file, a folder it can't write), the port says `br`'s error with status 4, where it said another with 7 (S54.1, whose
+text said 7 as well); `sync --migrate-source-repo-path --apply` with a plan's token that doesn't match says `br`'s `Sync conflict`
+with status 6 (S59.5). Both are cases that vary between `br`'s runs (a random folder, a token of the file's time), which no gate had
+compared: `legacy/errors_gate.py` now compares each such case with the template of `br`'s runs, a word of letters and digits being
+one token, and fails where a case that a slice names doesn't fit.
+
+Gates of join-91, on the build host, on the code of the commit that wrote these lines:
+
+```
+cases:               26107; none new
+check-spec:          ADMITTED, 154 modules, 17420 declarations, 0 refused
+build:               bazel build //...  exit 0
+conform (beads):     {"verdict": "FAIL", "passed": 26090, "refused_as_agreed": 11, "failed": 6, "unclear": 0, "pending": 0, "cases": 26107}
+conform (beads.o3):  the same
+the 6 that fail:     those of join-42 below
+errors:              legacy/errors_gate.py check (this commit's): {"verdict": "PASS", "cases": 7770, "same": 7731, "differ": 39,
+                     "answered": 7731, "answered_differ": 0, "answered_not_captured": 0, "not_captured": 68, "varying": 68,
+                     "varying_fit": 16}. The 39 of join-87. The 16 that fit are named in the slices' errors.txt: the 12 of --selftest
+                     (rare_doc_selftest_*), syncr_mig_apply_wrong, _json, revsync_mig_apply_missing_jsonl, revshow_id_nodb_ambig. Of the
+                     other 52, 45 lack the end of br's recovery message (DISC-115), and 7 answer otherwise than br
+warnings:            legacy/errors_gate.py check --warnings (this commit's): {"verdict": "PASS", "cases": 18249, "same": 18249,
+                     "differ": 0, "answered": 18249, "answered_differ": 0, "answered_not_captured": 0, "not_captured": 9, "varying": 9,
+                     "varying_fit": 0}; none of the 9 that vary fits: br's --verbose log (DISC-305, proposed)
+plant-bugs:          join-89's 44 wrong shells of S101 and S31.9 that join-88's runs had left unsettled, on join-89's programs: 44
+                     CAUGHT, none survived, the unchanged copy passes (three parts of 15, 15 and 14). This join's 5 new ones, of S54.1
+                     and S59.5, are planted with the next join's: each is caught only where its case is compared, by the varying fit
+ubs:                 legacy/errors_gate.py 0 critical, 8 warnings: json.loads without a try, all on the gate's own files (join-90's
+                     copy has 6; the 2 new read errors-varying.tsv, which the gate's capture writes)
+```
+
+Join-90's paragraph, as it was: join 90 is in S13.3.9.4:
 where a read-only command opens an older database whose heal `br`'s audit refuses, or fails at a table it can't open (a page of
 `issues` that is zeros, a table rooted on a page of the schema), `br` warns and reads `issues.jsonl` instead, and the port did that
 only where its reader of the whole database could read it, so it said the engine's error with status 2. Now it asks as `br` does,
