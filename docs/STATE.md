@@ -34,6 +34,9 @@ probes:              on a trial program of join-87's code (the same .rt, specs a
                      map below its key. 20 pairs of an error of `update` and a violation (order_both.py): 20 the same, join-85 3 of 12
 random policies:     policy_diff.py, seed 861, on the same trial program: 2,000 cases, 1,995 the same, 0 refused, 0 answered otherwise;
                      the 5 others are partial closes, in which each program stores its own run's closed_at (PARITY.md)
+random files:        on join-87's beads.o3, through legacy/oracle_port.py, the seeds of join-72: reads (343) 2,500, writes of all
+                     kinds (342) 4,000, `update` of labels and checklists (341) 4,000, `dep add` (351) 3,000, `dep remove` (352)
+                     1,500, `reopen` (353) 1,000: all PASS, 0 differ, 0 refused
 real trackers:       the aged check (aged_check.py) on join-87's beads.o3: 129 trackers, 9,255 questions, 79 answered otherwise, as
                      on join-85: 77 on one tracker whose state `br`'s first read changes, which a port that writes no database
                      can't follow (PARITY.md, "Aged trackers"), all refused by the port; and 2 searches as text on another, whose
