@@ -5,6 +5,24 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Join 84: required fields and gates (2026-12-25)
+
+Join-84, slice 82 (81 cases): the spec admitted, `bazel build //...` exit 0, conform 25,908 of 25,924 equal, 10 refused as agreed
+(3 fewer, DISC-025) and the 6 of `config path` as before, the errors gate 7,612 of 7,647 the same with none answered otherwise, the
+warnings gate 18,181 of 18,190 (the 9 known).
+
+- `workflow.required_fields` (`acceptance_criteria`, `prerequisites_complete`, `transition_comment`) and the `gates` of a move under
+  `strict` (`require_all`, `require_if` by label and priority, `min_reviewers`), evaluated with `br`'s violations and their order,
+  where before the port refused every move that one of them guarded
+- `close --bypass-policy`: `policy_gates_fired` and `bypass_reason` as `br` writes them, for the moves that a rule guards
+- `close` passes over what it won't close (not found, closed, an epic with open children, blocked) before any rule: join-83 checked
+  the graph on every id, and the gates of `close_policy` did so since slice 22. The rules come before capacity, and the comment of a
+  move to the same status is checked where `br` checks it
+- `close_policy`'s unchecked acceptance criteria with all of Unicode's white space (`char::is_whitespace`), as `br` reads them
+- `policy_diff.py` widened (9 issues, gates, comments, two ids, `--force`, the fields of `update`): 1,988 of 2,000 the same on a
+  trial program of slice 82, none answered otherwise. On aged copies of the real trackers, 236 answers of 9,255 differ, all on the 3
+  that the port refuses whole; `aged_check.py` counts DISC-017's searches apart
+
 ### Joins 82 and 83: workflow transitions (2026-12-25)
 
 Join-83, slice 81 (144 cases): the spec admitted, `bazel build //...` exit 0, conform 25,824 of 25,843 equal, 13 refused as agreed

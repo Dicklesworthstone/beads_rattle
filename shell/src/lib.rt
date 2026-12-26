@@ -4415,14 +4415,21 @@ where
         if let Some(e) = setup::status_change_err(&pol, &opened.text, &resolved_ids, &to, kind.as_deref(), false) {
             return brerror::report(&e, err_json, false);
         }
-        // Then storage's gates and required fields, on a real move only (sqlite.rs 7477-7600), which the port refuses where they guard it
-        if setup::status_move_refused(&pol, &opened.text, &resolved_ids, &to, false) {
-            if let Some(ref st) = it.change.status {
-                if let Some(cap_err) = doctordb::diagnose_update_session_capacity_err(&it.ids, st, &opened.text) {
-                    return brerror::report(&cap_err, err_json, false);
-                }
-            }
-            return fail(RULED, 7);
+        // Then storage's check (S101, sqlite.rs 7471-7640), on a real move only, of each issue as the update leaves it: its acceptance
+        // criteria (given, or the checklist ticked), prerequisites, labels and priority. Before its capacity (sqlite.rs 7716): with
+        // the session's capacity exceeded too, br says the violation
+        let db = !opened.no_db;
+        let (comment, change) = (&it.change.comment, Some(&it.change));
+        let found = match setup::status_move_err(&pol, &opened.text, &resolved_ids, &to, kind.as_deref(), false, db, true, comment, change) {
+            Ok(None) => None,
+            Ok(Some(e)) => Some(Some(e)),
+            Err(()) => Some(None),
+        };
+        if let Some(found) = found {
+            return match found {
+                Some(e) => brerror::report(&e, err_json, false),
+                None => fail(RULED, 7),
+            };
         }
     }
     let old_statuses: std::collections::HashMap<Vec<u8>, Vec<u8>> = match beads_rattle::fast::read(&opened.text) {
@@ -4965,6 +4972,38 @@ where
     if let Some(code) = check_write_issues_seek(&it, &mut opened.locks, opened.jsonl.as_str(), &resolved_ids, err_json) {
         return code;
     }
+    let (waits, use_cache) = match &opened.plan {
+        Some(plan) => match &plan.active_waits {
+            Some(ws) => {
+                let mut out: Vec<Named> = Vec::new();
+                let mut valid = true;
+                for w in ws.iter() {
+                    if dbread::parse_wait_refs(&w.why).is_none() {
+                        valid = false;
+                        break;
+                    }
+                    out.push(Named { key: w.id.clone(), text: w.why.clone() });
+                }
+                if valid { (out, true) } else { (Vec::new(), false) }
+            }
+            None => (Vec::new(), false),
+        },
+        None => match &opened.locks.state {
+            Some(state) => {
+                let (ws, use_c) = store::cached_waits(state, it.no_import);
+                if use_c && ws.iter().any(|w| dbread::parse_wait_refs(&w.text).is_none()) {
+                    (Vec::new(), false)
+                } else {
+                    (ws, use_c)
+                }
+            }
+            None => (Vec::new(), false),
+        },
+    };
+    // S16.2: `br` checks the policy only of the issues that the close would close (`close.rs` 913-1028): found, not terminal,
+    // and unless forced neither a parent with an open child nor blocked. None where the file or an id says otherwise below
+    let targets: Option<Vec<Vec<u8>>> =
+        beads_rattle::edge_misc::close_targets(it.closing.force, &resolved_ids, &waits, use_cache, gate_text).ok();
     let mut bypass_gates: Option<Vec<Vec<Vec<u8>>>> = None;
     if let Ok(pol) = setup::load_policy() {
         if it.bypass && !pol.allow_bypass {
@@ -5003,9 +5042,10 @@ where
             let mut eval_ids: Vec<Vec<u8>> = Vec::new();
             let mut eval_positions: Vec<usize> = Vec::new();
             for (idx, id) in resolved_ids.iter().enumerate() {
-                let closable = match status_map.get(&lowered(id)) {
-                    Some(st) => !beads_rattle::issues::is_terminal(st),
-                    None => false,
+                let closable = match (&targets, status_map.get(&lowered(id))) {
+                    (Some(found), _) => found.iter().any(|t| is_same(t, id)),
+                    (None, Some(st)) => !beads_rattle::issues::is_terminal(st),
+                    (None, None) => false,
                 };
                 if closable {
                     eval_ids.push(id.clone());
@@ -5070,49 +5110,39 @@ where
                 bypass_gates = Some(gates_per_id);
             }
         }
-        // S100.1, S100.3: storage's check before it writes the closes (GitHub #399), which `--bypass-policy` skips
-        if !it.bypass {
-            if let Some(e) = setup::status_change_err(&pol, &opened.text, &resolved_ids, b"closed", None, true) {
-                return report_opened(&it, &opened, &e);
+        // S100.1, S100.3, S101: storage's check before it writes the closes (GitHub #399), for each issue its graph, then its required
+        // fields and gates. `--bypass-policy` skips it, and close.rs weighs the fields and gates itself, to name them in the close's
+        // record after the gates of close_policy (close.rs 171-200, 1119-1130)
+        let db = !opened.no_db;
+        if it.bypass {
+            if !pol.required_rules.is_empty() || (pol.strict && pol.has_workflow_gates) {
+                let Some(found) = targets.as_deref() else {
+                    return fail(RULED, 7);
+                };
+                let named = match setup::bypassed_gates(&pol, &opened.text, &resolved_ids, found, db, &it.closing.comment) {
+                    Ok(named) => named,
+                    Err(()) => return fail(RULED, 7),
+                };
+                if named.iter().any(|gs| !gs.is_empty()) {
+                    let mut all = bypass_gates.take().unwrap_or_else(|| vec![Vec::new(); resolved_ids.len()]);
+                    for (slot, gs) in all.iter_mut().zip(named.into_iter()) {
+                        slot.extend(gs);
+                    }
+                    bypass_gates = Some(all);
+                }
             }
-        }
-        // Then its gates and required fields: storage's check, or under `--bypass-policy` close.rs's own, which names them in the
-        // warning and the close's record (close.rs 171-200). The port refuses a close that they guard
-        if setup::status_move_refused(&pol, &opened.text, &resolved_ids, b"closed", true) {
-            return fail(RULED, 7);
+        } else {
+            let moving = targets.as_deref().unwrap_or(&resolved_ids);
+            match setup::status_move_err(&pol, &opened.text, moving, b"closed", None, true, db, true, &it.closing.comment, None) {
+                Ok(None) => {}
+                Ok(Some(e)) => return report_opened(&it, &opened, &e),
+                Err(()) => return fail(RULED, 7),
+            }
         }
     }
     let active_waits = match &opened.plan {
         Some(plan) => plan.active_waits.as_deref(),
         None => None,
-    };
-    let (waits, use_cache) = match &opened.plan {
-        Some(plan) => match &plan.active_waits {
-            Some(ws) => {
-                let mut out: Vec<Named> = Vec::new();
-                let mut valid = true;
-                for w in ws.iter() {
-                    if dbread::parse_wait_refs(&w.why).is_none() {
-                        valid = false;
-                        break;
-                    }
-                    out.push(Named { key: w.id.clone(), text: w.why.clone() });
-                }
-                if valid { (out, true) } else { (Vec::new(), false) }
-            }
-            None => (Vec::new(), false),
-        },
-        None => match &opened.locks.state {
-            Some(state) => {
-                let (ws, use_c) = store::cached_waits(state, it.no_import);
-                if use_c && ws.iter().any(|w| dbread::parse_wait_refs(&w.text).is_none()) {
-                    (Vec::new(), false)
-                } else {
-                    (ws, use_c)
-                }
-            }
-            None => (Vec::new(), false),
-        },
     };
     let unportable_active: &[(Vec<u8>, Vec<u8>, bool, Vec<Vec<u8>>)] = match &opened.plan {
         Some(plan) => plan.unportable_active.as_slice(),
@@ -5808,12 +5838,13 @@ where
         let states = setup::states_by_id(&opened.text);
         let ids: Vec<Vec<u8>> =
             ids.into_iter().filter(|id| states.get(id).map_or(true, |(from, _)| is_same(from, b"closed"))).collect();
-        if let Some(e) = setup::status_change_err(&pol, &opened.text, &ids, b"open", None, false) {
-            return brerror::report(&e, err_json, false);
-        }
-        // storage's gates and required fields, which the port refuses where they guard the move
-        if setup::status_move_refused(&pol, &opened.text, &ids, b"open", false) {
-            return fail(RULED, 7);
+        // S101: then for each issue its required fields and gates, with "Reopened: REASON" as the transition comment (reopen.rs 284)
+        let comment = it.closing.reason.as_ref().map(|r| [b"Reopened: ".as_slice(), r].concat());
+        let db = !opened.no_db;
+        match setup::status_move_err(&pol, &opened.text, &ids, b"open", None, false, db, true, &comment, None) {
+            Ok(None) => {}
+            Ok(Some(e)) => return brerror::report(&e, err_json, false),
+            Err(()) => return fail(RULED, 7),
         }
     }
     match reopen(&pfx_opt, &opened.clock, it.no_db, structured, &actor, &it.closing.reason, &it.ids, &opened.text) {

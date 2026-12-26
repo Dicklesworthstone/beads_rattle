@@ -1,0 +1,163 @@
+# S101: slice 82-violations: `workflow.required_fields` and `workflow.gates` of `.beads/policy.yaml`, which `br`'s store evaluates
+# for each real move of a status (`update`, also `--claim`, `close`, `reopen`, `defer`, `undefer`, `epic close-eligible`) on the
+# issue as the change leaves it, and its POLICY_VIOLATION where they aren't met. Before this slice the port refused every move that
+# they guard (DISC-025; 12-25: 38 of 4,000 random policies of policy_diff.py).
+
+_S82_ISSUES = jsonl(
+    issue("a-1"),
+    issue("a-2", status="closed", closed_at=T),
+    issue("a-3", status="deferred"),
+    issue("a-4", status="in_progress"),
+    issue("a-5", status="in_progress", acceptance_criteria="- [x] done\n- [ ] left one\n* [\t] also left  \n```\n- [ ] fenced\n```\n"),
+    issue("a-6", status="in_progress", acceptance_criteria="- [x] done\n"),
+    issue("a-7", prerequisites="- [x] one\n- [ ] two\n"),
+    issue("a-8", prerequisites="- [x] one\n", labels=["hot"], priority=1),
+    issue("a-9", acceptance_criteria="  \n"),
+    issue("a-10", acceptance_criteria="- [ ] one\n- [x] two\n"),
+)
+
+
+def _s82(name, policy, args, issues=_S82_ISSUES):
+    case("viol_" + name, bundle(**{"issues.jsonl": issues, "policy.yaml": policy}), ["@bundle", *args])
+
+
+_S82_AC = "workflow:\n  required_fields:\n    \"in_progress -> closed\": [acceptance_criteria]\n"
+_S82_ACP = "workflow:\n  required_fields:\n    closed: [acceptance_criteria_present]\n"
+_S82_PRE = "workflow:\n  required_fields:\n    in_progress: [prerequisites_complete]\n"
+_S82_COMMENT = "workflow:\n  required_fields:\n    deferred: [transition_comment]\n    \"closed -> open\": [transition_comment]\n"
+_S82_TWO = ("workflow:\n  required_fields:\n    closed: [transition_comment, acceptance_criteria]\n"
+            "    \"in_progress -> closed\": [acceptance_criteria_present, acceptance_criteria]\n")
+_S82_OPEN = "workflow:\n  required_fields:\n    \"Open -> In_Progress\": [prerequisites_complete]\n"
+_S82_GATE = ("workflow:\n  strict: true\n  gates:\n    \"open -> in_progress\":\n      require_all: [ci_green, {min_reviewers: 2}]\n"
+             "      require_if:\n        - {label: HOT, priority: [0, 1], gate: security_review}\n        - {priority: [3], gate: ci_green}\n")
+_S82_GATE_ZERO = "workflow:\n  strict: true\n  gates:\n    \"open -> in_progress\":\n      require_all: [{min_reviewers: 0}]\n"
+_S82_GATE_LOOSE = "workflow:\n  gates:\n    \"open -> in_progress\":\n      require_all: [ci_green]\n"
+_S82_BOTH = ("workflow:\n  strict: true\n  required_fields:\n    in_progress: [transition_comment]\n  gates:\n"
+             "    \"open -> in_progress\":\n      require_all: [ci_green]\n")
+
+# acceptance criteria: missing, unchecked (outside a fence, any bullet, a blank in the box), checked, after the change
+_s82("ac_missing", _S82_AC, ["close", "a-4", "--reason", "Finished the work", "--json"])
+_s82("ac_missing_text", _S82_AC, ["close", "a-4", "--reason", "Finished the work"])
+_s82("ac_unchecked", _S82_AC, ["close", "a-5", "--reason", "Finished the work", "--json"])
+_s82("ac_unchecked_text", _S82_AC, ["close", "a-5", "--reason", "Finished the work"])
+_s82("ac_checked", _S82_AC, ["close", "a-6", "--reason", "Finished the work", "--json"])
+_s82("ac_upd_given", _S82_AC, ["update", "a-4", "--status", "closed", "--acceptance-criteria", "- [x] all\n", "--json"])
+_s82("ac_upd_cleared", _S82_AC, ["update", "a-6", "--status", "closed", "--acceptance-criteria", "", "--json"])
+_s82("acp_unchecked_ok", _S82_ACP, ["close", "a-5", "--reason", "Finished the work", "--json"])
+_s82("acp_blank", _S82_ACP, ["close", "a-9", "--reason", "Finished the work", "--json"])
+_s82("acp_from_open", _S82_ACP, ["close", "a-1", "--reason", "Finished the work", "--json"])
+# prerequisites: unchecked, checked, none at all; the key's case
+_s82("pre_unchecked", _S82_PRE, ["update", "a-7", "--status", "in_progress", "--json"])
+_s82("pre_checked", _S82_PRE, ["update", "a-8", "--status", "in_progress", "--json"])
+_s82("pre_none", _S82_PRE, ["update", "a-1", "--claim", "--json"])
+_s82("pre_none_text", _S82_PRE, ["update", "a-1", "--claim"])
+_s82("pre_upd_given", _S82_PRE, ["update", "a-1", "--status", "in_progress", "--prerequisites", "- [x] ready\n", "--json"])
+_s82("pre_key_case", _S82_OPEN, ["update", "a-7", "--status", "IN_PROGRESS", "--json"])
+# transition comment: missing, given, blank; defer, reopen, undefer
+_s82("comment_defer_missing", _S82_COMMENT, ["defer", "a-1", "--json"])
+_s82("comment_defer_given", _S82_COMMENT, ["defer", "a-1", "--transition-comment", "Waiting on the vendor", "--json"])
+_s82("comment_upd_given", _S82_COMMENT, ["update", "a-1", "--status", "deferred", "--transition-comment", "Later", "--json"])
+_s82("comment_reopen_missing", _S82_COMMENT, ["reopen", "a-2", "--json"])
+_s82("comment_reopen_reason", _S82_COMMENT, ["reopen", "a-2", "--reason", "It came back", "--json"])
+_s82("comment_undefer_free", _S82_COMMENT, ["undefer", "a-3", "--json"])
+_s82("comment_same_status", _S82_COMMENT, ["update", "a-3", "--status", "deferred", "--json"])
+# a comment on an issue that the update doesn't move is refused in its turn: after the issues before it, before those after
+_s82("comment_same_then", _S82_COMMENT, ["update", "a-1", "a-3", "--status", "deferred", "--transition-comment", "Why", "--json"])
+_s82("comment_same_first", _S82_COMMENT, ["update", "a-3", "a-1", "--status", "deferred", "--transition-comment", "Why", "--json"])
+_s82("comment_blank_then_same", _S82_COMMENT, ["update", "a-1", "a-3", "--status", "deferred", "--transition-comment", " ", "--json"])
+# several requirements, and several issues (the first that fails is said)
+_s82("two_fail", _S82_TWO, ["close", "a-5", "--reason", "Finished the work", "--json"])
+_s82("two_fail_text", _S82_TWO, ["close", "a-5", "--reason", "Finished the work"])
+_s82("two_ids_second", _S82_AC, ["close", "a-6", "a-4", "--reason", "Finished the work", "--json"])
+_s82("two_ids_skip_closed", _S82_AC, ["close", "a-2", "a-6", "--reason", "Finished the work", "--json"])
+# gates under strict, with no result reported: named, min_reviewers, require_if by label and priority; not under strict
+_s82("gate_claim", _S82_GATE, ["update", "a-1", "--claim", "--json"])
+_s82("gate_claim_text", _S82_GATE, ["update", "a-1", "--claim"])
+_s82("gate_hot", _S82_GATE, ["update", "a-8", "--status", "in_progress", "--json"])
+_s82("gate_zero", _S82_GATE_ZERO, ["update", "a-1", "--status", "in_progress", "--json"])
+_s82("gate_loose", _S82_GATE_LOOSE, ["update", "a-1", "--status", "in_progress", "--json"])
+_s82("gate_other_move", _S82_GATE, ["update", "a-4", "--status", "open", "--json"])
+_s82("both_fail", _S82_BOTH, ["update", "a-1", "--status", "in_progress", "--json"])
+_s82("both_comment", _S82_BOTH, ["update", "a-1", "--status", "in_progress", "--transition-comment", "Starting", "--json"])
+# update leaves the issue as it changes it: criteria given or ticked, labels and priority that pick gates (`update --status closed`
+# above is refused before, for `br close`)
+_S82_AC_IP = "workflow:\n  required_fields:\n    in_progress: [acceptance_criteria]\n"
+_s82("ac_ip_given", _S82_AC_IP, ["update", "a-1", "--status", "in_progress", "--acceptance-criteria", "- [x] all\n", "--json"])
+_s82("ac_ip_given_open", _S82_AC_IP, ["update", "a-1", "--status", "in_progress", "--acceptance-criteria", "- [ ] one\n- [ ] two", "--json"])
+_s82("ac_ip_untouched", _S82_AC_IP, ["update", "a-10", "--status", "in_progress", "--json"])
+_s82("ac_ip_ticked", _S82_AC_IP, ["update", "a-10", "--status", "in_progress", "--check-acceptance", "1", "--json"])
+_s82("gate_label_prio", _S82_GATE, ["update", "a-1", "--status", "in_progress", "--add-label", "hot", "-p", "1", "--json"])
+_s82("gate_label_gone", _S82_GATE, ["update", "a-8", "--status", "in_progress", "--remove-label", "hot", "--json"])
+_s82("gate_prio_three", _S82_GATE, ["update", "a-1", "--status", "in_progress", "-p", "3", "--json"])
+# without the database (the others have the one that br makes from the file)
+_s82("ac_checked_nodb", _S82_AC, ["close", "a-6", "--reason", "Finished the work", "--json", "--no-db"])
+_s82("gate_claim_nodb", _S82_GATE, ["update", "a-1", "--claim", "--json", "--no-db"])
+# found by planted wrong specs: a comment of blanks; a fence that only its own mark closes; boxes without a blank after the bullet
+# or with no text (an issues list of its own, so that the bundle of the others stays as it was captured)
+_s82("comment_defer_blank", _S82_COMMENT, ["defer", "a-1", "--transition-comment", " \t ", "--json"])
+_S82_FENCES = jsonl(
+    issue("b-1", status="in_progress", acceptance_criteria="- [x] a\n```\n~~~\n- [ ] inside\n```\n"),
+    issue("b-2", status="in_progress", acceptance_criteria="-[ ]tight\n- [ ]\n+ [x] done\n"),
+)
+_s82("ac_fence_marks", _S82_AC, ["close", "b-1", "--reason", "Finished the work", "--json"], _S82_FENCES)
+_s82("ac_tight", _S82_AC, ["close", "b-2", "--reason", "Finished the work", "--json"], _S82_FENCES)
+# storage's check comes before the capacity of the session (sqlite.rs 7716): both fail, and br says the violation
+_S82_SESS = ("workflow:\n  statuses: [open, in_progress, closed, deferred]\n  required_fields:\n    in_progress: [transition_comment]\n"
+             "  capacity:\n    scopes:\n      session:\n        statuses:\n          in_progress:\n            hard: 1\n")
+_s82("order_capacity", _S82_SESS, ["@BR_SESSION=s1", "update", "a-1", "a-7", "--status", "in_progress", "--json"])
+# `close` passes over a blocked issue and a parent with an open child, unless --force, before any rule of the policy: close_policy's
+# gates, the graph, required_fields (close.rs 913-1028; 12-25: the port checked them, and refused for a rule what br passes over)
+_S82_SKIPS = jsonl(
+    issue("c-1", dependencies=[dep("c-1", "c-2")]),
+    issue("c-2"),
+    issue("c-3", issue_type="epic"),
+    issue("c-4", dependencies=[dep("c-4", "c-3", "parent-child")]),
+    issue("c-5"),
+)
+_S82_CLOSE_GATE = "close_policy:\n  require_close_reason:\n    enabled: true\n    min_length: 10\n"
+_S82_CLOSED_COMMENT = "workflow:\n  required_fields:\n    closed: [transition_comment]\n"
+_S82_NO_CLOSE = "workflow:\n  strict: true\n  transitions:\n    open: [in_progress]\n"
+_s82("skip_blocked_gate", _S82_CLOSE_GATE, ["close", "c-1", "--json"], _S82_SKIPS)
+_s82("skip_blocked_req", _S82_CLOSED_COMMENT, ["close", "c-1", "--reason", "Finished the work", "--json"], _S82_SKIPS)
+_s82("skip_blocked_graph", _S82_NO_CLOSE, ["close", "c-1", "--json"], _S82_SKIPS)
+_s82("skip_parent_req", _S82_CLOSED_COMMENT, ["close", "c-3", "--json"], _S82_SKIPS)
+_s82("skip_parent_gate", _S82_CLOSE_GATE, ["close", "c-3", "--json"], _S82_SKIPS)
+_s82("skip_blocked_then_free", _S82_CLOSED_COMMENT, ["close", "c-1", "c-5", "--json"], _S82_SKIPS)
+_s82("skip_blocked_forced", _S82_CLOSED_COMMENT, ["close", "c-1", "--force", "--json"], _S82_SKIPS)
+# `close --bypass-policy` closes past the fields and gates, and names them in the close's record after close_policy's gates
+# (close.rs 171-200, 1119-1130; before 12-25 the port refused such a close)
+_BYPASS = ["--bypass-policy", "--bypass-reason", "Ship it", "--json"]
+_S82_GATE_CLOSE = "workflow:\n  strict: true\n  gates:\n    \"in_progress -> closed\":\n      require_all: [ci_green, {min_reviewers: 1}]\n"
+_s82("bypass_req", _S82_AC, ["close", "a-4", *_BYPASS])
+_s82("bypass_req_nodb", _S82_AC, ["close", "a-4", "--no-db", *_BYPASS])
+_s82("bypass_gate", _S82_GATE_CLOSE, ["close", "a-4", *_BYPASS])
+_s82("bypass_gate_and_reason", _S82_CLOSE_GATE + _S82_CLOSED_COMMENT, ["close", "a-1", *_BYPASS])
+_s82("bypass_two_one_met", _S82_AC, ["close", "a-4", "a-6", *_BYPASS])
+_s82("bypass_none_unmet", _S82_AC, ["close", "a-6", *_BYPASS])
+_s82("bypass_skip_blocked", _S82_CLOSED_COMMENT, ["close", "c-1", "c-5", *_BYPASS], _S82_SKIPS)
+_s82("bypass_with_comment", _S82_CLOSED_COMMENT, ["close", "a-1", "--transition-comment", "Why", *_BYPASS])
+# White space beyond ASCII, which br's `trim_start`, `trim` and `char::is_whitespace` take as white: in close_policy's
+# require_acceptance_criteria_satisfied (close_policy.rs 2749-2905; before 12-25 the port's scan took ASCII alone) and in the
+# fields of S101
+_S82_WS = jsonl(
+    issue("w-1", acceptance_criteria="-\u00a0[ ] nbsp after the bullet\n"),
+    issue("w-2", acceptance_criteria="- [\u00a0] nbsp in the box\n"),
+    issue("w-3", acceptance_criteria="\u3000- [ ] ideographic indent\n"),
+    issue("w-4", description="\u00a0# Notes\n- [ ] not criteria\n"),
+    issue("w-5", acceptance_criteria="\u00a0```\n- [ ] fenced\n\u00a0```\n"),
+    issue("w-6", acceptance_criteria="- [x] done\u2003\n"),
+    issue("w-7", description="#\u00a0Acceptance Criteria\n- [x] a\n# Notes\n- [ ] b\n"),
+    issue("w-8", status="in_progress", acceptance_criteria="-\u2009[ ] thin space\n"),
+    # the same on a later line, where br's trim of the whole text doesn't reach
+    issue("w-9", acceptance_criteria="- [x] a\n\u3000- [ ] ideographic indent\n"),
+    issue("w-10", description="intro\n\u00a0# Notes\n- [ ] not criteria\n"),
+    issue("w-11", acceptance_criteria="- [x] a\n\u00a0```\n- [ ] fenced\n```\n"),
+    issue("w-12", description="# Notes\n- [x] n\n#\u00a0Acceptance Criteria\n- [ ] a\n"),
+)
+_S82_CPOL_AC = "close_policy:\n  require_acceptance_criteria_satisfied:\n    enabled: true\n"
+for _n in [*range(1, 8), *range(9, 13)]:
+    _s82(f"ws_cpol_{_n}", _S82_CPOL_AC, ["close", f"w-{_n}", "--json"], _S82_WS)
+_s82("ws_cpol_text", _S82_CPOL_AC, ["close", "w-1"], _S82_WS)
+_s82("ws_req_bullet", _S82_AC, ["close", "w-8", "--json"], _S82_WS)
+_s82("ws_req_inner", _S82_AC_IP, ["update", "w-2", "--status", "in_progress", "--json"], _S82_WS)
+_s82("ws_req_fence", _S82_AC_IP, ["update", "w-5", "--status", "in_progress", "--json"], _S82_WS)

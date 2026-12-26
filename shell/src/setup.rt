@@ -1564,9 +1564,9 @@ pub struct Policy {
     // A block of `workflow` that the port can't decide: `required_fields` that `br` may refuse as it loads (or written otherwise
     // than the port reads), or a gate's key outside ASCII. `update` and `close` refuse under it
     pub has_workflow_other: bool,
-    // The rules of `workflow.required_fields`, as written: each key and how many fields it names. A move that one of them, or a
-    // gate, guards is refused (`move_guarded`), since the port doesn't evaluate what they require
-    pub required_rules: Vec<(Vec<u8>, usize)>,
+    // The rules of `workflow.required_fields`, as written: each key and the fields it names, which a move that a rule guards has to
+    // have (S101, `status_move_err`)
+    pub required_rules: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
     // S100: `workflow.transitions` (its keys in byte order, a key written twice once with its later list), `class_transitions`, and
     // `entry_routes` as (label, to)
     pub transitions: Vec<beads_rattle::transitions::Edges>,
@@ -2844,15 +2844,16 @@ pub fn status_change_err(pol: &Policy, text: &[u8], ids: &[Vec<u8>], to: &[u8], 
     None
 }
 
-/// The rules of `workflow.required_fields`, each key with how many fields it names, where each rule is a list of `br`'s fields
+/// The rules of `workflow.required_fields`, each key with the fields it names, where each rule is a list of `br`'s fields
 /// (`TransitionRequiredField`, in snake case); None where `br` can't read one, and refuses the policy as it parses it.
 #[partial]
-fn required_rules_of(gm: &[(Vec<u8>, YamlVal)]) -> Option<Vec<(Vec<u8>, usize)>> {
+fn required_rules_of(gm: &[(Vec<u8>, YamlVal)]) -> Option<Vec<(Vec<u8>, Vec<Vec<u8>>)>> {
     let mut rules = Vec::new();
     for (key, value) in gm {
         let YamlVal::Seq(items) = value else {
             return None;
         };
+        let mut fields = Vec::new();
         for item in items {
             let YamlVal::Scalar(word) = item else {
                 return None;
@@ -2864,10 +2865,39 @@ fn required_rules_of(gm: &[(Vec<u8>, YamlVal)]) -> Option<Vec<(Vec<u8>, usize)>>
             if !known {
                 return None;
             }
+            fields.push(word.clone());
         }
-        rules.push((key.clone(), items.len()));
+        rules.push((key.clone(), fields));
     }
     Some(rules)
+}
+
+/// The rules of `workflow.required_fields` in the order of `br`'s map (keys in byte order, a key written twice once, with its later
+/// list), each split at its arrow (S101.1). The policy has loaded, so a key is `from -> to` with both sides, or a bare target.
+#[partial]
+fn field_rules(pol: &Policy) -> Vec<beads_rattle::setup_more::FieldRule> {
+    let mut rules: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
+    for (key, fields) in pol.required_rules.iter() {
+        match rules.iter().position(|(seen, _)| is_same(seen, key)) {
+            Some(at) => {
+                if let Some(slot) = rules.get_mut(at) {
+                    slot.1 = fields.clone();
+                }
+            }
+            None => rules.push((key.clone(), fields.clone())),
+        }
+    }
+    rules.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = Vec::new();
+    for (raw, fields) in rules {
+        let key = stripped(&raw);
+        let (from_status, to_status) = match split_transition_arrow(key) {
+            Some((from, to)) => (from, to),
+            None => (Vec::new(), key.to_vec()),
+        };
+        out.push(beads_rattle::setup_more::FieldRule { from_status, to_status, fields });
+    }
+    out
 }
 
 /// `validate_required_fields`, in `br`'s words: the rules in the order of its map (keys in byte order, a key written twice once,
@@ -2881,14 +2911,14 @@ fn required_rules_err(pol: &Policy) -> Result<(), Option<crate::brerror::BrError
     let enforced = pol.strict && !pol.statuses.is_empty();
     let allowed = pol.statuses.iter().map(|s| String::from_utf8_lossy(s).into_owned()).collect::<Vec<String>>().join(", ");
     let mut rules: Vec<(Vec<u8>, usize)> = Vec::new();
-    for (key, count) in pol.required_rules.iter() {
+    for (key, fields) in pol.required_rules.iter() {
         match rules.iter().position(|(seen, _)| is_same(seen, key)) {
             Some(at) => {
                 if let Some(slot) = rules.get_mut(at) {
-                    slot.1 = *count;
+                    slot.1 = fields.len();
                 }
             }
-            None => rules.push((key.clone(), *count)),
+            None => rules.push((key.clone(), fields.len())),
         }
     }
     rules.sort_by(|a, b| a.0.cmp(&b.0));
@@ -2940,54 +2970,302 @@ fn required_rules_err(pol: &Policy) -> Result<(), Option<crate::brerror::BrError
     Ok(())
 }
 
-/// Does a gate (`gate_rule_for`, under `strict` alone: `gates_enforced`) or a rule of `required_fields` (`required_fields_for`:
-/// `from -> to`, or the bare target) guard the move FROM -> TO, but for case in ASCII?
+/// Does the database, where the write uses one (DB), hold results of gates for issue ID, or can't the port tell? `br` weighs a gate
+/// against them, scoped to the issue's revision of its status (sqlite.rs 4623-4760), which the port doesn't (DISC-025). A tracker
+/// that `br` makes from its file has none, and the port refuses `gate report` (DISC-043).
+#[unconfined]
 #[partial]
-fn move_guarded(pol: &Policy, from: &[u8], to: &[u8]) -> bool {
-    let from = lowered(from);
-    let to = lowered(to);
-    if pol.strict {
-        for g in pol.workflow_gates.iter() {
-            if is_same(&lowered(&g.from_status), &from) && is_same(&lowered(&g.to_status), &to) {
-                return true;
-            }
-        }
+fn has_gate_results(db: bool, id: &[u8]) -> bool {
+    if !db {
+        return false;
     }
-    for (raw, _) in pol.required_rules.iter() {
-        let key = stripped(raw);
-        let hit = match split_transition_arrow(key) {
-            Some((f, t)) => is_same(&lowered(&f), &from) && is_same(&lowered(&t), &to),
-            None => is_same(&lowered(key), &to),
-        };
-        if hit {
-            return true;
-        }
+    let Some(name) = database_name() else {
+        return true;
+    };
+    if !crate::store::is_there(name.as_str()) {
+        return false;
     }
-    false
+    let Some(state) = crate::store::facts(name.as_str(), crate::store::Use::Read) else {
+        return true;
+    };
+    if state.is_replaced {
+        return true;
+    }
+    match crate::store::gate_rows(&state) {
+        Some((history, _)) => history.iter().any(|h| is_same(&h.issue_id, id)),
+        None => true,
+    }
 }
 
-/// Is a change of status to TO for one of IDS one that the port doesn't decide: a real move (to another status than the issue's,
-/// gathered as `status_change_err`) that a gate or a rule of `required_fields` guards, whose evaluation the port doesn't have
-/// (sqlite.rs 7535-7600), or any real move under `has_workflow_other`. The caller refuses.
+/// One of `br`'s `PolicyViolation`s: its gate, its message, and the object in compact form.
+#[unconfined]
 #[partial]
-pub fn status_move_refused(pol: &Policy, text: &[u8], ids: &[Vec<u8>], to: &[u8], skip_done: bool) -> bool {
+fn violation(gate: &[u8], message: Vec<u8>, detail: Vec<u8>) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    use crate::brerror::{jtext, object};
+    let json = object(&[("gate", &jtext(gate)), ("message", &jtext(&message)), ("detail", &detail)]);
+    (gate.to_vec(), message, json)
+}
+
+/// S101.2 to S101.4 in `br`'s words (`evaluate_transition_required_fields`, `evaluate_transition_prerequisites`).
+#[unconfined]
+#[partial]
+fn unmet_violation(id: &[u8], from: &[u8], to: &[u8], u: &beads_rattle::setup_more::Unmet) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    use crate::brerror::{jtext, jtexts, object};
+    let head = [b"transition '".as_slice(), from, b" -> ", to, b"' requires "].concat();
+    let open = u.unchecked.len().to_string().into_bytes();
+    let (j_id, j_from, j_to, j_field, j_reason) = (jtext(id), jtext(from), jtext(to), jtext(&u.field), jtext(&u.reason));
+    // a count's digits are its JSON number
+    let (j_total, j_open) = (u.total.to_string().into_bytes(), jtexts(&u.unchecked));
+    if is_same(&u.field, b"prerequisites_complete") {
+        let total = j_total.clone();
+        let message = [head.as_slice(), b"a non-empty completed prerequisite checklist for ", id, b"; ", &total, b" item(s), ", &open, b" unchecked"].concat();
+        let detail = object(&[("issue_id", &j_id), ("from", &j_from), ("to", &j_to), ("required_field", &j_field), ("reason", &j_reason), ("total", &j_total), ("unchecked", &j_open)]);
+        return violation(b"transition_prerequisites_incomplete", message, detail);
+    }
+    if is_same(&u.reason, b"unchecked") {
+        let message = [head.as_slice(), b"all acceptance criteria to be satisfied for ", id, b"; ", &open, b" unchecked item(s) remain"].concat();
+        let detail = object(&[("issue_id", &j_id), ("from", &j_from), ("to", &j_to), ("required_field", &j_field), ("reason", &j_reason), ("unchecked", &j_open)]);
+        return violation(b"transition_acceptance_criteria_unchecked", message, detail);
+    }
+    let detail = object(&[("issue_id", &j_id), ("from", &j_from), ("to", &j_to), ("required_field", &j_field), ("reason", &j_reason)]);
+    if is_same(&u.field, b"transition_comment") {
+        let message = [head.as_slice(), b"a new non-empty transition comment for ", id].concat();
+        return violation(b"transition_comment_missing", message, detail);
+    }
+    let message = [head.as_slice(), b"non-empty acceptance criteria for ", id].concat();
+    violation(b"transition_acceptance_criteria_missing", message, detail)
+}
+
+/// S101.5: the gates that guard the move and that no result has met (`evaluate_gates`, with no results): each named gate, and
+/// `min_reviewers` above 0.
+#[unconfined]
+#[partial]
+fn gate_violations(id: &[u8], from: &[u8], to: &[u8], specs: &[beads_rattle::gate::PolicyGateSpec]) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    use crate::brerror::{jlist, jnumber, jtext, object};
+    let head = [b"transition '".as_slice(), from, b"' -> '", to, b"' requires "].concat();
+    let (j_id, j_from, j_to, none) = (jtext(id), jtext(from), jtext(to), jlist(&[]));
+    let mut out = Vec::new();
+    for s in specs {
+        if s.is_min_rev {
+            if s.min_rev == 0 {
+                continue;
+            }
+            let n = s.min_rev.to_string().into_bytes();
+            let message = [head.as_slice(), b"at least ", &n, b" reviewer(s) to pass for ", id,
+                b", but only 0 distinct reviewer(s) have. Record a review with `br gate report ", id,
+                b" --gate min_reviewers --provider reviewer:<who> --status pass --to ", to, b"`."].concat();
+            let detail = object(&[("issue_id", &j_id), ("gate", &jtext(b"min_reviewers")), ("from", &j_from), ("to", &j_to),
+                ("required", &n), ("actual", &jnumber(0)), ("reviewers", &none)]);
+            out.push(violation(b"gate_min_reviewers", message, detail));
+        } else {
+            let message = [head.as_slice(), b"gate '", &s.name, b"' to pass for ", id,
+                b", but no provider has reported a pass. Record a result with `br gate report ", id, b" --gate ", &s.name,
+                b" --provider <name> --status pass --to ", to, b"`."].concat();
+            let detail = object(&[("issue_id", &j_id), ("gate", &jtext(&s.name)), ("from", &j_from), ("to", &j_to),
+                ("failing_providers", &none)]);
+            out.push(violation(&[b"gate_".as_slice(), &s.name].concat(), message, detail));
+        }
+    }
+    out
+}
+
+/// S101: `br`'s store before it writes a change of status to TO for each of IDS (sqlite.rs 7471-7640): the target under `strict`
+/// with `statuses` (S100.3), then for each issue that the change moves, in order, its move in the graph (S100.1), the fields that
+/// `workflow.required_fields` requires (S101.1 to S101.4), and under `strict` the gates that guard the move (S101.5), all of them
+/// as one POLICY_VIOLATION for the first issue that misses any. An issue already at TO is passed over, and where SKIP_DONE one
+/// that is closed or a tombstone. KIND is the type after the change, where one is given, COMMENT the transition comment, CHANGE
+/// for `update` what it leaves of each issue (its acceptance criteria, given or ticked, prerequisites, labels and priority), and
+/// DB whether the write may use a database. Without GRAPH only the fields and the gates: close.rs's own check under
+/// `--bypass-policy` (close.rs 171-200). Err(()) where the port doesn't decide: a block of `workflow` that it doesn't read
+/// (`has_workflow_other`), or a gate to weigh against results in the database. The caller refuses then.
+#[unconfined]
+#[partial]
+pub fn status_move_err(
+    pol: &Policy, text: &[u8], ids: &[Vec<u8>], to: &[u8], kind: Option<&[u8]>, skip_done: bool, db: bool, graph: bool,
+    comment: &Option<Vec<u8>>, change: Option<&beads_rattle::Change>,
+) -> Result<Option<crate::brerror::BrError>, ()> {
     let states = states_by_id(text);
     let to = br_status(to);
+    // each issue in order: (id, its status, its type after the change); one at TO moves nowhere
+    let mut asked: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
     for id in ids {
-        let Some((from, _)) = states.get(id) else {
+        let Some((from, ty)) = states.get(id) else {
             continue;
         };
         if skip_done && (is_same(from, b"closed") || is_same(from, b"tombstone")) {
             continue;
         }
-        if is_same(from, &to) {
-            continue;
-        }
-        if pol.has_workflow_other || move_guarded(pol, from, &to) {
-            return true;
+        asked.push((id.clone(), from.clone(), kind.map(|k| k.to_vec()).unwrap_or_else(|| ty.clone())));
+    }
+    if asked.is_empty() {
+        return Ok(None);
+    }
+    if graph {
+        if let Some(e) = crate::asking::validate_policy_status_err(pol, &to) {
+            return Ok(Some(e));
         }
     }
-    false
+    if asked.iter().all(|(_, from, _)| is_same(from, &to)) {
+        return Ok(None);
+    }
+    if pol.has_workflow_other {
+        return Err(());
+    }
+    let rules = field_rules(pol);
+    let gates = if pol.strict && pol.has_workflow_gates { load_gate_transitions()? } else { Vec::new() };
+    // the issues are read only for a move that a rule or a gate guards: a file that the port can't read, or a wisp, is no
+    // business of this check otherwise (12-25: reading them always refused the closes of wisps and of a damaged file)
+    let mut issues: Option<Vec<beads_rattle::Issue>> = None;
+    for (id, from, ty) in asked {
+        if is_same(&from, &to) {
+            // a comment that `update` gives an issue it doesn't move, in br's turn (sqlite.rs 7497-7510); the other commands pass
+            // such an issue over before, or drop the comment
+            if change.is_some() && comment.is_some() {
+                let reason = [b"issue ".as_slice(), &id,
+                    b": transition comments and workflow-policy bypasses cannot be attached to a same-status update"].concat();
+                return Ok(Some(crate::brerror::validation(b"status", &reason)));
+            }
+            continue;
+        }
+        let reason = beads_rattle::transitions::transition_refusal(
+            pol.strict,
+            &pol.transitions,
+            &pol.class_transitions,
+            &Some(from.clone()),
+            &to,
+            &Some(ty),
+        );
+        if let (Some(reason), true) = (reason, graph) {
+            return Ok(Some(crate::brerror::validation(b"status", &reason)));
+        }
+        if !is_guarded(&rules, &gates, &from, &to) {
+            continue;
+        }
+        if issues.is_none() {
+            issues = Some(beads_rattle::issues::kept(beads_rattle::issues::read(text).map_err(|_| ())?));
+        }
+        let Some(it) = issues.as_deref().unwrap_or(&[]).iter().find(|it| is_same(&it.id, &id)) else {
+            return Err(());
+        };
+        let (acceptance, prerequisites, labels, priority) = match change {
+            Some(c) => (
+                match c.texts.iter().find(|n| is_same(&n.key, b"acceptance_criteria")) {
+                    Some(n) => n.text.clone(),
+                    None if beads_rattle::update::is_ticked(c, &it.acceptance) => beads_rattle::update::ticked_text(c, &it.acceptance),
+                    None => it.acceptance.clone(),
+                },
+                match c.texts.iter().find(|n| is_same(&n.key, b"prerequisites")) {
+                    Some(n) => n.text.clone(),
+                    None => it.prerequisites.clone(),
+                },
+                beads_rattle::update::labels_after(c, &it.labels),
+                match &c.level {
+                    Some(level) => beads_rattle::update::level_named(level),
+                    None => it.priority,
+                },
+            ),
+            None => (it.acceptance.clone(), it.prerequisites.clone(), it.labels.clone(), it.priority),
+        };
+        let found = move_violations(&rules, &gates, db, &it.id, &from, &to, &acceptance, &prerequisites, &labels, priority, comment)?;
+        if found.is_empty() {
+            continue;
+        }
+        let summary = match found.as_slice() {
+            [(_, message, _)] => message.clone(),
+            _ => {
+                let mut s = format!("{} workflow requirement(s) failed:", found.len()).into_bytes();
+                for (_, message, _) in found.iter() {
+                    s.extend_from_slice(b"\n- ");
+                    s.extend_from_slice(message);
+                }
+                s
+            }
+        };
+        let list: Vec<Vec<u8>> = found.into_iter().map(|(_, _, json)| json).collect();
+        return Ok(Some(crate::brerror::policy_violation(&it.id, &summary, &crate::brerror::jlist(&list))));
+    }
+    Ok(None)
+}
+
+/// Does a rule of RULES require a field of the move FROM -> TO (S101.1), or a gate of GATES guard it (S101.5), but for case in ASCII?
+#[unconfined]
+#[partial]
+fn is_guarded(rules: &[beads_rattle::setup_more::FieldRule], gates: &[beads_rattle::gate::PolicyTrans], from: &[u8], to: &[u8]) -> bool {
+    !beads_rattle::setup_more::fields_for(rules, from, to).is_empty()
+        || gates.iter().any(|g| is_same(&lowered(&g.from_status), &lowered(from)) && is_same(&lowered(&g.to_status), &lowered(to)))
+}
+
+/// What the move FROM -> TO of issue ID misses, as (gate, message, object): the fields that RULES require of it (S101.1 to S101.4),
+/// then under `strict` the gates that guard it (S101.5), with the issue's values as the change leaves them. Err(()) where a gate
+/// would be weighed against results in the database (DISC-025).
+#[unconfined]
+#[partial]
+fn move_violations(
+    rules: &[beads_rattle::setup_more::FieldRule], gates: &[beads_rattle::gate::PolicyTrans], db: bool, id: &[u8], from: &[u8],
+    to: &[u8], acceptance: &[u8], prerequisites: &[u8], labels: &[Vec<u8>], priority: u64, comment: &Option<Vec<u8>>,
+) -> Result<Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>, ()> {
+    let mut found: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
+    for u in beads_rattle::setup_more::required_unmet(rules, from, to, acceptance, prerequisites, comment).iter() {
+        found.push(unmet_violation(id, from, to, u));
+    }
+    let guarded = gates.iter().any(|g| is_same(&lowered(&g.from_status), &lowered(from)) && is_same(&lowered(&g.to_status), &lowered(to)));
+    if guarded {
+        let specs = beads_rattle::gate::required_gates_for(from, to, labels, priority, gates);
+        let failing = gate_violations(id, from, to, &specs);
+        if !failing.is_empty() && has_gate_results(db, id) {
+            return Err(());
+        }
+        found.extend(failing);
+    }
+    Ok(found)
+}
+
+/// S101 under `close --bypass-policy`: for each of IDS, the gates of the fields and gates that its close misses, which `close.rs`
+/// weighs only to name them in the close's record (171-200), after those of `close_policy`; none for an issue that isn't one of
+/// TARGETS, which the close passes over (S16.2). COMMENT is the close's transition comment. Err(()) where the port doesn't decide.
+#[unconfined]
+#[partial]
+pub fn bypassed_gates(
+    pol: &Policy, text: &[u8], ids: &[Vec<u8>], targets: &[Vec<u8>], db: bool, comment: &Option<Vec<u8>>,
+) -> Result<Vec<Vec<Vec<u8>>>, ()> {
+    let states = states_by_id(text);
+    let to = b"closed".to_vec();
+    let closing: Vec<&Vec<u8>> = ids.iter().filter(|id| targets.iter().any(|t| is_same(t, id))).collect();
+    let mut out: Vec<Vec<Vec<u8>>> = Vec::new();
+    if closing.is_empty() {
+        for _ in ids {
+            out.push(Vec::new());
+        }
+        return Ok(out);
+    }
+    if pol.has_workflow_other {
+        return Err(());
+    }
+    let rules = field_rules(pol);
+    let gates = if pol.strict && pol.has_workflow_gates { load_gate_transitions()? } else { Vec::new() };
+    let mut issues: Option<Vec<beads_rattle::Issue>> = None;
+    for id in ids {
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        let from = match states.get(id) {
+            Some((from, _)) if closing.iter().any(|c| is_same(c, id)) && is_guarded(&rules, &gates, from, &to) => Some(from),
+            _ => None,
+        };
+        if let Some(from) = from {
+            if issues.is_none() {
+                issues = Some(beads_rattle::issues::kept(beads_rattle::issues::read(text).map_err(|_| ())?));
+            }
+            let Some(it) = issues.as_deref().unwrap_or(&[]).iter().find(|it| is_same(&it.id, id)) else {
+                return Err(());
+            };
+            let found = move_violations(&rules, &gates, db, &it.id, from, &to, &it.acceptance, &it.prerequisites, &it.labels,
+                it.priority, comment)?;
+            for (gate, _, _) in found {
+                names.push(gate);
+            }
+        }
+        out.push(names);
+    }
+    Ok(out)
 }
 
 /// What `br` says where it makes an issue of status TO (S100.2, S100.3): the status under `strict` with `statuses`, then the key

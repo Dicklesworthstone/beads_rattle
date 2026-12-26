@@ -1,5 +1,54 @@
 # State of the port of beads_rattle
 
+Phase: join-84, at phase 4. Of 25,924 cases, 25,908 are answered as `br` answers them, 10 are refused as agreed (DISC-115 6,
+DISC-069 2, DISC-025 1, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Join 84 is slice 82:
+the rules of `required_fields` and the `gates` of `workflow` in `.beads/policy.yaml`, evaluated at each guarded change of status as
+`br` evaluates them, with `br`'s violations, and `--bypass-policy` with the gates it names. Before, the port refused every move
+that one of them guarded.
+
+Gates of join-84, on the build host, on the code of the commit that wrote these lines:
+
+```
+cases:               25924; 81 new, all of slice 82
+check-spec:          ADMITTED, 154 modules, 17402 declarations, 0 refused
+build:               bazel build //...  exit 0
+conform (beads):     {"verdict": "FAIL", "passed": 25908, "refused_as_agreed": 10, "failed": 6, "unclear": 0, "pending": 0, "cases": 25924}
+conform (beads.o3):  the same
+the 6 that fail:     those of join-42 below: the 3-byte user config is still in the build host's shared oracle home
+agreed refusals:     10 (DISC-115 6, DISC-069 2, DISC-025 1, DISC-022 1)
+errors:              legacy/errors_gate.py check: {"verdict": "PASS", "cases": 7647, "same": 7612, "differ": 35, "answered": 7112,
+                     "answered_differ": 0, "answered_not_captured": 0, "not_captured": 68}. The 34 as at join-62, and
+                     trans_req_bad_field: a field that `br` can't read in `required_fields`, where `br`'s message names its line and
+                     column, and the port's reader of YAML keeps no positions. Slice 82's 49 named in its errors.txt are the same
+slice 82, stderr:    its 81 cases with standard error compared: 81 the same. Slice 81's 144: 143, all but trans_dupkey_upd (DISC-025)
+warnings:            legacy/errors_gate.py check --warnings: {"verdict": "FAIL", "cases": 18190, "same": 18181, "differ": 9,
+                     "answered": 18190, "answered_differ": 9, "answered_not_captured": 0, "not_captured": 9}. The 9 as at join-81
+plant-bugs:          slice 82's 17 wrong specs, all caught; none planted in its new code of the shell
+ubs:                 the changed Python: 2 critical (policy_diff.py runs the program named on its command line, without a shell),
+                     2 warnings (vectors.py reads its own JSON without a try). By design
+real trackers:       the aged check (aged_check.py) on a trial program with the code of join-84: 129 trackers, 9,255 questions,
+                     236 answered otherwise, all on the 3 trackers that the port refuses whole (83, 77, 76); 921 searches where
+                     `br`'s engine misses what its own query finds by SQLite (DISC-017), counted apart. Join-83's: 262 and 26
+```
+
+What slice 82 answers (docs/SPEC.md, S101): each rule of `required_fields` whose `from` and `to` match a move, with
+`acceptance_criteria`, `prerequisites` and `transition_comment` checked as `br` checks them, the change's own values before the
+issue's; each gate of a move under `strict` (`require_all`, then `require_if` by label and priority; a named gate needs a reported
+pass, `min_reviewers` its reviewers), in `br`'s order, with its words, and a refusal where the database holds results of gates
+for the issue, which the port doesn't weigh against the issue's revision (DISC-025); the violations together, as `br` prints
+them, and the issues that `close` passes over (not found, closed, an epic with open children, blocked) before the rules; the rules
+before capacity; the comment of a move to the same status; `--bypass-policy` with `policy_gates_fired` and `bypass_reason` as `br`
+writes them, only for the moves that a rule guards; and `close_policy`'s unchecked acceptance criteria with all of Unicode's white
+space (`char::is_whitespace`), where before only ASCII's.
+
+Found on the way, and mended: join-83's `close` checked the graph on every id, where `br` passes over those it doesn't close, and
+the gates of `close_policy` (slice 22) did too. `policy_diff.py` now makes 9 issues with acceptance criteria, prerequisites,
+labels and priorities, a blocked issue and an epic with a child, gates with `min_reviewers` and `require_if`, and commands with
+comments, two ids, `--force` and the fields of `update`: on a trial program of slice 82, 1,988 of 2,000 the same, none answered
+otherwise; 8 the port refuses, most a field that `br` can't read in `required_fields` (as above), and 4 that both refuse.
+
+The version before this one, kept as it was:
+
 Phase: join-83, at phase 4. Of 25,843 cases, 25,824 are answered as `br` answers them, 13 are refused as agreed (DISC-115 6,
 DISC-025 4, DISC-069 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Joins 82 and 83 are
 slice 81: `workflow.transitions`, `class_transitions`, `entry_routes` and `statuses` of `.beads/policy.yaml`, checked at every
