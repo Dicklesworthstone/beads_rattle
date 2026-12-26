@@ -2385,6 +2385,207 @@ pub(crate) fn check_v13_18_migration_refusal(db: &DoctorDb) -> Option<String> {
     None
 }
 
+/// The columns and their declared types that `br` expects of each core table of a reviewed source (`*_RUNTIME_COLUMNS` of
+/// `schema.rs`; `issues` without `prerequisites` below version 18, `attest_reviewed_source_core_tables`).
+const ISSUES_TYPES: &[(&str, &str)] = &[
+    ("id", "TEXT"), ("content_hash", "TEXT"), ("title", "TEXT"), ("description", "TEXT"), ("design", "TEXT"),
+    ("acceptance_criteria", "TEXT"), ("notes", "TEXT"), ("status", "TEXT"), ("priority", "INTEGER"), ("issue_type", "TEXT"),
+    ("assignee", "TEXT"), ("owner", "TEXT"), ("estimated_minutes", "INTEGER"), ("created_at", "DATETIME"), ("created_by", "TEXT"),
+    ("updated_at", "DATETIME"), ("closed_at", "DATETIME"), ("close_reason", "TEXT"), ("closed_by_session", "TEXT"),
+    ("due_at", "DATETIME"), ("defer_until", "DATETIME"), ("external_ref", "TEXT"), ("source_system", "TEXT"), ("source_repo", "TEXT"),
+    ("deleted_at", "DATETIME"), ("deleted_by", "TEXT"), ("delete_reason", "TEXT"), ("original_type", "TEXT"),
+    ("compaction_level", "INTEGER"), ("compacted_at", "DATETIME"), ("compacted_at_commit", "TEXT"), ("original_size", "INTEGER"),
+    ("sender", "TEXT"), ("ephemeral", "INTEGER"), ("pinned", "INTEGER"), ("is_template", "INTEGER"), ("source_repo_path", "TEXT"),
+    ("agent_context", "TEXT"), ("prerequisites", "TEXT"),
+];
+const DEPENDENCIES_TYPES: &[(&str, &str)] = &[
+    ("issue_id", "TEXT"), ("depends_on_id", "TEXT"), ("type", "TEXT"), ("created_at", "DATETIME"), ("created_by", "TEXT"),
+    ("metadata", "TEXT"), ("thread_id", "TEXT"),
+];
+const LABELS_TYPES: &[(&str, &str)] = &[("issue_id", "TEXT"), ("label", "TEXT")];
+const COMMENTS_TYPES: &[(&str, &str)] =
+    &[("id", "INTEGER"), ("issue_id", "TEXT"), ("author", "TEXT"), ("text", "TEXT"), ("created_at", "DATETIME")];
+const EVENTS_TYPES: &[(&str, &str)] = &[
+    ("id", "INTEGER"), ("issue_id", "TEXT"), ("event_type", "TEXT"), ("actor", "TEXT"), ("old_value", "TEXT"), ("new_value", "TEXT"),
+    ("comment", "TEXT"), ("created_at", "DATETIME"), ("agent_name", "TEXT"), ("harness", "TEXT"), ("model", "TEXT"),
+];
+const KEY_VALUE_TYPES: &[(&str, &str)] = &[("key", "TEXT"), ("value", "TEXT")];
+const DIRTY_ISSUES_TYPES: &[(&str, &str)] = &[("issue_id", "TEXT"), ("marked_at", "DATETIME")];
+const EXPORT_HASHES_TYPES: &[(&str, &str)] = &[("issue_id", "TEXT"), ("content_hash", "TEXT")];
+const BLOCKED_CACHE_TYPES: &[(&str, &str)] = &[("issue_id", "TEXT"), ("blocked_by", "TEXT"), ("blocked_at", "DATETIME")];
+const CHILD_COUNTERS_TYPES: &[(&str, &str)] = &[("parent_id", "TEXT"), ("last_child", "INTEGER")];
+
+#[unconfined]
+#[partial]
+fn core_types_of(table: &[u8], from_ver: u64) -> Option<&'static [(&'static str, &'static str)]> {
+    match table {
+        b"issues" if from_ver < 18 => ISSUES_TYPES.get(..ISSUES_TYPES.len().saturating_sub(1)),
+        b"issues" => Some(ISSUES_TYPES),
+        b"dependencies" => Some(DEPENDENCIES_TYPES),
+        b"labels" => Some(LABELS_TYPES),
+        b"comments" => Some(COMMENTS_TYPES),
+        b"events" => Some(EVENTS_TYPES),
+        b"config" | b"metadata" => Some(KEY_VALUE_TYPES),
+        b"dirty_issues" => Some(DIRTY_ISSUES_TYPES),
+        b"export_hashes" => Some(EXPORT_HASHES_TYPES),
+        b"blocked_issues_cache" => Some(BLOCKED_CACHE_TYPES),
+        b"child_counters" => Some(CHILD_COUNTERS_TYPES),
+        _ => None,
+    }
+}
+
+/// Whether a byte may be in a plain word of SQL: a letter, a digit or `_`.
+#[unconfined]
+#[partial]
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == 95
+}
+
+/// The word of SQL that starts at `at` after blanks, and where it ends; an empty word where none starts there.
+#[unconfined]
+#[partial]
+fn word_after(part: &[u8], at: usize) -> (Vec<u8>, usize) {
+    let mut i = at;
+    while i < part.len() && byte_at(part, i).is_ascii_whitespace() {
+        i = i.saturating_add(1);
+    }
+    let start = i;
+    while i < part.len() && is_word_byte(byte_at(part, i)) {
+        i = i.saturating_add(1);
+    }
+    (part.get(start..i).map(|w| w.to_vec()).unwrap_or_default(), i)
+}
+
+/// Whether a word begins a constraint of a column, where its declared type ends (SQLite's `ccons`).
+#[unconfined]
+#[partial]
+fn is_column_constraint_word(word: &[u8]) -> bool {
+    let up = word.to_ascii_uppercase();
+    matches!(
+        up.as_slice(),
+        b"CONSTRAINT" | b"PRIMARY" | b"NOT" | b"NULL" | b"UNIQUE" | b"CHECK" | b"DEFAULT" | b"COLLATE" | b"REFERENCES"
+            | b"GENERATED" | b"AS"
+    )
+}
+
+/// The columns of a `CREATE TABLE`, each with the type that it declares, as `PRAGMA table_xinfo` gives them, where the text is
+/// plain enough to be sure: each name a plain word, each type one plain word or none. None where it isn't: a comment, a quoted name,
+/// a type of several words or with a size. Quotes and brackets after the type (a `DEFAULT ''`, a `CHECK (...)`) are passed over.
+#[unconfined]
+#[partial]
+fn plain_column_types(sql: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    let open = sql.iter().position(|b| *b == 40)?;
+    let close = sql.iter().rposition(|b| *b == 41)?;
+    let body = sql.get(open.saturating_add(1)..close)?;
+    // the parts between the commas outside brackets and quotes
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    let mut part: Vec<u8> = Vec::new();
+    let mut depth = 0usize;
+    let mut quote = 0u8;
+    let mut i = 0usize;
+    while i < body.len() {
+        let b = byte_at(body, i);
+        i = i.saturating_add(1);
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+            part.push(b);
+            continue;
+        }
+        if (b == 45 && byte_at(body, i) == 45) || (b == 47 && byte_at(body, i) == 42) {
+            return None;
+        }
+        if b == 39 || b == 34 || b == 96 {
+            quote = b;
+        } else if b == 91 {
+            quote = 93;
+        } else if b == 40 {
+            depth = depth.saturating_add(1);
+        } else if b == 41 {
+            depth = depth.checked_sub(1)?;
+        } else if b == 44 && depth == 0 {
+            parts.push(part.clone());
+            part.clear();
+            continue;
+        }
+        part.push(b);
+    }
+    if quote != 0 || depth != 0 {
+        return None;
+    }
+    parts.push(part);
+    let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for part in &parts {
+        let (name, after_name) = word_after(part, 0);
+        if name.is_empty() {
+            return None;
+        }
+        let up = name.to_ascii_uppercase();
+        if matches!(up.as_slice(), b"PRIMARY" | b"FOREIGN" | b"UNIQUE" | b"CHECK" | b"CONSTRAINT") {
+            continue;
+        }
+        let (first, after_first) = word_after(part, after_name);
+        let kind = if first.is_empty() || is_column_constraint_word(&first) {
+            Vec::new()
+        } else {
+            first
+        };
+        let rest_at = if kind.is_empty() { after_name } else { after_first };
+        let mut j = rest_at;
+        while j < part.len() && byte_at(part, j).is_ascii_whitespace() {
+            j = j.saturating_add(1);
+        }
+        if j < part.len() {
+            // what follows has to begin a constraint: a type of two words, or with a size, isn't plain
+            let (next, _) = word_after(part, j);
+            if next.is_empty() || !is_column_constraint_word(&next) {
+                return None;
+            }
+        }
+        out.push((name, kind));
+    }
+    Some(out)
+}
+
+/// Whether `br`'s reviewed migration surely refuses this source (`attest_reviewed_source_core_tables`, schema.rs): a core table with
+/// a column that isn't among `br`'s, or whose declared type isn't the one that `br` expects but for case in ASCII. `br` then audits
+/// the database against the file (`heal_stale_schema`), and refuses the upgrade where an issue exists only in the database. Version
+/// 15 says nothing: `br` tries its legacy profile there. Nor does a table that this can't read plainly. 12-25: two aged trackers,
+/// of versions 13 and 16, whose `dependencies.created_at` is TEXT: `br` warned and read the file, and the port refused them whole.
+#[unconfined]
+#[partial]
+fn reviewed_source_surely_refused(db: &DoctorDb, from_ver: u64) -> bool {
+    if from_ver == 15 {
+        return false;
+    }
+    for entry in &db.schema_rows {
+        if entry.obj_type.as_slice() != b"table" {
+            continue;
+        }
+        let Some(expected) = core_types_of(entry.name.as_slice(), from_ver) else {
+            continue;
+        };
+        let Some(sql) = entry.sql.as_ref() else {
+            continue;
+        };
+        let Some(columns) = plain_column_types(sql) else {
+            continue;
+        };
+        for (name, kind) in &columns {
+            match expected.iter().find(|(n, _)| n.as_bytes() == name.as_slice()) {
+                None => return true,
+                Some((_, want)) => {
+                    if !want.as_bytes().eq_ignore_ascii_case(kind.as_slice()) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 enum AuditOutcome {
     Ready(HealAudit, Vec<DecodedIssue>),
     AuditErr(String),
@@ -2722,7 +2923,7 @@ pub fn check_automatic_stale_heal(db_path: &Path, jsonl_path: &Path) -> StaleHea
     if from_ver >= 19 {
         return StaleHealCheck::NotStaleOrUnreadable;
     }
-    if heal_is_reviewed(from_ver) && check_v13_18_migration_refusal(&db).is_none() {
+    if heal_is_reviewed(from_ver) && check_v13_18_migration_refusal(&db).is_none() && !reviewed_source_surely_refused(&db, from_ver) {
         return StaleHealCheck::MigratedInPlace;
     }
     let jsonl_bytes = if let Ok(jm) = fs::symlink_metadata(jsonl_path) {

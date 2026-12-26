@@ -1,5 +1,48 @@
 # State of the port of beads_rattle
 
+Phase: join-85, at phase 4. Of 25,962 cases, 25,945 are answered as `br` answers them, 11 are refused as agreed (DISC-115 6,
+DISC-069 2, DISC-025 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Join 85 is in slice 82
+(S101.9): where `br`'s serde can't read `workflow.required_fields`, its words, with the line and the column of the node that
+fails, where the port had refused in its own words. And a database of version 13 to 18 that `br`'s reviewed migration surely
+refuses: `br` audits it against the file and reads, where the port had refused the tracker whole (DISC-022).
+
+Gates of join-85, on the build host, on the code of the commit that wrote these lines:
+
+```
+cases:               25962; 38 new, all of slice 82
+check-spec:          ADMITTED, 154 modules, 17402 declarations, 0 refused
+build:               bazel build //...  exit 0
+conform (beads):     {"verdict": "FAIL", "passed": 25945, "refused_as_agreed": 11, "failed": 6, "unclear": 0, "pending": 0, "cases": 25962}
+conform (beads.o3):  the same
+the 6 that fail:     those of join-42 below: the 3-byte user config is still in the build host's shared oracle home
+agreed refusals:     11 (DISC-115 6, DISC-069 2, DISC-025 2, DISC-022 1). New: viol_field_int_key_good, a key that isn't text
+                     in `required_fields` (`1:`), which `br` keeps as "1" and the port's reader leaves out; the port refuses it,
+                     where before it passed over the rule (and wrote, where `br` failed, in viol_field_int_key)
+errors:              legacy/errors_gate.py check: {"verdict": "PASS", "cases": 7684, "same": 7648, "differ": 36, "answered": 7146,
+                     "answered_differ": 0, "answered_not_captured": 0, "not_captured": 68}. The 34 as at join-62, and two refusals of
+                     slice 82: viol_field_after_gates (a fault of `gates` above `required_fields`, S101.10) and viol_field_int_key.
+                     trans_req_bad_field is the same now; so are the 82 that slice 82's errors.txt names
+warnings:            legacy/errors_gate.py check --warnings: {"verdict": "FAIL", "cases": 18190, "same": 18181, "differ": 9,
+                     "answered": 18190, "answered_differ": 9, "answered_not_captured": 0, "not_captured": 9}. The 9 as at join-81
+plant-bugs:          slice 82's 17 wrong specs, all caught. 23 wrong shells for S101 and S101.9 are in shell-bugs.toml, not yet
+                     planted: the check of a wrong shell needs an unchanged copy that passes all cases, and the 6 above fail
+ubs:                 the changed Python (slices/82-violations/cases.py): 0 critical, 0 warnings
+real trackers:       the aged check (aged_check.py) on a trial program with join-85's reviewed migration (not S101.9's words): 129
+                     trackers, 9,255 questions, 79 answered otherwise: 77 on the one tracker that the port refuses whole, and 2
+                     searches as text on another, whose JSON the DISC-017 check couldn't compare; 924 searches where `br`'s engine
+                     misses what its own query finds by SQLite (DISC-017), counted apart. Join-84's: 236, on 3 trackers
+```
+
+What join 85 answers (slices/82-violations/SPEC.md, S101.9): `failed to parse PATH: workflow.required_fields.KEY[N]: WORDS at line
+L column C`, `br`'s serde's words for an item that is no field (`unknown variant ...`, with a plain item's text as written and a
+quoted one's words, or `invalid type: sequence` for a list), and for a value that is no list (`invalid type: string "TEXT"`,
+`boolean`, `integer`, `unit value`, `map`), L and C those of the node's first character, C in characters; the first fault in the
+order of the text, also before a fault of `strict`, `gates` or a key at the top on a later line. Probed on 75 shapes of policy: 56
+the same, the rest refused (flow forms above the rule, an empty value, a byte order mark, anchors, tags, floats), none answered
+otherwise. The probe found `1: [signoff]`, where the port's reader left the key out and wrote, and `br` failed: now refused.
+
+The version before this one, kept as it was:
+
 Phase: join-84, at phase 4. Of 25,924 cases, 25,908 are answered as `br` answers them, 10 are refused as agreed (DISC-115 6,
 DISC-069 2, DISC-025 1, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Join 84 is slice 82:
 the rules of `required_fields` and the `gates` of `workflow` in `.beads/policy.yaml`, evaluated at each guarded change of status as

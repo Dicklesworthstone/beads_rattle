@@ -161,3 +161,50 @@ _s82("ws_cpol_text", _S82_CPOL_AC, ["close", "w-1"], _S82_WS)
 _s82("ws_req_bullet", _S82_AC, ["close", "w-8", "--json"], _S82_WS)
 _s82("ws_req_inner", _S82_AC_IP, ["update", "w-2", "--status", "in_progress", "--json"], _S82_WS)
 _s82("ws_req_fence", _S82_AC_IP, ["update", "w-5", "--status", "in_progress", "--json"], _S82_WS)
+# S101.9: a rule's list that br's serde can't read, where it stops in the order of the text, in its words, with the line and the
+# column (in characters) of the node; before 12-25 the port refused each with its own words (trans_req_bad_field). The 12-25 probes
+# of 70 shapes against br chose these.
+_S82_RF = "workflow:\n  required_fields:\n"
+_S82_FIELD = {
+    "flow_second": _S82_RF + "    closed: [transition_comment, signoff]\n",
+    "block_same_indent": _S82_RF + "    closed:\n    - transition_comment\n    - signoff\n",
+    "block_comment": _S82_RF + "    closed:\n      - signoff # why\n",
+    "quoted_escape": _S82_RF + "    closed: [\"sign\\toff\"]\n",
+    "single_quoted": _S82_RF + "    closed: ['it''s']\n",
+    "plain_number": _S82_RF + "    closed: [1.5]\n",
+    "plain_null": _S82_RF + "    closed: [~]\n",
+    "plain_bool": _S82_RF + "    closed: [true]\n",
+    "plain_words": _S82_RF + "    closed: [sign off]\n",
+    "wide_key": _S82_RF + "    \u00e9: [transition_comment, signoff]\n",
+    "item_list": _S82_RF + "    closed: [[a]]\n",
+    "item_map": _S82_RF + "    closed: [{a: b}]\n",
+    "value_word": _S82_RF + "    closed: signoff\n",
+    "value_null": _S82_RF + "    closed: ~\n",
+    "value_int": _S82_RF + "    closed: 5\n",
+    "value_bool": _S82_RF + "    closed: true\n",
+    "value_quoted": _S82_RF + "    closed: \"x\"\n",
+    "value_map": _S82_RF + "    closed: {a: b}\n",
+    "value_map_below": _S82_RF + "    closed:\n      a: b\n",
+    "value_word_below": _S82_RF + "    closed:\n      signoff\n",
+    "text_order": _S82_RF + "    open: [bad1]\n    closed: [bad2]\n",
+    "quoted_key": _S82_RF + "    \"in_progress -> closed\": [signoff]\n",
+    "empty_key": _S82_RF + "    \"\": [signoff]\n",
+    "spaced": "# a comment\nworkflow:\n  required_fields:\n    closed: [  signoff ]\n",
+    "indent_four": "workflow:\n    required_fields:\n        closed: [signoff]\n",
+    "doc_start": "---\nworkflow:\n  required_fields:\n    closed: [signoff]\n",
+    "crlf": "workflow:\r\n  required_fields:\r\n    closed: [signoff]\r\n",
+    "before_top": _S82_RF + "    closed: [signoff]\nallow_bypass: maybe\n",
+    "before_strict": _S82_RF + "    closed: [signoff]\n  strict: maybe\n",
+    "before_gates": _S82_RF + "    closed: [signoff]\n  gates:\n    closed:\n      require_all: [{}]\n",
+    "after_gates": "workflow:\n  gates:\n    closed:\n      require_all: [{}]\n" + "  required_fields:\n    closed: [signoff]\n",
+    "after_good": _S82_RF + "    open: [transition_comment]\n    closed: [acceptance_criteria, x]\n",
+    # a key that isn't text: br's serde keeps it in the map as "1", the port's reader leaves it out (before 12-25 the port wrote)
+    "int_key": _S82_RF + "    1: [signoff]\n",
+    "int_key_good": _S82_RF + "    1: [transition_comment]\n",
+}
+for _n, _p in _S82_FIELD.items():
+    _s82("field_" + _n, _p, ["update", "a-1", "--title", "New title", "--json"])
+_s82("field_text", _S82_FIELD["flow_second"], ["update", "a-1", "--title", "New title"])
+_s82("field_close", _S82_FIELD["flow_second"], ["close", "a-1", "--json"])
+_s82("field_list", _S82_FIELD["flow_second"], ["list", "--json"])
+_s82("field_show", _S82_FIELD["flow_second"], ["show", "a-1", "--json"])

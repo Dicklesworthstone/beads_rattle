@@ -1,7 +1,7 @@
 # Parity of beads_rattle
 
-Programs: `tool/beads` (SHA-256 `43bdd0d9…08cc`) and `tool/beads.o3` (`959c5e79…2026`), built by `bazel build` from the tree of the
-commit that wrote this page (join-84). Both pass the same goldens, but for the 6 cases of `config path` that the build host's
+Programs: `tool/beads` (SHA-256 `ad90d234…6fa6`) and `tool/beads.o3` (`ce523aa7…ca55`), built by `bazel build` from the tree of the
+commit that wrote this page (join-85). Both pass the same goldens, but for the 6 cases of `config path` that the build host's
 shared oracle home makes fail (docs/STATE.md); the errors and warnings gates run `beads.o3`. The random files and `merge_check.py`
 (1,000 pairs, none differs) ran on join-72's programs, and were not run again since. `store_check.py` and `corpus_check.py` were not run again on them: they ran on the programs of 1d386a8
 (`8d084bdc…98d1` and `3ae7e80b…57e8`) or before, as each line below says. Where a line says "before", it was a program before those.
@@ -74,8 +74,11 @@ differ. What still differs is listed in STATE.md, each with why.
 just made: 11,010 questions on such copies, none answered wrong. Copied with the database that `br` had left beside each, of every
 age, the same trackers gave 579 answers that differ of 9,248 questions (JSON and text): what an older `br` wrote, a date of SQLite's
 `CURRENT_TIMESTAMP`, a WAL to recover, an older schema with its audit. Joins 79 to 81 answer most of them (STATE.md has the
-counts after each). On join-84's code, 236 of 9,255 differ, all on 3 trackers that the port refuses whole, and 921 searches more
-are counted apart: `br`'s engine misses what its own query finds by SQLite on `br`'s copy (DISC-017). `aged_check.py` asks
+counts after each). On join-85's code, 79 of 9,255 differ: 77 on the one tracker that the port refuses whole, and 2 searches as
+text on another, whose JSON the DISC-017 check couldn't compare. Join-84's 236 were on 3 trackers; two of them were older schemas
+that `br`'s reviewed migration refuses, where `br` audits the database against the file and reads it, and the port had refused
+them whole (join-85 answers them). 924 searches more are counted apart: `br`'s engine misses what its own query finds by SQLite
+on `br`'s copy (DISC-017). `aged_check.py` asks
 them: each program in its own copy of the tracker's `.beads`, the questions of `corpus_check.py` in the same order. The port's
 reader of `policy.yaml` was also compared with `br` on made-up policies in flow style (JSON-like, over several lines, with tabs and
 comments), by `flow_diff.py`: 700 files, and no answer of the port's that `br` doesn't give; the port refuses `config.yaml` in

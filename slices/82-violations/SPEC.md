@@ -56,3 +56,14 @@ guards (DISC-025).
   inside the box, after the `#` of a heading, and before a fence. The whole text is trimmed first, so this shows only from its
   second line on (`close_policy.rs` 2749-2905). Before 12-25 the gate of S41.10 took ASCII alone, and closed what br refuses.
   Cases: viol_ws_*
+- **S101.9** A rule's list that `br`'s serde can't read fails the load as `failed to parse PATH: workflow.required_fields.KEY[N]:
+  WORDS at line L column C` (`CONFIG_ERROR`, exit 7), or `...KEY: WORDS` where the value itself is no list. It stops at the first
+  node that fails in the order of the text, also before a fault of `strict`, `gates` or a key at the top on a later line, and after
+  one on an earlier line. An item that is no field is `unknown variant `TEXT`, expected one of `acceptance_criteria`,
+  `acceptance_criteria_present`, `prerequisites_complete`, `transition_comment``, with a plain item's text as written (`1.5`, `~`,
+  `true`) and a quoted one's words; an item that is a list or a map is `invalid type: sequence` (`map`) `, expected a YAML tag
+  starting with '!'`. A value that is no list is `invalid type: string "TEXT"` (`boolean `true``, `integer `5``, `unit value` for
+  `~`, `map`) `, expected a sequence`. L and C are those of the node's first character, C counted in characters. The port says
+  them for a block map under `workflow`, each value a list on one line, a block list, or a node on its line or the next; for a
+  map or list in flow form above the rule, and an empty value (which `br` takes as an empty list), it still refuses.
+  Cases: viol_field_*, trans_req_bad_field

@@ -5,6 +5,21 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Join 85: br's words for a policy it can't read (2026-12-25)
+
+Join-85, slice 82 (38 cases more): the spec admitted, `bazel build //...` exit 0, conform 25,945 of 25,962 equal, 11 refused as
+agreed (1 new, DISC-025) and the 6 of `config path` as before, the errors gate 7,648 of 7,684 the same with none answered
+otherwise, the warnings gate 18,181 of 18,190 (the 9 known).
+
+- Where `br`'s serde can't read `workflow.required_fields`: its words (`unknown variant ...`, `invalid type: ...`) with the line
+  and the column of the node, counted in characters, at the first fault in the order of the text (S101.9), where the port had
+  refused in its own words. 56 of 75 probed shapes the same, the rest refused, none answered otherwise
+- A key that isn't text two levels down in the policy (`1: [signoff]` under `required_fields`): `br` keeps it as "1" and fails or
+  enforces it; the port's reader had left it out, and wrote. Now refused (DISC-025)
+- A database of version 13 to 18 that `br`'s reviewed migration surely refuses (a core table's column or declared type isn't
+  `br`'s): the port audits it against the file and reads, as `br` does, where it had refused the tracker whole (DISC-022). On aged
+  copies of the real trackers, 79 answers of 9,255 differ, where join-84 had 236
+
 ### Join 84: required fields and gates (2026-12-25)
 
 Join-84, slice 82 (81 cases): the spec admitted, `bazel build //...` exit 0, conform 25,908 of 25,924 equal, 10 refused as agreed
