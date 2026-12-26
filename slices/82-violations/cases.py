@@ -324,6 +324,10 @@ _s82("spec_close_flow_below_strict", "workflow:\n  strict: true\n  gates:\n    \
      ["close", "a-1", "--json"])
 _s82("spec_gate_list_flow_below", "workflow:\n  gates:\n    \"open -> closed\":\n      {require_all: [{min_reviewers: 2}]}\n",
      ["gate", "list", "a-1", "--json"])
+# 12-26: and where the first value is plain, so that a reader that took `{require_all` for a key reads the line, `x}` as its value
+# (shell_s101_flow_indicator_key survived those above on join-93: their values are lists, which no reader of a key's value reads)
+for _n, _body in (("unknown", "{note: x}"), ("if_text", "{require_if: x}"), ("all_text", "{require_all: ci_green}")):
+    _s82("spec_close_flow_below_" + _n, "workflow:\n  gates:\n    \"open -> closed\":\n      " + _body + "\n", ["close", "a-1", "--json"])
 
 # S101.11: the checks of `update.rs` come before storage's rules (its steps 1-3 before the policy's statuses and transitions, 4-11
 # before storage): a blocked issue to start, a parent that isn't there, a priority it can't read, before a violation, a comment of

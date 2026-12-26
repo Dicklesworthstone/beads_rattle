@@ -1,12 +1,15 @@
 # Parity of beads_rattle
 
 Programs: `tool/beads` (SHA-256 `14c169ee…38a8`) and `tool/beads.o3` (`c34597a8…406e`), built by `bazel build` from the tree of the
-commit that wrote this page (join-93), the same bytes as join-91's. Both pass the same goldens, but for the 6 cases
+commit that wrote this page (join-95), the same bytes as join-91's. Both pass the same goldens, but for the 6 cases
 of `config path` that the build host's shared oracle home makes fail (docs/STATE.md); the errors and warnings gates run `beads.o3`.
-Join-93 changed no code: 8 new cases, and 215 goldens that are now equations of the spec too. Join-91 changed only two error messages, of `--selftest` where it can't make its throwaway folder (S54.1) and of `sync
+Joins 93 to 95 changed no code: 20 new cases, and 231 goldens that are now equations of the spec too. Join-91 changed only two error
+messages, of `--selftest` where it can't make its throwaway folder (S54.1) and of `sync
 --migrate-source-repo-path --apply` with a plan's token that doesn't match (S59.5); join-90 only where a read-only command on an
 older database warns and reads the file (S13.3.9.4), and join-88 only what
-`create --file` says on standard error. The random files, `merge_check.py` and `db_after_check.py` ran on join-87's `beads.o3`: the
+`create --file` says on standard error. `db_after_check.py` ran on join-93's `beads.o3` (these bytes), all 15,702 writes of the
+cases: 100 read otherwise after, all beside the database that only `br` writes (DISC-022); 4 more than on join-87's and 1 fewer,
+all of `config list`'s `_computed.prefix` (DISC-304). The random files, `merge_check.py` and `db_after_check.py` ran on join-87's `beads.o3`: the
 random files with the seeds of join-72 (16,000 cases, none differs, none refused), `merge_check.py` 1,000 pairs (none differs, 9 that
 only the port refuses, as on join-72's programs), `db_after_check.py` all 15,661 writes of the cases (97 read otherwise after, all
 beside the database that only `br` writes, DISC-022). `store_check.py` and `corpus_check.py` were not run again on them: they ran on the programs of 1d386a8
@@ -38,6 +41,8 @@ beside the database that only `br` writes, DISC-022). `store_check.py` and `corp
 What `br` does is behind "proved" only as far as the goldens and the comparisons below say it. The proofs speak of the spec.
 
 ## Gates
+
+Of rounds 34 and 35 (2026-12-22). The gates of the commit that wrote this page are in docs/STATE.md, and in the README's table.
 
 ```
 build:               bazel build //...   exit 0, no axiom

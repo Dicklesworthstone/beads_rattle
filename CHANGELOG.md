@@ -5,10 +5,10 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
-### Join 93: 223 more goldens as equations, and the wrong specs aimed at today's spec (2026-12-26)
+### Joins 93 to 95: 231 more goldens as equations, and every wrong spec planted again (2026-12-26)
 
-Conform 26,098 of 26,115 equal with 11 refused as agreed and the 6 of `config path`, the errors gate 7,733 of 7,772 the same with
-none answered otherwise, and the warnings gate all 18,255 the same. The programs are join-91's, to the byte.
+Conform 26,110 of 26,127 equal with 11 refused as agreed and the 6 of `config path`, the errors gate 7,740 of 7,781 the same with
+none answered otherwise, and the warnings gate all 18,258 the same. The programs are join-91's, to the byte.
 
 - 215 cases that the program answers as `br` does had no equation of the spec: a slice's `answered.txt` named them, which leaves a
   case to the running program. With the lists of 17 slices emptied in a copy, their owners' generators made an equation for 251 of
@@ -23,8 +23,23 @@ none answered otherwise, and the warnings gate all 18,255 the same. The programs
   `errors.txt`
 - `bugs.toml`: the 111 wrong specs whose text was no longer in the spec (105 gone, 6 more than once) are aimed at today's spec
   again, each planted before it went back. One more is new, for the twin of `reopen` with a prefix: 691 in all
+- Then all 691 were planted at once, on join 93's spec: 679 caught. The 12 others no longer changed what decides their case. 6
+  changed a definition that nothing calls any more (`Update.lowered_all`, `Create.is_creation_refused`, `Checklist.is_odd` and
+  `is_any_odd`, left in the spec), 5 the reader of the options' dates or of a dependency's metadata, which the file's dates and lines
+  no longer reach (they have readers of their own since slice 27), and 1 `Show.all_lowered`, which only `show --no-db` calls, with
+  no case of an id in capitals. Each is aimed again, and caught: 8 on join 93's spec, and 4 on join 95's, with their new cases
+- 12 new cases in join 95, captured three times from `br`, for those survivors: a time for `--if-unchanged` with the offset
+  `+24:00` (`update_if_unchanged_offset_24`), a dependency's metadata that ends with the wrong bracket or with none
+  (`dep_metadata_bad_wrong_close`, `_open`, and `link_meta_wrong_close`, `link_meta_open_after_value`, each also with `--no-db`),
+  `show A-1 --no-db` (`show_upper_no_db`, also as text), and in slice 82 a gate written as a flow map below its move: `{note: x}`,
+  which `br` keeps, and `{require_if: x}` and `{require_all: ci_green}`, which it refuses. Of these, 7 are `br`'s errors that the port
+  prints the same, now in the `errors.txt` of slices 45, 46 and 49. The port refuses the 2 of slice 82 in its own words, as a policy
+  that it doesn't follow (DISC-025)
+- `vectors.py`: a `show --no-db` with JSON is an equation of `SetupMore.show_no_db`, the function that the core answers it with. It
+  was written as a show of the database, and join 94's spec check refused both new cases of it
 - DISCREPANCIES: DISC-002, 004, 006, 010, 011 and 014 are answered by slice 27, and DISC-007, 009 and 012 by slice 28. None of their
-  cases is refused. 11 refusals are left, of DISC-022, 025, 069 and 115
+  cases is refused. DISC-028, 029, 030, 031 and 032 are answered as well: each has cases, and none is refused. 11 refusals are left, of
+  DISC-022, 025, 069 and 115
 
 ### Join 91: two error messages, and the errors gate's cases that vary (2026-12-26)
 

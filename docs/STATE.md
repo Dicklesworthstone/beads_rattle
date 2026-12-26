@@ -1,7 +1,49 @@
 # State of the port of beads_rattle
 
-Phase: join-91, at phase 4. Of 26,107 cases, 26,090 are answered as `br` answers them, 11 are refused as agreed (DISC-115 6,
-DISC-069 2, DISC-025 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Join 91 changes two
+Phase: join-95, at phase 4. Of 26,127 cases, 26,110 are answered as `br` answers them, 11 are refused as agreed (DISC-115 6,
+DISC-069 2, DISC-025 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Joins 93 to 95 change no
+code: the programs are join-91's, to the byte. 231 more goldens are equations of the spec: 215 that the lists of four slices had
+left to the running program, though their generators could model them, and 16 of 20 new cases. The wrong specs are aimed at
+today's spec, and all 691 were planted again at once: 679 were caught, and the 12 others had come to change what their case no
+longer reaches (a definition that nothing calls any more, a reader that the file's dates and lines no longer go through). Aimed again,
+each is caught. A `show --no-db` with JSON is an equation of `SetupMore.show_no_db`: the generator had written it as a show of the
+database, and join 94's spec check refused it.
+
+Gates of join-95, on the build host, on the code of the commit that wrote these lines:
+
+```
+cases:               26127; 12 new (20 since join-91)
+check-spec:          ADMITTED, 154 modules, 17651 declarations, 0 refused
+build:               bazel build //...  exit 0; tool/beads and tool/beads.o3 are join-91's bytes (14c169ee…38a8, c34597a8…406e)
+conform (beads):     {"verdict": "FAIL", "passed": 26110, "refused_as_agreed": 11, "failed": 6, "unclear": 0, "pending": 0, "cases": 26127}
+conform (beads.o3):  the same
+the 6 that fail:     those of join-42 below
+errors:              legacy/errors_gate.py check (this commit's): {"verdict": "PASS", "cases": 7781, "same": 7740, "differ": 41,
+                     "answered": 7740, "answered_differ": 0, "answered_not_captured": 0, "not_captured": 68, "varying": 68,
+                     "varying_fit": 16}. Each case that the port prints the same is named in a slice's errors.txt now (7 new ones, of
+                     slices 45, 46 and 49). The 41: join-87's 39, and slice 82's viol_spec_close_flow_below_if_text and _all_text, a
+                     gate written as a flow map, which the port refuses in its own words as a policy that it doesn't follow (DISC-025)
+warnings:            legacy/errors_gate.py check --warnings (this commit's): {"verdict": "PASS", "cases": 18258, "same": 18258,
+                     "differ": 0, "answered": 18258, "answered_differ": 0, "answered_not_captured": 0, "not_captured": 9, "varying": 9,
+                     "varying_fit": 0}; none of the 9 that vary fits: br's --verbose log (DISC-305, proposed)
+plant-bugs:          all 691 wrong specs at once, on join-93's spec (the same files as this join's but Vectors.antt), three parts:
+                     679 CAUGHT, the unchanged copy passes. Of the 12 others, 6 changed a definition that nothing calls any more
+                     (Update.lowered_all, Create.is_creation_refused, Checklist.is_odd and is_any_odd), 5 the reader of the options'
+                     dates or of a dependency's metadata, which the file's dates and lines no longer reach (slice 27 gave them their own),
+                     and 1 Show.all_lowered, which only show --no-db calls, with no case of capitals. Each is aimed again: 8 CAUGHT on
+                     join-93's spec, and 4 on this join's, with its new cases. Wrong shells, on join-93's programs (these bytes): join-90's
+                     5 of S13.3.9.4, join-91's 5 of S54.1 and S59.5, and 2 of S101 aimed at new cases: 10 CAUGHT.
+                     shell_s13394_unread_schema_unasked failed on other cases than its own, and is aimed at them: CAUGHT.
+                     shell_s101_flow_indicator_key (a key may begin with `{` or `[`) SURVIVED, and again on this join with slice 82's 3
+                     new cases for it: a line below its key that begins with `{` or `[`, as theirs do, is read whole as a flow value and
+                     never comes to this reader. A later key line of a map does (`[a]: x` after `strict: false`): the next join's cases
+ubs:                 vectors.py 2 critical, 15 warnings, the same as join-91's copy (the 2: line 643 runs each slice's own generator
+                     with exec); slices/82-violations/cases.py 0 critical, 0 warnings; cases.py (alone, UBS_MODULE_TIMEOUT=3000)
+                     2 critical, 5 warnings, join-90's: line 4399 runs each slice's cases.py with exec, and 5 json.loads of the
+                     generator's own files. Its taint and SQL analyses ran out of their budgets on the file (ubs says partial)
+```
+
+Join-91's paragraph, as it was: join 91 changes two
 error messages, and the errors gate. Where `doctor --selftest` can't make its throwaway folder (`--selftest-dir`, or the temporary
 folder: missing, a file, a folder it can't write), the port says `br`'s error with status 4, where it said another with 7 (S54.1, whose
 text said 7 as well); `sync --migrate-source-repo-path --apply` with a plan's token that doesn't match says `br`'s `Sync conflict`

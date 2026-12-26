@@ -518,7 +518,10 @@ for name, text in {"words": "null", "lf": "{\n}", "nothing": "{}", "pair": r'"\u
                    "depth_126": "[" * 126 + "]" * 126, "depth_127": "[" * 127 + "]" * 127, "bad_depth_128": "[" * 128 + "]" * 128,
                    "bad_key": "{a:1}", "bad_comma": "[1,]", "bad_quotes": "'a'", "bad_dot": ".5", "bad_two": "1 2",
                    "bad_control": '"a\tb"', "bad_lone": r'"\ud800"', "huge_number": "1e999", "huge_number_inside": '{"a":[1e400]}',
-                   "exponent": "1e5", "nul": r'"\u0000"', "twice": '{"a":1,"a":2}', "blank_wide": "\u3000", "bom": "\ufeff{}"}.items():
+                   "exponent": "1e5", "nul": r'"\u0000"', "twice": '{"a":1,"a":2}', "blank_wide": "\u3000", "bom": "\ufeff{}",
+                   # 12-26: only the kind of the bracket, and the depth at the end, refuse these (two wrong specs that dropped each,
+                   # wrong_bracket and open_at_the_end, passed every case)
+                   "bad_wrong_close": "[1}", "bad_open": "[1"}.items():
     case("dep_metadata_" + name, jsonl(issue("a-1", dependencies=[dep("a-1", "c-1", metadata=text)])))
 # br drops the older of two before it checks metadata, and on a tie the second
 for name, rows in {"older": [("{", T), ("{}", "2026-01-03T00:00:00Z")], "newer": [("{}", T), ("{", "2026-01-03T00:00:00Z")],
@@ -733,6 +736,10 @@ show("no_issues", "", "a-1")
 show("refused_file", jsonl(issue("a-1"), issue("a-2", priority=9)))
 show("wide_id", TWO, "\u00e4-1")
 show("upper_wide", jsonl(issue("k-1")), "\u212a-1")
+# 12-26: `--no-db` lowers the ids in its own words, which only an upper id shows (a wrong spec that kept them, case_of_an_id, passed
+# every case: show_upper goes the other way)
+case("show_upper_no_db", TWO, ["show", "A-1", "--json", "--no-db"])
+case("show_upper_no_db_text", TWO, ["show", "A-1", "--no-db"])
 case("show_nothing", TWO, ["show", "--json"])
 case("show_unknown", ONE, ["show", "a-1", "--json", "--frob"])
 
@@ -2771,6 +2778,9 @@ update("append_again_and_title", jsonl(issue("a-1", notes="more")), "a-1", "--ap
 update("if_unchanged", ONE, "a-1", "--title", "t", "--if-unchanged", T, "--json")
 update("if_unchanged_other", ONE, "a-1", "--title", "t", "--if-unchanged", "2026-01-02T03:04:06Z", "--json")
 update("if_unchanged_offset", ONE, "a-1", "--title", "t", "--if-unchanged", "2026-01-02T04:04:05+01:00", "--json")
+# 12-26: an offset of 24 hours, which would name a-1's own time (a wrong spec that let 24 through, offset_24, passed every case: the
+# file's dates have had their own reader since slice 27, and this one is the options')
+update("if_unchanged_offset_24", ONE, "a-1", "--title", "t", "--if-unchanged", "2026-01-03T03:04:05+24:00", "--json")
 update("if_unchanged_fraction", jsonl(issue("a-1", updated_at="2026-01-02T03:04:05.123456789Z")), "a-1", "--title", "t",
        "--if-unchanged", "2026-01-02T03:04:05.123456789Z", "--json")
 update("if_unchanged_bad", ONE, "a-1", "--title", "t", "--if-unchanged", "yesterday", "--json")
@@ -3659,6 +3669,9 @@ for name, text, words in (
         ("deps_twice", PAIR, ["New", "--deps", "a-1,a-1"]), ("deps_two_types", PAIR, ["New", "--deps", "blocks:a-1,related:a-1"]), ("deps_and_parent", PAIR, ["New", "--parent", "a-1", "--deps", "a-1"]),
         ("deps_parent_child", PAIR, ["New", "--deps", "parent-child:a-1"]), ("deps_parent_child_and_parent", PAIR, ["New", "--parent", "a-1", "--deps", "parent-child:a-2"]),
         ("deps_no_type", PAIR, ["New", "--deps", ":a-1"]), ("deps_no_id", PAIR, ["New", "--deps", "blocks:"]), ("deps_blanks", PAIR, ["New", "--deps", " a-1 , blocks : a-2 "]),
+        # 12-26: an id is trimmed again where it is looked up, so only an `external:` target shows the first trim (two wrong specs,
+        # create_need_id_with_blanks and ..._behind_a_kind_with_blanks, passed every case)
+        ("deps_external_blanks", PAIR, ["New", "--deps", " external:x:y "]), ("deps_external_typed_blanks", PAIR, ["New", "--deps", "blocks: external:x:y "]),
         ("deps_unknown_type", PAIR, ["New", "--deps", "bogus:a-1"]), ("deps_empty", PAIR, ["New", "--deps", ""]), ("deps_empty_part", PAIR, ["New", "--deps", "a-1,,a-2"]),
         ("deps_gone", jsonl(issue("a-1", **BURIED)), ["New", "--deps", "a-1"]), ("deps_closed", jsonl(issue("a-1", **SHUT_ONE)), ["New", "--deps", "a-1"]),
         ("deps_wisp", jsonl(issue("a-1"), issue("a-wisp-2")), ["New", "--deps", "a-wisp-2"]), ("deps_part_of_id", jsonl(issue("a-xyz")), ["New", "--deps", "xyz"]),
@@ -3996,6 +4009,9 @@ for name, text, words in (
         ("parent_beside_dangling", jsonl(linked(("gone-1", "parent-child")), issue("a-2")), ["a-1", "a-2", "-t", "parent-child"]),
         ("parent_beside_two", jsonl(linked(("a-3", "parent-child"), ("a-2", "parent-child")), issue("a-2"), issue("a-3")), ["a-1", "a-2", "-t", "parent-child"]),
         ("parent_beside_two_other", jsonl(linked(("a-3", "parent-child"), ("a-2", "parent-child")), issue("a-2"), issue("a-3")), ["a-1", "a-3", "-t", "parent-child"]),
+        # the parent behind another link: what decides is the first parent, not the first link (12-26: a wrong spec that looked at the
+        # first link alone, dep_add_only_the_first_parent_counts, passed every case)
+        ("parent_after_blocks", jsonl(linked("a-2", ("a-3", "parent-child")), issue("a-2"), issue("a-3"), issue("a-4")), ["a-1", "a-4", "-t", "parent-child"]),
         ("parent_and_blocks", jsonl(linked(("a-2", "parent-child")), issue("a-2")), ["a-1", "a-2"]), ("parent_of_dotted", jsonl(issue("a-1"), issue("a-1.1")), ["a-1.1", "a-1", "-t", "parent-child"]),
         ("dotted_blocks_parent", jsonl(issue("a-1"), issue("a-1.1")), ["a-1.1", "a-1"]), ("parent_blocks_dotted", jsonl(issue("a-1"), issue("a-1.1")), ["a-1", "a-1.1"]),
         # Rings
@@ -4084,7 +4100,8 @@ for word, more in MORE:
     for name, value in (("number_in", '{"k":12.5}'), ("too_large", '{"k":1e999}'), ("digits_301", '{"k":' + "1" * 301 + "}"), ("nul", '{"k":"\\u0000"}'), ("half", '{"k":"\\ud800"}'),
                         ("pair", '{"k":"\\ud83d\\ude00"}'), ("key_twice", '{"k":1,"k":2}'), ("deep_127", "[" * 127 + "]" * 127), ("deep_128", "[" * 128 + "]" * 128), ("list", '["x"]'), ("true", "true"), ("null", "null"),
                         ("comma", '{"k":1,}'), ("single", "{'k':1}"), ("control", '{"k":"\t"}'), ("control_out", '\t{"k":\n1}\r'), ("wide", '{"k":"é"}'), ("wide_blank", "\u00a0"), ("wide_blank_beside", "\u00a0{}"),
-                        ("form_feed", "\f{}"), ("form_feed_alone", "\f"), ("zero_before", '{"k":01}'), ("minus_zero", '{"k":-0}'), ("bare_word", "x"), ("open", '{"k"'), ("quote", '{"a\\"b":"c\\\\d"}')):
+                        ("form_feed", "\f{}"), ("form_feed_alone", "\f"), ("zero_before", '{"k":01}'), ("minus_zero", '{"k":-0}'), ("bare_word", "x"), ("open", '{"k"'), ("quote", '{"a\\"b":"c\\\\d"}'),
+                        ("wrong_close", "[1}"), ("open_after_value", "[1")):
         link("meta_" + name + word, PAIR, "a-1", "a-2", "--metadata", value, *more)
     link("meta_twice" + word, PAIR, "a-1", "a-2", "--metadata", "{}", "--metadata", "[]", *more)
     for name, actor in (("200", "x" * 200), ("201", "x" * 201), ("wide", LONG), ("blank", "  "), ("padded", " ann "), ("lines", "a\nb"), ("quote", 'a"b')):

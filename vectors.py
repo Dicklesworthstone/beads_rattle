@@ -18,7 +18,9 @@ HERE = pathlib.Path(__file__).parent
 DATABASES = json.loads((HERE / "legacy" / "databases" / "databases.json").read_text())
 NOW = 1790000000  # as in legacy/oracle.py
 LIMIT = 9000  # bytes of input for one equation
-OF_THE_SHELL = ("show_no_db", "comments_no_id", "add_no_auto_flush", "ready_clock_in_2013", "ready_clock_in_2107")  # it refuses these without asking the core
+OF_THE_SHELL = ("show_no_db", "comments_no_id", "add_no_auto_flush", "ready_clock_in_2013", "ready_clock_in_2107")  # no equation for these
+# The port refused them once, without asking the core. It answers them now as `br` does, and conform tests them. And an equation
+# named show_no_db would hide the spec's function show_no_db, a Scope error (12-26)
 # S13, the folder around the file: the configuration, the terminal, `br`'s database. The spec has no clause about them, and the
 # goldens test them on the program alone.
 OF_THE_FOLDER = ("setup_", "add_setup_", "add_format_", "add_tty", "db_", "add_db_", "dmgw_", "update_policy", "update_inherited",
@@ -81,6 +83,7 @@ from Rattle.beads_rattle.specs.Listing use list
 from Rattle.beads_rattle.specs.Reopen use issues_reopen
 from Rattle.beads_rattle.specs.Search use search
 from Rattle.beads_rattle.specs.Show use comments, show
+from Rattle.beads_rattle.specs.SetupMore use show_no_db
 from Rattle.beads_rattle.specs.Sync use flushed, status
 from Rattle.beads_rattle.specs.Dates use date, or_no_date
 from Rattle.beads_rattle.specs.Update use issues_update
@@ -578,9 +581,12 @@ def term(value):
 def call(words, own=(), at=NOW * 10**9):
     """The spec's function for a command line that `br` accepts."""
     command, words = words[0], [word for word in words[1:] if word != "--json"]
+    no_db = "--no-db" in words
     words = [word for word in words if word not in ("--no-db", "--no-auto-flush", "--no-daemon")]
     if command == "show":
-        return f"show {listed(own)} {texts(words)}"
+        # with --no-db, the file alone (SetupMore's show_no_db): no column that the database fills, such as source_repo
+        # (12-26: show_upper_no_db had been written as a show of the database, and was refused)
+        return f"show_no_db {texts(words)}" if no_db else f"show {listed(own)} {texts(words)}"
     if command == "list":
         return filtered(words)
     if command == "search":
