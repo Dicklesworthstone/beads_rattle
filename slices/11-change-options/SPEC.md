@@ -97,5 +97,15 @@ The options that S14 and S17 left out (`--type`, `--due`, `--defer`, `--estimate
   cycles in Phase 2 fall back to per-edge non-cycling insertion, still write the created issues, `.br_history` and `last-touched`,
   and exit with status 7. Under `--dry-run`, `last-touched` is written to the last created id and text prints
   `Dry run: would create N issues from PATH:`; otherwise `✓ Created N issues from PATH:` followed by `  ID: TITLE` lines.
+  On standard error, in this order (`create.rs` 975-1420), each text with its control characters escaped: in Phase 1, for each
+  item in turn, why it isn't created (`✗ Failed to create issue: title cannot be empty`, `✗ Failed to resolve parent for TITLE:
+  ERROR`, `✗ Failed to create TITLE: ERROR`, a backward intra-file parent under `--dry-run` giving `Issue not found: ID` before its
+  priority is read), or `warning: skipping invalid label 'LABEL' for issue ID: REASON` for each label of it that is skipped (its
+  own, then those of `--labels`); then, but under `--dry-run`, Phase 2: each deferred parent (`warning: ambiguous parent 'REF' for
+  issue ID matches multiple imported issues: IDS`, `warning: unresolved parent 'REF' for issue ID`, `warning: skipping
+  self-parent for issue ID`), then each dependency of each item (`ambiguous dependency`, `warning: unresolved dependency 'DEP' for
+  issue ID: ERROR`, where ERROR is the lookup's, or `Validation failed: deps: dependency title 'T' matches multiple issues: IDS`
+  for a title of several stored issues, `warning: skipping self-dependency for issue ID`). A type before a colon that isn't a
+  dependency type makes the whole text the id (`foo:a-1`), never a warning of its own.
   DISC-007 (`external:` deps), DISC-019 (`--no-auto-flush`), DISC-021 (TTY/TOON), DISC-029 (`--status tombstone` without `--dry-run`).
   Cases: altered_create_file_*

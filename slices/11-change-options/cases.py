@@ -345,6 +345,33 @@ case("altered_create_file_self_dep", a_file("## A\n### ID\nx\n### Dependencies\n
 case("altered_create_file_ambig_ref", a_file("## A\n### ID\nx\n## B\n### ID\nx\n## C\n### Dependencies\nx\n### Parent\nx\n"),
      ["@bundle", "create", "-f", ".beads/f.md", "--json"])
 case("altered_create_file_unres_dep", a_file("## One\n### Dependencies\nmissing-99\n"), ["@bundle", "create", "-f", ".beads/f.md", "--json"])
+# What br says on standard error as it imports (create.rs 975-1420): in Phase 1, for each item in its order, why it isn't created
+# or each label that it skips; then, but under --dry-run, Phase 2's deferred parents and then each dependency that it can't wire
+for name, md, more in (
+    ("self_parent", "## A\n### ID\nx\n### Parent\nx\n", []),
+    ("unres_parent", "## Child\n### Parent\nBad\n## Bad\n### Priority\n9\n", []),
+    ("deferred_parent_bad_prio", "## Child\n### Parent\nP\n### Priority\n9\n## P\n", []),
+    ("resolve_parent_partial", "## Good\n## Child\n### Parent\nnope-9\n", []),
+    ("dry_back_parent_prio", "## Parent\n## Child\n### Parent\nParent\n### Priority\n9\n", ["--dry-run"]),
+    ("typed_ambig_dep", "## A\n### ID\nx\n## B\n### ID\nx\n## C\n### Dependencies\nrelated:x\n", []),
+    ("typed_self_dep", "## A\n### ID\nx\n### Dependencies\nrelated:x\n", []),
+    ("unknown_type_dep", "## A\n### Dependencies\nfoo:a-1\n", []),
+    ("long_label", "## A\n### Labels\n" + "l" * 51 + ", ok\n", []),
+    ("dry_bad_label", "## A\n### Labels\nbad!x\n", ["--dry-run"]),
+    ("cli_bad_label", "## A\n## B\n", ["-l", "ok,bad!"]),
+    ("ctrl_label", "## A\n### Labels\nbad\x1bx\n", []),
+    ("cycle_parent", "## A\n### Parent\nB\n## B\n### Dependencies\nA\n", []),
+    ("fail_then_label", "##   \n## A\n### Labels\nbad!\n## B\n### Priority\n7\n", []),
+    ("phase_order", "## A\n### ID\nx\n## B\n### ID\nx\n## C\n### Parent\nx\n### Dependencies\nmissing-9, C, x\n### Labels\nno!\n", []),
+    ("dry_phase_order", "## A\n### ID\nx\n## B\n### ID\nx\n## C\n### Parent\nx\n### Dependencies\nmissing-9, C, x\n### Labels\nno!\n",
+     ["--dry-run"]),
+):
+    case(f"altered_create_file_{name}", a_file(md), ["@bundle", "create", "-f", ".beads/f.md", *more, "--json"])
+case("altered_create_file_ambig_parent_human", a_file("## A\n### ID\nx\n## B\n### ID\nx\n## C\n### Parent\nx\n"),
+     ["@bundle", "create", "-f", ".beads/f.md"])
+case("altered_create_file_storage_dup_title_dep",
+     a_file("## New\n### Dependencies\nSame\n", issues_text=jsonl(issue("a-1", title="Same"), issue("a-2", title="Same"))),
+     ["@bundle", "create", "-f", ".beads/f.md", "--json"])
 case("altered_create_file_cycle", a_file("## A\n### Dependencies\nB\n## B\n### Dependencies\nA\n"),
      ["@bundle", "create", "-f", ".beads/f.md", "--json"])
 case("altered_create_file_tomb", a_file("## Dead\n"), ["@bundle", "create", "-f", ".beads/f.md", "--status", "tombstone", "--json"])
