@@ -316,18 +316,23 @@ _s82("spec_text", _S82_SPEC["min_quoted"], ["update", "a-1", "--title", "New tit
 _s82("spec_close", _S82_SPEC["num_item"], ["close", "a-1", "--json"])
 _s82("spec_gate_list", _S82_SPEC["min_quoted"], ["gate", "list", "a-1", "--json"])
 _s82("spec_gate_list_flow", _S82_SPEC["flow_second_unknown"], ["gate", "list", "a-1", "--json"])
-# what a flow map below its key requires, where a move or a list asks it: `update --title` moves no status, so the cases above read
-# the same if the line were the key `{require_all` (shell_s101_flow_indicator_key survived them)
+# what a flow map below its key requires, where a move or a list asks it (`update --title` moves no status)
 _s82("spec_close_flow_below", _S82_SPEC["flow_below_name"], ["close", "a-1", "--json"])
 # (a gate under a bare status doesn't stop `close`, even where strict: `br` closed a-1 there; under a move it does)
 _s82("spec_close_flow_below_strict", "workflow:\n  strict: true\n  gates:\n    \"open -> closed\":\n      {require_all: [ci_green]}\n",
      ["close", "a-1", "--json"])
 _s82("spec_gate_list_flow_below", "workflow:\n  gates:\n    \"open -> closed\":\n      {require_all: [{min_reviewers: 2}]}\n",
      ["gate", "list", "a-1", "--json"])
-# 12-26: and where the first value is plain, so that a reader that took `{require_all` for a key reads the line, `x}` as its value
-# (shell_s101_flow_indicator_key survived those above on join-93: their values are lists, which no reader of a key's value reads)
+# 12-26: a flow map below its move with a plain value, which `br` keeps (`note`) or refuses
 for _n, _body in (("unknown", "{note: x}"), ("if_text", "{require_if: x}"), ("all_text", "{require_all: ci_green}")):
     _s82("spec_close_flow_below_" + _n, "workflow:\n  gates:\n    \"open -> closed\":\n      " + _body + "\n", ["close", "a-1", "--json"])
+# 12-26: shell_s101_flow_indicator_key survived all of the above, on join-93 and join-95: the first line below a key, and a document's
+# first line, are read whole as a flow collection where they begin with `{` or `[`, and never come to the key's reader. A later line
+# of a map does: a key that is a flow collection, `[a]: x` or `{a}: x`, which a reader that took `[a]` for text would skip as a key
+# it doesn't know
+for _n, _body in (("top_seq", "workflow:\n  strict: false\n[a]: x\n"), ("seq", "workflow:\n  strict: false\n  [a]: x\n"),
+                  ("map", "workflow:\n  strict: false\n  {a}: x\n")):
+    _s82("spec_close_flow_key_" + _n, _body, ["close", "a-1", "--json"])
 
 # S101.11: the checks of `update.rs` come before storage's rules (its steps 1-3 before the policy's statuses and transitions, 4-11
 # before storage): a blocked issue to start, a parent that isn't there, a priority it can't read, before a violation, a comment of
