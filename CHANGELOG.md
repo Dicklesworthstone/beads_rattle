@@ -5,6 +5,27 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Join 93: 223 more goldens as equations, and the wrong specs aimed at today's spec (2026-12-26)
+
+Conform 26,098 of 26,115 equal with 11 refused as agreed and the 6 of `config path`, the errors gate 7,733 of 7,772 the same with
+none answered otherwise, and the warnings gate all 18,255 the same. The programs are join-91's, to the byte.
+
+- 215 cases that the program answers as `br` does had no equation of the spec: a slice's `answered.txt` named them, which leaves a
+  case to the running program. With the lists of 17 slices emptied in a copy, their owners' generators made an equation for 251 of
+  the 532 names, and 215 of those held. They are off the lists of slices 26, 27, 28 and 33, and their old refusals are out of
+  `differences-base.tsv` (154) and of 11 slices' `differences.tsv` (61), which the lists had dropped at each join's merge. The 36
+  that were refused stay: the generators can't model their TOON and terminal output. In join 92, the same tree without the old
+  refusals taken out, the spec check refused 192 of them: the merge put each refusal back, and the generator wrote `is_refused … ≡ true`
+- 8 new cases, captured three times from `br`: `link_parent_after_blocks` and `unlink_parent_after_blocks` (a parent behind a link
+  of another kind: what decides is the first parent, not the first link; S18.2), and `create_deps_external_blanks` and
+  `create_deps_external_typed_blanks` (an `external:` target with blanks around it, which only the first trim reaches, since a target
+  that is looked up is trimmed again; S17.8), each also with `--no-db`. The two of `link` are `br`'s errors, and are in slice 49's
+  `errors.txt`
+- `bugs.toml`: the 111 wrong specs whose text was no longer in the spec (105 gone, 6 more than once) are aimed at today's spec
+  again, each planted before it went back. One more is new, for the twin of `reopen` with a prefix: 691 in all
+- DISCREPANCIES: DISC-002, 004, 006, 010, 011 and 014 are answered by slice 27, and DISC-007, 009 and 012 by slice 28. None of their
+  cases is refused. 11 refusals are left, of DISC-022, 025, 069 and 115
+
 ### Join 91: two error messages, and the errors gate's cases that vary (2026-12-26)
 
 Conform 26,090 of 26,107 equal with 11 refused as agreed and the 6 of `config path`, the errors gate 7,731 of 7,770 the same with
