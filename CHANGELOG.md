@@ -5,6 +5,26 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Join 87: br's words for gates it can't read, and update's order (2026-12-25)
+
+Join-87, slice 82 (95 cases more): the spec admitted, `bazel build //...` exit 0, conform 26,040 of 26,057 equal, 11 refused as
+agreed and the 6 of `config path` as before, the errors gate 7,722 of 7,761 the same with none answered otherwise (61 more of
+slice 82's errors named in its errors.txt), the warnings gate 18,199 of 18,208 (the 9 known). Join 86 was the same tree without the order fix; it
+passed the same gates and was not published apart.
+
+- Where `br`'s serde can't read `workflow.gates` (S101.10): its words, at the place where `br` puts them, for a gate that is
+  neither a name nor a map (`data did not match any variant of untagged enum Raw`), a `min_reviewers` that is no plain integer or
+  is too large, a map without it (named by its least key) or an empty one, and an item of `require_if` or `priority` that it can't
+  read. The place is the start of the list for `require_all`, and the item for `require_if` and `priority`. Where the text doesn't
+  say what `br`'s serde makes of a value, the port refuses (DISC-025). 128 probed shapes: 92 the same, 36 refused, none answered
+  otherwise
+- A flow map or list on the line below its key (`closed:`, then `{require_all: [ci_green]}`), which `br` reads: the port's check
+  of the policy's lines had said "mapping values are not allowed in this context", a wrong answer since that check was written
+- `update`'s order (S101.11): an id that isn't there, a priority or a date it can't read, a status that `workflow.statuses` lacks,
+  a label it refuses, a parent that isn't there, a blocked issue to start, a duplicate id: each comes before a violation of the
+  store's rules, as in `br`, where the port had said the violation first. 2 of 2,000 random policies had shown it; 20 probes and 17
+  cases now agree
+
 ### Join 85: br's words for a policy it can't read (2026-12-25)
 
 Join-85, slice 82 (38 cases more): the spec admitted, `bazel build //...` exit 0, conform 25,945 of 25,962 equal, 11 refused as

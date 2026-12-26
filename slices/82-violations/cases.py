@@ -208,3 +208,127 @@ _s82("field_text", _S82_FIELD["flow_second"], ["update", "a-1", "--title", "New 
 _s82("field_close", _S82_FIELD["flow_second"], ["close", "a-1", "--json"])
 _s82("field_list", _S82_FIELD["flow_second"], ["list", "--json"])
 _s82("field_show", _S82_FIELD["flow_second"], ["show", "a-1", "--json"])
+
+# S101.10: what br's serde makes of a gate spec of `workflow.gates` as written (probes of 12-25): a quoted value against a plain
+# one, a number where a gate's name is, the words of its untagged `GateSpec`, and their place
+_S82_G = "workflow:\n  gates:\n    closed:\n"
+_S82_GA = _S82_G + "      require_all: "
+_S82_GI = _S82_G + "      require_if:\n"
+_S82_SPEC = {
+    "flow_empty": _S82_GA + "[{}]\n",
+    "flow_second_empty": _S82_GA + "[ci_green, {}]\n",
+    "flow_spaced": _S82_GA + "[ {} ]\n",
+    "flow_unknown": _S82_GA + "[{foo: 1}]\n",
+    "flow_second_unknown": _S82_GA + "[ci_green, {foo: 1}]\n",
+    "block_second_empty": _S82_G + "      require_all:\n        - ci_green\n        - {}\n",
+    "block_flow_unknown": _S82_G + "      require_all:\n        - {foo: 1}\n",
+    "block_same_indent": _S82_G + "      require_all:\n      - {}\n",
+    "min_and_unknown": _S82_GA + "[{min_reviewers: 2, foo: 1}]\n",
+    "wide_space": _S82_G + "      require_all:   [{}]\n",
+    "quoted_trans": "workflow:\n  gates:\n    \"open -> closed\":\n      require_all: [{}]\n",
+    "quoted_spec_key": _S82_GA + "[{\"foo\": 1}]\n",
+    "block_empty": _S82_G + "      require_all:\n        - {}\n",
+    "block_map_unknown": _S82_G + "      require_all:\n        - foo: 1\n",
+    "block_second_map": _S82_G + "      require_all:\n        - ci_green\n        - foo: 1\n",
+    "unknown_then_min": _S82_GA + "[{foo: 1, min_reviewers: 2}]\n",
+    "min_zero": _S82_GA + "[{min_reviewers: 0}]\n",
+    "min_word": _S82_GA + "[{min_reviewers: x}]\n",
+    "if_after_all": _S82_GA + "[ci_green]\n      require_if:\n        - {gate: x}\n",
+    "num_item": _S82_GA + "[5]\n",
+    "block_num_item": _S82_G + "      require_all:\n        - 5\n",
+    "bool_item": _S82_GA + "[true]\n",
+    "float_item": _S82_GA + "[1.5]\n",
+    "null_item": _S82_GA + "[~]\n",
+    "empty_item": _S82_G + "      require_all:\n        - ci_green\n        -\n",
+    "quoted_num_item": _S82_GA + "[\"5\"]\n",
+    "second_num_item": _S82_GA + "[ci_green, 5]\n",
+    "min_negative": _S82_GA + "[{min_reviewers: -1}]\n",
+    "min_too_large": _S82_GA + "[{min_reviewers: 4294967296}]\n",
+    "min_quoted": _S82_GA + "[{min_reviewers: \"2\"}]\n",
+    "min_float": _S82_GA + "[{min_reviewers: 2.0}]\n",
+    "min_null": _S82_GA + "[{min_reviewers: ~}]\n",
+    "min_plus": _S82_GA + "[{min_reviewers: +2}]\n",
+    "min_hex": _S82_GA + "[{min_reviewers: 0x2}]\n",
+    "min_bool": _S82_GA + "[{min_reviewers: true}]\n",
+    "sorted_keys": _S82_GA + "[{zeta: 1, alpha: 2}]\n",
+    "first_item_first": _S82_GA + "[{foo: 1}, {}]\n",
+    "block_sorted_keys": _S82_G + "      require_all:\n        - zeta: 1\n          alpha: 2\n",
+    "block_min_and_unknown": _S82_G + "      require_all:\n        - foo: 1\n          min_reviewers: 2\n",
+    "min_then_empty": _S82_GA + "[{min_reviewers: 2}, {}]\n",
+    "empty_list": _S82_GA + "[]\n",
+    "comment": _S82_G + "      require_all: [{}]  # c\n",
+    "wide_spec_key": _S82_GA + "[{é: 1}]\n",
+    "wide_trans": "workflow:\n  gates:\n    é:\n      require_all: [{}]\n",
+    "two_trans": "workflow:\n  gates:\n    a:\n      require_all: [{}]\n    b:\n      require_all: [{foo: 1}]\n",
+    "if_flow_empty": _S82_GI + "        - {gate: {}}\n",
+    "if_block_unknown": _S82_GI + "        - gate: {foo: 1}\n",
+    "if_num_gate": _S82_GI + "        - {gate: 5}\n",
+    "if_label_num": _S82_GI + "        - {label: 5, gate: x}\n",
+    "if_quoted_priority": _S82_GI + "        - {priority: [\"2\"], gate: x}\n",
+    "if_word_priority": _S82_GI + "        - {priority: [x], gate: y}\n",
+    "if_list_label": _S82_GI + "        - {label: [a], gate: x}\n",
+    "if_empty": _S82_GI + "        - {}\n",
+    "if_quoted_label": _S82_GI + "        - {label: \"5\", gate: x}\n",
+    "if_priority_int": _S82_GI + "        - {priority: 1, gate: x}\n",
+    "if_quoted_min": _S82_GI + "        - {gate: {min_reviewers: \"2\"}}\n",
+    "if_second_empty": _S82_GI + "        - {gate: x}\n        - {gate: {}}\n",
+    "if_block_empty": _S82_GI + "        - label: a\n          gate: {}\n",
+    "if_priority_large": _S82_GI + "        - {priority: [2147483648], gate: x}\n",
+    "if_list_gate": _S82_GI + "        - {gate: [a]}\n",
+    "if_null_gate": _S82_GI + "        - {gate: ~}\n",
+    "if_word_item": _S82_GI + "        - x\n",
+    "if_flow_list": _S82_GA + "[ci_green]\n      require_if: [{gate: {}}]\n",
+    "if_then_all": _S82_G + "      require_if: [{gate: x}]\n      require_all: [{}]\n",
+    "if_block_min": _S82_GI + "        - label: a\n          gate:\n            min_reviewers: \"2\"\n",
+    # a transition in flow form, which the port's walk of the text doesn't read: it refuses where the tree could be wrong
+    "flow_trans_num": "workflow:\n  gates:\n    closed: {require_all: [5]}\n",
+    "flow_trans_min_quoted": "workflow:\n  gates:\n    closed: {require_all: [{min_reviewers: \"2\"}]}\n",
+    "flow_trans_priority_quoted": "workflow:\n  gates:\n    closed: {require_if: [{priority: [\"2\"], gate: x}]}\n",
+    # and where the text says that each value is plain, the port's tree answers
+    "flow_trans_min_plain": "workflow:\n  gates:\n    closed: {require_all: [{min_reviewers: 1}]}\n",
+    "flow_trans_priority_plain": "workflow:\n  gates:\n    closed: {require_if: [{priority: [2], gate: x}]}\n",
+    # a flow map on the line below its key, which br reads, and the port's line check took for a key `{require_all` (probe of 12-25)
+    "flow_below_min": _S82_G + "      {require_all: [{min_reviewers: 2}]}\n",
+    "flow_below_name": _S82_G + "      {require_all: [ci_green]}\n",
+    "flow_below_num": _S82_G + "      {require_all: [5]}\n",
+    "flow_below_comment": _S82_G + "      {require_all: [ci_green]}  # c\n",
+    "flow_top_line": "{workflow: {gates: {closed: {require_all: [ci_green]}}}}\n",
+}
+for _n, _p in _S82_SPEC.items():
+    _s82("spec_" + _n, _p, ["update", "a-1", "--title", "New title", "--json"])
+_s82("spec_text", _S82_SPEC["min_quoted"], ["update", "a-1", "--title", "New title"])
+_s82("spec_close", _S82_SPEC["num_item"], ["close", "a-1", "--json"])
+_s82("spec_gate_list", _S82_SPEC["min_quoted"], ["gate", "list", "a-1", "--json"])
+_s82("spec_gate_list_flow", _S82_SPEC["flow_second_unknown"], ["gate", "list", "a-1", "--json"])
+
+# S101.11: the checks of `update.rs` come before storage's rules (its steps 1-3 before the policy's statuses and transitions, 4-11
+# before storage): a blocked issue to start, a parent that isn't there, a priority it can't read, before a violation, a comment of
+# a same-status update, or a status that `workflow.statuses` doesn't have (random policies of 12-25, policy_diff.py seed 861)
+_S82_ORDER_ISSUES = jsonl(
+    issue("a-1"),
+    issue("a-2"),
+    issue("a-3", status="in_progress"),
+    issue("a-7", prerequisites="- [x] one\n- [ ] two\n", dependencies=[dep("a-7", "a-2")]),
+)
+_S82_ORDER = "workflow:\n  required_fields:\n    in_progress: [transition_comment, prerequisites_complete]\n"
+_S82_ORDER_STATUSES = "workflow:\n  strict: true\n  statuses: [open, closed]\n"
+for _n, _p, _a in [
+    ("blocked_then_same", _S82_ORDER, ["update", "a-3", "a-7", "--status", "in_progress", "--transition-comment", "Why", "--json"]),
+    ("blocked_then_rule", _S82_ORDER, ["update", "a-7", "--status", "in_progress", "--json"]),
+    ("blocked_then_rule_text", _S82_ORDER, ["update", "a-7", "--status", "in_progress"]),
+    ("claim_blocked_then_rule", _S82_ORDER, ["update", "a-7", "--claim", "--json"]),
+    ("parent_then_rule", _S82_ORDER, ["update", "a-1", "--status", "in_progress", "--parent", "a-404", "--json"]),
+    ("priority_then_rule", _S82_ORDER, ["update", "a-1", "--status", "in_progress", "--priority", "9", "--json"]),
+    ("missing_then_rule", _S82_ORDER, ["update", "a-1", "a-404", "--status", "in_progress", "--json"]),
+    ("priority_then_status", _S82_ORDER_STATUSES, ["update", "a-1", "--status", "review", "--priority", "9", "--json"]),
+    ("rule_alone", _S82_ORDER, ["update", "a-1", "--status", "in_progress", "--json"]),
+    ("status_then_label", _S82_ORDER_STATUSES, ["update", "a-1", "--status", "review", "--add-label", "a b", "--json"]),
+    ("label_then_rule", _S82_ORDER, ["update", "a-1", "--status", "in_progress", "--add-label", "a b", "--json"]),
+    ("due_then_rule", _S82_ORDER, ["update", "a-1", "--status", "in_progress", "--due", "someday", "--json"]),
+    ("dup_then_rule", _S82_ORDER, ["update", "a-1", "a-1", "--status", "in_progress", "--json"]),
+    ("rule_then_dup", _S82_ORDER, ["update", "a-1", "a-2", "a-1", "--status", "in_progress", "--json"]),
+    ("rule_then_same", _S82_ORDER, ["update", "a-1", "a-3", "--status", "in_progress", "--transition-comment", "Why", "--json"]),
+    ("priority_then_transition", "workflow:\n  strict: true\n  transitions:\n    open: [closed]\n",
+     ["update", "a-1", "--status", "in_progress", "--priority", "9", "--json"]),
+]:
+    _s82("order_" + _n, _p, _a, _S82_ORDER_ISSUES)

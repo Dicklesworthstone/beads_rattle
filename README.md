@@ -44,8 +44,8 @@ br 0.7.6  ==  the spec in AnTT  ==  the code in Rattle
        tested on goldens          proved by the compiler
 ```
 
-- **The spec equals `br`**: a script captures what `br` printed for each of 25,686 cases. Each answer that the core decides
-  becomes an equation about the spec, 10,858 of them, which AnTT checks. The others, about the command line, the folder and
+- **The spec equals `br`**: a script captures what `br` printed for each of 26,057 cases. Each answer that the core decides
+  becomes an equation about the spec, 10,986 of them, which AnTT checks. The others, about the command line, the folder and
   `br`'s database, test the program itself.
 - **The code equals the spec**: every function carries `ensures { result ≡ spec … }`, but for one helper whose result is only a
   hint, and `bazel build //...` exits with 0 only if every proof goes through. The core is `#![total]`, so it is also proved to
@@ -326,12 +326,12 @@ rattle-mega-skill:
 
 | Gate | Shows | Last |
 |---|---|---|
-| `check-spec.sh` | The spec type-checks with `antt` alone, and each golden that the core decides holds as an equation | ADMITTED, 10,858 equations from goldens (the lines `= refl` of the Vectors files) |
+| `check-spec.sh` | The spec type-checks with `antt` alone, and each golden that the core decides holds as an equation | ADMITTED, 10,986 equations from goldens (the lines `= refl` of the Vectors files) |
 | `bazel build //...` | Every function meets its contract, ends, and doesn't panic | exit 0 |
 | `plant-bugs.sh` | Each wrong spec, wrong program and wrong shell is caught | 690 of 690 specs, 367 of 367 programs, 987 of 987 shells, on the code before the join. On the join's slices: their wrong specs, and some of their wrong programs and shells, all caught; the rest not run (CHANGELOG) |
-| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 25,671 equal, 9 refused as agreed, and 6 different, with both programs: the 6 are `config path`, which finds a user config that a trial left in the build host's shared oracle home, as `br` does there too ([docs/STATE.md](docs/STATE.md)). What a refusal leaves is compared, too. An error is compared as an error: what it says is the next gate's |
-| `legacy/errors_gate.py` | What an error says: the status, standard output and standard error of each case that ends in an error of `br`'s, byte for byte, against `br`'s own, captured three times (DISC-001) | 7,517 of `br`'s errors captured, and 68 more that vary between its own runs: the port prints 7,483 of them the same, among them all 6,995 that slices answered. Of the other 34, 23 start a program (`upgrade`, `version --check`: DISC-042, DISC-062), 4 take the port's own `--jsonl` (DISC-024), in 6 `br` panics (3 on an environment that isn't UTF-8, DISC-301; 2 on `audit summary --days` past its range and 1 on `list` on a terminal, DISC-302), and 1 is a `doctor --repair` that the port refuses (DISC-070) |
-| `legacy/errors_gate.py --warnings` | What `br` says on standard error where a command succeeds, with its status: warnings and notes that the other gates never compared | 18,083 cases, captured three times: the port prints 18,066 of them the same. Of the other 17, 8 are answered in the tree after this version, 5 are `create --file`'s line for each item it skips, and 4 are `br`'s heal of a damaged database of an older schema ([docs/STATE.md](docs/STATE.md)) |
+| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 26,040 equal, 11 refused as agreed, and 6 different, with both programs: the 6 are `config path`, which finds a user config that a trial left in the build host's shared oracle home, as `br` does there too ([docs/STATE.md](docs/STATE.md)). What a refusal leaves is compared, too. An error is compared as an error: what it says is the next gate's |
+| `legacy/errors_gate.py` | What an error says: the status, standard output and standard error of each case that ends in an error of `br`'s, byte for byte, against `br`'s own, captured three times (DISC-001) | 7,761 of `br`'s errors captured, and 68 more that vary between its own runs: the port prints 7,722 of them the same, among them all 7,206 that slices answered. Of the other 39, 23 start a program (`upgrade`, `version --check`: DISC-042, DISC-062), 4 take the port's own `--jsonl` (DISC-024), in 6 `br` panics (3 on an environment that isn't UTF-8, DISC-301; 2 on `audit summary --days` past its range and 1 on `list` on a terminal, DISC-302), 1 is a `doctor --repair` that the port refuses (DISC-070), and 5 are policies that the port refuses (DISC-025) |
+| `legacy/errors_gate.py --warnings` | What `br` says on standard error where a command succeeds, with its status: warnings and notes that the other gates never compared | 18,208 cases, captured three times: the port prints 18,199 of them the same. Of the other 9, 5 are `create --file`'s line for each item it skips, and 4 are `br`'s heal of a damaged database of an older schema ([docs/STATE.md](docs/STATE.md)) |
 | `compare_random.py` | Both programs on random files, and on each field with each kind of value | On join-72's `beads.o3`: 2,500 random reads, 4,000 writes of all kinds, 4,000 `update`s of labels and checklists, 3,000 `dep add`, 1,500 `dep remove` and 1,000 `reopen`: 0 differ, 0 refused. The table of each field with each kind of value, on join-69's: 20,664 reads, 13,776 writes and 20,664 `dep add`, 0 differ, 0 refused |
 | Real trackers | Both programs on the files of private trackers, `br` with a database that has just read the file | 462 real trackers, 38,393 questions in JSON and text: no wrong answer, and no refusal without a number (on the program of 0da6c50) |
 | `store_check.py` | The reader of `br`'s database, on copies of real ones, against SQLite and `br` | copies of 151 databases: no wrong answer; how many get one is below (on e52763c) |
@@ -389,9 +389,11 @@ The port refuses some files that `br` reads, and names the line. Each kind is in
 [docs/DISCREPANCIES.md](docs/DISCREPANCIES.md) (DISC-002 to DISC-016), for example a comment with `revision`, a dependency on
 `external:…`, or a date like `2026-1-2`.
 
-### "this folder's config.yaml, policy.yaml or routes.jsonl changes the answer"
+### "br follows rules here that the port doesn't"
 
-The port has no configuration. When one in `.beads/` could change the answer, it refuses with status 7 instead of guessing.
+The port reads `config.yaml`, and the `workflow` of `policy.yaml` (its statuses, moves, required fields and gates), as `br` does.
+Where a file in `.beads/`, or a `mayor/town.json` above, could change the answer in a way it can't tell, it refuses with status 7
+instead of guessing (DISC-020, DISC-025).
 
 ### "br's database here and .beads/issues.jsonl differ", or "may hold what .beads/issues.jsonl doesn't"
 
@@ -412,9 +414,11 @@ Rattle builds only on x86-64-v3 Linux, and needs its compiler built at `3237c149
 
 ## Limitations
 
-- Of the 25,686 cases, 9 are refused, each with its number ([Commands](#commands)): 6 writes beside a damaged index of `comments`,
+- Of the 26,057 cases, 11 are refused, each with its number ([Commands](#commands)): 6 writes beside a damaged index of `comments`,
   which `create`, `update`, `close`, `label add`, `defer` and `q` don't read and `br` writes past (DISC-115), 2 `doctor --fix` where
-  `config.yaml` or `metadata.json` can't be parsed (DISC-069), and 1 a database that `br` reads in a way the port can't tell (DISC-022)
+  `config.yaml` or `metadata.json` can't be parsed (DISC-069), 2 policies that the port's reader can't read as `br`'s does, a key
+  given twice in `workflow.transitions` and a key that isn't text in `required_fields` (DISC-025), and 1 a database that `br` reads
+  in a way the port can't tell (DISC-022)
 - No program is started: `upgrade`, `doctor --selftest` and `doctor --bundle` start one, so the port refuses them (DISC-062). Rattle's
   standard library has no way to start a process, and none to speak TLS
 - What a write leaves in `br`'s database is not yet always what `br` leaves. On join-41's program, of 14,450 writes among the cases,
@@ -427,11 +431,12 @@ Rattle builds only on x86-64-v3 Linux, and needs its compiler built at `3237c149
   `label add` and `defer` fail with an error of their own (S13.7.9). The port does the same, but for what FrankenSQLite writes to the
   SHM and the certificate, and it refuses a write that changes nothing there and `delete` (DISC-115)
 - No configuration of its own: it reads `config.yaml` and `policy.yaml` as `br` does, or refuses where it can't (DISC-020, DISC-025)
-- The text and status of some errors differ from `br`'s (DISC-001): of 7,517 of `br`'s errors that the errors gate compares, the port
-  prints 7,483 the same (status, output and standard error). Of the other 34, 23 are `upgrade` and `version --check`, which start a
+- The text and status of some errors differ from `br`'s (DISC-001): of 7,761 of `br`'s errors that the errors gate compares, the port
+  prints 7,722 the same (status, output and standard error). Of the other 39, 23 are `upgrade` and `version --check`, which start a
   program (DISC-042, DISC-062); 4 take the port's own `--jsonl` (DISC-024); in 6 `br` panics (3 on an environment that isn't
-  UTF-8, DISC-301; 2 on `audit summary --days` past its range and 1 on `list` on a terminal, DISC-302), where the port refuses; and 1 is a
-  `doctor --repair` that the port refuses (DISC-070)
+  UTF-8, DISC-301; 2 on `audit summary --days` past its range and 1 on `list` on a terminal, DISC-302), where the port refuses; 1 is a
+  `doctor --repair` that the port refuses (DISC-070); and 5 are policies whose `gates` or `required_fields` the port refuses, where
+  `br`'s serde fails with words that the text alone doesn't decide (DISC-025)
 - Only the core's meaning is proved. The shell's safety is proved and its meaning tested. Nothing about time or memory is proved
 - x86-64-v3 Linux only. Rattle is a research preview, pinned at `3237c149`
 - On large trackers `br search` loses some issues, through a bug in its SQL engine (DISC-017). The port doesn't, so there they

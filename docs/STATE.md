@@ -1,5 +1,56 @@
 # State of the port of beads_rattle
 
+Phase: join-87, at phase 4. Of 26,057 cases, 26,040 are answered as `br` answers them, 11 are refused as agreed (DISC-115 6,
+DISC-069 2, DISC-025 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Join 87 is in slice 82
+(S101.10, S101.11): where `br`'s serde can't read `workflow.gates`, its words at the place where it puts them, where the port had
+refused; a flow map or list on the line below its key, which `br` reads, and where the port's check of the policy's lines had said
+an error of its own (a wrong answer since that check was written); and `update`'s own checks before the store's rules, in `br`'s
+order, where the port had said a violation first. Join 86, the same tree without the order fix, passed the same gates and was not
+published apart.
+
+Gates of join-87, on the build host, on the code of the commit that wrote these lines:
+
+```
+cases:               26057; 95 new, all of slice 82
+check-spec:          ADMITTED, 154 modules, 17402 declarations, 0 refused
+build:               bazel build //...  exit 0
+conform (beads):     {"verdict": "FAIL", "passed": 26040, "refused_as_agreed": 11, "failed": 6, "unclear": 0, "pending": 0, "cases": 26057}
+conform (beads.o3):  the same
+the 6 that fail:     those of join-42 below: the 3-byte user config is still in the build host's shared oracle home
+agreed refusals:     11, those of join-85
+errors:              legacy/errors_gate.py check: {"verdict": "PASS", "cases": 7761, "same": 7722, "differ": 39, "answered": 7206,
+                     "answered_differ": 0, "answered_not_captured": 0, "not_captured": 68}. The 34 as at join-62, and 5 refusals of
+                     slice 82 (DISC-025): viol_field_int_key, and 4 policies in flow form whose text doesn't say what `br`'s serde
+                     makes of a value (viol_spec_flow_below_num, viol_spec_flow_trans_min_quoted, viol_spec_flow_trans_num,
+                     viol_spec_flow_trans_priority_quoted). Slice 82's errors.txt names 61 more, all the same
+warnings:            legacy/errors_gate.py check --warnings: {"verdict": "FAIL", "cases": 18208, "same": 18199, "differ": 9,
+                     "answered": 18208, "answered_differ": 9, "answered_not_captured": 0, "not_captured": 9}. The 9 as at join-81
+plant-bugs:          slice 82's 17 wrong specs, all caught (join-85). 50 wrong shells for S101 to S101.11 are in shell-bugs.toml, not
+                     yet planted: the check of a wrong shell needs an unchanged copy that passes all cases, and the 6 above fail
+ubs:                 the changed Python: slices/82-violations/cases.py 0 critical, 0 warnings; policy_diff.py 2 critical, as at
+                     join-84 (it runs the program named on its command line, without a shell), 0 warnings
+probes:              on a trial program of join-87's code (the same .rt, specs and BUILD files): 128 shapes of `gates`, each through
+                     both programs: 92 the same, 36 refused, 0 answered otherwise; the probe found join-85's wrong answer for a flow
+                     map below its key. 20 pairs of an error of `update` and a violation (order_both.py): 20 the same, join-85 3 of 12
+random policies:     policy_diff.py, seed 861, on the same trial program: 2,000 cases, 1,995 the same, 0 refused, 0 answered otherwise;
+                     the 5 others are partial closes, in which each program stores its own run's closed_at (PARITY.md)
+real trackers:       the aged check on join-87's own program is running; the last, on join-85's reviewed migration: 129 trackers,
+                     9,255 questions, 79 answered otherwise: 77 on one tracker whose state `br`'s first read changes, which no port
+                     that writes no database can follow (PARITY.md, "Aged trackers"), and 2 searches as text on another; 924
+                     DISC-017 searches counted apart
+```
+
+What join 87 answers (slices/82-violations/SPEC.md): S101.10, `failed to parse PATH: workflow.gates.KEY.require_all: WORDS at line
+L column C` and its kin, for a gate that is neither a name nor a map, a `min_reviewers` that is no plain integer or is too large,
+a map without it (named by its least key in byte order) or an empty one, and an item of `require_if` or `priority` that `br` can't
+read; L and C those of the list's start for `require_all`, of the item for `require_if` and `priority`. Where the text doesn't say
+what `br`'s serde makes of a value, the port refuses. S101.11, `update`: an id that isn't there, `--if-unchanged`, a priority or a
+date it can't read, a status that `workflow.statuses` lacks or a move that `workflow.transitions` refuses, a label it refuses, a
+parent that isn't there, a blocked issue to start, and a duplicate id, each before a violation of the store's rules, which then
+come issue by issue in the order of the ids.
+
+The version before this one, kept as it was:
+
 Phase: join-85, at phase 4. Of 25,962 cases, 25,945 are answered as `br` answers them, 11 are refused as agreed (DISC-115 6,
 DISC-069 2, DISC-025 2, DISC-022 1), and the 6 of the build host's shared home fail as at join-42 (below). Join 85 is in slice 82
 (S101.9): where `br`'s serde can't read `workflow.required_fields`, its words, with the line and the column of the node that

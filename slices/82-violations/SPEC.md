@@ -67,3 +67,35 @@ guards (DISC-025).
   them for a block map under `workflow`, each value a list on one line, a block list, or a node on its line or the next; for a
   map or list in flow form above the rule, and an empty value (which `br` takes as an empty list), it still refuses.
   Cases: viol_field_*, trans_req_bad_field
+- **S101.10** A gate spec is a gate's name, or a map. `br` reads only text as a name. So a plain number, a boolean, `~`, an empty
+  item or a list fails its untagged spec, as `data did not match any variant of untagged enum Raw`; a quoted `"5"` is the name `5`.
+  In a map, `min_reviewers` decides where it is: its value must be a plain integer of 0 to 4294967295 (`+2` and `0x2` are 2), the
+  other keys then stay and are warned of. Otherwise the words are `min_reviewers must be a non-negative integer` (also for `"2"`,
+  `-1`, `2.0`, `~`, `true`, a word), and `min_reviewers is too large` past `u32`. A map without it fails as `unknown gate spec key
+  'KEY' (expected a bare gate name or `min_reviewers: N`)`, KEY the least of its keys in byte order, not the first written. An empty
+  map fails as `empty gate spec (expected a bare gate name or `min_reviewers: N`)`. In `require_all` the words name
+  `workflow.gates.KEY.require_all` and the place where the list starts (its `[`, or the `-` of its first item), whichever item
+  fails. In `require_if` they name `workflow.gates.KEY.require_if[I]` and the place where item I starts. There an item that is a
+  word fails as `invalid type: string "TEXT", expected struct ConditionalGate`, and `label: [a]` as `require_if[I].label: invalid
+  type: sequence, expected a string` (any scalar is a label). A `priority` item fails as `...priority[J]: invalid type: string
+  "TEXT", expected i32` (quoted, or a word) or `invalid value: integer `N`, expected i32` past `i32`, with its own place, and a
+  plain integer for the list as `...priority: invalid type: integer `N`, expected a sequence`. The first fault in the order of the
+  text decides, across transitions, `require_all` and `require_if`, and the fields of an item. The port says these words where
+  `workflow`, `gates` and each transition are block maps, each list on one line or a block list. Where its walk of the text isn't
+  sure, and the policy holds a node that the text could change (a number-like name, a value of `min_reviewers` or `priority`), it
+  refuses, as for a float in `priority`, `min_reviewers` past `u64`, a transition in flow form, and a value of `require_all`
+  that is no list (`{}`, a word: `br` says `invalid type: map` (`string "TEXT"`) `, expected a sequence`). The text tells
+  where its walk can't: where each value of `min_reviewers` in it is digits alone (no leading zero), after `: ` or a quoted
+  key's `:`, and each `priority` a list on its line with no quote, the port's tree of a policy in flow form answers as `br`
+  (JSON written with `{"min_reviewers": 1}`). A flow collection on the line below its key (`closed:`, then `{require_all: [...]}`)
+  is that key's value, as `br` reads it; a plain key never starts with `{`, `[`, `]`, `}` or `,`, and the port's check of a line
+  for serde's words leaves such a line to the reader. The port refuses such a line with more after its end (`{...}: x`), and
+  one whose `#` follows the bracket without a blank, which `br` takes as a comment.
+  Cases: viol_spec_*, viol_field_after_gates
+- **S101.11** `update` checks what it can before it asks the policy and before storage's rules, and its first error wins: the ids
+  resolve and the update is built (an id that isn't there, `--if-unchanged` with two, a priority or a date it can't read) before
+  a status that `workflow.statuses` doesn't have or a move that `workflow.transitions` refuses (`update.rs` 293-345); then a target
+  that can't change, a text it won't overwrite, labels, a parent, an issue to start that is blocked (`cannot claim blocked issue:
+  BLOCKERS`, also with `--claim`), and the claim's assignee (352-392), and a duplicate id in the batch (`duplicate issue ID in
+  atomic update batch: ID`), before a violation of S101 or a comment on a same-status update; those two then come issue by
+  issue, in the order of the ids. Cases: viol_order_*

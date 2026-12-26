@@ -1,7 +1,7 @@
 # Parity of beads_rattle
 
-Programs: `tool/beads` (SHA-256 `ad90d234…6fa6`) and `tool/beads.o3` (`ce523aa7…ca55`), built by `bazel build` from the tree of the
-commit that wrote this page (join-85). Both pass the same goldens, but for the 6 cases of `config path` that the build host's
+Programs: `tool/beads` (SHA-256 `92f87cfb…8f4c`) and `tool/beads.o3` (`61313d4f…2e38`), built by `bazel build` from the tree of the
+commit that wrote this page (join-87). Both pass the same goldens, but for the 6 cases of `config path` that the build host's
 shared oracle home makes fail (docs/STATE.md); the errors and warnings gates run `beads.o3`. The random files and `merge_check.py`
 (1,000 pairs, none differs) ran on join-72's programs, and were not run again since. `store_check.py` and `corpus_check.py` were not run again on them: they ran on the programs of 1d386a8
 (`8d084bdc…98d1` and `3ae7e80b…57e8`) or before, as each line below says. Where a line says "before", it was a program before those.
@@ -89,7 +89,10 @@ runs both programs: 64 of 4,000 differed on a trial program of slice 81, none on
 what DISC-025 says). Widened for slice 82 (9 issues with acceptance criteria, prerequisites, labels and priorities, a blocked issue,
 an epic with a child, gates, comments, two ids, `--force`, the fields of `update`): on its code, 1,988 of 2,000 the same and none
 answered otherwise; 8 the port refuses, most a field of `required_fields` that `br` can't read, whose message has a line and
-column. `fuzz_cases.py` writes random trackers with one command each as cases, for golden-capture and conform: 2,000 of 2,000 the
+column. On join-87's code (seed 861, each side's folder masked in what it prints, since an error of the policy names its path):
+1,995 of 2,000 the same, none refused, none answered otherwise; the 5 others are partial closes, in which each program stores its
+own run's `closed_at`, as the check gives `br` no fixed clock. Two of them, before join-87, had shown `update`'s order (S101.11).
+`fuzz_cases.py` writes random trackers with one command each as cases, for golden-capture and conform: 2,000 of 2,000 the
 same on join-83's code. Both count first how many of `br`'s answers are refusals, since conform compares two refusals by their
 status alone.
 

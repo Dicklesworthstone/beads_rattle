@@ -465,6 +465,10 @@ fn parse_yaml_key(raw_k: &[u8]) -> Option<(Vec<u8>, bool)> {
     if starts(raw_k, b"<<") || raw_k.contains(&35) || is_sign(first) {
         return None;
     }
+    // no plain scalar starts with a flow indicator: `{a: b}` on a line is a flow map, not the key `{a` (12-25)
+    if first == 123 || first == 91 || first == 125 || first == 93 || first == 44 {
+        return None;
+    }
     if is_int_128_rejected(raw_k) {
         return None;
     }
@@ -815,7 +819,9 @@ fn parse_yaml_node(lines: &[YamlLine<'_>], pos: &mut usize, indent: usize, depth
     if is_item(line.content) {
         return parse_yaml_seq(lines, pos, indent, depth);
     }
-    if colon(line.content).is_some() {
+    // a flow collection on the line below its key (`closed:`, then `{require_all: [ci_green]}`) is the key's value, read whole
+    let flow = byte(line.content, 0) == 123 || byte(line.content, 0) == 91;
+    if colon(line.content).is_some() && !flow {
         return parse_yaml_map(lines, pos, indent, depth);
     }
     let val_raw = uncommented(line.content);
@@ -2373,7 +2379,7 @@ fn validate_workflow_capacity(cap: &CapPolicy, wf_statuses: &[Vec<u8>]) -> Resul
 }
 
 /// The policy in `text`, or why not: `br`'s error where the port has its words, else none. `fault` gets `br`'s words and line where
-/// the read stops in `workflow.required_fields` and they are sure (S101.9), for `required_fields_parse_fault`.
+/// the read stops in `workflow.required_fields` (S101.9) or `workflow.gates` (S101.10) and they are sure, for `policy_parse_fault`.
 #[unconfined]
 #[partial]
 fn parse_policy_bytes(text: &[u8], fault: &mut Option<(usize, String)>) -> Result<Policy, Option<crate::brerror::BrError>> {
@@ -2494,6 +2500,19 @@ fn parse_policy_bytes(text: &[u8], fault: &mut Option<(usize, String)>) -> Resul
                             match wv {
                                 YamlVal::Null => {}
                                 YamlVal::Map(gm) => {
+                                    // S101.10: what the text says that the tree doesn't keep, `br`'s words where its serde stops
+                                    match gates_fault(text, gm) {
+                                        Some(Some(found)) => {
+                                            *fault = Some(found);
+                                            return Err(None);
+                                        }
+                                        Some(None) => {}
+                                        None => {
+                                            if gates_tree_unsure(text, gm) {
+                                                return Err(None);
+                                            }
+                                        }
+                                    }
                                     let parsed = parse_workflow_gates(gm).ok_or(None)?;
                                     if gm.len() != 0 {
                                         pol.has_workflow_gates = true;
@@ -3005,7 +3024,8 @@ fn block_key(content: &[u8]) -> Option<(Vec<u8>, bool, usize)> {
 }
 
 /// The items of a flow list written on one line, `list` from its `[` to its `]`: where each starts in `list`, and its text. None where
-/// an item between commas is empty, a quote opens inside an item or inside a nested list or map, or the brackets don't pair.
+/// an item between commas is empty, a quote stands where no scalar starts (a scalar starts after `[`, `{`, `,` or a key's `:`; a
+/// quote elsewhere is a letter of a plain one, which the port doesn't split), or the brackets don't pair.
 #[partial]
 fn flow_items(list: &[u8]) -> Option<Vec<(usize, Vec<u8>)>> {
     if list.len() < 2 || byte(list, 0) != 91 || byte(list, list.len() - 1) != 93 {
@@ -3016,6 +3036,7 @@ fn flow_items(list: &[u8]) -> Option<Vec<(usize, Vec<u8>)>> {
     let mut start = 1usize;
     let mut depth = 0usize;
     let mut quote = 0u8;
+    let mut prev = 91u8;
     let mut at = 1usize;
     while at < end {
         let c = byte(list, at);
@@ -3030,9 +3051,17 @@ fn flow_items(list: &[u8]) -> Option<Vec<(usize, Vec<u8>)>> {
                     continue;
                 }
                 quote = 0;
+                prev = c;
             }
-        } else if c == 34 || c == 39 {
-            if depth != 0 || stripped(list.get(start..at).unwrap_or(b"")).len() != 0 {
+            at = at.saturating_add(1);
+            continue;
+        }
+        if c != 32 && c != 9 && c != 34 && c != 39 {
+            prev = c;
+        }
+        if c == 34 || c == 39 {
+            let blank_before = byte(list, at.saturating_sub(1)) == 32 || byte(list, at.saturating_sub(1)) == 9;
+            if prev != 91 && prev != 123 && prev != 44 && !(prev == 58 && blank_before) {
                 return None;
             }
             quote = c;
@@ -3313,6 +3342,526 @@ fn required_fault_words(text: &[u8], gm: &[(Vec<u8>, YamlVal)], entry: usize, it
     let (l, c) = yaml_mark(&lines, place_line, place)?;
     let shown_key = String::from_utf8_lossy(key).into_owned();
     Some((l, format!("workflow.required_fields.{shown_key}{index}: {words} at line {l} column {c}")))
+}
+
+// ---- S101.10: what `br`'s serde makes of `workflow.gates` that the port's tree doesn't keep: a quoted value against a plain one
+// (`min_reviewers: "2"`, `priority: ["2"]`), a number where a gate's name is (`- 5`), and the place of its words.
+
+/// A value as the policy's text has it: the line's index, the byte in the line where it starts, its text on that line, and `deep`
+/// where lines below belong to it.
+#[derive(Clone, Drop)]
+struct TextNode {
+    at: usize,
+    offset: usize,
+    token: Vec<u8>,
+    deep: bool,
+}
+
+/// An item of a list as the text has it: where it starts, and its entries where it is a map, by their keys as text.
+#[derive(Clone, Drop)]
+struct TextItem {
+    node: TextNode,
+    entries: Option<Vec<(Vec<u8>, TextNode)>>,
+}
+
+/// Is `token` a plain word that `br`'s serde reads as text: a letter or `_` first (none of YAML's numbers starts so; `inf` and
+/// `nan` are text to it), and no word of null or of a boolean.
+#[partial]
+fn is_text_word(token: &[u8]) -> bool {
+    let first = byte(token, 0);
+    let letter = (65 <= first && first <= 90) || (97 <= first && first <= 122) || first == 95;
+    letter && is_plain_token(token) && !is_yaml_null(token) && !is_yaml_bool_true(token) && !is_yaml_bool_false(token)
+}
+
+/// `[0-9]+.[0-9]+`, a float of `br`'s serde in its plainest form.
+#[partial]
+fn is_simple_float(token: &[u8]) -> bool {
+    let Some(dot) = token.iter().position(|b| *b == 46) else {
+        return false;
+    };
+    let whole = token.get(..dot).unwrap_or(b"");
+    let part = token.get(dot.saturating_add(1)..).unwrap_or(b"");
+    whole.len() != 0 && part.len() != 0 && whole.iter().all(|b| 48 <= *b && *b <= 57) && part.iter().all(|b| 48 <= *b && *b <= 57)
+}
+
+/// The number that `digits` (ASCII digits only) write, or none past `u64`.
+#[partial]
+fn digits_value(digits: &[u8]) -> Option<u64> {
+    let mut n = 0u64;
+    for b in digits {
+        if *b < 48 || 57 < *b {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add(u64::from(*b - 48))?;
+    }
+    Some(n)
+}
+
+/// The entries of a flow map on one line, `token` from its `{` to its `}`, which starts at byte `offset` of line `at`. None where an
+/// entry has no `: `, a key isn't text, a key is written twice, or `flow_items` doesn't split it.
+#[partial]
+fn flow_entries(token: &[u8], at: usize, offset: usize) -> Option<Vec<(Vec<u8>, TextNode)>> {
+    if token.len() < 2 || byte(token, 0) != 123 || byte(token, token.len() - 1) != 125 {
+        return None;
+    }
+    let mut list: Vec<u8> = Vec::new();
+    list.push(91);
+    list.extend_from_slice(token.get(1..token.len() - 1).unwrap_or(b""));
+    list.push(93);
+    let mut out: Vec<(Vec<u8>, TextNode)> = Vec::new();
+    for (off, part) in flow_items(&list)? {
+        let c = colon(&part)?;
+        let (key, is_text) = parse_yaml_key(stripped(part.get(..c).unwrap_or(b"")))?;
+        if !is_text || out.iter().any(|(seen, _)| is_same(seen, &key)) {
+            return None;
+        }
+        let rest = part.get(c.saturating_add(1)..).unwrap_or(b"");
+        let start = c.saturating_add(1).saturating_add(lead_blank(rest));
+        let node = TextNode { at, offset: offset.saturating_add(off).saturating_add(start), token: stripped(rest).to_vec(), deep: false };
+        out.push((key, node));
+    }
+    Some(out)
+}
+
+/// The entries of a block map whose keys stand at indent `ind`: the first at line `at` from byte `from` of its content (past `- ` for
+/// an item of a list), the rest on the lines below at `ind`. A value is its text on the key's line, or `deep` where lines below
+/// belong to it (deeper, or a list at `ind` under a key with no text). Also the index of the first line after the map. None where a
+/// line doesn't fit, or a key is written twice or isn't text.
+#[partial]
+fn text_map(lines: &[YamlLine<'_>], at: usize, from: usize, ind: usize) -> Option<(Vec<(Vec<u8>, TextNode)>, usize)> {
+    let mut out: Vec<(Vec<u8>, TextNode)> = Vec::new();
+    let mut at = at;
+    let mut from = from;
+    loop {
+        let line = lines.get(at)?;
+        let part = line.content.get(from..).unwrap_or(b"");
+        let (key, is_text, after) = block_key(part)?;
+        if !is_text || out.iter().any(|(seen, _)| is_same(seen, &key)) {
+            return None;
+        }
+        let rest = part.get(after..).unwrap_or(b"");
+        let token = uncommented(rest).to_vec();
+        let offset = line.indent.saturating_add(from).saturating_add(after).saturating_add(lead_blank(rest));
+        let mut next = next_loud(lines, at.saturating_add(1));
+        let mut deep = false;
+        while let Some(below) = lines.get(next) {
+            let inside = below.indent > ind || (below.indent == ind && token.len() == 0 && is_item(below.content));
+            if !inside {
+                break;
+            }
+            if token.len() != 0 {
+                return None;
+            }
+            deep = true;
+            next = next_loud(lines, next.saturating_add(1));
+        }
+        out.push((key, TextNode { at, offset, token, deep }));
+        match lines.get(next) {
+            Some(below) if below.indent == ind && !is_item(below.content) => {
+                at = next;
+                from = 0;
+            }
+            Some(below) if below.indent > ind => return None,
+            _ => return Some((out, next)),
+        }
+    }
+}
+
+/// The block map below a key whose value is `deep`, with keys deeper than `key_ind`.
+#[partial]
+fn map_below(lines: &[YamlLine<'_>], node: &TextNode, key_ind: usize) -> Option<Vec<(Vec<u8>, TextNode)>> {
+    let first = next_loud(lines, node.at.saturating_add(1));
+    let ind = lines.get(first)?.indent;
+    if ind <= key_ind || is_item(lines.get(first)?.content) {
+        return None;
+    }
+    let (entries, _) = text_map(lines, first, 0, ind)?;
+    Some(entries)
+}
+
+/// A list as the text has it, the value of a key at indent `key_ind`: where `br`'s serde says it starts (its `[`, or the `-` of its
+/// first item), and its items. An empty value is an empty list. None for another value, or an item that doesn't fit.
+#[partial]
+fn text_list(lines: &[YamlLine<'_>], node: &TextNode, key_ind: usize) -> Option<(usize, usize, Vec<TextItem>)> {
+    let mut items: Vec<TextItem> = Vec::new();
+    if node.token.len() != 0 {
+        for (off, part) in flow_items(&node.token)? {
+            let offset = node.offset.saturating_add(off);
+            let entries = if byte(&part, 0) == 123 { Some(flow_entries(&part, node.at, offset)?) } else { None };
+            items.push(TextItem { node: TextNode { at: node.at, offset, token: part, deep: false }, entries });
+        }
+        return Some((node.at, node.offset, items));
+    }
+    if !node.deep {
+        return Some((node.at, node.offset, items));
+    }
+    let below = next_loud(lines, node.at.saturating_add(1));
+    let first = lines.get(below)?;
+    let seq = first.indent;
+    if seq < key_ind || !is_item(first.content) {
+        return None;
+    }
+    let mut i = below;
+    while let Some(line) = lines.get(i) {
+        if line.indent < seq || (line.indent == seq && !is_item(line.content)) {
+            break;
+        }
+        if line.indent > seq {
+            return None;
+        }
+        let rest = line.content.get(1..).unwrap_or(b"");
+        let lead = 1usize.saturating_add(lead_blank(rest));
+        let text = uncommented(rest);
+        let offset = seq.saturating_add(lead);
+        let node = TextNode { at: i, offset, token: text.to_vec(), deep: false };
+        if byte(text, 0) != 123 && byte(text, 0) != 91 && block_key(text).is_some() {
+            let (entries, end) = text_map(lines, i, lead, offset)?;
+            items.push(TextItem { node, entries: Some(entries) });
+            i = end;
+            continue;
+        }
+        let entries = if byte(text, 0) == 123 { Some(flow_entries(text, i, offset)?) } else { None };
+        items.push(TextItem { node, entries });
+        i = next_loud(lines, i.saturating_add(1));
+    }
+    Some((below, seq, items))
+}
+
+/// What `br`'s untagged `GateSpec` makes of a spec as written: `Some(None)` where it reads it, `Some(Some(words))` where it fails,
+/// none where the probes of 12-25 don't say (`0x2`, `-0`, a value below its key).
+#[partial]
+fn spec_words(item: &TextItem) -> Option<Option<String>> {
+    let raw = "data did not match any variant of untagged enum Raw";
+    let must = "min_reviewers must be a non-negative integer";
+    let Some(entries) = &item.entries else {
+        let t = item.node.token.as_slice();
+        let first = byte(t, 0);
+        if first == 34 || first == 39 || is_text_word(t) {
+            return Some(None);
+        }
+        if t.len() == 0 || first == 91 || is_yaml_null(t) || is_yaml_bool_true(t) || is_yaml_bool_false(t) || is_decimal(t) || is_simple_float(t) {
+            return Some(Some(raw.to_string()));
+        }
+        return None;
+    };
+    if entries.len() == 0 {
+        return Some(Some("empty gate spec (expected a bare gate name or `min_reviewers: N`)".to_string()));
+    }
+    if let Some((_, value)) = entries.iter().find(|(k, _)| is_same(k, b"min_reviewers")) {
+        if value.deep {
+            return None;
+        }
+        let t = value.token.as_slice();
+        let first = byte(t, 0);
+        let digits = if first == 43 { t.get(1..).unwrap_or(b"") } else { t };
+        if is_decimal(digits) && byte(digits, 0) != 45 {
+            let n = digits_value(digits)?;
+            if n <= u64::from(u32::MAX) {
+                return Some(None);
+            }
+            return Some(Some("min_reviewers is too large".to_string()));
+        }
+        // `0x2` is 2 to br's serde (probed 12-25) and to the port's tree
+        let hex = t.get(2..).unwrap_or(b"");
+        if starts(t, b"0x") && hex.len() != 0 && hex.len() <= 8 && hex.iter().all(|b| b.is_ascii_hexdigit()) {
+            return Some(None);
+        }
+        if is_same(t, b"-0") {
+            return None;
+        }
+        if t.len() == 0 || first == 34 || first == 39 || first == 91 || first == 123 || is_yaml_null(t) || is_yaml_bool_true(t)
+            || is_yaml_bool_false(t) || is_decimal(t) || is_simple_float(t) || is_text_word(t)
+        {
+            return Some(Some(must.to_string()));
+        }
+        return None;
+    }
+    let mut least: Option<&Vec<u8>> = None;
+    for (k, _) in entries {
+        least = match least {
+            Some(seen) if seen.as_slice() <= k.as_slice() => Some(seen),
+            _ => Some(k),
+        };
+    }
+    let key = String::from_utf8_lossy(least?).into_owned();
+    Some(Some(format!("unknown gate spec key '{key}' (expected a bare gate name or `min_reviewers: N`)")))
+}
+
+/// What `br`'s serde makes of an item of `priority`, an `i32`: `Some(None)` where it reads it, `Some(Some(words))` where it fails.
+#[partial]
+fn priority_words(t: &[u8]) -> Option<Option<String>> {
+    let first = byte(t, 0);
+    if first == 34 || first == 39 {
+        let YamlVal::Scalar(words) = parse_yaml_scalar(t)? else {
+            return None;
+        };
+        return Some(Some(format!("invalid type: string \"{}\", expected i32", debug_plain(&words)?)));
+    }
+    if is_text_word(t) {
+        return Some(Some(format!("invalid type: string \"{}\", expected i32", debug_plain(t)?)));
+    }
+    if is_decimal(t) {
+        let negative = first == 45;
+        let n = digits_value(if negative { t.get(1..).unwrap_or(b"") } else { t })?;
+        if (negative && n <= 2147483648) || (!negative && n <= 2147483647) {
+            return Some(None);
+        }
+        return Some(Some(format!("invalid value: integer `{}`, expected i32", String::from_utf8_lossy(t))));
+    }
+    None
+}
+
+/// `br`'s first fault in the gates of one transition, its words with their path from `require_all` or `require_if[i]` on, and its
+/// place (line index, byte): `Some(None)` where `br` reads them, none where the text doesn't say. `rule` is the port's map of it.
+#[partial]
+fn rule_fault(lines: &[YamlLine<'_>], entries: &[(Vec<u8>, TextNode)], ind: usize, rule: &[(Vec<u8>, YamlVal)]) -> Option<Option<(String, usize, usize)>> {
+    for (rk, rnode) in entries {
+        let all = is_same(rk, b"require_all");
+        if !all && !is_same(rk, b"require_if") {
+            continue;
+        }
+        let (list_at, list_off, items) = text_list(lines, rnode, ind)?;
+        // the port's tree has as many items, or the walk isn't sure of it
+        let counted = match rule.iter().find(|(k, _)| is_same(k, rk)) {
+            Some((_, YamlVal::Seq(nodes))) => nodes.len(),
+            Some((_, YamlVal::Null)) => 0,
+            _ => return None,
+        };
+        if counted != items.len() {
+            return None;
+        }
+        let mut i = 0usize;
+        for item in &items {
+            if all {
+                if let Some(words) = spec_words(item)? {
+                    return Some(Some((format!("require_all: {words}"), list_at, list_off)));
+                }
+            } else {
+                let site = (item.node.at, item.node.offset);
+                let Some(fields) = &item.entries else {
+                    let t = item.node.token.as_slice();
+                    if !is_text_word(t) {
+                        return None;
+                    }
+                    let words = format!("invalid type: string \"{}\", expected struct ConditionalGate", debug_plain(t)?);
+                    return Some(Some((format!("require_if[{i}]: {words}"), site.0, site.1)));
+                };
+                for (ck, cv) in fields {
+                    if is_same(ck, b"label") {
+                        if cv.deep || byte(&cv.token, 0) == 123 {
+                            return None;
+                        }
+                        if byte(&cv.token, 0) == 91 {
+                            return Some(Some((format!("require_if[{i}].label: invalid type: sequence, expected a string"), cv.at, cv.offset)));
+                        }
+                    } else if is_same(ck, b"priority") {
+                        if cv.deep || cv.token.len() == 0 {
+                            return None;
+                        }
+                        if is_decimal(&cv.token) {
+                            let words = format!("invalid type: integer `{}`, expected a sequence", String::from_utf8_lossy(&cv.token));
+                            return Some(Some((format!("require_if[{i}].priority: {words}"), cv.at, cv.offset)));
+                        }
+                        let mut j = 0usize;
+                        for (off, part) in flow_items(&cv.token)? {
+                            if let Some(words) = priority_words(&part)? {
+                                return Some(Some((format!("require_if[{i}].priority[{j}]: {words}"), cv.at, cv.offset.saturating_add(off))));
+                            }
+                            j = j.saturating_add(1);
+                        }
+                    } else if is_same(ck, b"gate") {
+                        let spec = if cv.deep {
+                            TextItem { node: cv.clone(), entries: Some(map_below(lines, cv, lines.get(cv.at)?.indent)?) }
+                        } else if byte(&cv.token, 0) == 123 {
+                            TextItem { node: cv.clone(), entries: Some(flow_entries(&cv.token, cv.at, cv.offset)?) }
+                        } else {
+                            TextItem { node: cv.clone(), entries: None }
+                        };
+                        if let Some(words) = spec_words(&spec)? {
+                            return Some(Some((format!("require_if[{i}]: {words}"), site.0, site.1)));
+                        }
+                    }
+                }
+            }
+            i = i.saturating_add(1);
+        }
+    }
+    Some(None)
+}
+
+/// `br`'s first fault in `workflow.gates`, in the order of the text, after "failed to parse PATH: ", and the line it names:
+/// `Some(None)` where `br` reads the gates, none where the walk isn't sure: `workflow`, `gates` and each transition are block maps at
+/// the top, each list on one line or a block list. `gm` is the port's map of the gates, in the order of the text.
+#[partial]
+fn gates_fault(text: &[u8], gm: &[(Vec<u8>, YamlVal)]) -> Option<Option<(usize, String)>> {
+    let lines = split_yaml_lines(text)?;
+    let mut first = next_loud(&lines, 0);
+    if is_same(stripped(lines.get(first)?.content), b"---") {
+        first = next_loud(&lines, first.saturating_add(1));
+    }
+    if lines.get(first)?.indent != 0 {
+        return None;
+    }
+    let (top, end) = text_map(&lines, first, 0, 0)?;
+    if end < lines.len() {
+        return None;
+    }
+    let (_, wf) = top.iter().find(|(k, _)| is_same(k, b"workflow"))?;
+    if !wf.deep {
+        return None;
+    }
+    let wf_map = map_below(&lines, wf, 0)?;
+    let (_, gates) = wf_map.iter().find(|(k, _)| is_same(k, b"gates"))?;
+    let gates_ind = lines.get(gates.at)?.indent;
+    if !gates.deep {
+        return if gates.token.len() == 0 || is_same(&gates.token, b"{}") { Some(None) } else { None };
+    }
+    let trans = map_below(&lines, gates, gates_ind)?;
+    if trans.len() != gm.len() {
+        return None;
+    }
+    for ((tk, tnode), (_, rule)) in trans.iter().zip(gm.iter()) {
+        if !tnode.deep {
+            if tnode.token.len() == 0 || is_same(&tnode.token, b"{}") {
+                continue;
+            }
+            return None;
+        }
+        let YamlVal::Map(rule) = rule else {
+            return None;
+        };
+        let t_ind = lines.get(tnode.at)?.indent;
+        let rule_map = map_below(&lines, tnode, t_ind)?;
+        let r_ind = lines.get(next_loud(&lines, tnode.at.saturating_add(1)))?.indent;
+        if let Some((words, at, offset)) = rule_fault(&lines, &rule_map, r_ind, rule)? {
+            let (l, c) = yaml_mark(&lines, at, offset)?;
+            let shown = String::from_utf8_lossy(tk).into_owned();
+            return Some(Some((l, format!("workflow.gates.{shown}.{words} at line {l} column {c}"))));
+        }
+    }
+    Some(None)
+}
+
+/// Is each value of `key` in `text` as plain as the port's tree can tell from `br`'s reading: for `min_reviewers` digits alone and
+/// no leading zero, for `priority` (`list`) a list on its line with no quote in it. The value follows `: `, or a `:` right after a
+/// quoted key, as in JSON. Each place of the key's bytes counts, also in a comment or in a longer word, so the answer errs towards no.
+#[partial]
+fn values_plain(text: &[u8], key: &[u8], list: bool) -> bool {
+    let mut at = 0usize;
+    while at < text.len() {
+        if !starts(text.get(at..).unwrap_or(b""), key) {
+            at = at.saturating_add(1);
+            continue;
+        }
+        let mut i = at.saturating_add(key.len());
+        let quoted = byte(text, i) == 34 || byte(text, i) == 39;
+        if quoted {
+            i = i.saturating_add(1);
+        }
+        while byte(text, i) == 32 || byte(text, i) == 9 {
+            i = i.saturating_add(1);
+        }
+        at = i;
+        if byte(text, i) != 58 {
+            continue;
+        }
+        i = i.saturating_add(1);
+        if !quoted && byte(text, i) != 32 && byte(text, i) != 9 {
+            return false;
+        }
+        while byte(text, i) == 32 || byte(text, i) == 9 {
+            i = i.saturating_add(1);
+        }
+        if list {
+            if byte(text, i) != 91 {
+                return false;
+            }
+            i = i.saturating_add(1);
+            loop {
+                let c = byte(text, i);
+                if c == 93 {
+                    break;
+                }
+                if c == 0 || c == 10 || c == 13 || c == 34 || c == 39 || c == 91 || c == 123 {
+                    return false;
+                }
+                i = i.saturating_add(1);
+            }
+        } else {
+            let start = i;
+            while 48 <= byte(text, i) && byte(text, i) <= 57 {
+                i = i.saturating_add(1);
+            }
+            let digits = i.saturating_sub(start);
+            if digits == 0 || (byte(text, start) == 48 && digits > 1) {
+                return false;
+            }
+            let c = byte(text, i);
+            if c != 0 && c != 32 && c != 9 && c != 10 && c != 13 && c != 44 && c != 125 && c != 93 {
+                return false;
+            }
+        }
+        at = i;
+    }
+    true
+}
+
+/// Where the walk of the text isn't sure: does the port's tree of the gates hold a node that the text could change? A number-like
+/// gate, a value of `min_reviewers` or `priority` that may be quoted (the text of the policy says whether one is), a list that may
+/// be `~`.
+#[partial]
+fn gates_tree_unsure(text: &[u8], gm: &[(Vec<u8>, YamlVal)]) -> bool {
+    let min_plain = values_plain(text, b"min_reviewers", false);
+    let priority_plain = values_plain(text, b"priority", true);
+    for (_, rule) in gm {
+        let YamlVal::Map(entries) = rule else {
+            continue;
+        };
+        for (rk, rv) in entries {
+            let all = is_same(rk, b"require_all");
+            if !all && !is_same(rk, b"require_if") {
+                continue;
+            }
+            let YamlVal::Seq(items) = rv else {
+                return true;
+            };
+            for item in items {
+                if all {
+                    if spec_tree_unsure(item, min_plain) {
+                        return true;
+                    }
+                } else if let YamlVal::Map(fields) = item {
+                    for (ck, cv) in fields {
+                        if is_same(ck, b"gate") && spec_tree_unsure(cv, min_plain) {
+                            return true;
+                        }
+                        if is_same(ck, b"priority") && !priority_plain {
+                            if let YamlVal::Seq(ps) = cv {
+                                if ps.iter().any(|p| matches!(p, YamlVal::Scalar(_))) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// A gate spec of the port's tree that the text could change: a number-like name, or a value of `min_reviewers` that may be quoted
+/// (`min_plain`: the text has none such).
+#[partial]
+fn spec_tree_unsure(node: &YamlVal, min_plain: bool) -> bool {
+    match node {
+        YamlVal::Scalar(s) => {
+            let f = byte(s, 0);
+            f == 43 || f == 45 || f == 46 || (48 <= f && f <= 57)
+        }
+        YamlVal::Map(m) => !min_plain && m.iter().any(|(k, v)| is_same(k, b"min_reviewers") && matches!(v, YamlVal::Scalar(_))),
+        _ => false,
+    }
 }
 
 /// The rules of `workflow.required_fields` in the order of `br`'s map (keys in byte order, a key written twice once, with its later
@@ -3746,10 +4295,10 @@ pub fn diagnose_policy_capacity_err(text: &[u8]) -> Option<crate::brerror::BrErr
 }
 
 /// `br`'s words after "failed to parse PATH: ", and the line they name, where the policy's read stops in
-/// `workflow.required_fields` (S101.9); none where it stops elsewhere, loads, or the words aren't sure.
+/// `workflow.required_fields` (S101.9) or `workflow.gates` (S101.10); none where it stops elsewhere, loads, or the words aren't sure.
 #[unconfined]
 #[partial]
-pub fn required_fields_parse_fault(text: &[u8]) -> Option<(usize, String)> {
+pub fn policy_parse_fault(text: &[u8]) -> Option<(usize, String)> {
     let mut fault: Option<(usize, String)> = None;
     match parse_policy_bytes(text, &mut fault) {
         Err(None) => fault,

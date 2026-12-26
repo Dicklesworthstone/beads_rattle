@@ -253,6 +253,8 @@ def one_case(n):
         with open(os.path.join(place, ".beads", "policy.yaml"), "w") as f:
             f.write(text)
         code, out, err = run(prog, place, words)
+        # each side runs in its own folder, whose name an error of br's (and the port's) carries: compare without it
+        out, err = out.replace(place.encode(), b"<w>"), err.replace(place.encode(), b"<w>")
         got.append((code, out if code else b"", err.split(b"\n")[0] if code else b"", statuses(place), out + err))
     (bc, bo, be, bs, bw), (pc, po, pe, ps, pw) = got
     if (bc, bo, be, bs) == (pc, po, pe, ps):
