@@ -39,6 +39,11 @@ random files:        on join-87's beads.o3, through legacy/oracle_port.py, the s
                      1,500, `reopen` (353) 1,000: all PASS, 0 differ, 0 refused
 merged files:        merge_check.py on join-87's beads.o3, seeds 61 and 62, 500 pairs each: both PASS, no answer differs,
                      could_answer empty; only the port refuses in 9 pairs (4 and 5), as on join-72 (DISC-022)
+reads after writes:  legacy/db_after_check.py on join-87's program, all 15,661 writes of the cases: 15,564 the same, 97 not (36
+                     the next `list --json`, 25 `show a-1`, 17 `show`, 16 `config list`, 2 `query list`, 1 the count of reads):
+                     42 refused after br's write and answered after the port's, 5 the other way, 17 other ids, 5 DISC-304, 28
+                     content. All 97 pass their cases (the same files); only br writes the database (DISC-022). join-62: 192 of
+                     15,273
 real trackers:       the aged check (aged_check.py) on join-87's beads.o3: 129 trackers, 9,255 questions, 79 answered otherwise, as
                      on join-85: 77 on one tracker whose state `br`'s first read changes, which a port that writes no database
                      can't follow (PARITY.md, "Aged trackers"), all refused by the port; and 2 searches as text on another, whose
