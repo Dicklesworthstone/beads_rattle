@@ -1,5 +1,16 @@
 # State of the port of beads_rattle
 
+12-27 18:0x, the spec alone on the tree of this commit (the commits of 17:31 that record the shell's refactor, and two fixes): `antt`
+refused it, since `beads_rattle/src/lib.rt` has `lost` in `Edge` and `Bond` and `ephemeral` in `Issue`, and `alone/types.antt` had
+not, and `specs/Examining.antt` wrote `none` for `None` in `repair_report`. With both fixed:
+
+```
+vectors.py:          4481 vectors; pending: 0; changed since they were captured: none
+check-spec:          ADMITTED, 154 modules, 17665 declarations, 0 refused
+```
+
+No build, conform or errors gate has run on this tree yet; those below are older.
+
 Phase: after join-96, at phase 4: **the program for macOS, and what a write does to `br`'s database** (2026-12-26). Of 26,130 cases,
 26,119 are answered as `br` answers them and 11 are refused as agreed. Four faults of the port's writes are gone, which no golden showed,
 since the goldens leave the database out (DISC-018):
