@@ -10,17 +10,18 @@
 //! An import adds no row, in `br` neither.
 
 use crate::dbmade::raw_status_arg;
+use crate::dbwrite::{is_limit_left, load_workflow_capacity};
 use crate::sqlwrite::{
     db_current_timestamp, db_next_autoincrement, db_rows, db_set_rows, db_set_sequence, delete_hard_rows, put_last, row_key,
     Database,
 };
-use crate::store::{date_shown, rows_of, text_of, Row, State, Value, ISSUE_ID, ISSUE_STATUS};
+use crate::store::{date_shown, rows_of, text_of, Row, State, Value, ISSUE_ASSIGNEE, ISSUE_ID, ISSUE_STATUS};
 use crate::syncrest::{parse_rich_jsonl_list, MergeDep, RichIssue};
 use crate::{bytes_of, host, setup, write, Asked, Command, Opened};
 use beads_rattle::fields::text_in;
 use beads_rattle::issues::is_among;
 use beads_rattle::record::parts_of_line;
-use beads_rattle::text::is_same;
+use beads_rattle::text::{is_same, lowered};
 use beads_rattle::Change;
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -86,6 +87,10 @@ struct Told {
     links: Vec<Vec<u8>>,
     /// `label rename`: the old name and the new one.
     renamed: Option<(Vec<u8>, Vec<u8>)>,
+    /// Issues made with `--assignee ""`: `br` stores the empty text, and the file has none.
+    blank: Vec<Vec<u8>>,
+    /// Issues for which `update` said an assignee, an empty one too: that is none.
+    assigned: Vec<Vec<u8>>,
 }
 
 static TOLD: Mutex<Told> = Mutex::new(Told {
@@ -100,6 +105,8 @@ static TOLD: Mutex<Told> = Mutex::new(Told {
     labels: Vec::new(),
     links: Vec::new(),
     renamed: None,
+    blank: Vec::new(),
+    assigned: Vec::new(),
 });
 
 // ---- The rows of a save
@@ -186,6 +193,100 @@ fn put_moved(db: &mut Database, told: &Told) {
     db_set_rows(db, "capacity_occupancy", rows);
 }
 
+/// Ends the exemptions from a limit of `workflow.capacity` for each issue that left the status or the group which the limit is for
+/// (`end_departed_capacity_exemptions_in_tx`).
+#[unconfined]
+#[partial]
+fn end_exemptions(db: &mut Database, told: &Told) {
+    let is_active = |row: &Row| matches!(row.values.get(8), None | Some(Value::Null));
+    if !db_rows(db, "capacity_exemptions").iter().any(|row| is_active(row)) {
+        return;
+    }
+    let Ok(limits) = load_workflow_capacity() else {
+        return;
+    };
+    let mut rows = db_rows(db, "capacity_exemptions").to_vec();
+    let mut history = db_rows(db, "capacity_exemption_history").to_vec();
+    let mut number = db_next_autoincrement(db, "capacity_exemption_history");
+    let first = number;
+    for one in told.moved.iter() {
+        let Some(from) = &one.old else {
+            continue;
+        };
+        let to = match &one.new {
+            Some(to) => to.as_slice(),
+            None => b"tombstone",
+        };
+        let (from, to) = (lowered(&trimmed_text(from)), lowered(&trimmed_text(to)));
+        let at = Value::Text(db_current_timestamp(&one.at));
+        let mut ended: Vec<(Vec<u8>, Vec<u8>, Value, Value)> = Vec::new();
+        for row in rows.iter_mut() {
+            if !is_active(row) || text_of(&row.values, 0) != Some(one.issue.as_slice()) {
+                continue;
+            }
+            let kind = text_of(&row.values, 1).unwrap_or(b"").to_vec();
+            let name = text_of(&row.values, 2).unwrap_or(b"").to_vec();
+            if !is_limit_left(&limits, &kind, &name, &from, &to) {
+                continue;
+            }
+            let provider = row.values.get(3).cloned().unwrap_or(Value::Null);
+            let expires = row.values.get(7).cloned().unwrap_or(Value::Null);
+            ended.push((kind, name, provider, expires));
+            let end = [at.clone(), Value::Text(b"left_status".to_vec()), Value::Text(one.actor.clone())];
+            for (place, value) in end.into_iter().enumerate() {
+                if let Some(slot) = row.values.get_mut(place.saturating_add(8)) {
+                    *slot = value;
+                }
+            }
+        }
+        // In the order of the table's key
+        ended.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        for (kind, name, provider, expires) in ended.into_iter() {
+            let why = joined(&[b"issue left the applicable status set (", &from, b" -> ", &to, b")"]);
+            history.push(Row {
+                number,
+                values: vec![
+                    Value::Null,
+                    Value::Text(one.issue.clone()),
+                    Value::Text(kind),
+                    Value::Text(name),
+                    Value::Text(b"left_status".to_vec()),
+                    provider,
+                    Value::Text(why),
+                    Value::Text(one.actor.clone()),
+                    expires,
+                    at.clone(),
+                ],
+            });
+            number = number.saturating_add(1);
+        }
+    }
+    if first < number {
+        db_set_rows(db, "capacity_exemptions", rows);
+        db_set_rows(db, "capacity_exemption_history", history);
+        db_set_sequence(db, b"capacity_exemption_history", number.saturating_sub(1));
+    }
+}
+
+/// Gives the issues that were made with `--assignee ""` an empty text there, where the file has nothing.
+#[unconfined]
+#[partial]
+fn put_blank(db: &mut Database, told: &Told) {
+    let mut rows = db_rows(db, "issues").to_vec();
+    for row in rows.iter_mut() {
+        let is_told = match text_of(&row.values, ISSUE_ID) {
+            Some(id) => told.blank.iter().any(|one| is_same(one, id)),
+            None => false,
+        };
+        if is_told {
+            if let Some(slot) = row.values.get_mut(ISSUE_ASSIGNEE) {
+                *slot = Value::Text(Vec::new());
+            }
+        }
+    }
+    db_set_rows(db, "issues", rows);
+}
+
 /// Puts what the command did into a database that is about to be written, unless an earlier save of this process did.
 #[unconfined]
 #[partial]
@@ -201,6 +302,10 @@ pub(crate) fn put_into(db: &mut Database) {
     }
     if !told.moved.is_empty() {
         put_moved(db, &told);
+        end_exemptions(db, &told);
+    }
+    if !told.blank.is_empty() {
+        put_blank(db, &told);
     }
     if told.events.is_empty() {
         return;
@@ -285,6 +390,8 @@ struct Telling {
     events: Vec<Event>,
     labels: Vec<Vec<u8>>,
     links: Vec<Vec<u8>>,
+    blank: Vec<Vec<u8>>,
+    assigned: Vec<Vec<u8>>,
 }
 
 #[unconfined]
@@ -297,6 +404,8 @@ fn telling(actor: &[u8], at: write::Moment, by: By) -> Telling {
         events: Vec::new(),
         labels: Vec::new(),
         links: Vec::new(),
+        blank: Vec::new(),
+        assigned: Vec::new(),
     }
 }
 
@@ -345,6 +454,8 @@ fn keep(all: Telling) {
     }
     told.labels.extend(all.labels.iter().cloned());
     told.links.extend(all.links.iter().cloned());
+    told.blank.extend(all.blank.iter().cloned());
+    told.assigned.extend(all.assigned.iter().cloned());
 }
 
 /// Says that the command changed these issues, be it in a way that no event tells of.
@@ -368,10 +479,32 @@ pub(crate) struct Changed {
     pub(crate) renamed: Option<(Vec<u8>, Vec<u8>)>,
     /// Issues that the file hasn't and the database keeps: a link to one of them stays.
     pub(crate) staying: HashSet<Vec<u8>>,
+    /// The comments of each issue with the numbers that they had before the write, where the file's own numbers don't tell them: two
+    /// issues can claim one number there, and which other one the import gave depends on what stood in the file then.
+    pub(crate) numbered: HashMap<Vec<u8>, Vec<Numbered>>,
+    /// Issues for which the command said an assignee.
+    pub(crate) assigned: HashSet<Vec<u8>>,
+}
+
+/// A comment as its issue had it before a write: `br` knows it by what it says, who said it and when, and an issue has none twice.
+#[derive(Drop)]
+pub(crate) struct Numbered {
+    pub(crate) number: u64,
+    pub(crate) author: Vec<u8>,
+    pub(crate) text: Vec<u8>,
+    /// As an import writes it.
+    pub(crate) date: Vec<u8>,
 }
 
 pub(crate) fn no_change() -> Changed {
-    Changed { touched: HashSet::new(), deleted: HashSet::new(), renamed: None, staying: HashSet::new() }
+    Changed {
+        touched: HashSet::new(),
+        deleted: HashSet::new(),
+        renamed: None,
+        staying: HashSet::new(),
+        numbered: HashMap::new(),
+        assigned: HashSet::new(),
+    }
 }
 
 #[unconfined]
@@ -388,6 +521,7 @@ pub(crate) fn changed() -> Changed {
         }
     }
     all.renamed = told.renamed.clone();
+    all.assigned.extend(told.assigned.iter().cloned());
     all
 }
 
@@ -555,6 +689,9 @@ fn push_moved(all: &mut Telling, wish: &Wish, old: &RichIssue, new: &RichIssue) 
     if let Some(change) = wish.change {
         if change.texts.iter().any(|named| is_same(&named.key, b"title")) {
             push_change(all, id, "updated", Some(old.title.clone()), Some(new.title.clone()), Some(b"Title changed".to_vec()));
+        }
+        if change.texts.iter().any(|named| is_same(&named.key, b"assignee")) {
+            all.assigned.push(id.to_vec());
         }
     }
     // `--status done` is no `closed`, and `--claim` goes before it
@@ -748,20 +885,33 @@ pub(crate) fn tell_labels(it: &Asked, opened: &Opened, is_add: bool, pairs: &[(V
     keep(all);
 }
 
-/// `label rename`: one for each issue that had the old label.
+/// `label rename`: one for each issue that had the old label, in the order in which the issues got it, as the rows of the labels have it.
 #[unconfined]
 #[partial]
 pub(crate) fn tell_renamed(it: &Asked, opened: &Opened, old: &[u8], new: &[u8]) {
     if it.no_db || is_same(old, new) {
         return;
     }
-    let mut all = telling(&write::actor_of(bytes_of(&opened.actor)), opened.at, by_nobody());
+    let mut places: HashMap<Vec<u8>, usize> = HashMap::new();
+    if let Some(rows) = opened.locks.state.as_ref().and_then(|state| rows_of(b"labels", &state.tables)) {
+        for (at, row) in rows.iter().enumerate() {
+            if let (Some(id), true) = (text_of(&row.values, 0), text_of(&row.values, 1) == Some(old)) {
+                places.insert(id.to_vec(), at);
+            }
+        }
+    }
+    let mut ids: Vec<Vec<u8>> = Vec::new();
     if let Ok(issues) = beads_rattle::fast::read(&opened.text) {
         for one in issues.iter() {
             if !is_same(&one.status, b"tombstone") && is_among(old, &one.labels) {
-                push(&mut all, &one.id, "label_removed", Some(joined(&[b"Renamed label ", old, b" to ", new])));
+                ids.push(one.id.clone());
             }
         }
+    }
+    ids.sort_by_key(|id| places.get(id).copied().unwrap_or(usize::MAX));
+    let mut all = telling(&write::actor_of(bytes_of(&opened.actor)), opened.at, by_nobody());
+    for id in ids.iter() {
+        push(&mut all, id, "label_removed", Some(joined(&[b"Renamed label ", old, b" to ", new])));
     }
     keep(all);
     host::taken(&TOLD).renamed = Some((old.to_vec(), new.to_vec()));
@@ -884,6 +1034,15 @@ fn push_made(all: &mut Telling, made: &RichIssue, labels: &[Vec<u8>], links: &[(
     push(all, id, "created", Some(joined(&[b"Created issue: ", &made.title])));
 }
 
+/// Notes a new issue without an assignee, if the command said `--assignee ""`.
+#[unconfined]
+#[partial]
+fn push_blank(all: &mut Telling, it: &Asked, made: &RichIssue) {
+    if filled(&made.assignee).is_none() && crate::field_last(&it.new.texts, b"assignee") == Some(b"".as_slice()) {
+        all.blank.push(made.id.clone());
+    }
+}
+
 /// `create` and `q`: `text` has the new issue, on a line of its own.
 #[unconfined]
 #[partial]
@@ -897,6 +1056,7 @@ pub(crate) fn tell_made(it: &Asked, opened: &Opened, text: &[u8], id: &[u8], lab
     let ids = vec![id.to_vec()];
     if let Some(made) = issues_in(text, &ids).get(id) {
         push_made(&mut all, made, &labels_between_commas(labels), links);
+        push_blank(&mut all, it, made);
     }
     keep(all);
 }
@@ -932,6 +1092,7 @@ pub(crate) fn tell_imported(
             })
         });
         push_made(&mut all, &whole, &labels_between_commas(labels), &[]);
+        push_blank(&mut all, it, &whole);
     }
     all.by = by_nobody();
     let mut done: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
@@ -965,6 +1126,7 @@ pub(crate) fn tell_deleted(it: &Asked, opened: &Opened, ids: &[Vec<u8>], reason:
         Err(_) => Vec::new(),
     };
     let mut counts: HashMap<Vec<u8>, u64> = HashMap::new();
+    let mut statuses: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
     let mut gone: HashSet<Vec<u8>> = HashSet::new();
     let mut losing: Vec<Vec<u8>> = Vec::new();
     // A link between two of them goes with the first
@@ -974,6 +1136,7 @@ pub(crate) fn tell_deleted(it: &Asked, opened: &Opened, ids: &[Vec<u8>], reason:
         order.entry(id.clone()).or_insert(next);
     }
     for one in issues.iter() {
+        statuses.insert(one.id.clone(), one.status.clone());
         if is_over(&one.status) {
             gone.insert(one.id.clone());
         }
@@ -1018,11 +1181,15 @@ pub(crate) fn tell_deleted(it: &Asked, opened: &Opened, ids: &[Vec<u8>], reason:
             }
         }
     }
-    // One that was closed gets no event, but whoever deleted it is the one who brought it there
+    // One that was closed gets no event, but whoever deleted it is the one who brought it there. One that was deleted before stays as
+    // it is (`delete_issue`)
     let mut moved = telling(&all.actor, opened.at, by_nobody());
     if !is_hard {
         for id in ids.iter() {
-            push(&mut moved, id, "deleted", None);
+            if statuses.get(id).is_some_and(|status| is_same(status, b"tombstone")) {
+                continue;
+            }
+            push_change(&mut moved, id, "deleted", statuses.get(id).cloned(), None, None);
         }
     }
     keep(all);
@@ -1075,6 +1242,13 @@ pub(crate) fn tell_purged(it: &Asked, ids: &[Vec<u8>]) {
     for id in ids.iter() {
         told.purged.push(id.clone());
     }
+}
+
+/// The issues that this process deleted for good.
+#[unconfined]
+#[partial]
+pub(crate) fn purged() -> Vec<Vec<u8>> {
+    host::taken(&TOLD).purged.clone()
 }
 
 // ---- The commands
