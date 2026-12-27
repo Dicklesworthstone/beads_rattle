@@ -425,8 +425,8 @@ read the file writes. The answer is standard output, the status, and the files a
   Cases: add_no_auto_flush
 - **S12.13** A write beside a database changes that, too: the issue and its parts, `dirty_issues`, `export_hashes`, `metadata`, and in
   `events` what happened, in `br`'s words and order (`shell/src/events.rt`). Rows keep their numbers, and new ones come last. What
-  only the database has stays: old events, `close_metadata`, `capacity_occupancy`, ephemeral issues, and an index that somebody else
-  made (DISC-308). No case shows this; `legacy/db_after_check.py` and `legacy/db_index_check.py` compare it with `br`.
+  only the database has stays: old events, `close_metadata`, `capacity_occupancy`, ephemeral issues, an index that somebody else
+  made (DISC-308), and in a row that the command doesn't change a REAL or a BLOB, which `br` never writes. No case shows this; `legacy/db_after_check.py` and `legacy/db_index_check.py` compare it with `br`.
 - **S12.14** The port writes the whole database into a new file and puts that in the old one's place (`put_in_place` in
   `shell/src/sqlwrite.rt`). Before that it is alone: it has `br`'s lease of the database's openers (`shell/src/lease.rt`) and the two
   locks of `br`'s engine, so that nobody has the old file open (DISC-306). What the WAL holds goes into the old file first, then the

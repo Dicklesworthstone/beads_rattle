@@ -1,6 +1,64 @@
 # State of the port of beads_rattle
 
-Phase: join-96, at phase 4. Of 26,130 cases, 26,113 are answered as `br` answers them, 11 are refused as agreed, and the 6 of the
+Phase: after join-96, at phase 4: **the program for macOS, and what a write does to `br`'s database** (2026-12-26). Of 26,130 cases,
+26,119 are answered as `br` answers them and 11 are refused as agreed. Four faults of the port's writes are gone, which no golden showed,
+since the goldens leave the database out (DISC-018):
+
+1. The history. `br` keeps a row in `events` for each change, and the port wrote none. It writes them now (`shell/src/events.rt`, S12.13).
+2. A stop in the middle of a write could leave a database that `br` found malformed at its next write. The order of the steps is
+   another one now (`put_in_place`, S12.14), and the engine's record of the file's inode is written with it, so `br doctor` finds nothing
+   wrong right after a write.
+3. The port knew nothing of the lock that `br` holds while a database is open (`shell/src/lease.rt`). It takes it now, and waits for it.
+4. A write dropped indexes that somebody else had made. Plain ones stay and are kept right (`added_entries` in `shell/src/sqlwrite.rt`);
+   beside one of another form the port refuses, and changes nothing (DISC-308).
+
+And a fifth, found while this was written down: a REAL or a BLOB in a row that a write carries over came back as NULL. `br` keeps it, and so
+does the port now. `db_index_check.py` puts such values into each tracker's history, and the program before failed it in 30 pairs. It also
+has an index over whole numbers and REALs, whose order the port has to get right to the last bit.
+
+The program for macOS on Apple silicon is compiled from the same `.rt` files by `rustc` (`macos/build.sh`). It is tested, not proved.
+
+Gates, on the build host, on the code of the commit that wrote these lines (`tool/beads` `ed7306ca…2ad0`, `tool/beads.o3`
+`c8358148…61db`), in a copy without a `.beads` folder (with this repository's own tracker above the oracle's folder, 10 cases that name a
+path below it are unclear):
+
+```
+cases:               26130; none new
+build:               bazel build --keep_going //...  exit 0, 8 targets
+conform (beads):     {"verdict": "PASS", "passed": 26119, "refused_as_agreed": 11, "failed": 0, "unclear": 0, "pending": 0, "cases": 26130}
+conform (beads.o3):  the same. The 6 of `config path` pass with an oracle home of this run's own
+errors:              legacy/errors_gate.py check: {"verdict": "PASS", "cases": 7784, "same": 7740, "differ": 44, "answered": 7740,
+                     "answered_differ": 0, "answered_not_captured": 0, "not_captured": 68, "varying": 68, "varying_fit": 16}
+warnings:            legacy/errors_gate.py check --warnings: {"verdict": "PASS", "cases": 18258, "same": 18258, "differ": 0,
+                     "answered": 18258, "answered_differ": 0, "answered_not_captured": 0, "not_captured": 9, "varying": 9, "varying_fit": 0}
+db_after_check:      15,713 writes: 15,601 leave what br leaves, `events` included; 112 don't: 31 `list --json`, 40 `show`,
+                     22 `config list` (DISC-304), 16 `events` (DISC-309), 2 `query list`, 1 the next read
+db_crash_check:      Linux: {"commands": 4, "kills": 174, "wrong": 0}, before each write, sync, rename and unlink. macOS:
+                     {"commands": 4, "kills": 64, "wrong": 0}, before each rename and unlink
+db_index_check:      {"verdict": "PASS", "pairs": 72, "same": 42, "failed alike": 0, "refused": 30, "wrong": 0}, on Linux and on macOS
+plant-bugs:          crash-bugs.toml, 3 of 3 CAUGHT on Linux and on macOS, the unchanged copy passes before and after.
+                     shell-bugs.toml: the three whose text this work moved, aimed again: 3 CAUGHT, two by conform, and
+                     `shell_s319_success_unsaid` by the warnings gate, the only one that sees what it changes
+macOS cases:         MACOS_LINE
+ubs:                 the six changed Python files: 4 critical, all read and none a fault: a table's name quoted for SQLite, and three
+                     programs that the user names on the command line and the script starts
+```
+
+**The crash check was hollow on Linux at first.** `strace -e inject=…:when=N` counts each system call by itself, so of eight steps three
+were never hit, the last rename among them, and the check said that all was well. `swap_new_before_wal` survived it, and gave it away.
+Now a step that was never hit is a failure.
+
+**Open**:
+- A status such as `done` or `resolved`, which `update --status` puts into the database as it is, the port reads as `closed`: the core's
+  reader does so, as is right for a line of the file, and the database's rows go through it, too. `count` and `list` then answer
+  otherwise than `br`, and the port's next write to that issue makes it `closed`. A bug, no agreed difference.
+- DISC-306 to DISC-309 are proposals, and nobody has agreed to them.
+- 551 planted bugs of all tables have no single place in the code any more. They hadn't before this work, either.
+- Beside a table that somebody else made, without a mark of the schema that names it, `br` goes on, and the port ends with 6 in words that
+  `br` has for a schema that it can't mend. Nothing is changed. To go on, a write has to carry that table over whole; until then the port
+  should refuse with 7. No case has such a table.
+
+Join-96's paragraph, as it was: phase 4. Of 26,130 cases, 26,113 are answered as `br` answers them, 11 are refused as agreed, and the 6 of the
 build host's shared home fail as at join-42 (below). Join 96 adds 3 cases to slice 82, a later key line of a map that is a flow
 collection (`[a]: x`, `{a}: x`), for the wrong shell that survived join-95 (below). `br` refuses each with serde's words, and the
 port as a policy that it doesn't follow (DISC-025).

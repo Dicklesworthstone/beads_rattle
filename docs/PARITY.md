@@ -1,6 +1,12 @@
 # Parity of beads_rattle
 
-Programs: `tool/beads` (SHA-256 `14c169ee…38a8`) and `tool/beads.o3` (`c34597a8…406e`), built by `bazel build` from the tree of the
+**The newest programs** (2026-12-26, after join-96) are `tool/beads` (SHA-256 `ed7306ca…2ad0`) and `tool/beads.o3` (`c8358148…61db`). What
+changed in them is how a write treats `br`'s database (`docs/STATE.md`). `built-conform.sh`, both errors gates, `db_after_check.py`,
+`db_crash_check.py` and `db_index_check.py` ran on them. `corpus_check.py`, `store_check.py`, `aged_check.py`, the random files and the planted
+bugs of the other tables did not: what is below of those is of the programs that it names. The program for macOS has its own answers of
+`br` (`macos/goldens.json`).
+
+The programs before: `tool/beads` (SHA-256 `14c169ee…38a8`) and `tool/beads.o3` (`c34597a8…406e`), built by `bazel build` from the tree of the
 commit that wrote this page (join-96), the same bytes as join-91's. Both pass the same goldens, but for the 6 cases
 of `config path` that the build host's shared oracle home makes fail (docs/STATE.md); the errors and warnings gates run `beads.o3`.
 Joins 93 to 96 changed no code: 23 new cases, and 231 goldens that are now equations of the spec too. Join-91 changed only two error
