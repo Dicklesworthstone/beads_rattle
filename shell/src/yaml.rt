@@ -1,0 +1,3019 @@
+//! `serde_yml::from_str::<Value>`, by which `br` 0.7.6 reads `config.yaml`, `policy.yaml` and the YAML given to `update`:
+//! serde_norway 0.9.42 on unsafe-libyaml-norway 0.2.15. `read` gives the value, or the error in the words that `br` prints.
+//!
+//! It takes the steps of those libraries one by one: `scanner.rs` (characters to tokens), `parser.rs` (tokens to events),
+//! `loader.rs` (the events of the first document) and `de.rs` (events to a value). So it strays from YAML where they do, since a
+//! file that `br` refuses has to be refused here with the same words, and one that it takes has to mean the same:
+//!
+//! - An error in a value comes before an error of syntax that lies behind it, and "more than one document" comes last.
+//! - A mark at the start of the file is never told, since line 0 and column 0 stand for "no mark".
+//! - A byte order mark takes a column.
+//! - The text is looked through for forbidden characters in pieces of 16384 bytes, so one that lies further on comes later.
+//! - An anchor that is set twice shifts the numbers of the ones behind it (`Loader::next_document`).
+//!
+//! `text_of` is `serde_yml::to_string`, by which `config set` and `config delete` write the file again.
+//!
+//! `legacy/yamlwords` compares it with the library on random texts.
+
+use crate::brerror::{debug_quote, jtext};
+use crate::jsonlerr::push_utf8_cp;
+use beads_rattle::edge_num::canon_number;
+
+/// `serde_yml::Value`.
+#[derive(Clone, Drop)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    /// A whole number, as `br` prints it.
+    Whole(Vec<u8>),
+    /// Any other number, as `br` prints it.
+    Float(Vec<u8>),
+    Text(Vec<u8>),
+    List(Vec<Value>),
+    Map(Vec<(Value, Value)>),
+    /// The tag without its `!`, and the one value that has it.
+    Tagged(Vec<u8>, Vec<Value>),
+}
+
+impl Value {
+    /// The value behind the tag, if it has one (`untag_ref`).
+    pub fn bare(&self) -> &Value {
+        match self {
+            Value::Tagged(_, inner) => inner.first().unwrap_or(self),
+            _ => self,
+        }
+    }
+
+    /// The text that it is (`as_str`).
+    pub fn name(&self) -> Option<&[u8]> {
+        match self.bare() {
+            Value::Text(text) => Some(text.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+/// VALUE as `serde_json::to_string` writes it, or its error.
+#[unconfined]
+#[partial]
+pub fn json_of(value: &Value) -> Result<Vec<u8>, &'static str> {
+    let mut out: Vec<u8> = Vec::new();
+    push_json(&mut out, value)?;
+    Ok(out)
+}
+
+#[unconfined]
+#[partial]
+fn push_json(out: &mut Vec<u8>, value: &Value) -> Result<(), &'static str> {
+    match value {
+        Value::Null => out.extend_from_slice(b"null"),
+        Value::Bool(true) => out.extend_from_slice(b"true"),
+        Value::Bool(false) => out.extend_from_slice(b"false"),
+        Value::Whole(number) => out.extend_from_slice(number),
+        Value::Float(number) if is_finite(number) => out.extend_from_slice(number),
+        Value::Float(_) => out.extend_from_slice(b"null"),
+        Value::Text(text) => out.extend_from_slice(&jtext(text)),
+        Value::List(items) => {
+            out.push(b'[');
+            let mut is_first = true;
+            for item in items.iter() {
+                if !is_first {
+                    out.push(b',');
+                }
+                is_first = false;
+                push_json(out, item)?;
+            }
+            out.push(b']');
+        }
+        Value::Map(entries) => {
+            out.push(b'{');
+            let mut is_first = true;
+            for (key, item) in entries.iter() {
+                if !is_first {
+                    out.push(b',');
+                }
+                is_first = false;
+                let name: &[u8] = match key {
+                    Value::Text(text) => text.as_slice(),
+                    Value::Bool(true) => b"true".as_slice(),
+                    Value::Bool(false) => b"false".as_slice(),
+                    Value::Whole(number) => number.as_slice(),
+                    Value::Float(number) if is_finite(number) => number.as_slice(),
+                    Value::Float(_) => return Err("float key must be finite"),
+                    Value::Null | Value::List(_) | Value::Map(_) | Value::Tagged(_, _) => return Err("key must be a string"),
+                };
+                out.extend_from_slice(&jtext(name));
+                out.push(b':');
+                push_json(out, item)?;
+            }
+            out.push(b'}');
+        }
+        Value::Tagged(tag, inner) => {
+            out.push(b'{');
+            out.extend_from_slice(&jtext(&[b"!".as_slice(), unbanged(tag)].concat()));
+            out.push(b':');
+            for item in inner.iter() {
+                push_json(out, item)?;
+            }
+            out.push(b'}');
+        }
+    }
+    Ok(())
+}
+
+/// Whether a number is neither endless nor none.
+#[unconfined]
+#[partial]
+fn is_finite(number: &[u8]) -> bool {
+    !matches!(number, b".inf" | b"-.inf" | b".nan")
+}
+
+// ---- From a value to its text (`ser.rs`, `emitter.rs`)
+
+const NESTED: &str = "serializing nested enums in YAML is not supported yet";
+
+/// VALUE as `serde_yml::to_string` writes it, or its error.
+#[unconfined]
+#[partial]
+pub fn text_of(value: &Value) -> Result<Vec<u8>, &'static str> {
+    let mut writer = Writer { out: Vec::new(), column: 0, indent: None, is_apart: true, is_led: true };
+    writer.node(value, None, false, false)?;
+    writer.indent = None;
+    writer.start_line();
+    Ok(writer.out)
+}
+
+/// How a scalar is written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Style {
+    Plain,
+    Single,
+    Double,
+    Literal,
+}
+
+/// What `yaml_emitter_analyze_scalar` says of a text.
+#[derive(Clone, Copy)]
+struct Shape {
+    has_break: bool,
+    may_be_plain: bool,
+    may_be_single: bool,
+    may_be_literal: bool,
+}
+
+/// `yaml_emitter_t`. The width has no limit, so no line is ever folded.
+#[derive(Drop)]
+struct Writer {
+    out: Vec<u8>,
+    column: usize,
+    /// None outside of every list and map
+    indent: Option<usize>,
+    /// `whitespace`: what stands before is a space, or a sign that needs none behind it
+    is_apart: bool,
+    /// `indention`: only spaces, `-`, `?` and `:` stand before on this line
+    is_led: bool,
+}
+
+/// The line breaks of YAML 1.1: carriage return, line feed, U+0085, U+2028 and U+2029.
+#[unconfined]
+#[partial]
+fn starts_with_break(text: &[u8]) -> bool {
+    matches!(text, [b'\r' | b'\n', ..] | [0xC2, 0x85, ..] | [0xE2, 0x80, 0xA8 | 0xA9, ..])
+}
+
+/// `IS_BLANKZ`; the end counts too.
+#[unconfined]
+#[partial]
+fn starts_with_gap(text: &[u8]) -> bool {
+    matches!(text, [] | [0 | b' ' | b'\t', ..]) || starts_with_break(text)
+}
+
+/// `IS_PRINTABLE`: a tab isn't.
+#[unconfined]
+#[partial]
+fn starts_printable(text: &[u8]) -> bool {
+    match text {
+        [b'\n' | 0x20..=0x7E, ..] => true,
+        [byte, ..] if *byte < 0x80 => false,
+        [0xC2, next, ..] => *next >= 0xA0,
+        [0xEF, 0xBB, 0xBF, ..] | [0xEF, 0xBF, 0xBE | 0xBF, ..] => false,
+        _ => true,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn shape_of(text: &[u8]) -> Shape {
+    let mut shape = Shape { has_break: false, may_be_plain: true, may_be_single: true, may_be_literal: true };
+    if text.is_empty() {
+        shape.may_be_literal = false;
+        return shape;
+    }
+    let mut is_special = false;
+    let (mut was_space, mut was_break, mut was_gap) = (false, false, true);
+    if text.starts_with(b"---") || text.starts_with(b"...") {
+        shape.may_be_plain = false;
+    }
+    let mut left = text;
+    while let Some(&sign) = left.first() {
+        let behind = left.get(width_of(sign)..).unwrap_or(b"");
+        let is_first = left.len() == text.len();
+        let is_mark = match sign {
+            b'#' => is_first || was_gap,
+            b',' | b'[' | b']' | b'{' | b'}' | b'&' | b'*' | b'!' | b'|' | b'>' | b'\'' | b'"' | b'%' | b'@' | b'`' => is_first,
+            b'?' | b'-' => is_first && starts_with_gap(behind),
+            b':' => starts_with_gap(behind),
+            _ => false,
+        };
+        is_special = is_special || !starts_printable(left);
+        let is_break = starts_with_break(left);
+        let is_space = sign == b' ';
+        if is_mark || is_break || (is_space && (is_first || behind.is_empty())) {
+            shape.may_be_plain = false;
+        }
+        if is_space && behind.is_empty() {
+            shape.may_be_literal = false;
+        }
+        if is_space && was_break {
+            shape.may_be_plain = false;
+            shape.may_be_single = false;
+        }
+        if is_break && was_space {
+            is_special = true;
+        }
+        shape.has_break = shape.has_break || is_break;
+        (was_space, was_break, was_gap) = (is_space, is_break, starts_with_gap(left));
+        left = behind;
+    }
+    if is_special {
+        shape.may_be_plain = false;
+        shape.may_be_single = false;
+        shape.may_be_literal = false;
+    }
+    shape
+}
+
+/// The text of a scalar and the style that `ser.rs` asks for; None for a list or a map.
+#[unconfined]
+#[partial]
+fn asked(value: &Value) -> Option<(&[u8], Style)> {
+    match value {
+        Value::Null => Some((b"null".as_slice(), Style::Plain)),
+        Value::Bool(true) => Some((b"true".as_slice(), Style::Plain)),
+        Value::Bool(false) => Some((b"false".as_slice(), Style::Plain)),
+        Value::Whole(number) | Value::Float(number) => Some((number.as_slice(), Style::Plain)),
+        Value::Text(text) if text.contains(&b'\n') => Some((text.as_slice(), Style::Literal)),
+        // What would be read as something else gets quotes
+        Value::Text(text) => match untagged(text) {
+            Ok(Value::Text(_)) if !is_zero_led(text) => Some((text.as_slice(), Style::Plain)),
+            _ => Some((text.as_slice(), Style::Single)),
+        },
+        Value::List(_) | Value::Map(_) | Value::Tagged(_, _) => None,
+    }
+}
+
+/// `yaml_emitter_check_simple_key`: whether KEY stands before its `:` on one line.
+#[unconfined]
+#[partial]
+fn is_short_key(key: &Value) -> bool {
+    let mark = match key {
+        Value::Tagged(tag, _) => unbanged(tag).len().saturating_add(1),
+        _ => 0,
+    };
+    let length = match key.bare() {
+        Value::List(items) => {
+            if !items.is_empty() {
+                return false;
+            }
+            0
+        }
+        Value::Map(entries) => {
+            if !entries.is_empty() {
+                return false;
+            }
+            0
+        }
+        scalar => match asked(scalar) {
+            Some((text, _)) if !shape_of(text).has_break => text.len(),
+            _ => return false,
+        },
+    };
+    length.saturating_add(mark) <= 128
+}
+
+impl Writer {
+    /// One character
+    #[unconfined]
+    #[partial]
+    fn put(&mut self, sign: &[u8]) {
+        self.out.extend_from_slice(sign);
+        self.column = self.column.saturating_add(1);
+    }
+
+    #[unconfined]
+    #[partial]
+    fn end_line(&mut self) {
+        self.out.push(b'\n');
+        self.column = 0;
+    }
+
+    /// `yaml_emitter_write_indent`
+    #[unconfined]
+    #[partial]
+    fn start_line(&mut self) {
+        let indent = self.indent.unwrap_or(0);
+        if !self.is_led || self.column > indent || (self.column == indent && !self.is_apart) {
+            self.end_line();
+        }
+        while self.column < indent {
+            self.put(b" ");
+        }
+        self.is_apart = true;
+        self.is_led = true;
+    }
+
+    /// `yaml_emitter_write_indicator` for a sign that needs a space before it, or for one that needs none.
+    #[unconfined]
+    #[partial]
+    fn sign(&mut self, sign: &[u8], needs_space: bool, may_lead: bool) {
+        if needs_space && !self.is_apart {
+            self.put(b" ");
+        }
+        self.put(sign);
+        self.is_apart = false;
+        self.is_led = self.is_led && may_lead;
+    }
+
+    /// `yaml_emitter_process_tag`
+    #[unconfined]
+    #[partial]
+    fn tag(&mut self, tag: Option<&[u8]>) {
+        let Some(name) = tag else {
+            return;
+        };
+        self.sign(b"!", true, false);
+        for &byte in name.iter() {
+            if is_word(byte) || b";/?:@&=+$,.~*'()[]".contains(&byte) {
+                self.put(&[byte]);
+            } else {
+                for sign in format!("%{byte:02X}").as_bytes().iter() {
+                    self.put(&[*sign]);
+                }
+            }
+        }
+    }
+
+    /// `yaml_emitter_emit_node`, for VALUE behind the tag TAG.
+    #[unconfined]
+    #[partial]
+    fn node(&mut self, value: &Value, tag: Option<&[u8]>, is_in_map: bool, is_key: bool) -> Result<(), &'static str> {
+        if let Value::Tagged(name, inner) = value {
+            return match inner.first() {
+                Some(inner) if tag.is_none() => self.node(inner, Some(unbanged(name)), is_in_map, is_key),
+                _ => Err(NESTED),
+            };
+        }
+        if let Some((text, style)) = asked(value) {
+            self.scalar(text, style, tag, is_key);
+            return Ok(());
+        }
+        let is_root = self.out.is_empty();
+        self.tag(tag);
+        let outer = self.indent;
+        // A list right behind its key isn't set in
+        let is_flush = is_in_map && !self.is_led && matches!(value, Value::List(_));
+        let inner = match outer {
+            None => 0,
+            Some(indent) if is_flush => indent,
+            Some(indent) => indent.saturating_add(2),
+        };
+        match value {
+            Value::List(items) if items.is_empty() => self.empty(b"[", b"]"),
+            Value::Map(entries) if entries.is_empty() => self.empty(b"{", b"}"),
+            Value::List(items) => {
+                self.indent = Some(inner);
+                for item in items.iter() {
+                    self.start_line();
+                    self.sign(b"-", true, true);
+                    self.node(item, None, false, false)?;
+                }
+            }
+            Value::Map(entries) => {
+                if let ([(key, _)], None) = (entries.as_slice(), tag) {
+                    // `ser.rs` waits with the start of a map of one, to see whether it is a tag, and loses it here
+                    if matches!(key, Value::Tagged(_, _)) || matches!(key, Value::Map(inner) if inner.len() == 1) {
+                        return Err(if is_root {
+                            "expected DOCUMENT-START or STREAM-END"
+                        } else {
+                            "expected SCALAR, SEQUENCE-START, MAPPING-START, or ALIAS"
+                        });
+                    }
+                }
+                self.indent = Some(inner);
+                for (key, item) in entries.iter() {
+                    self.start_line();
+                    if is_short_key(key) {
+                        self.node(key, None, true, true)?;
+                        self.sign(b":", false, false);
+                    } else {
+                        self.sign(b"?", true, true);
+                        self.node(key, None, true, false)?;
+                        self.start_line();
+                        self.sign(b":", true, true);
+                    }
+                    self.node(item, None, true, false)?;
+                }
+            }
+            _ => {}
+        }
+        self.indent = outer;
+        Ok(())
+    }
+
+    #[unconfined]
+    #[partial]
+    fn empty(&mut self, open: &[u8], close: &[u8]) {
+        self.sign(open, true, false);
+        self.sign(close, false, false);
+    }
+
+    /// `yaml_emitter_select_scalar_style` and `yaml_emitter_process_scalar`
+    #[unconfined]
+    #[partial]
+    fn scalar(&mut self, text: &[u8], asked: Style, tag: Option<&[u8]>, is_key: bool) {
+        let shape = shape_of(text);
+        let mut style = if is_key && shape.has_break { Style::Double } else { asked };
+        if style == Style::Plain && !shape.may_be_plain {
+            style = Style::Single;
+        }
+        if style == Style::Single && !shape.may_be_single {
+            style = Style::Double;
+        }
+        if style == Style::Literal && (!shape.may_be_literal || is_key) {
+            style = Style::Double;
+        }
+        self.tag(tag);
+        let outer = self.indent;
+        self.indent = Some(outer.unwrap_or(0).saturating_add(2));
+        match style {
+            Style::Plain => {
+                if !self.is_apart {
+                    self.put(b" ");
+                }
+                self.put_all(text, b"");
+            }
+            Style::Single => {
+                self.sign(b"'", true, false);
+                self.put_all(text, b"'");
+                self.sign(b"'", false, false);
+            }
+            Style::Double => {
+                self.sign(b"\"", true, false);
+                self.escaped(text);
+                self.sign(b"\"", false, false);
+            }
+            Style::Literal => self.literal(text),
+        }
+        if style != Style::Literal {
+            self.is_apart = false;
+            self.is_led = false;
+        }
+        self.indent = outer;
+    }
+
+    /// TEXT with DOUBLED twice, each line behind the first one set in.
+    #[unconfined]
+    #[partial]
+    fn put_all(&mut self, text: &[u8], doubled: &[u8]) {
+        let mut left = text;
+        let mut is_behind_break = false;
+        while let Some(&first) = left.first() {
+            let (sign, behind) = left.split_at(width_of(first).min(left.len()));
+            if starts_with_break(left) {
+                self.put(sign);
+                self.column = 0;
+                self.is_led = true;
+                is_behind_break = true;
+            } else {
+                if is_behind_break {
+                    self.start_line();
+                }
+                if sign == doubled {
+                    self.put(sign);
+                }
+                self.put(sign);
+                self.is_led = false;
+                is_behind_break = false;
+            }
+            left = behind;
+        }
+        if is_behind_break {
+            self.start_line();
+        }
+    }
+
+    /// `yaml_emitter_write_double_quoted_scalar`
+    #[unconfined]
+    #[partial]
+    fn escaped(&mut self, text: &[u8]) {
+        for sign in String::from_utf8_lossy(text).chars() {
+            let mut bytes: Vec<u8> = Vec::new();
+            push_utf8_cp(&mut bytes, sign as u32);
+            if starts_printable(&bytes) && !starts_with_break(&bytes) && sign != '"' && sign != '\\' {
+                self.put(&bytes);
+                continue;
+            }
+            let escape = match sign as u32 {
+                0 => "\\0".to_string(),
+                0x07 => "\\a".to_string(),
+                0x08 => "\\b".to_string(),
+                0x09 => "\\t".to_string(),
+                0x0A => "\\n".to_string(),
+                0x0B => "\\v".to_string(),
+                0x0C => "\\f".to_string(),
+                0x0D => "\\r".to_string(),
+                0x1B => "\\e".to_string(),
+                0x22 => "\\\"".to_string(),
+                0x5C => "\\\\".to_string(),
+                0x85 => "\\N".to_string(),
+                0x2028 => "\\L".to_string(),
+                0x2029 => "\\P".to_string(),
+                code if code <= 0xFF => format!("\\x{code:02X}"),
+                code => format!("\\u{code:04X}"),
+            };
+            for byte in escape.as_bytes().iter() {
+                self.put(&[*byte]);
+            }
+        }
+    }
+
+    /// `yaml_emitter_write_literal_scalar`, with its hints on the indent and on the breaks at the end.
+    #[unconfined]
+    #[partial]
+    fn literal(&mut self, text: &[u8]) {
+        self.sign(b"|", true, false);
+        if text.first() == Some(&b' ') || starts_with_break(text) {
+            self.sign(b"2", false, false);
+        }
+        let mut ends: Vec<bool> = Vec::new();
+        let mut left = text;
+        while let Some(&first) = left.first() {
+            ends.push(starts_with_break(left));
+            left = left.get(width_of(first)..).unwrap_or(b"");
+        }
+        match ends.as_slice() {
+            [.., true, true] | [true] => self.sign(b"+", false, false),
+            [.., true] => {}
+            _ => self.sign(b"-", false, false),
+        }
+        self.end_line();
+        self.is_led = true;
+        self.is_apart = true;
+        let mut left = text;
+        let mut is_behind_break = true;
+        while let Some(&first) = left.first() {
+            let (sign, behind) = left.split_at(width_of(first).min(left.len()));
+            if starts_with_break(left) {
+                if first == b'\n' {
+                    self.end_line();
+                } else {
+                    self.put(sign);
+                    self.column = 0;
+                }
+                self.is_led = true;
+                is_behind_break = true;
+            } else {
+                if is_behind_break {
+                    self.start_line();
+                }
+                self.put(sign);
+                self.is_led = false;
+                is_behind_break = false;
+            }
+            left = behind;
+        }
+    }
+}
+
+// ---- From a text to its value
+
+/// Lines and columns from 0; the index is of bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Mark {
+    index: usize,
+    line: usize,
+    column: usize,
+}
+
+const START: Mark = Mark { index: 0, line: 0, column: 0 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    StreamStart,
+    StreamEnd,
+    /// `%YAML`, and whether the library takes the version.
+    Version(bool),
+    /// `%TAG`
+    TagRule,
+    DocumentStart,
+    DocumentEnd,
+    BlockList,
+    BlockMap,
+    BlockEnd,
+    FlowList,
+    FlowListEnd,
+    FlowMap,
+    FlowMapEnd,
+    Dash,
+    Comma,
+    Key,
+    Colon,
+    Alias,
+    Anchor,
+    Tag,
+    /// And whether it is plain.
+    Scalar(bool),
+}
+
+#[derive(Clone, Drop)]
+struct Token {
+    kind: Kind,
+    start: Mark,
+    end: Mark,
+    /// Of a scalar, an anchor or an alias its text, of a tag or a `%TAG` the handle.
+    text: Vec<u8>,
+    /// Of a tag what follows its handle, of a `%TAG` the prefix.
+    rest: Vec<u8>,
+}
+
+/// The token that comes next, without its texts.
+#[derive(Clone, Copy)]
+struct Look {
+    kind: Kind,
+    start: Mark,
+    end: Mark,
+}
+
+/// A place where a key without `?` may have begun.
+#[derive(Clone, Copy)]
+struct MaybeKey {
+    is_possible: bool,
+    is_required: bool,
+    /// The number of the token that would be the key.
+    token: usize,
+    mark: Mark,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    StreamStart,
+    FirstDocument,
+    NextDocument,
+    DocumentContent,
+    DocumentEnd,
+    BlockNode,
+    BlockListFirst,
+    BlockListEntry,
+    IndentlessEntry,
+    BlockMapFirst,
+    BlockMapKey,
+    BlockMapValue,
+    FlowListFirst,
+    FlowListEntry,
+    FlowPairKey,
+    FlowPairValue,
+    FlowPairEnd,
+    FlowMapFirst,
+    FlowMapKey,
+    FlowMapValue,
+    FlowMapEmptyValue,
+    End,
+}
+
+#[derive(Clone, Drop)]
+enum Event {
+    StreamStart,
+    StreamEnd,
+    DocumentStart,
+    DocumentEnd,
+    Alias(Vec<u8>),
+    Scalar { tag: Option<Vec<u8>>, text: Vec<u8>, is_plain: bool },
+    ListStart(Option<Vec<u8>>),
+    ListEnd,
+    MapStart(Option<Vec<u8>>),
+    MapEnd,
+}
+
+/// An event with its anchor and the mark where it starts.
+#[derive(Clone, Drop)]
+struct Told {
+    event: Event,
+    anchor: Option<Vec<u8>>,
+    mark: Mark,
+}
+
+/// An event of a document, as `loader.rs` keeps it.
+#[derive(Clone, Drop)]
+enum Part {
+    /// An alias: the number of its anchor.
+    Again(usize),
+    Scalar { tag: Option<Vec<u8>>, text: Vec<u8>, is_plain: bool },
+    ListStart(Option<Vec<u8>>),
+    ListEnd,
+    MapStart(Option<Vec<u8>>),
+    MapEnd,
+    /// The text has no document.
+    Nothing,
+}
+
+#[derive(Clone, Drop)]
+struct Document {
+    parts: Vec<(Part, Mark)>,
+    /// For each number of an anchor the part that it names.
+    places: Vec<usize>,
+    /// The error that ended the reading, behind the parts.
+    fault: Option<String>,
+}
+
+/// Why there is no value.
+#[derive(Clone, Drop)]
+enum Wrong {
+    /// Words without a place yet: the innermost list, map or scalar that is being read gives its own (`fix_mark`).
+    Bare(String),
+    Whole(String),
+}
+
+/// One step of the way to a value (`path.rs`).
+#[derive(Clone, Drop)]
+enum Step {
+    At(usize),
+    Name(Vec<u8>),
+    Unknown,
+}
+
+/// The value of TEXT, which has to be UTF-8.
+#[unconfined]
+#[partial]
+pub fn read(text: &[u8]) -> Result<Value, String> {
+    let mut reader = Reader::new(text);
+    let document = reader.document();
+    let mut maker = Maker { document: &document, jumps: 0, path: Vec::new() };
+    let mut at = 0usize;
+    let value = match maker.value(&mut at, MAX_DEPTH, false) {
+        Ok(value) => value,
+        Err(Wrong::Bare(said) | Wrong::Whole(said)) => return Err(said),
+    };
+    if let Some(fault) = &document.fault {
+        return Err(fault.clone());
+    }
+    if reader.has_another() {
+        return Err("deserializing from YAML containing more than one document is not supported".to_string());
+    }
+    Ok(value)
+}
+
+/// What `br` says of TEXT if it can't read it.
+#[unconfined]
+#[partial]
+pub fn fault_in(text: &[u8]) -> Option<String> {
+    read(text).err()
+}
+
+// ---- Errors
+
+#[unconfined]
+#[partial]
+fn is_told(mark: Mark) -> bool {
+    mark.line != 0 || mark.column != 0
+}
+
+#[unconfined]
+#[partial]
+fn place(mark: Mark) -> String {
+    format!(" at line {} column {}", mark.line.saturating_add(1), mark.column.saturating_add(1))
+}
+
+/// An error of the scanner or the parser (`libyaml/error.rs`): what is wrong and where, and what was being read since when.
+#[unconfined]
+#[partial]
+fn worded(problem: &str, at: Mark, context: Option<(&str, Mark)>) -> String {
+    let mut said = problem.to_string();
+    if is_told(at) {
+        said.push_str(&place(at));
+    }
+    if let Some((context, since)) = context {
+        said.push_str(", ");
+        said.push_str(context);
+        if is_told(since) && (since.line != at.line || since.column != at.column) {
+            said.push_str(&place(since));
+        }
+    }
+    said
+}
+
+// ---- Characters
+
+/// The number of bytes of the character that starts with BYTE.
+#[unconfined]
+#[partial]
+fn width_of(byte: u8) -> usize {
+    if byte < 0x80 {
+        1
+    } else if byte < 0xE0 {
+        2
+    } else if byte < 0xF0 {
+        3
+    } else {
+        4
+    }
+}
+
+#[unconfined]
+#[partial]
+fn is_word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
+#[unconfined]
+#[partial]
+fn hex_of(byte: u8) -> Option<u32> {
+    if b'0' <= byte && byte <= b'9' {
+        Some(u32::from(byte.saturating_sub(b'0')))
+    } else if b'a' <= byte && byte <= b'f' {
+        Some(u32::from(byte.saturating_sub(b'a')).saturating_add(10))
+    } else if b'A' <= byte && byte <= b'F' {
+        Some(u32::from(byte.saturating_sub(b'A')).saturating_add(10))
+    } else {
+        None
+    }
+}
+
+/// The library reads its input in pieces of this size (`INPUT_RAW_BUFFER_SIZE`).
+const PIECE: usize = 16384;
+
+/// The first character of TEXT that YAML forbids, after the start of the piece that brings it (`yaml_parser_update_buffer`).
+#[unconfined]
+#[partial]
+fn forbidden_in(text: &[u8]) -> Option<(usize, usize)> {
+    let mut at = 0usize;
+    let mut found: Option<usize> = None;
+    while let Some(&byte) = text.get(at) {
+        let next = text.get(at.saturating_add(1)).copied().unwrap_or(0);
+        let last = text.get(at.saturating_add(2)).copied().unwrap_or(0);
+        let is_bad = (byte < 0x20 && byte != b'\t' && byte != b'\n' && byte != b'\r')
+            || byte == 0x7F
+            || (byte == 0xC2 && next < 0xA0 && next != 0x85)
+            || (byte == 0xEF && next == 0xBF && last >= 0xBE);
+        if is_bad {
+            found = Some(at);
+            break;
+        }
+        at = at.saturating_add(width_of(byte));
+    }
+    let bad = found?;
+    // A character that the end of a piece cuts belongs to the next one
+    let mut piece = 0usize;
+    loop {
+        let mut end = piece.saturating_add(PIECE);
+        while end > piece && text.get(end).is_some_and(|&b| b & 0xC0 == 0x80) {
+            end = end.saturating_sub(1);
+        }
+        if bad < end || end <= piece {
+            return Some((piece, bad));
+        }
+        piece = end;
+    }
+}
+
+/// Adds the breaks of a scalar's lines that are folded: one break is a blank, and of more the first is left out.
+#[unconfined]
+#[partial]
+fn fold(out: &mut Vec<u8>, lead: &mut Vec<u8>, trail: &mut Vec<u8>) {
+    if lead.first() == Some(&b'\n') {
+        if trail.is_empty() {
+            out.push(b' ');
+        }
+    } else {
+        out.extend_from_slice(lead);
+    }
+    out.extend_from_slice(trail);
+    lead.clear();
+    trail.clear();
+}
+
+/// A string of C ends at a zero, which `%00` in a tag brings.
+#[unconfined]
+#[partial]
+fn c_string(text: Vec<u8>) -> Vec<u8> {
+    match text.iter().position(|&b| b == 0) {
+        Some(end) => text.get(..end).unwrap_or(b"").to_vec(),
+        None => text,
+    }
+}
+
+// ---- Scanner and parser
+
+#[derive(Drop)]
+struct Reader<'a> {
+    text: &'a [u8],
+    /// `forbidden_in`
+    bad: Option<(usize, usize)>,
+    mark: Mark,
+    /// How many `[` and `{` are open.
+    depth: usize,
+    /// One more than the column of the innermost block, and 0 outside of all blocks.
+    indent: usize,
+    indents: Vec<usize>,
+    may_be_key: bool,
+    /// One for the block, and one for each open `[` and `{`.
+    keys: Vec<MaybeKey>,
+    /// None of the keys before this one is possible.
+    first_key: usize,
+    is_started: bool,
+    tokens: Vec<Token>,
+    /// How many tokens the parser took.
+    taken: usize,
+    is_ready: bool,
+    state: State,
+    states: Vec<State>,
+    /// Where the open lists and maps start.
+    marks: Vec<Mark>,
+    /// Handles of tags and what they stand for.
+    rules: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl<'a> Reader<'a> {
+    #[unconfined]
+    #[partial]
+    fn new(text: &'a [u8]) -> Self {
+        Reader {
+            text,
+            bad: forbidden_in(text),
+            mark: START,
+            depth: 0,
+            indent: 0,
+            indents: Vec::new(),
+            may_be_key: false,
+            keys: Vec::new(),
+            first_key: 0,
+            is_started: false,
+            tokens: Vec::new(),
+            taken: 0,
+            is_ready: false,
+            state: State::StreamStart,
+            states: Vec::new(),
+            marks: Vec::new(),
+            rules: Vec::new(),
+        }
+    }
+
+    /// The byte AHEAD of the present one, and 0 behind the end.
+    #[unconfined]
+    #[partial]
+    fn at(&self, ahead: usize) -> u8 {
+        self.text.get(self.mark.index.saturating_add(ahead)).copied().unwrap_or(0)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn is_end(&self) -> bool {
+        self.at(0) == 0
+    }
+
+    #[unconfined]
+    #[partial]
+    fn is_blank(&self, ahead: usize) -> bool {
+        let byte = self.at(ahead);
+        byte == b' ' || byte == b'\t'
+    }
+
+    /// Carriage return, line feed, and the line breaks U+0085, U+2028 and U+2029.
+    #[unconfined]
+    #[partial]
+    fn is_break(&self, ahead: usize) -> bool {
+        let byte = self.at(ahead);
+        if byte == b'\r' || byte == b'\n' {
+            return true;
+        }
+        let next = self.at(ahead.saturating_add(1));
+        if byte == 0xC2 {
+            return next == 0x85;
+        }
+        let last = self.at(ahead.saturating_add(2));
+        byte == 0xE2 && next == 0x80 && (last == 0xA8 || last == 0xA9)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn is_break_or_end(&self, ahead: usize) -> bool {
+        self.is_break(ahead) || self.at(ahead) == 0
+    }
+
+    #[unconfined]
+    #[partial]
+    fn is_apart(&self, ahead: usize) -> bool {
+        self.is_blank(ahead) || self.is_break_or_end(ahead)
+    }
+
+    /// `---` or `...` alone at the start of a line.
+    #[unconfined]
+    #[partial]
+    fn is_divider(&self, sign: u8) -> bool {
+        self.mark.column == 0 && self.at(0) == sign && self.at(1) == sign && self.at(2) == sign && self.is_apart(3)
+    }
+
+    /// Has COUNT characters read (`CACHE`), which fails if the piece that brings them has a forbidden one.
+    #[unconfined]
+    #[partial]
+    fn need(&self, count: usize) -> Result<(), String> {
+        let Some((piece, bad)) = self.bad else {
+            return Ok(());
+        };
+        let mut at = self.mark.index;
+        let mut found = 0usize;
+        while found < count {
+            if at >= piece {
+                let mut said = "control characters are not allowed".to_string();
+                if bad != 0 {
+                    said.push_str(&format!(" at position {bad}"));
+                }
+                return Err(said);
+            }
+            at = at.saturating_add(width_of(self.text.get(at).copied().unwrap_or(0)));
+            found = found.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    #[partial]
+    fn skip(&mut self) {
+        self.mark.index = self.mark.index.saturating_add(width_of(self.at(0)));
+        self.mark.column = self.mark.column.saturating_add(1);
+    }
+
+    #[unconfined]
+    #[partial]
+    fn skip_line(&mut self) {
+        let mut unread: Vec<u8> = Vec::new();
+        self.read_line(&mut unread);
+    }
+
+    /// Moves the present character to OUT.
+    #[unconfined]
+    #[partial]
+    fn read_one(&mut self, out: &mut Vec<u8>) {
+        let start = self.mark.index;
+        self.skip();
+        out.extend_from_slice(self.text.get(start..self.mark.index).unwrap_or(b""));
+    }
+
+    /// Moves the present line break to OUT, if there is one.
+    #[unconfined]
+    #[partial]
+    fn read_line(&mut self, out: &mut Vec<u8>) {
+        if !self.is_break(0) {
+            return;
+        }
+        let byte = self.at(0);
+        let width = if byte == b'\r' && self.at(1) == b'\n' { 2 } else { width_of(byte) };
+        if byte == 0xE2 {
+            out.extend_from_slice(self.text.get(self.mark.index..self.mark.index.saturating_add(width)).unwrap_or(b""));
+        } else {
+            out.push(b'\n');
+        }
+        self.mark.index = self.mark.index.saturating_add(width);
+        self.mark.line = self.mark.line.saturating_add(1);
+        self.mark.column = 0;
+    }
+
+    #[unconfined]
+    #[partial]
+    fn skip_blanks(&mut self) -> Result<(), String> {
+        self.need(1)?;
+        while self.is_blank(0) {
+            self.skip();
+            self.need(1)?;
+        }
+        Ok(())
+    }
+
+    /// The error PROBLEM here, while CONTEXT was read since SINCE.
+    #[unconfined]
+    #[partial]
+    fn error(&self, context: &str, since: Mark, problem: &str) -> String {
+        worded(problem, self.mark, Some((context, since)))
+    }
+
+    #[unconfined]
+    #[partial]
+    fn push(&mut self, kind: Kind, start: Mark, end: Mark) {
+        self.tokens.push(Token { kind, start, end, text: Vec::new(), rest: Vec::new() });
+    }
+
+    // -- Tokens
+
+    #[unconfined]
+    #[partial]
+    fn fetch_more(&mut self) -> Result<(), String> {
+        loop {
+            let mut is_needed = self.taken >= self.tokens.len();
+            if !is_needed {
+                self.drop_stale_keys()?;
+                let mut number = self.first_key;
+                while let Some(key) = self.keys.get(number) {
+                    if key.is_possible && key.token == self.taken {
+                        is_needed = true;
+                        break;
+                    }
+                    number = number.saturating_add(1);
+                }
+            }
+            if !is_needed {
+                return Ok(());
+            }
+            self.fetch_next()?;
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn fetch_next(&mut self) -> Result<(), String> {
+        self.need(1)?;
+        if !self.is_started {
+            self.is_started = true;
+            self.keys.push(MaybeKey { is_possible: false, is_required: false, token: 0, mark: START });
+            self.first_key = 1;
+            self.may_be_key = true;
+            self.push(Kind::StreamStart, self.mark, self.mark);
+            return Ok(());
+        }
+        self.skip_to_token()?;
+        self.drop_stale_keys()?;
+        self.close_blocks(self.mark.column.saturating_add(1));
+        self.need(4)?;
+        if self.is_end() {
+            return self.fetch_stream_end();
+        }
+        let byte = self.at(0);
+        if self.mark.column == 0 && byte == b'%' {
+            return self.fetch_directive();
+        }
+        if self.is_divider(b'-') {
+            return self.fetch_divider(Kind::DocumentStart);
+        }
+        if self.is_divider(b'.') {
+            return self.fetch_divider(Kind::DocumentEnd);
+        }
+        let is_flow = self.depth != 0;
+        match byte {
+            b'[' => return self.fetch_flow_start(Kind::FlowList),
+            b'{' => return self.fetch_flow_start(Kind::FlowMap),
+            b']' => return self.fetch_flow_end(Kind::FlowListEnd),
+            b'}' => return self.fetch_flow_end(Kind::FlowMapEnd),
+            b',' => {
+                self.drop_key()?;
+                self.may_be_key = true;
+                self.push_sign(Kind::Comma);
+                return Ok(());
+            }
+            b'-' if self.is_apart(1) => {
+                return self.fetch_entry(Kind::Dash, Kind::BlockList, "block sequence entries are not allowed in this context");
+            }
+            b'?' if is_flow || self.is_apart(1) => {
+                return self.fetch_entry(Kind::Key, Kind::BlockMap, "mapping keys are not allowed in this context");
+            }
+            b':' if is_flow || self.is_apart(1) => return self.fetch_colon(),
+            b'*' => return self.fetch_anchor(Kind::Alias),
+            b'&' => return self.fetch_anchor(Kind::Anchor),
+            b'!' => {
+                self.save_key()?;
+                self.may_be_key = false;
+                let token = self.scan_tag()?;
+                self.tokens.push(token);
+                return Ok(());
+            }
+            b'|' | b'>' if !is_flow => {
+                self.drop_key()?;
+                self.may_be_key = true;
+                let token = self.scan_block_scalar(byte == b'|')?;
+                self.tokens.push(token);
+                return Ok(());
+            }
+            b'\'' | b'"' => {
+                self.save_key()?;
+                self.may_be_key = false;
+                let token = self.scan_quoted(byte)?;
+                self.tokens.push(token);
+                return Ok(());
+            }
+            _ => {}
+        }
+        let is_plain = match byte {
+            b'-' => !self.is_blank(1),
+            b'?' | b':' => !is_flow && !self.is_apart(1),
+            b'#' | b'|' | b'>' | b'%' | b'@' | b'`' => false,
+            _ => !self.is_apart(0),
+        };
+        if is_plain {
+            self.save_key()?;
+            self.may_be_key = false;
+            let token = self.scan_plain()?;
+            self.tokens.push(token);
+            return Ok(());
+        }
+        Err(self.error("while scanning for the next token", self.mark, "found character that cannot start any token"))
+    }
+
+    #[unconfined]
+    #[partial]
+    fn skip_to_token(&mut self) -> Result<(), String> {
+        loop {
+            self.need(1)?;
+            if self.mark.column == 0 && self.at(0) == 0xEF && self.at(1) == 0xBB && self.at(2) == 0xBF {
+                self.skip();
+            }
+            self.need(1)?;
+            while self.at(0) == b' ' || ((self.depth != 0 || !self.may_be_key) && self.at(0) == b'\t') {
+                self.skip();
+                self.need(1)?;
+            }
+            if self.at(0) == b'#' {
+                self.skip_comment()?;
+            }
+            if !self.is_break(0) {
+                return Ok(());
+            }
+            self.need(2)?;
+            self.skip_line();
+            if self.depth == 0 {
+                self.may_be_key = true;
+            }
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn skip_comment(&mut self) -> Result<(), String> {
+        while !self.is_break_or_end(0) {
+            self.skip();
+            self.need(1)?;
+        }
+        Ok(())
+    }
+
+    /// A key without `?` has to be on one line and at most 1024 bytes long.
+    #[unconfined]
+    #[partial]
+    fn drop_stale_keys(&mut self) -> Result<(), String> {
+        let mut number = self.first_key;
+        while let Some(&key) = self.keys.get(number) {
+            if key.is_possible
+                && (key.mark.line < self.mark.line || key.mark.index.saturating_add(1024) < self.mark.index)
+            {
+                if key.is_required {
+                    return Err(self.error("while scanning a simple key", key.mark, "could not find expected ':'"));
+                }
+                if let Some(place) = self.keys.get_mut(number) {
+                    place.is_possible = false;
+                }
+                if self.first_key == number {
+                    self.first_key = self.first_key.saturating_add(1);
+                }
+            }
+            number = number.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    #[partial]
+    fn save_key(&mut self) -> Result<(), String> {
+        let is_required = self.depth == 0 && self.indent == self.mark.column.saturating_add(1);
+        if !self.may_be_key {
+            return Ok(());
+        }
+        self.drop_key()?;
+        let key = MaybeKey { is_possible: true, is_required, token: self.tokens.len(), mark: self.mark };
+        if let Some(place) = self.keys.last_mut() {
+            *place = key;
+        }
+        if self.first_key == self.keys.len() {
+            self.first_key = self.first_key.saturating_sub(1);
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    #[partial]
+    fn drop_key(&mut self) -> Result<(), String> {
+        let Some(&key) = self.keys.last() else {
+            return Ok(());
+        };
+        if key.is_possible && key.is_required {
+            return Err(self.error("while scanning a simple key", key.mark, "could not find expected ':'"));
+        }
+        if let Some(place) = self.keys.last_mut() {
+            place.is_possible = false;
+        }
+        Ok(())
+    }
+
+    /// Opens a block at COLUMN if it lies further in than the present one (`roll_indent`), with its token as the one of NUMBER.
+    #[unconfined]
+    #[partial]
+    fn open_block(&mut self, column: usize, number: usize, kind: Kind, mark: Mark) {
+        let indent = column.saturating_add(1);
+        if self.depth != 0 || self.indent >= indent {
+            return;
+        }
+        self.indents.push(self.indent);
+        self.indent = indent;
+        self.tokens.insert(number, Token { kind, start: mark, end: mark, text: Vec::new(), rest: Vec::new() });
+    }
+
+    /// Ends the blocks that lie further in than INDENT (`unroll_indent`).
+    #[unconfined]
+    #[partial]
+    fn close_blocks(&mut self, indent: usize) {
+        if self.depth != 0 {
+            return;
+        }
+        while self.indent > indent {
+            self.push(Kind::BlockEnd, self.mark, self.mark);
+            self.indent = self.indents.pop().unwrap_or(0);
+        }
+    }
+
+    /// The token of the one character here.
+    #[unconfined]
+    #[partial]
+    fn push_sign(&mut self, kind: Kind) {
+        let start = self.mark;
+        self.skip();
+        self.push(kind, start, self.mark);
+    }
+
+    #[unconfined]
+    #[partial]
+    fn fetch_stream_end(&mut self) -> Result<(), String> {
+        if self.mark.column != 0 {
+            self.mark.column = 0;
+            self.mark.line = self.mark.line.saturating_add(1);
+        }
+        self.close_blocks(0);
+        self.drop_key()?;
+        self.may_be_key = false;
+        self.push(Kind::StreamEnd, self.mark, self.mark);
+        Ok(())
+    }
+
+    #[unconfined]
+    #[partial]
+    fn fetch_directive(&mut self) -> Result<(), String> {
+        self.close_blocks(0);
+        self.drop_key()?;
+        self.may_be_key = false;
+        let token = self.scan_directive()?;
+        self.tokens.push(token);
+        Ok(())
+    }
+
+    #[unconfined]
+    #[partial]
+    fn fetch_divider(&mut self, kind: Kind) -> Result<(), String> {
+        self.close_blocks(0);
+        self.drop_key()?;
+        self.may_be_key = false;
+        let start = self.mark;
+        self.skip();
+        self.skip();
+        self.skip();
+        self.push(kind, start, self.mark);
+        Ok(())
+    }
+
+    #[unconfined]
+    #[partial]
+    fn fetch_flow_start(&mut self, kind: Kind) -> Result<(), String> {
+        self.save_key()?;
+        self.keys.push(MaybeKey { is_possible: false, is_required: false, token: 0, mark: START });
+        self.depth = self.depth.saturating_add(1);
+        self.may_be_key = true;
+        self.push_sign(kind);
+        Ok(())
+    }
+
+    #[unconfined]
+    #[partial]
+    fn fetch_flow_end(&mut self, kind: Kind) -> Result<(), String> {
+        self.drop_key()?;
+        if self.depth != 0 {
+            self.depth = self.depth.saturating_sub(1);
+            if self.first_key == self.keys.len() {
+                self.first_key = self.first_key.saturating_sub(1);
+            }
+            let _ = self.keys.pop();
+        }
+        self.may_be_key = false;
+        self.push_sign(kind);
+        Ok(())
+    }
+
+    /// `-` and `?`, which open a block of kind BLOCK.
+    #[unconfined]
+    #[partial]
+    fn fetch_entry(&mut self, kind: Kind, block: Kind, problem: &str) -> Result<(), String> {
+        if self.depth == 0 {
+            if !self.may_be_key {
+                return Err(worded(problem, self.mark, None));
+            }
+            self.open_block(self.mark.column, self.tokens.len(), block, self.mark);
+        }
+        self.drop_key()?;
+        self.may_be_key = kind == Kind::Dash || self.depth == 0;
+        self.push_sign(kind);
+        Ok(())
+    }
+
+    #[unconfined]
+    #[partial]
+    fn fetch_colon(&mut self) -> Result<(), String> {
+        match self.keys.last().copied() {
+            Some(key) if key.is_possible => {
+                let token = Token { kind: Kind::Key, start: key.mark, end: key.mark, text: Vec::new(), rest: Vec::new() };
+                self.tokens.insert(key.token, token);
+                self.open_block(key.mark.column, key.token, Kind::BlockMap, key.mark);
+                if let Some(place) = self.keys.last_mut() {
+                    place.is_possible = false;
+                }
+                self.may_be_key = false;
+            }
+            _ => {
+                if self.depth == 0 {
+                    if !self.may_be_key {
+                        return Err(worded("mapping values are not allowed in this context", self.mark, None));
+                    }
+                    self.open_block(self.mark.column, self.tokens.len(), Kind::BlockMap, self.mark);
+                }
+                self.may_be_key = self.depth == 0;
+            }
+        }
+        self.push_sign(Kind::Colon);
+        Ok(())
+    }
+
+    #[unconfined]
+    #[partial]
+    fn fetch_anchor(&mut self, kind: Kind) -> Result<(), String> {
+        self.save_key()?;
+        self.may_be_key = false;
+        let start = self.mark;
+        self.skip();
+        let mut text: Vec<u8> = Vec::new();
+        self.need(1)?;
+        while is_word(self.at(0)) {
+            self.read_one(&mut text);
+            self.need(1)?;
+        }
+        let end = self.mark;
+        let is_ended = self.is_apart(0) || matches!(self.at(0), b'?' | b':' | b',' | b']' | b'}' | b'%' | b'@' | b'`');
+        if text.is_empty() || !is_ended {
+            let context = if kind == Kind::Anchor { "while scanning an anchor" } else { "while scanning an alias" };
+            return Err(self.error(context, start, "did not find expected alphabetic or numeric character"));
+        }
+        self.tokens.push(Token { kind, start, end, text, rest: Vec::new() });
+        Ok(())
+    }
+
+    #[unconfined]
+    #[partial]
+    fn scan_directive(&mut self) -> Result<Token, String> {
+        const CONTEXT: &str = "while scanning a directive";
+        let start = self.mark;
+        self.skip();
+        let mut name: Vec<u8> = Vec::new();
+        self.need(1)?;
+        while is_word(self.at(0)) {
+            self.read_one(&mut name);
+            self.need(1)?;
+        }
+        if name.is_empty() {
+            return Err(self.error(CONTEXT, start, "could not find expected directive name"));
+        }
+        if !self.is_apart(0) {
+            return Err(self.error(CONTEXT, start, "found unexpected non-alphabetical character"));
+        }
+        let mut token = Token { kind: Kind::TagRule, start, end: start, text: Vec::new(), rest: Vec::new() };
+        if name.as_slice() == b"YAML" {
+            self.skip_blanks()?;
+            let major = self.scan_version_number(start)?;
+            if self.at(0) != b'.' {
+                return Err(self.error("while scanning a %YAML directive", start, "did not find expected digit or '.' character"));
+            }
+            self.skip();
+            let minor = self.scan_version_number(start)?;
+            token.kind = Kind::Version(major == 1 && (minor == 1 || minor == 2));
+        } else if name.as_slice() == b"TAG" {
+            const TAG: &str = "while scanning a %TAG directive";
+            self.skip_blanks()?;
+            token.text = self.scan_tag_handle(true, start)?;
+            self.need(1)?;
+            if !self.is_blank(0) {
+                return Err(self.error(TAG, start, "did not find expected whitespace"));
+            }
+            self.skip_blanks()?;
+            token.rest = c_string(self.scan_tag_uri(true, true, b"", start)?);
+            self.need(1)?;
+            if !self.is_apart(0) {
+                return Err(self.error(TAG, start, "did not find expected whitespace or line break"));
+            }
+        } else {
+            return Err(self.error(CONTEXT, start, "found unknown directive name"));
+        }
+        token.end = self.mark;
+        self.end_line(CONTEXT, start)?;
+        Ok(token)
+    }
+
+    /// Nothing but a comment may come before the end of the line.
+    #[unconfined]
+    #[partial]
+    fn end_line(&mut self, context: &str, start: Mark) -> Result<(), String> {
+        self.skip_blanks()?;
+        if self.at(0) == b'#' {
+            self.skip_comment()?;
+        }
+        if !self.is_break_or_end(0) {
+            return Err(self.error(context, start, "did not find expected comment or line break"));
+        }
+        if self.is_break(0) {
+            self.need(2)?;
+            self.skip_line();
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    #[partial]
+    fn scan_version_number(&mut self, start: Mark) -> Result<u64, String> {
+        const CONTEXT: &str = "while scanning a %YAML directive";
+        let mut value = 0u64;
+        let mut length = 0usize;
+        self.need(1)?;
+        while self.at(0).is_ascii_digit() {
+            length = length.saturating_add(1);
+            if length > 9 {
+                return Err(self.error(CONTEXT, start, "found extremely long version number"));
+            }
+            value = value.saturating_mul(10).saturating_add(u64::from(self.at(0).saturating_sub(b'0')));
+            self.skip();
+            self.need(1)?;
+        }
+        if length == 0 {
+            return Err(self.error(CONTEXT, start, "did not find expected version number"));
+        }
+        Ok(value)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn scan_tag(&mut self) -> Result<Token, String> {
+        const CONTEXT: &str = "while scanning a tag";
+        let start = self.mark;
+        self.need(2)?;
+        let mut handle: Vec<u8> = Vec::new();
+        let mut suffix: Vec<u8>;
+        if self.at(1) == b'<' {
+            self.skip();
+            self.skip();
+            suffix = c_string(self.scan_tag_uri(true, false, b"", start)?);
+            if self.at(0) != b'>' {
+                return Err(self.error(CONTEXT, start, "did not find the expected '>'"));
+            }
+            self.skip();
+        } else {
+            handle = self.scan_tag_handle(false, start)?;
+            if handle.len() > 1 && handle.last() == Some(&b'!') {
+                suffix = c_string(self.scan_tag_uri(false, false, b"", start)?);
+            } else {
+                suffix = c_string(self.scan_tag_uri(false, false, &handle, start)?);
+                handle = b"!".to_vec();
+                // A lone `!`
+                if suffix.is_empty() {
+                    suffix = std::mem::take(&mut handle);
+                }
+            }
+        }
+        self.need(1)?;
+        if !self.is_apart(0) && (self.depth == 0 || self.at(0) != b',') {
+            return Err(self.error(CONTEXT, start, "did not find expected whitespace or line break"));
+        }
+        Ok(Token { kind: Kind::Tag, start, end: self.mark, text: handle, rest: suffix })
+    }
+
+    #[unconfined]
+    #[partial]
+    fn scan_tag_handle(&mut self, is_directive: bool, start: Mark) -> Result<Vec<u8>, String> {
+        let mut handle: Vec<u8> = Vec::new();
+        self.need(1)?;
+        if self.at(0) != b'!' {
+            let context = if is_directive { "while scanning a tag directive" } else { "while scanning a tag" };
+            return Err(self.error(context, start, "did not find expected '!'"));
+        }
+        self.read_one(&mut handle);
+        self.need(1)?;
+        while is_word(self.at(0)) {
+            self.read_one(&mut handle);
+            self.need(1)?;
+        }
+        if self.at(0) == b'!' {
+            self.read_one(&mut handle);
+        } else if is_directive && handle.len() != 1 {
+            return Err(self.error("while parsing a tag directive", start, "did not find expected '!'"));
+        }
+        Ok(handle)
+    }
+
+    /// The rest of a tag, behind what HEAD has after its `!`.
+    #[unconfined]
+    #[partial]
+    fn scan_tag_uri(&mut self, is_whole: bool, is_directive: bool, head: &[u8], start: Mark) -> Result<Vec<u8>, String> {
+        let context = if is_directive { "while parsing a %TAG directive" } else { "while parsing a tag" };
+        let mut uri: Vec<u8> = head.get(1..).unwrap_or(b"").to_vec();
+        let mut is_empty = head.is_empty();
+        self.need(1)?;
+        loop {
+            let byte = self.at(0);
+            let is_part = is_word(byte)
+                || matches!(
+                    byte,
+                    b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b'.' | b'%' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+                )
+                || (is_whole && matches!(byte, b',' | b'[' | b']'));
+            if !is_part {
+                break;
+            }
+            if byte == b'%' {
+                self.scan_uri_escapes(context, start, &mut uri)?;
+            } else {
+                self.read_one(&mut uri);
+            }
+            is_empty = false;
+            self.need(1)?;
+        }
+        if is_empty {
+            return Err(self.error(context, start, "did not find expected tag URI"));
+        }
+        Ok(uri)
+    }
+
+    /// One character of UTF-8, written as `%C3%A9`.
+    #[unconfined]
+    #[partial]
+    fn scan_uri_escapes(&mut self, context: &str, start: Mark, uri: &mut Vec<u8>) -> Result<(), String> {
+        let mut left = 0usize;
+        loop {
+            self.need(3)?;
+            let (b'%', Some(high), Some(low)) = (self.at(0), hex_of(self.at(1)), hex_of(self.at(2))) else {
+                return Err(self.error(context, start, "did not find URI escaped octet"));
+            };
+            let octet = (((high & 0x0F) << 4) | (low & 0x0F)) as u8;
+            if left == 0 {
+                left = if octet < 0x80 {
+                    1
+                } else if octet & 0xE0 == 0xC0 {
+                    2
+                } else if octet & 0xF0 == 0xE0 {
+                    3
+                } else if octet & 0xF8 == 0xF0 {
+                    4
+                } else {
+                    return Err(self.error(context, start, "found an incorrect leading UTF-8 octet"));
+                };
+            } else if octet & 0xC0 != 0x80 {
+                return Err(self.error(context, start, "found an incorrect trailing UTF-8 octet"));
+            }
+            uri.push(octet);
+            self.skip();
+            self.skip();
+            self.skip();
+            left = left.saturating_sub(1);
+            if left == 0 {
+                return Ok(());
+            }
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn scan_block_scalar(&mut self, is_literal: bool) -> Result<Token, String> {
+        const CONTEXT: &str = "while scanning a block scalar";
+        let start = self.mark;
+        // What becomes of the breaks at the end: `+` keeps them, `-` drops them, and otherwise one stays
+        let mut chomping = 0u8;
+        let mut increment = 0usize;
+        self.skip();
+        self.need(1)?;
+        // The sign and the digit come in either order
+        let mut round = 0usize;
+        while round < 2 {
+            let byte = self.at(0);
+            if chomping == 0 && (byte == b'+' || byte == b'-') {
+                chomping = byte;
+                self.skip();
+                self.need(1)?;
+            } else if increment == 0 && byte.is_ascii_digit() {
+                if byte == b'0' {
+                    return Err(self.error(CONTEXT, start, "found an indentation indicator equal to 0"));
+                }
+                increment = usize::from(byte.saturating_sub(b'0'));
+                self.skip();
+                self.need(1)?;
+            }
+            round = round.saturating_add(1);
+        }
+        self.end_line(CONTEXT, start)?;
+        let mut end = self.mark;
+        let mut indent = 0usize;
+        if increment != 0 {
+            indent = self.indent.saturating_sub(1).saturating_add(increment);
+        }
+        let mut text: Vec<u8> = Vec::new();
+        let mut lead: Vec<u8> = Vec::new();
+        let mut trail: Vec<u8> = Vec::new();
+        self.scan_block_breaks(&mut indent, &mut trail, start, &mut end)?;
+        self.need(1)?;
+        let mut was_blank = false;
+        while self.mark.column == indent && !self.is_end() {
+            let is_blank = self.is_blank(0);
+            if !is_literal && lead.first() == Some(&b'\n') && !was_blank && !is_blank {
+                if trail.is_empty() {
+                    text.push(b' ');
+                }
+            } else {
+                text.extend_from_slice(&lead);
+            }
+            lead.clear();
+            text.extend_from_slice(&trail);
+            trail.clear();
+            was_blank = is_blank;
+            while !self.is_break_or_end(0) {
+                self.read_one(&mut text);
+                self.need(1)?;
+            }
+            self.need(2)?;
+            self.read_line(&mut lead);
+            self.scan_block_breaks(&mut indent, &mut trail, start, &mut end)?;
+        }
+        if chomping != b'-' {
+            text.extend_from_slice(&lead);
+        }
+        if chomping == b'+' {
+            text.extend_from_slice(&trail);
+        }
+        Ok(Token { kind: Kind::Scalar(false), start, end, text, rest: Vec::new() })
+    }
+
+    /// The indentation of the next line of a block scalar and the empty lines before it. The first one sets INDENT, if it is 0.
+    #[unconfined]
+    #[partial]
+    fn scan_block_breaks(
+        &mut self,
+        indent: &mut usize,
+        breaks: &mut Vec<u8>,
+        start: Mark,
+        end: &mut Mark,
+    ) -> Result<(), String> {
+        let mut widest = 0usize;
+        *end = self.mark;
+        loop {
+            self.need(1)?;
+            while (*indent == 0 || self.mark.column < *indent) && self.at(0) == b' ' {
+                self.skip();
+                self.need(1)?;
+            }
+            if self.mark.column > widest {
+                widest = self.mark.column;
+            }
+            if (*indent == 0 || self.mark.column < *indent) && self.at(0) == b'\t' {
+                return Err(self.error(
+                    "while scanning a block scalar",
+                    start,
+                    "found a tab character where an indentation space is expected",
+                ));
+            }
+            if !self.is_break(0) {
+                break;
+            }
+            self.need(2)?;
+            self.read_line(breaks);
+            *end = self.mark;
+        }
+        if *indent == 0 {
+            *indent = widest.max(self.indent).max(1);
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    #[partial]
+    fn scan_quoted(&mut self, quote: u8) -> Result<Token, String> {
+        const CONTEXT: &str = "while scanning a quoted scalar";
+        let start = self.mark;
+        let is_single = quote == b'\'';
+        let mut text: Vec<u8> = Vec::new();
+        let mut lead: Vec<u8> = Vec::new();
+        let mut trail: Vec<u8> = Vec::new();
+        let mut blanks: Vec<u8> = Vec::new();
+        self.skip();
+        loop {
+            self.need(4)?;
+            if self.is_divider(b'-') || self.is_divider(b'.') {
+                return Err(self.error(CONTEXT, start, "found unexpected document indicator"));
+            }
+            if self.is_end() {
+                return Err(self.error(CONTEXT, start, "found unexpected end of stream"));
+            }
+            let mut is_new_line = false;
+            while !self.is_apart(0) {
+                let byte = self.at(0);
+                if is_single && byte == b'\'' && self.at(1) == b'\'' {
+                    text.push(b'\'');
+                    self.skip();
+                    self.skip();
+                } else if byte == quote {
+                    break;
+                } else if !is_single && byte == b'\\' && self.is_break(1) {
+                    self.need(3)?;
+                    self.skip();
+                    self.skip_line();
+                    is_new_line = true;
+                    break;
+                } else if !is_single && byte == b'\\' {
+                    self.scan_escape(start, &mut text)?;
+                } else {
+                    self.read_one(&mut text);
+                }
+                self.need(2)?;
+            }
+            self.need(1)?;
+            if self.at(0) == quote {
+                break;
+            }
+            while self.is_blank(0) || self.is_break(0) {
+                if self.is_blank(0) {
+                    if is_new_line {
+                        self.skip();
+                    } else {
+                        self.read_one(&mut blanks);
+                    }
+                } else {
+                    self.need(2)?;
+                    if is_new_line {
+                        self.read_line(&mut trail);
+                    } else {
+                        blanks.clear();
+                        self.read_line(&mut lead);
+                        is_new_line = true;
+                    }
+                }
+                self.need(1)?;
+            }
+            if is_new_line {
+                fold(&mut text, &mut lead, &mut trail);
+            } else {
+                text.extend_from_slice(&blanks);
+                blanks.clear();
+            }
+        }
+        self.skip();
+        Ok(Token { kind: Kind::Scalar(false), start, end: self.mark, text, rest: Vec::new() })
+    }
+
+    /// `\` and what follows it, in double quotes.
+    #[unconfined]
+    #[partial]
+    fn scan_escape(&mut self, start: Mark, text: &mut Vec<u8>) -> Result<(), String> {
+        const CONTEXT: &str = "while parsing a quoted scalar";
+        let mut length = 0usize;
+        let code = match self.at(1) {
+            b'0' => 0x00,
+            b'a' => 0x07,
+            b'b' => 0x08,
+            b't' | b'\t' => 0x09,
+            b'n' => 0x0A,
+            b'v' => 0x0B,
+            b'f' => 0x0C,
+            b'r' => 0x0D,
+            b'e' => 0x1B,
+            b' ' => 0x20,
+            b'"' => 0x22,
+            b'/' => 0x2F,
+            b'\\' => 0x5C,
+            b'N' => 0x85,
+            b'_' => 0xA0,
+            b'L' => 0x2028,
+            b'P' => 0x2029,
+            b'x' => {
+                length = 2;
+                0u32
+            }
+            b'u' => {
+                length = 4;
+                0u32
+            }
+            b'U' => {
+                length = 8;
+                0u32
+            }
+            _ => return Err(self.error(CONTEXT, start, "found unknown escape character")),
+        };
+        self.skip();
+        self.skip();
+        if length == 0 {
+            push_utf8_cp(text, code);
+            return Ok(());
+        }
+        self.need(length)?;
+        let mut value = 0u32;
+        let mut number = 0usize;
+        while number < length {
+            let Some(digit) = hex_of(self.at(number)) else {
+                return Err(self.error(CONTEXT, start, "did not find expected hexadecimal number"));
+            };
+            value = value.saturating_mul(16).saturating_add(digit);
+            number = number.saturating_add(1);
+        }
+        if (0xD800 <= value && value <= 0xDFFF) || value > 0x10FFFF {
+            return Err(self.error(CONTEXT, start, "found invalid Unicode character escape code"));
+        }
+        push_utf8_cp(text, value);
+        while number > 0 {
+            self.skip();
+            number = number.saturating_sub(1);
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    #[partial]
+    fn scan_plain(&mut self) -> Result<Token, String> {
+        const CONTEXT: &str = "while scanning a plain scalar";
+        let start = self.mark;
+        let mut end = self.mark;
+        let mut text: Vec<u8> = Vec::new();
+        let mut lead: Vec<u8> = Vec::new();
+        let mut trail: Vec<u8> = Vec::new();
+        let mut blanks: Vec<u8> = Vec::new();
+        let mut is_new_line = false;
+        let is_flow = self.depth != 0;
+        loop {
+            self.need(4)?;
+            if self.is_divider(b'-') || self.is_divider(b'.') || self.at(0) == b'#' {
+                break;
+            }
+            while !self.is_apart(0) {
+                let byte = self.at(0);
+                if is_flow && byte == b':' && matches!(self.at(1), b',' | b'?' | b'[' | b']' | b'{' | b'}') {
+                    return Err(self.error(CONTEXT, start, "found unexpected ':'"));
+                }
+                if (byte == b':' && self.is_apart(1)) || (is_flow && matches!(byte, b',' | b'[' | b']' | b'{' | b'}')) {
+                    break;
+                }
+                if is_new_line {
+                    fold(&mut text, &mut lead, &mut trail);
+                    is_new_line = false;
+                } else {
+                    text.extend_from_slice(&blanks);
+                    blanks.clear();
+                }
+                self.read_one(&mut text);
+                end = self.mark;
+                self.need(2)?;
+            }
+            if !self.is_blank(0) && !self.is_break(0) {
+                break;
+            }
+            self.need(1)?;
+            while self.is_blank(0) || self.is_break(0) {
+                if self.is_blank(0) {
+                    if is_new_line && self.mark.column < self.indent && self.at(0) == b'\t' {
+                        return Err(self.error(CONTEXT, start, "found a tab character that violates indentation"));
+                    }
+                    if is_new_line {
+                        self.skip();
+                    } else {
+                        self.read_one(&mut blanks);
+                    }
+                } else {
+                    self.need(2)?;
+                    if is_new_line {
+                        self.read_line(&mut trail);
+                    } else {
+                        blanks.clear();
+                        self.read_line(&mut lead);
+                        is_new_line = true;
+                    }
+                }
+                self.need(1)?;
+            }
+            if !is_flow && self.mark.column < self.indent {
+                break;
+            }
+        }
+        if is_new_line {
+            self.may_be_key = true;
+        }
+        Ok(Token { kind: Kind::Scalar(true), start, end, text, rest: Vec::new() })
+    }
+
+    // -- Events
+
+    /// The next token, which stays the next one.
+    #[unconfined]
+    #[partial]
+    fn look(&mut self) -> Result<Look, String> {
+        if !self.is_ready {
+            self.fetch_more()?;
+            self.is_ready = true;
+        }
+        match self.tokens.get(self.taken) {
+            Some(token) => Ok(Look { kind: token.kind, start: token.start, end: token.end }),
+            None => Ok(Look { kind: Kind::StreamEnd, start: self.mark, end: self.mark }),
+        }
+    }
+
+    /// Goes behind the next token, and gives its two texts.
+    #[unconfined]
+    #[partial]
+    fn take(&mut self) -> (Vec<u8>, Vec<u8>) {
+        let mut texts: (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
+        if let Some(token) = self.tokens.get_mut(self.taken) {
+            texts = (std::mem::take(&mut token.text), std::mem::take(&mut token.rest));
+        }
+        self.is_ready = false;
+        self.taken = self.taken.saturating_add(1);
+        texts
+    }
+
+    #[unconfined]
+    #[partial]
+    fn back(&mut self) {
+        self.state = self.states.pop().unwrap_or(State::End);
+    }
+
+    #[unconfined]
+    #[partial]
+    fn next(&mut self) -> Result<Told, String> {
+        match self.state {
+            State::StreamStart => {
+                let look = self.look()?;
+                self.state = State::FirstDocument;
+                let _ = self.take();
+                Ok(plain(Event::StreamStart, look.start))
+            }
+            State::FirstDocument => self.document_start(true),
+            State::NextDocument => self.document_start(false),
+            State::DocumentContent => {
+                let look = self.look()?;
+                match look.kind {
+                    Kind::Version(_) | Kind::TagRule | Kind::DocumentStart | Kind::DocumentEnd | Kind::StreamEnd => {
+                        self.back();
+                        Ok(nothing(look.start))
+                    }
+                    _ => self.node(true, false),
+                }
+            }
+            State::DocumentEnd => {
+                let look = self.look()?;
+                if look.kind == Kind::DocumentEnd {
+                    let _ = self.take();
+                }
+                self.rules.clear();
+                self.state = State::NextDocument;
+                Ok(plain(Event::DocumentEnd, look.start))
+            }
+            State::BlockNode => self.node(true, false),
+            State::BlockListFirst => {
+                self.open()?;
+                self.block_list_entry()
+            }
+            State::BlockListEntry => self.block_list_entry(),
+            State::IndentlessEntry => self.indentless_entry(),
+            State::BlockMapFirst => {
+                self.open()?;
+                self.block_map_key()
+            }
+            State::BlockMapKey => self.block_map_key(),
+            State::BlockMapValue => self.block_map_value(),
+            State::FlowListFirst => {
+                self.open()?;
+                self.flow_list_entry(true)
+            }
+            State::FlowListEntry => self.flow_list_entry(false),
+            State::FlowPairKey => self.flow_pair_key(),
+            State::FlowPairValue => self.flow_value(Kind::FlowListEnd, State::FlowPairEnd),
+            State::FlowPairEnd => {
+                let look = self.look()?;
+                self.state = State::FlowListEntry;
+                Ok(plain(Event::MapEnd, look.start))
+            }
+            State::FlowMapFirst => {
+                self.open()?;
+                self.flow_map_key(true)
+            }
+            State::FlowMapKey => self.flow_map_key(false),
+            State::FlowMapValue => self.flow_value(Kind::FlowMapEnd, State::FlowMapKey),
+            State::FlowMapEmptyValue => {
+                let look = self.look()?;
+                self.state = State::FlowMapKey;
+                Ok(nothing(look.start))
+            }
+            State::End => Ok(plain(Event::StreamEnd, self.mark)),
+        }
+    }
+
+    /// Goes behind the token that opens a list or a map, and keeps its mark for the errors.
+    #[unconfined]
+    #[partial]
+    fn open(&mut self) -> Result<(), String> {
+        let look = self.look()?;
+        self.marks.push(look.start);
+        let _ = self.take();
+        Ok(())
+    }
+
+    /// Goes behind the token that closes a list or a map.
+    #[unconfined]
+    #[partial]
+    fn close(&mut self, event: Event, look: Look) -> Told {
+        self.back();
+        let _ = self.marks.pop();
+        let _ = self.take();
+        plain(event, look.start)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn unexpected(&mut self, context: &str, problem: &str, look: Look) -> String {
+        let since = self.marks.pop().unwrap_or(START);
+        worded(problem, look.start, Some((context, since)))
+    }
+
+    #[unconfined]
+    #[partial]
+    fn document_start(&mut self, is_first: bool) -> Result<Told, String> {
+        let mut look = self.look()?;
+        while !is_first && look.kind == Kind::DocumentEnd {
+            let _ = self.take();
+            look = self.look()?;
+        }
+        if look.kind == Kind::StreamEnd {
+            self.state = State::End;
+            let _ = self.take();
+            return Ok(plain(Event::StreamEnd, look.start));
+        }
+        let start = look.start;
+        let is_open = matches!(look.kind, Kind::Version(_) | Kind::TagRule | Kind::DocumentStart);
+        self.directives()?;
+        if is_first && !is_open {
+            self.states.push(State::DocumentEnd);
+            self.state = State::BlockNode;
+            return Ok(plain(Event::DocumentStart, start));
+        }
+        look = self.look()?;
+        if look.kind != Kind::DocumentStart {
+            return Err(worded("did not find expected <document start>", look.start, None));
+        }
+        self.states.push(State::DocumentEnd);
+        self.state = State::DocumentContent;
+        let _ = self.take();
+        Ok(plain(Event::DocumentStart, start))
+    }
+
+    #[unconfined]
+    #[partial]
+    fn directives(&mut self) -> Result<(), String> {
+        let mut has_version = false;
+        loop {
+            let look = self.look()?;
+            match look.kind {
+                Kind::Version(is_known) => {
+                    if has_version {
+                        return Err(worded("found duplicate %YAML directive", look.start, None));
+                    }
+                    if !is_known {
+                        return Err(worded("found incompatible YAML document", look.start, None));
+                    }
+                    has_version = true;
+                    let _ = self.take();
+                }
+                Kind::TagRule => {
+                    let (handle, prefix) = self.take();
+                    if self.prefix_of(&handle).is_some() {
+                        return Err(worded("found duplicate %TAG directive", look.start, None));
+                    }
+                    self.rules.push((handle, prefix));
+                }
+                _ => break,
+            }
+        }
+        if self.prefix_of(b"!").is_none() {
+            self.rules.push((b"!".to_vec(), b"!".to_vec()));
+        }
+        if self.prefix_of(b"!!").is_none() {
+            self.rules.push((b"!!".to_vec(), b"tag:yaml.org,2002:".to_vec()));
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    #[partial]
+    fn prefix_of(&self, handle: &[u8]) -> Option<Vec<u8>> {
+        for (name, prefix) in self.rules.iter() {
+            if name.as_slice() == handle {
+                return Some(prefix.clone());
+            }
+        }
+        None
+    }
+
+    #[unconfined]
+    #[partial]
+    fn node(&mut self, is_block: bool, may_be_indentless: bool) -> Result<Told, String> {
+        let mut look = self.look()?;
+        if look.kind == Kind::Alias {
+            self.back();
+            let (name, _) = self.take();
+            return Ok(plain(Event::Alias(name), look.start));
+        }
+        let start = look.start;
+        let mut anchor: Option<Vec<u8>> = None;
+        let mut named: Option<(Vec<u8>, Vec<u8>, Mark)> = None;
+        // An anchor and a tag, in either order
+        let mut round = 0usize;
+        while round < 2 {
+            if look.kind == Kind::Anchor && anchor.is_none() {
+                anchor = Some(self.take().0);
+                look = self.look()?;
+            } else if look.kind == Kind::Tag && named.is_none() {
+                let (handle, suffix) = self.take();
+                named = Some((handle, suffix, look.start));
+                look = self.look()?;
+            }
+            round = round.saturating_add(1);
+        }
+        let mut tag: Option<Vec<u8>> = None;
+        if let Some((handle, suffix, mark)) = named {
+            if handle.is_empty() {
+                tag = Some(suffix);
+            } else {
+                let Some(mut whole) = self.prefix_of(&handle) else {
+                    return Err(worded("found undefined tag handle", mark, Some(("while parsing a node", start))));
+                };
+                whole.extend_from_slice(&suffix);
+                tag = Some(whole);
+            }
+        }
+        let event = match look.kind {
+            Kind::Dash if may_be_indentless => {
+                self.state = State::IndentlessEntry;
+                Event::ListStart(tag)
+            }
+            Kind::Scalar(is_plain) => {
+                self.back();
+                let (text, _) = self.take();
+                Event::Scalar { tag, text, is_plain }
+            }
+            Kind::FlowList => {
+                self.state = State::FlowListFirst;
+                Event::ListStart(tag)
+            }
+            Kind::FlowMap => {
+                self.state = State::FlowMapFirst;
+                Event::MapStart(tag)
+            }
+            Kind::BlockList if is_block => {
+                self.state = State::BlockListFirst;
+                Event::ListStart(tag)
+            }
+            Kind::BlockMap if is_block => {
+                self.state = State::BlockMapFirst;
+                Event::MapStart(tag)
+            }
+            _ if anchor.is_some() || tag.is_some() => {
+                self.back();
+                Event::Scalar { tag, text: Vec::new(), is_plain: true }
+            }
+            _ => {
+                let context = if is_block { "while parsing a block node" } else { "while parsing a flow node" };
+                return Err(worded("did not find expected node content", look.start, Some((context, start))));
+            }
+        };
+        Ok(Told { event, anchor, mark: start })
+    }
+
+    /// The node that comes next, and STATE behind it.
+    #[unconfined]
+    #[partial]
+    fn node_then(&mut self, state: State, is_block: bool, may_be_indentless: bool) -> Result<Told, String> {
+        self.states.push(state);
+        self.node(is_block, may_be_indentless)
+    }
+
+    /// An empty scalar at MARK, and STATE behind it.
+    #[unconfined]
+    #[partial]
+    fn nothing_then(&mut self, state: State, mark: Mark) -> Result<Told, String> {
+        self.state = state;
+        Ok(nothing(mark))
+    }
+
+    #[unconfined]
+    #[partial]
+    fn block_list_entry(&mut self) -> Result<Told, String> {
+        let look = self.look()?;
+        match look.kind {
+            Kind::Dash => {
+                let _ = self.take();
+                let next = self.look()?;
+                if matches!(next.kind, Kind::Dash | Kind::BlockEnd) {
+                    self.nothing_then(State::BlockListEntry, look.end)
+                } else {
+                    self.node_then(State::BlockListEntry, true, false)
+                }
+            }
+            Kind::BlockEnd => Ok(self.close(Event::ListEnd, look)),
+            _ => Err(self.unexpected("while parsing a block collection", "did not find expected '-' indicator", look)),
+        }
+    }
+
+    /// An entry of a list that is as far in as the key it belongs to.
+    #[unconfined]
+    #[partial]
+    fn indentless_entry(&mut self) -> Result<Told, String> {
+        let look = self.look()?;
+        if look.kind != Kind::Dash {
+            self.back();
+            return Ok(plain(Event::ListEnd, look.start));
+        }
+        let _ = self.take();
+        let next = self.look()?;
+        if matches!(next.kind, Kind::Dash | Kind::Key | Kind::Colon | Kind::BlockEnd) {
+            self.nothing_then(State::IndentlessEntry, look.end)
+        } else {
+            self.node_then(State::IndentlessEntry, true, false)
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn block_map_key(&mut self) -> Result<Told, String> {
+        let look = self.look()?;
+        match look.kind {
+            Kind::Key => {
+                let _ = self.take();
+                let next = self.look()?;
+                if matches!(next.kind, Kind::Key | Kind::Colon | Kind::BlockEnd) {
+                    self.nothing_then(State::BlockMapValue, look.end)
+                } else {
+                    self.node_then(State::BlockMapValue, true, true)
+                }
+            }
+            Kind::BlockEnd => Ok(self.close(Event::MapEnd, look)),
+            _ => Err(self.unexpected("while parsing a block mapping", "did not find expected key", look)),
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn block_map_value(&mut self) -> Result<Told, String> {
+        let look = self.look()?;
+        if look.kind != Kind::Colon {
+            return self.nothing_then(State::BlockMapKey, look.start);
+        }
+        let _ = self.take();
+        let next = self.look()?;
+        if matches!(next.kind, Kind::Key | Kind::Colon | Kind::BlockEnd) {
+            self.nothing_then(State::BlockMapKey, look.end)
+        } else {
+            self.node_then(State::BlockMapKey, true, true)
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn flow_list_entry(&mut self, is_first: bool) -> Result<Told, String> {
+        let mut look = self.look()?;
+        if look.kind != Kind::FlowListEnd {
+            if !is_first {
+                if look.kind != Kind::Comma {
+                    return Err(self.unexpected("while parsing a flow sequence", "did not find expected ',' or ']'", look));
+                }
+                let _ = self.take();
+                look = self.look()?;
+            }
+            if look.kind == Kind::Key {
+                self.state = State::FlowPairKey;
+                let _ = self.take();
+                return Ok(plain(Event::MapStart(None), look.start));
+            }
+            if look.kind != Kind::FlowListEnd {
+                return self.node_then(State::FlowListEntry, false, false);
+            }
+        }
+        Ok(self.close(Event::ListEnd, look))
+    }
+
+    /// `[a: b]`. Without a key, the library goes behind the token that it has only looked at.
+    #[unconfined]
+    #[partial]
+    fn flow_pair_key(&mut self) -> Result<Told, String> {
+        let look = self.look()?;
+        if matches!(look.kind, Kind::Colon | Kind::Comma | Kind::FlowListEnd) {
+            let _ = self.take();
+            self.nothing_then(State::FlowPairValue, look.end)
+        } else {
+            self.node_then(State::FlowPairValue, false, false)
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn flow_map_key(&mut self, is_first: bool) -> Result<Told, String> {
+        let mut look = self.look()?;
+        if look.kind != Kind::FlowMapEnd {
+            if !is_first {
+                if look.kind != Kind::Comma {
+                    return Err(self.unexpected("while parsing a flow mapping", "did not find expected ',' or '}'", look));
+                }
+                let _ = self.take();
+                look = self.look()?;
+            }
+            if look.kind == Kind::Key {
+                let _ = self.take();
+                look = self.look()?;
+                if matches!(look.kind, Kind::Colon | Kind::Comma | Kind::FlowMapEnd) {
+                    return self.nothing_then(State::FlowMapValue, look.start);
+                }
+                return self.node_then(State::FlowMapValue, false, false);
+            }
+            if look.kind != Kind::FlowMapEnd {
+                return self.node_then(State::FlowMapEmptyValue, false, false);
+            }
+        }
+        Ok(self.close(Event::MapEnd, look))
+    }
+
+    /// The value behind a key in a list or a map that CLOSER ends, and STATE behind it.
+    #[unconfined]
+    #[partial]
+    fn flow_value(&mut self, closer: Kind, state: State) -> Result<Told, String> {
+        let mut look = self.look()?;
+        if look.kind == Kind::Colon {
+            let _ = self.take();
+            look = self.look()?;
+            if look.kind != Kind::Comma && look.kind != closer {
+                return self.node_then(state, false, false);
+            }
+        }
+        self.nothing_then(state, look.start)
+    }
+
+    // -- Documents
+
+    /// The first document (`Loader::next_document`).
+    #[unconfined]
+    #[partial]
+    fn document(&mut self) -> Document {
+        let mut document = Document { parts: Vec::new(), places: Vec::new(), fault: None };
+        let mut anchors: Vec<(Vec<u8>, usize)> = Vec::new();
+        loop {
+            let told = match self.next() {
+                Ok(told) => told,
+                Err(fault) => {
+                    document.fault = Some(fault);
+                    return document;
+                }
+            };
+            if let Some(name) = told.anchor {
+                // The number is how many names there are, also if this one is set again. So the next name gets this one's number.
+                let number = anchors.len();
+                let place = document.parts.len();
+                match anchors.iter().position(|(known, _)| *known == name) {
+                    Some(at) => {
+                        if let Some(entry) = anchors.get_mut(at) {
+                            entry.1 = number;
+                        }
+                    }
+                    None => anchors.push((name, number)),
+                }
+                match document.places.get_mut(number) {
+                    Some(old) => *old = place,
+                    None => document.places.push(place),
+                }
+            }
+            let part = match told.event {
+                Event::StreamStart | Event::DocumentStart => continue,
+                Event::StreamEnd => {
+                    document.parts.push((Part::Nothing, told.mark));
+                    return document;
+                }
+                Event::DocumentEnd => return document,
+                Event::Alias(name) => match anchors.iter().find(|(known, _)| *known == name) {
+                    Some((_, number)) => Part::Again(*number),
+                    None => {
+                        document.fault = Some(worded("unknown anchor", told.mark, None));
+                        return document;
+                    }
+                },
+                Event::Scalar { tag, text, is_plain } => Part::Scalar { tag, text, is_plain },
+                Event::ListStart(tag) => Part::ListStart(tag),
+                Event::ListEnd => Part::ListEnd,
+                Event::MapStart(tag) => Part::MapStart(tag),
+                Event::MapEnd => Part::MapEnd,
+            };
+            document.parts.push((part, told.mark));
+        }
+    }
+
+    /// Whether anything but the end follows the first document, be it an error.
+    #[unconfined]
+    #[partial]
+    fn has_another(&mut self) -> bool {
+        match self.next() {
+            Ok(told) => !matches!(told.event, Event::StreamEnd),
+            Err(_) => true,
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn plain(event: Event, mark: Mark) -> Told {
+    Told { event, anchor: None, mark }
+}
+
+/// The scalar that stands where there is none.
+#[unconfined]
+#[partial]
+fn nothing(mark: Mark) -> Told {
+    plain(Event::Scalar { tag: None, text: Vec::new(), is_plain: true }, mark)
+}
+
+// ---- Values
+
+/// How many lists and maps may lie in one another.
+const MAX_DEPTH: usize = 128;
+
+#[derive(Drop)]
+struct Maker<'a> {
+    document: &'a Document,
+    /// How many aliases were followed.
+    jumps: usize,
+    /// The way to the value that is being read.
+    path: Vec<Step>,
+}
+
+impl<'a> Maker<'a> {
+    #[unconfined]
+    #[partial]
+    fn part(&self, at: usize) -> Result<(&'a Part, Mark), Wrong> {
+        match self.document.parts.get(at) {
+            Some((part, mark)) => Ok((part, *mark)),
+            None => Err(Wrong::Whole(match &self.document.fault {
+                Some(fault) => fault.clone(),
+                None => "EOF while parsing a value".to_string(),
+            })),
+        }
+    }
+
+    /// The value that starts at AT, which goes behind it. IS_TAGGED: its own tag was read already.
+    #[unconfined]
+    #[partial]
+    fn value(&mut self, at: &mut usize, depth: usize, is_tagged: bool) -> Result<Value, Wrong> {
+        let (part, mark) = self.part(*at)?;
+        *at = at.saturating_add(1);
+        let made = match part {
+            Part::Again(number) => {
+                self.jumps = self.jumps.saturating_add(1);
+                if self.jumps > self.document.parts.len().saturating_mul(100) {
+                    return Err(Wrong::Whole("repetition limit exceeded".to_string()));
+                }
+                let mut there = self.document.places.get(*number).copied().unwrap_or(0);
+                self.value(&mut there, depth, false)
+            }
+            Part::Scalar { tag, text, is_plain } => match own_tag(tag, is_tagged) {
+                Some(name) => self.tagged(name, at, depth),
+                None => scalar(tag, text, *is_plain, is_tagged),
+            },
+            Part::ListStart(tag) => match own_tag(tag, is_tagged) {
+                Some(name) => self.tagged(name, at, depth),
+                None => self.list(at, depth, mark),
+            },
+            Part::MapStart(tag) => match own_tag(tag, is_tagged) {
+                Some(name) => self.tagged(name, at, depth),
+                None => self.map(at, depth, mark),
+            },
+            Part::ListEnd | Part::MapEnd | Part::Nothing => Ok(Value::Null),
+        };
+        match made {
+            Err(Wrong::Bare(said)) => Err(Wrong::Whole(self.placed(&said, mark))),
+            made => made,
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn tagged(&mut self, name: Vec<u8>, at: &mut usize, depth: usize) -> Result<Value, Wrong> {
+        *at = at.saturating_sub(1);
+        let value = self.value(at, depth, true)?;
+        Ok(Value::Tagged(name, vec![value]))
+    }
+
+    #[unconfined]
+    #[partial]
+    fn list(&mut self, at: &mut usize, depth: usize, mark: Mark) -> Result<Value, Wrong> {
+        if depth == 0 {
+            return Err(Wrong::Whole(worded("recursion limit exceeded", mark, None)));
+        }
+        let mut items: Vec<Value> = Vec::new();
+        loop {
+            let (part, _) = self.part(*at)?;
+            if matches!(part, Part::ListEnd) {
+                *at = at.saturating_add(1);
+                return Ok(Value::List(items));
+            }
+            self.path.push(Step::At(items.len()));
+            let item = self.value(at, depth.saturating_sub(1), false)?;
+            let _ = self.path.pop();
+            items.push(item);
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn map(&mut self, at: &mut usize, depth: usize, mark: Mark) -> Result<Value, Wrong> {
+        if depth == 0 {
+            return Err(Wrong::Whole(worded("recursion limit exceeded", mark, None)));
+        }
+        let mut entries: Vec<(Value, Value)> = Vec::new();
+        loop {
+            let (part, _) = self.part(*at)?;
+            let step = match part {
+                Part::MapEnd => {
+                    *at = at.saturating_add(1);
+                    return Ok(Value::Map(entries));
+                }
+                Part::Scalar { text, .. } => Step::Name(text.clone()),
+                _ => Step::Unknown,
+            };
+            let key = self.value(at, depth.saturating_sub(1), false)?;
+            if entries.iter().any(|(known, _)| is_same_value(known, &key)) {
+                return Err(Wrong::Bare(format!("duplicate entry {}", key_words(&key))));
+            }
+            self.path.push(step);
+            let value = self.value(at, depth.saturating_sub(1), false)?;
+            let _ = self.path.pop();
+            entries.push((key, value));
+        }
+    }
+
+    /// SAID with the way to the value and its place.
+    #[unconfined]
+    #[partial]
+    fn placed(&self, said: &str, mark: Mark) -> String {
+        let mut path = ".".to_string();
+        let mut is_root = true;
+        for step in self.path.iter() {
+            path = match step {
+                Step::At(number) => format!("{path}[{number}]"),
+                Step::Name(name) if is_root => String::from_utf8_lossy(name).into_owned(),
+                Step::Name(name) => format!("{path}.{}", String::from_utf8_lossy(name)),
+                Step::Unknown if is_root => "?".to_string(),
+                Step::Unknown => format!("{path}.?"),
+            };
+            is_root = false;
+        }
+        let words = worded(said, mark, None);
+        if path == "." { words } else { format!("{path}: {words}") }
+    }
+}
+
+/// The name of a tag that starts with `!`, unless it was read already (`parse_tag`).
+#[unconfined]
+#[partial]
+fn own_tag(tag: &Option<Vec<u8>>, is_tagged: bool) -> Option<Vec<u8>> {
+    let tag = tag.as_ref()?;
+    if is_tagged || tag.first() != Some(&b'!') || std::str::from_utf8(tag).is_err() {
+        return None;
+    }
+    Some(if tag.len() == 1 { tag.clone() } else { tag.get(1..).unwrap_or(b"").to_vec() })
+}
+
+#[unconfined]
+#[partial]
+fn not_expected(text: &[u8], expected: &str) -> Wrong {
+    Wrong::Bare(format!("invalid value: string {}, expected {expected}", String::from_utf8_lossy(&debug_quote(text))))
+}
+
+/// `visit_scalar`
+#[unconfined]
+#[partial]
+fn scalar(tag: &Option<Vec<u8>>, text: &[u8], is_plain: bool, is_tagged: bool) -> Result<Value, Wrong> {
+    if let (Some(tag), false) = (tag, is_tagged) {
+        return match tag.as_slice() {
+            b"tag:yaml.org,2002:bool" => match bool_of(text) {
+                Some(value) => Ok(Value::Bool(value)),
+                None => Err(not_expected(text, "a boolean")),
+            },
+            b"tag:yaml.org,2002:int" => match whole_of(text) {
+                Some(value) => value,
+                None => Err(not_expected(text, "an integer")),
+            },
+            b"tag:yaml.org,2002:float" => match float_of(text) {
+                Some(value) => Ok(Value::Float(value)),
+                None => Err(not_expected(text, "a float")),
+            },
+            b"tag:yaml.org,2002:null" => {
+                if is_null(text) { Ok(Value::Null) } else { Err(not_expected(text, "null")) }
+            }
+            _ if is_plain && tag.first() == Some(&b'!') => untagged(text),
+            _ => Ok(Value::Text(text.to_vec())),
+        };
+    }
+    if is_plain { untagged(text) } else { Ok(Value::Text(text.to_vec())) }
+}
+
+/// `visit_untagged_scalar`
+#[unconfined]
+#[partial]
+fn untagged(text: &[u8]) -> Result<Value, Wrong> {
+    if text.is_empty() || is_null(text) {
+        return Ok(Value::Null);
+    }
+    if let Some(value) = bool_of(text) {
+        return Ok(Value::Bool(value));
+    }
+    if let Some(value) = whole_of(text) {
+        return value;
+    }
+    if !is_zero_led(text) {
+        if let Some(value) = float_of(text) {
+            return Ok(Value::Float(value));
+        }
+    }
+    Ok(Value::Text(text.to_vec()))
+}
+
+#[unconfined]
+#[partial]
+fn is_null(text: &[u8]) -> bool {
+    matches!(text, b"null" | b"Null" | b"NULL" | b"~")
+}
+
+#[unconfined]
+#[partial]
+fn bool_of(text: &[u8]) -> Option<bool> {
+    match text {
+        b"true" | b"True" | b"TRUE" => Some(true),
+        b"false" | b"False" | b"FALSE" => Some(false),
+        _ => None,
+    }
+}
+
+/// `007` is a text (`digits_but_not_number`).
+#[unconfined]
+#[partial]
+fn is_zero_led(text: &[u8]) -> bool {
+    let digits = match text.first() {
+        Some(&b'-') | Some(&b'+') => text.get(1..).unwrap_or(b""),
+        _ => text,
+    };
+    digits.len() > 1 && digits.first() == Some(&b'0') && digits.iter().all(|b| b.is_ascii_digit())
+}
+
+/// DIGITS in base RADIX, if there are any and they fit.
+#[unconfined]
+#[partial]
+fn magnitude(digits: &[u8], radix: u32) -> Option<u128> {
+    if digits.is_empty() {
+        return None;
+    }
+    let mut value = 0u128;
+    for &byte in digits.iter() {
+        let digit = hex_of(byte)?;
+        if digit >= radix {
+            return None;
+        }
+        value = value.checked_mul(u128::from(radix))?.checked_add(u128::from(digit))?;
+    }
+    Some(value)
+}
+
+const BASES: [(&[u8], u32); 3] = [(b"0x", 16), (b"0o", 8), (b"0b", 2)];
+
+/// `parse_unsigned_int`
+#[unconfined]
+#[partial]
+fn unsigned_of(text: &[u8]) -> Option<u128> {
+    let body = text.strip_prefix(b"+").unwrap_or(text);
+    for (sign, radix) in BASES {
+        if let Some(digits) = body.strip_prefix(sign) {
+            if let Some(value) = magnitude(digits, radix) {
+                return Some(value);
+            }
+        }
+    }
+    if is_zero_led(text) { None } else { magnitude(body, 10) }
+}
+
+/// What follows the `-` (`parse_negative_int`).
+#[unconfined]
+#[partial]
+fn negative_of(text: &[u8]) -> Option<u128> {
+    let body = text.strip_prefix(b"-")?;
+    for (sign, radix) in BASES {
+        if let Some(digits) = body.strip_prefix(sign) {
+            if let Some(value) = magnitude(digits, radix) {
+                return Some(value);
+            }
+        }
+    }
+    if is_zero_led(text) { None } else { magnitude(body, 10) }
+}
+
+/// `visit_int`: a whole number, or the error for one that takes more than 64 bits. None: TEXT isn't one, or needs over 128 bits.
+#[unconfined]
+#[partial]
+fn whole_of(text: &[u8]) -> Option<Result<Value, Wrong>> {
+    let (value, is_fit, size) = match unsigned_of(text) {
+        Some(value) => (value.to_string(), value <= u128::from(u64::MAX), "u128"),
+        None => {
+            let value = negative_of(text)?;
+            if value > 1u128 << 127 {
+                return None;
+            }
+            let shown = if value == 0 { "0".to_string() } else { format!("-{value}") };
+            (shown, value <= 1u128 << 63, "i128")
+        }
+    };
+    if is_fit {
+        return Some(Ok(Value::Whole(value.into_bytes())));
+    }
+    Some(Err(Wrong::Bare(format!("invalid type: integer `{value}` as {size}, expected any YAML value"))))
+}
+
+/// The value that `config set` makes of TEXT (`parse_scalar_config_value`), which reads numbers as Rust does.
+#[unconfined]
+#[partial]
+pub fn setting_of(text: &[u8]) -> Value {
+    match text {
+        b"true" => return Value::Bool(true),
+        b"false" => return Value::Bool(false),
+        b"null" => return Value::Null,
+        _ => {}
+    }
+    let (is_below, body) = match text {
+        [b'-', body @ ..] => (true, body),
+        [b'+', body @ ..] => (false, body),
+        _ => (false, text),
+    };
+    if let Some(value) = magnitude(body, 10) {
+        if is_below && value <= 1u128 << 63 {
+            let shown = if value == 0 { "0".to_string() } else { format!("-{value}") };
+            return Value::Whole(shown.into_bytes());
+        }
+        if !is_below && value < 1u128 << 63 {
+            return Value::Whole(value.to_string().into_bytes());
+        }
+    }
+    let endless = if is_below { b"-.inf".to_vec() } else { b".inf".to_vec() };
+    match body.to_ascii_lowercase().as_slice() {
+        b"inf" | b"infinity" => return Value::Float(endless),
+        b"nan" => return Value::Float(b".nan".to_vec()),
+        _ => {}
+    }
+    match decimal_of(text) {
+        Some(number) => Value::Float(canon_number(&number).unwrap_or(endless)),
+        None => Value::Text(text.to_vec()),
+    }
+}
+
+/// `parse_f64`, and the number as `ryu` prints it.
+#[unconfined]
+#[partial]
+fn float_of(text: &[u8]) -> Option<Vec<u8>> {
+    let body = text.strip_prefix(b"+").unwrap_or(text);
+    if matches!(body, b".inf" | b".Inf" | b".INF") {
+        return Some(b".inf".to_vec());
+    }
+    if matches!(text, b"-.inf" | b"-.Inf" | b"-.INF") {
+        return Some(b"-.inf".to_vec());
+    }
+    if matches!(text, b".nan" | b".NaN" | b".NAN") {
+        return Some(b".nan".to_vec());
+    }
+    canon_number(&decimal_of(text)?)
+}
+
+/// The number TEXT, which has a sign, digits, a point and a power as Rust takes them, as JSON writes it.
+#[unconfined]
+#[partial]
+fn decimal_of(text: &[u8]) -> Option<Vec<u8>> {
+    let body = text.strip_prefix(b"+").unwrap_or(text);
+    let (sign, digits) = match body.strip_prefix(b"-") {
+        // `+-1` is a text
+        Some(_) if body.len() != text.len() => return None,
+        Some(digits) => (b"-".to_vec(), digits),
+        None => (Vec::new(), body),
+    };
+    let (mantissa, power) = match digits.iter().position(|&b| b == b'e' || b == b'E') {
+        Some(at) => (digits.get(..at)?, Some(digits.get(at.saturating_add(1)..)?)),
+        None => (digits, None),
+    };
+    let (whole, part) = match mantissa.iter().position(|&b| b == b'.') {
+        Some(at) => (mantissa.get(..at)?, mantissa.get(at.saturating_add(1)..)?),
+        None => (mantissa, mantissa.get(mantissa.len()..)?),
+    };
+    if whole.is_empty() && part.is_empty() {
+        return None;
+    }
+    if !whole.iter().all(|b| b.is_ascii_digit()) || !part.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // As JSON writes it, for the core
+    let zeros = whole.iter().take_while(|&&b| b == b'0').count();
+    let mut number = sign;
+    number.extend_from_slice(if zeros == whole.len() { b"0" } else { whole.get(zeros..)? });
+    number.push(b'.');
+    number.extend_from_slice(if part.is_empty() { b"0" } else { part });
+    if let Some(power) = power {
+        let digits = match power.first() {
+            Some(&b'+') | Some(&b'-') => power.get(1..)?,
+            _ => power,
+        };
+        if digits.is_empty() || !digits.iter().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        number.push(b'e');
+        number.extend_from_slice(power);
+    }
+    Some(number)
+}
+
+/// Whether two keys are the same one.
+#[unconfined]
+#[partial]
+pub fn is_same_value(one: &Value, other: &Value) -> bool {
+    match (one, other) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::Whole(a), Value::Whole(b)) => a == b,
+        (Value::Float(a), Value::Float(b)) => a == b || (is_zero(a) && is_zero(b)),
+        (Value::Text(a), Value::Text(b)) => a == b,
+        (Value::List(a), Value::List(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| is_same_value(x, y))
+        }
+        (Value::Map(a), Value::Map(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(key, value)| {
+                    b.iter().any(|(k, v)| is_same_value(key, k) && is_same_value(value, v))
+                })
+        }
+        (Value::Tagged(a, x), Value::Tagged(b, y)) => {
+            unbanged(a) == unbanged(b) && x.iter().zip(y.iter()).all(|(x, y)| is_same_value(x, y))
+        }
+        _ => false,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn is_zero(number: &[u8]) -> bool {
+    matches!(number, b"0.0" | b"-0.0")
+}
+
+/// `nobang`
+#[unconfined]
+#[partial]
+fn unbanged(tag: &[u8]) -> &[u8] {
+    match tag.strip_prefix(b"!") {
+        Some(rest) if !rest.is_empty() => rest,
+        _ => tag,
+    }
+}
+
+/// How the error for a key that comes twice names it.
+#[unconfined]
+#[partial]
+fn key_words(key: &Value) -> String {
+    match key {
+        Value::Null => "with null key".to_string(),
+        Value::Bool(value) => format!("with key `{value}`"),
+        Value::Whole(number) | Value::Float(number) => format!("with key {}", String::from_utf8_lossy(number)),
+        Value::Text(text) => format!("with key {}", String::from_utf8_lossy(&debug_quote(text))),
+        Value::List(_) | Value::Map(_) | Value::Tagged(_, _) => "in YAML map".to_string(),
+    }
+}
