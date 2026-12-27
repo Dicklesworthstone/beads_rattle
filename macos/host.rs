@@ -37,6 +37,50 @@ pub fn user() -> Option<u32> {
     Some(geteuid())
 }
 
+/// When the window of git's `--since="HOURS hours ago"` begins, or None if nothing is in it. Apple's git (2.50.1) multiplies in 64 bits,
+/// where the usual one of Linux wraps at 32, and takes a time before 1970 for one far ahead, as that does. But a year before 1900 is to
+/// it none at all, and it puts this year there, or the last one for a month that is still to come (`update_tm` in its `date.c`). It
+/// reckons in local time and this in UTC, which only those windows of more than 126 years can show.
+pub fn git_since(now: i64, hours: u64) -> Option<i64> {
+    let start = now.saturating_sub(i64::try_from(hours).unwrap_or(i64::MAX).saturating_mul(3600));
+    let (year, month, day) = civil(start.div_euclid(86_400));
+    if year >= 1900 {
+        return (start >= 0).then_some(start);
+    }
+    let (this_year, this_month, _) = civil(now.div_euclid(86_400));
+    let year = if month > this_month { this_year - 1 } else { this_year };
+    Some(days_to(year, month, day) * 86_400 + start.rem_euclid(86_400))
+}
+
+/// Year, month and day of a day counted from 1970-01-01, in the Gregorian calendar also before there was one.
+fn civil(days: i64) -> (i64, i64, i64) {
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let of_era = days.rem_euclid(146_097);
+    let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year + year / 4 - year / 100);
+    let month = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * month + 2) / 5 + 1;
+    let month = if month < 10 { month + 3 } else { month - 9 };
+    (year + era * 400 + i64::from(month <= 2), month, day)
+}
+
+/// The day counted from 1970-01-01. The 29th of February of a year that has none is the 1st of March, as for `mktime`.
+fn days_to(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let of_era = year.rem_euclid(400);
+    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    year.div_euclid(400) * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
+}
+
+/// What the system says of a file name that it can't have: on APFS every name is UTF-8.
+pub fn name_refused(path: &Path) -> Option<&'static [u8]> {
+    match path.to_str() {
+        Some(_) => None,
+        None => Some(b"Illegal byte sequence (os error 92)"),
+    }
+}
+
 /// Whether this process can't make files in the folder at `path`. Linux asks for a file without a name (`O_TMPFILE`), which macOS
 /// doesn't have, so this asks for the right to write there, as the effective user. It leaves nothing behind either.
 pub fn is_folder_shut(path: &Path) -> bool {
