@@ -20,7 +20,9 @@ no size, so it has to be behind a reference") and `at.seconds as i64` in `shell/
 build:               bazel build //...  exit 0
 ```
 
-That is a proof for that joined tree, not for this commit's. Its conform and errors gates are in the lab's notes.
+That is a proof for that joined tree, not for this commit's. Its conform and errors gates are in the lab's notes. `ubs` has no
+scanner for `.rt` files: on these two it exits 3 and checks nothing, so the message of 4b9b8b0 ("ubs: as the two files were") says
+more than was done.
 
 Phase: after join-96, at phase 4: **the program for macOS, and what a write does to `br`'s database** (2026-12-26). Of 26,130 cases,
 26,119 are answered as `br` answers them and 11 are refused as agreed. Four faults of the port's writes are gone, which no golden showed,
