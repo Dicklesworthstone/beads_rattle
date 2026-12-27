@@ -5,11 +5,13 @@
 //! all 55 indexes rebuilt deterministically via `store::INDEXES` and `store::is_taken`, then the indexes of others).
 //! A write leaves the old database or the new one, wherever it is stopped (`put_in_place`), and nobody reads meanwhile (`lease.rt`).
 
+use crate::store::doctor::{blocked_map, Standing};
 use crate::store::{
-    self, date_shown, date_written, is_taken, link_shown, push_key, text_of, Row, State, Value, INDEXES, NUMBER, SCHEMA,
-    WITNESS,
+    self, date_shown, date_written, is_taken, link_shown, push_key, text_of, Row, State, Value, INDEXES, ISSUE_ASSIGNEE, ISSUE_ID,
+    ISSUE_KIND, ISSUE_STATUS, ISSUE_TEMPLATE, LINK_TYPE, NUMBER, SCHEMA, WITNESS,
 };
-use crate::events::Changed;
+use crate::dbread::{Basis, Marks};
+use crate::events::{Changed, Numbered};
 use crate::write;
 use beads_rattle::answer::{
     push_always, push_behind, push_count, push_listed, push_name, push_number, push_plain, push_quoted,
@@ -19,8 +21,8 @@ use beads_rattle::issues::{kept, kind_of, priority_in, reference_in, status_in};
 use beads_rattle::json::parts_of;
 use beads_rattle::record::{after_line, first_line, parts_of_line};
 use beads_rattle::text::{contains, is_same, lowered};
-use beads_rattle::Part;
-use std::collections::{HashMap, HashSet};
+use beads_rattle::{Part, Said};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -355,7 +357,11 @@ fn encode_record(values: &[Value]) -> Vec<u8> {
     let mut body = Vec::new();
     for v in values.iter() {
         match v {
-            Value::Null | Value::Other => push_varint(&mut types, 0),
+            Value::Null => push_varint(&mut types, 0),
+            Value::Other(kind, bytes) => {
+                push_varint(&mut types, *kind);
+                body.extend_from_slice(bytes);
+            }
             Value::Number(n) => push_int(&mut body, &mut types, false, *n),
             Value::Below(neg) => push_int(&mut body, &mut types, true, *neg),
             Value::Text(bytes) => {
@@ -582,6 +588,12 @@ fn write_table_btree(p: &mut Pager, rows: &[Row], on_page_1: bool) -> usize {
                 used = used.saturating_add(need);
                 group_end = group_end.saturating_add(1);
             }
+            // SQLite takes an inner page without an entry for a damaged one, and one child alone would make such a page. So this page leaves
+            // the next one two.
+            if group_end.saturating_add(2) == children.len() && icells.len() > 1 {
+                let _ = icells.pop();
+                group_end = group_end.wrapping_sub(1);
+            }
             let (right_p, max_rid) = children.get(group_end).copied().unwrap_or((0, 0));
             let pnum = pager_alloc(p);
             let page = make_btree_page(0x05, 0, Some(u32::try_from(right_p).unwrap_or(0)), &icells);
@@ -640,6 +652,13 @@ fn write_index_from_leaves(p: &mut Pager, mut child_pages: Vec<usize>, mut seps:
                 pos = pos.wrapping_add(1);
             }
             if pos < seps.len() {
+                // The entry at `pos` goes up. If it is the last one, a single child is left behind it, which can't be a page's only one,
+                // nor stand a level higher than the others. So this page gives its last entry up, and leaves the next page two children.
+                // At least four entries fit on a page.
+                if pos.saturating_add(1) == seps.len() && icells.len() > 1 {
+                    let _ = icells.pop();
+                    pos = pos.wrapping_sub(1);
+                }
                 let right_p = u32::try_from(child_pages.get(pos).copied().unwrap_or(0)).unwrap_or(0);
                 let pnum = pager_alloc(p);
                 let page = make_btree_page(0x02, 0, Some(right_p), &icells);
@@ -647,9 +666,6 @@ fn write_index_from_leaves(p: &mut Pager, mut child_pages: Vec<usize>, mut seps:
                 next_pages.push(pnum);
                 next_seps.push(seps.get(pos).cloned().unwrap_or(Vec::new()));
                 pos = pos.wrapping_add(1);
-                if pos == seps.len() {
-                    next_pages.push(child_pages.get(pos).copied().unwrap_or(0));
-                }
             } else {
                 let right_p = u32::try_from(child_pages.get(pos).copied().unwrap_or(0)).unwrap_or(0);
                 let pnum = pager_alloc(p);
@@ -873,33 +889,70 @@ fn default_in(column: &[u8]) -> Value {
     }
 }
 
-/// A value of any column behind a key whose bytes have the order of SQLite: NULL, numbers, texts. (`store::push_key` takes only what
-/// `br`'s own indexes have.) `encode_record` writes `Other` as NULL.
+/// A text or a BLOB behind a key, such that a shorter one comes before what begins with it.
+fn push_ordered_bytes(key: &mut Vec<u8>, bytes: &[u8]) {
+    for byte in bytes.iter() {
+        key.push(*byte);
+        if *byte == 0 {
+            key.push(255);
+        }
+    }
+    key.extend_from_slice(&[0, 0]);
+}
+
+/// The number `size` times 2 to the power of `power` less 1100, or that below 0. A whole number and a REAL of the same size get the same
+/// bytes, as they are equal to SQLite: first the place of the highest bit, then the bits from there on.
+#[partial]
+fn push_ordered_number(key: &mut Vec<u8>, is_below: bool, size: u64, power: u64) {
+    if size == 0 {
+        key.push(2);
+        return;
+    }
+    let lead = size.leading_zeros();
+    let bits = size << lead;
+    let place = power.saturating_add(63).saturating_sub(u64::from(lead));
+    if is_below {
+        key.push(1);
+        key.extend_from_slice(&(!place).to_be_bytes());
+        key.extend_from_slice(&(!bits).to_be_bytes());
+    } else {
+        key.push(3);
+        key.extend_from_slice(&place.to_be_bytes());
+        key.extend_from_slice(&bits.to_be_bytes());
+    }
+}
+
+/// A value of any column behind a key whose bytes have the order of SQLite: NULL, numbers, texts, BLOBs. (`store::push_key` takes only
+/// what `br`'s own indexes have.)
+#[partial]
 fn push_order(key: &mut Vec<u8>, value: &Value) {
     match value {
-        Value::Null | Value::Other => key.push(0),
-        Value::Below(size) => {
-            key.push(1);
-            key.extend_from_slice(&(!*size).to_be_bytes());
-        }
-        Value::Number(number) => {
-            key.push(2);
-            key.extend_from_slice(&number.to_be_bytes());
+        Value::Null => key.push(0),
+        Value::Below(size) => push_ordered_number(key, true, *size, 1100),
+        Value::Number(number) => push_ordered_number(key, false, *number, 1100),
+        Value::Other(7, bytes) => {
+            let mut real = 0u64;
+            for &one in bytes.iter() {
+                real = real.wrapping_mul(256).wrapping_add(u64::from(one));
+            }
+            let (raised, rest) = ((real >> 52) & 2047, real & 0x000f_ffff_ffff_ffff);
+            // 1100 less the 1075 of a double: 52 bits behind the point, and its powers begin at 1023 below 0
+            let (size, power) = if raised == 0 { (rest, 26) } else { (rest | 0x0010_0000_0000_0000, raised.saturating_add(25)) };
+            push_ordered_number(key, real >> 63 == 1, size, power);
         }
         Value::Text(text) => {
-            key.push(3);
-            for byte in text.iter() {
-                key.push(*byte);
-                if *byte == 0 {
-                    key.push(255);
-                }
-            }
-            key.extend_from_slice(&[0, 0]);
+            key.push(4);
+            push_ordered_bytes(key, text);
+        }
+        Value::Other(_, bytes) => {
+            key.push(5);
+            push_ordered_bytes(key, bytes);
         }
     }
 }
 
 /// The entries of an index of somebody else's, in their order.
+#[partial]
 fn added_entries(index: &AddedIndex, rows: &[Row]) -> Vec<Vec<Value>> {
     let mut order: Vec<(Vec<u8>, usize)> = Vec::new();
     let mut entries: Vec<Vec<Value>> = Vec::new();
@@ -1368,7 +1421,11 @@ pub fn db_save(db: &mut Database, db_name: &str) -> bool {
         db_name.to_string()
     };
     let target = store::db_file(actual.as_str());
-    db_save_path(db, Path::new(target.as_str()))
+    let is_saved = db_save_path(db, Path::new(target.as_str()));
+    if is_saved {
+        crate::forget_due();
+    }
+    is_saved
 }
 
 // ---- Converting JSONL issues <-> SQLite schema-19 table rows
@@ -1453,12 +1510,18 @@ fn push_sized_u64(key: &mut Vec<u8>, text: &[u8]) {
     key.extend_from_slice(text);
 }
 
+/// The status that a line says. An import reads some words as others (S2.6), which a line made from a row doesn't ask for (S2.15).
+fn own_status(parts: &[Part]) -> Vec<u8> {
+    let said = beads_rattle::edgetext::uni_lower(text_in(b"status", parts));
+    if beads_rattle::issues::is_row(parts) && !said.is_empty() { said } else { status_in(parts) }
+}
+
 pub fn content_hash_of_parts(parts: &[Part]) -> Vec<u8> {
     let mut key = Vec::new();
     for name in ["title", "description", "design", "acceptance_criteria", "notes"] {
         push_sized_u64(&mut key, text_in(name.as_bytes(), parts));
     }
-    push_sized_u64(&mut key, &status_in(parts));
+    push_sized_u64(&mut key, &own_status(parts));
     let mut digits = Vec::new();
     push_number(&mut digits, priority_in(parts));
     push_sized_u64(&mut key, &digits);
@@ -1572,6 +1635,92 @@ fn populate_from_jsonl_opts(
     populate_from_jsonl_keeping(db, jsonl, now_db, prefix, mark_exported, &[], keep_wisps, changed)
 }
 
+/// The comments of each issue before a write, with their numbers: those of `stood`, the text of what the database held then, an import
+/// included, or, where the caller has none, those of the database's own rows.
+#[partial]
+fn numbered_in(db: &Database, stood: &[u8]) -> HashMap<Vec<u8>, Vec<Numbered>> {
+    let mut found: HashMap<Vec<u8>, Vec<Numbered>> = HashMap::new();
+    if stood.is_empty() {
+        for row in db_rows(db, "comments").iter() {
+            if let (Some(id), Some(author), Some(text), Some(date)) =
+                (text_of(&row.values, 1), text_of(&row.values, 2), text_of(&row.values, 3), text_of(&row.values, 4))
+            {
+                let date = if store::is_sqlite_date(date) { date_written(date) } else { date.to_vec() };
+                let one = Numbered { number: row.number, author: author.to_vec(), text: text.to_vec(), date };
+                found.entry(id.to_vec()).or_default().push(one);
+            }
+        }
+        return found;
+    }
+    let Ok(all) = beads_rattle::fast::read(stood) else {
+        return found;
+    };
+    let given = beads_rattle::comments::all_given(&all);
+    let (mut rest, mut line_no, mut before) = (stood, 1usize, 0usize);
+    for it in all.iter() {
+        while line_no < it.line {
+            rest = after_line(rest);
+            line_no = line_no.wrapping_add(1);
+        }
+        if !it.numbers.is_empty() {
+            let parts = parts_of_line(first_line(rest));
+            let mut its: Vec<Numbered> = Vec::new();
+            for said in beads_rattle::comments::said_from(before, &given, &parts_of(find(b"comments", &parts))) {
+                let date = rfc3339_to_db(&said.created.shown);
+                its.push(Numbered { number: said.number, author: said.author, text: said.text, date });
+            }
+            found.insert(it.id.clone(), its);
+        }
+        before = before.saturating_add(it.numbers.len());
+    }
+    found
+}
+
+/// The number that this comment had among those of its issue. `used` are those that others of its comments have already: two with the
+/// same text, author and date are two comments.
+#[partial]
+fn number_before(stood: Option<&Vec<Numbered>>, said: &Said, used: &HashSet<u64>) -> Option<u64> {
+    let date = rfc3339_to_db(&said.created.shown);
+    for one in stood?.iter() {
+        if !used.contains(&one.number) && is_same(&one.text, &said.text) && is_same(&one.author, &said.author) && is_same(&one.date, &date) {
+            return Some(one.number);
+        }
+    }
+    None
+}
+
+/// Makes `blocked_issues_cache` from the rows of the issues and the links, as `rebuild_blocked_cache` does. A closed issue that
+/// waits for an open one has a row too: `br doctor` compares the table with the links, and asked for a rebuild where that was missing.
+#[partial]
+pub(crate) fn rebuild_blocked(db: &mut Database, now_db: &[u8]) {
+    let said = |row: &Row, at: usize| String::from_utf8_lossy(text_of(&row.values, at).unwrap_or(b"")).into_owned();
+    let mut issues: Vec<Standing> = Vec::new();
+    for row in db_rows(db, "issues").iter() {
+        let is_template = !matches!(row.values.get(ISSUE_TEMPLATE), None | Some(Value::Null) | Some(Value::Number(0)));
+        issues.push(Standing { id: said(row, ISSUE_ID), status: said(row, ISSUE_STATUS), kind: said(row, ISSUE_KIND), is_template });
+    }
+    let mut links: Vec<(String, String, String)> = Vec::new();
+    for row in db_rows(db, "dependencies").iter() {
+        links.push((said(row, 0), said(row, 1), said(row, LINK_TYPE)));
+    }
+    let blocked = blocked_map(&issues, &links);
+    let mut rows: Vec<Row> = Vec::new();
+    let mut number = 1u64;
+    for one in issues.iter() {
+        let Some(reasons) = blocked.get(&one.id) else {
+            continue;
+        };
+        let mut why = vec![91u8];
+        let texts: Vec<Vec<u8>> = reasons.iter().map(|reason| reason.as_bytes().to_vec()).collect();
+        push_listed(&mut why, &texts);
+        // With SQL's `CURRENT_TIMESTAMP`: `YYYY-MM-DD HH:MM:SS`
+        let values = vec![Value::Text(one.id.as_bytes().to_vec()), Value::Text(why), Value::Text(db_current_timestamp(now_db))];
+        rows.push(Row { number, values });
+        number = number.saturating_add(1);
+    }
+    db_set_rows(db, "blocked_issues_cache", rows);
+}
+
 /// What a database had of an issue before it is made from the file again.
 #[derive(Drop)]
 struct Stood {
@@ -1579,6 +1728,8 @@ struct Stood {
     /// `updated_at`, as the file writes it.
     shown: Vec<u8>,
     status: Vec<u8>,
+    /// Whether the row has no hash, as `sync --merge` leaves an issue that it takes from the file. `hash` is what it would be then.
+    is_unhashed: bool,
 }
 
 /// `populate_from_jsonl`, where the issues named in `merge_tombs` keep the `closed_at` of their line, also when it has none.
@@ -1595,7 +1746,7 @@ pub fn populate_from_jsonl_keeping(
     keep_wisps: bool,
     changed: &Changed,
 ) -> bool {
-    let Ok(all) = beads_rattle::fast::read(jsonl) else {
+    let Some(all) = crate::dbread::own_issues(jsonl) else {
         return false;
     };
     let all = if keep_wisps { all } else { kept(all) };
@@ -1622,9 +1773,14 @@ pub fn populate_from_jsonl_keeping(
         if text_of(&row.values, store::ISSUE_STATUS) == Some(b"tombstone".as_slice()) && matches!(row.values.get(16), Some(Value::Null)) {
             open_tombs.insert(id.to_vec(), shown.clone());
         }
-        let hash = text_of(&row.values, 1).unwrap_or(b"").to_vec();
+        let is_unhashed = matches!(row.values.get(1), Some(Value::Null));
+        let hash = if is_unhashed {
+            crate::dbmade::content_hash_from_row(&row.values)
+        } else {
+            text_of(&row.values, 1).unwrap_or(b"").to_vec()
+        };
         let status = text_of(&row.values, store::ISSUE_STATUS).unwrap_or(b"").to_vec();
-        stood.insert(id.to_vec(), Stood { hash, shown, status });
+        stood.insert(id.to_vec(), Stood { hash, shown, status, is_unhashed });
     }
 
     let mut issue_rows: Vec<Row> = Vec::new();
@@ -1654,27 +1810,36 @@ pub fn populate_from_jsonl_keeping(
 
         let parts = parts_of_line(raw_line);
         let chash = content_hash_of_parts(&parts);
-        let status = status_in(&parts);
+        let status = own_status(&parts);
         let kind = kind_of(&parts);
         let repo = {
             let r = text_in(b"source_repo", &parts);
             if r.is_empty() { b".".to_vec() } else { r.to_vec() }
         };
         let created_db = rfc3339_to_db(&it.created.shown);
-        let updated_db = rfc3339_to_db(&it.updated.shown);
+        // A write stores its own date also where the creation has a later one, by another machine's clock. An import takes the
+        // later of the two, also over a row with the line's own date, which `sync --merge` leaves (steps check, seed 1 run 72)
+        let own_date = crate::dbread::own_updated(&parts);
+        let has_own_date = changed.touched.contains(&it.id)
+            || !changed.imported.contains(&it.id)
+                && stood.get(&it.id).is_some_and(|was| is_same(&was.shown, &own_date.shown));
+        let updated_shown = if has_own_date { &own_date.shown } else { &it.updated.shown };
+        let updated_db = rfc3339_to_db(updated_shown);
         // `update --status done` keeps the word in the database and in the file, where only an import reads it as `closed`
         // (S2.6): it stays as it is while neither changes
         let said = beads_rattle::edgetext::uni_lower(text_in(b"status", &parts));
         let mut is_kept = false;
         let mut is_as_said = false;
         if let Some(was) = stood.get(&it.id) {
-            let is_dated = is_same(&was.shown, &it.updated.shown);
+            let is_dated = is_same(&was.shown, updated_shown);
             is_as_said = is_dated && is_same(&was.status, &said) && !is_same(&said, &status);
             is_kept = is_as_said || (is_dated && is_same(&was.hash, &chash)) || changed.touched.contains(&it.id);
         }
         if is_kept {
             kept_ids.insert(it.id.clone());
         }
+        // What a line made from a row says stands as it is (S2.15)
+        let is_row = beads_rattle::issues::is_row(&parts);
         let (chash, status) = match stood.get(&it.id) {
             Some(was) if is_as_said => (was.hash.clone(), said),
             _ => (chash, status),
@@ -1682,10 +1847,10 @@ pub fn populate_from_jsonl_keeping(
         let is_open_tomb = is_same(&status, b"tombstone")
             && text_in(b"closed_at", &parts).is_empty()
             && match open_tombs.get(&it.id) {
-                Some(shown) => is_same(shown, &it.updated.shown),
+                Some(shown) => is_same(shown, updated_shown),
                 None => changed.deleted.contains(&it.id),
             };
-        let closed_val = if merge_tombs.iter().any(|t| t == &it.id) {
+        let closed_val = if is_row || merge_tombs.iter().any(|t| t == &it.id) {
             opt_date_val(b"closed_at", &parts)
         } else if is_open_tomb {
             Value::Null
@@ -1701,9 +1866,12 @@ pub fn populate_from_jsonl_keeping(
         let ext_ref = reference_in(&parts);
         let ext_ref_val = if ext_ref.is_empty() { Value::Null } else { Value::Text(ext_ref) };
 
+        let is_unhashed = is_kept
+            && !(changed.is_hashing && changed.touched.contains(&it.id))
+            && stood.get(&it.id).is_some_and(|was| was.is_unhashed && is_same(&was.hash, &chash));
         let vals = vec![
             Value::Text(it.id.clone()),
-            Value::Text(chash.clone()),
+            if is_unhashed { Value::Null } else { Value::Text(chash.clone()) },
             Value::Text(it.title.clone()),
             Value::Text(text_in(b"description", &parts).to_vec()),
             Value::Text(text_in(b"design", &parts).to_vec()),
@@ -1745,15 +1913,9 @@ pub fn populate_from_jsonl_keeping(
         issue_rows.push(Row { number: issue_rowid, values: vals });
         issue_rowid = issue_rowid.saturating_add(1);
 
-        if let Some(dot) = last_dot(&it.id) {
-            let parent = it.id.get(..dot).unwrap_or(b"");
-            let suffix = it.id.get(dot.wrapping_add(1)..).unwrap_or(b"");
-            if !parent.is_empty() && is_all_digits(suffix) {
-                let n = beads_rattle::text::natural(suffix);
-                let cur = child_map.get(&parent.to_vec()).copied().unwrap_or(0);
-                if n > cur {
-                    child_map.insert(parent.to_vec(), n);
-                }
+        if let Some((parent, n)) = place_under(&it.id) {
+            if child_map.get(parent).copied().unwrap_or(0) < n {
+                child_map.insert(parent.to_vec(), n);
             }
         }
 
@@ -1839,12 +2001,15 @@ pub fn populate_from_jsonl_keeping(
         }
 
         let cparts = parts_of(find(b"comments", &parts));
+        let mut used: HashSet<u64> = HashSet::new();
         for said in beads_rattle::comments::said_from(before, &given, &cparts).iter() {
-            if said.number > max_comment {
-                max_comment = said.number;
+            let number = number_before(changed.numbered.get(&it.id), said, &used).unwrap_or(said.number);
+            used.insert(number);
+            if number > max_comment {
+                max_comment = number;
             }
             comment_rows.push(Row {
-                number: said.number,
+                number,
                 values: vec![
                     Value::Null,
                     Value::Text(it.id.clone()),
@@ -1892,29 +2057,6 @@ pub fn populate_from_jsonl_keeping(
         }
     }
 
-    let reasons = beads_rattle::edge_misc::local_blockers(&all);
-    let mut blocked_rows: Vec<Row> = Vec::new();
-    let mut blk_rowid = 1u64;
-    let mut idx = 0usize;
-    for it in all.iter() {
-        if !beads_rattle::issues::is_terminal(&it.status) {
-            if let Some(own) = reasons.get(idx) {
-                if !own.is_empty() {
-                    let mut why = Vec::new();
-                    why.push(91);
-                    push_listed(&mut why, own);
-                    // br rebuilds the cache with SQL's `CURRENT_TIMESTAMP` (`rebuild_blocked_cache`): `YYYY-MM-DD HH:MM:SS`
-                    blocked_rows.push(Row {
-                        number: blk_rowid,
-                        values: vec![Value::Text(it.id.clone()), Value::Text(why), Value::Text(db_current_timestamp(now_db))],
-                    });
-                    blk_rowid = blk_rowid.saturating_add(1);
-                }
-            }
-        }
-        idx = idx.wrapping_add(1);
-    }
-
     let mut child_pairs: Vec<(Vec<u8>, u64)> = Vec::new();
     for (p, last) in child_map.iter() {
         if id_set.contains_key(p) {
@@ -1941,7 +2083,7 @@ pub fn populate_from_jsonl_keeping(
     db_set_rows(db, "dependencies", dep_rows);
     db_set_rows(db, "comments", comment_rows);
     put_closes_beside(db, close_rows);
-    db_set_rows(db, "blocked_issues_cache", blocked_rows);
+    rebuild_blocked(db, now_db);
     db_set_rows(db, "child_counters", counter_rows);
     db_set_rows(db, "export_hashes", hash_rows);
     db_set_rows(db, "dirty_issues", Vec::new());
@@ -2394,6 +2536,40 @@ fn restore_null_orig_size(db: &mut Database, saved: &HashMap<Vec<u8>, bool>) {
     db_set_rows(db, "issues", rows);
 }
 
+/// The issues whose assignee is an empty text, which no file says: its lines leave such an assignee out.
+fn blank_assignees(db: &Database) -> HashSet<Vec<u8>> {
+    let mut blank: HashSet<Vec<u8>> = HashSet::new();
+    for row in db_rows(db, "issues").iter() {
+        if let (Some(id), Some(b"")) = (text_of(&row.values, ISSUE_ID), text_of(&row.values, ISSUE_ASSIGNEE)) {
+            blank.insert(id.to_vec());
+        }
+    }
+    blank
+}
+
+/// Leaves an assignee an empty text where it was one, but for the issues that the import before the write stored again
+/// (`rewritten`), and for those that the command gave another assignee or none.
+fn keep_blank_assignees(db: &mut Database, blank: &HashSet<Vec<u8>>, rewritten: &HashSet<Vec<u8>>, changed: &Changed) {
+    if blank.is_empty() {
+        return;
+    }
+    let mut rows = db_rows(db, "issues").to_vec();
+    for row in rows.iter_mut() {
+        let is_kept = match text_of(&row.values, ISSUE_ID) {
+            Some(id) => blank.contains(id) && !rewritten.contains(id) && !changed.assigned.contains(id),
+            None => false,
+        };
+        if is_kept {
+            if let Some(slot) = row.values.get_mut(ISSUE_ASSIGNEE) {
+                if matches!(slot, Value::Null) {
+                    *slot = Value::Text(Vec::new());
+                }
+            }
+        }
+    }
+    db_set_rows(db, "issues", rows);
+}
+
 pub(crate) fn collect_own_comment_dates(db: &Database) -> HashMap<(u64, Vec<u8>), Vec<u8>> {
     let mut map: HashMap<(u64, Vec<u8>), Vec<u8>> = HashMap::new();
     for r in db_rows(db, "comments").iter() {
@@ -2540,31 +2716,45 @@ fn collect_child_counters(db: &Database) -> HashMap<Vec<u8>, u64> {
     map
 }
 
-fn preserve_child_counters(db: &mut Database, old_counters: &HashMap<Vec<u8>, u64>) {
-    if old_counters.is_empty() {
-        return;
-    }
-    let mut existing: HashMap<Vec<u8>, bool> = HashMap::new();
+/// The ids of the issues that `db` has.
+fn ids_in(db: &Database) -> HashSet<Vec<u8>> {
+    let mut ids: HashSet<Vec<u8>> = HashSet::new();
     for r in db_rows(db, "issues").iter() {
         if let Some(id) = text_of(&r.values, 0) {
-            existing.insert(id.to_vec(), true);
+            ids.insert(id.to_vec());
         }
     }
-    let mut merged: HashMap<Vec<u8>, u64> = HashMap::new();
-    for r in db_rows(db, "child_counters").iter() {
-        if let (Some(pid), Some(Value::Number(n))) = (text_of(&r.values, 0), r.values.get(1)) {
-            merged.insert(pid.to_vec(), *n);
-        }
+    ids
+}
+
+/// The issue that `id` names as the one above it, and its own number there.
+fn place_under(id: &[u8]) -> Option<(&[u8], u64)> {
+    let dot = last_dot(id)?;
+    let parent = id.get(..dot).unwrap_or(b"");
+    let suffix = id.get(dot.wrapping_add(1)..).unwrap_or(b"");
+    if parent.is_empty() || !is_all_digits(suffix) {
+        return None;
     }
-    for (pid, n) in old_counters.iter() {
-        if existing.contains_key(pid) {
-            let cur = merged.get(pid).copied().unwrap_or(0);
-            if *n > cur {
-                merged.insert(pid.clone(), *n);
+    Some((parent, beads_rattle::text::natural(suffix)))
+}
+
+/// Counts the children of each issue anew, from all issues that the database has, the ephemeral ones too, as an import and a merge do
+/// (`rebuild_child_counters_impl`).
+pub(crate) fn recount_children(db: &mut Database) {
+    let ids = ids_in(db);
+    let mut counted: HashMap<Vec<u8>, u64> = HashMap::new();
+    for id in ids.iter() {
+        if let Some((parent, n)) = place_under(id) {
+            if ids.contains(parent) && counted.get(parent).copied().unwrap_or(0) < n {
+                counted.insert(parent.to_vec(), n);
             }
         }
     }
-    let mut pairs: Vec<(Vec<u8>, u64)> = merged.into_iter().collect();
+    put_child_counters(db, counted);
+}
+
+fn put_child_counters(db: &mut Database, counted: HashMap<Vec<u8>, u64>) {
+    let mut pairs: Vec<(Vec<u8>, u64)> = counted.into_iter().collect();
     pairs.sort_unstable();
     let mut rows: Vec<Row> = Vec::new();
     let mut rid = 1u64;
@@ -2576,6 +2766,49 @@ fn preserve_child_counters(db: &mut Database, old_counters: &HashMap<Vec<u8>, u6
         rid = rid.saturating_add(1);
     }
     db_set_rows(db, "child_counters", rows);
+}
+
+/// Puts the counters back that the database had. `known` has the issues that it had, where no import came before the write: `br`
+/// counts just the new ones then. An ephemeral child, which a rebuild from the file didn't count, stays uncounted
+/// (steps check, seed 4 run 77).
+fn preserve_child_counters(db: &mut Database, old_counters: &HashMap<Vec<u8>, u64>, known: Option<&HashSet<Vec<u8>>>) {
+    if old_counters.is_empty() && known.is_none() {
+        return;
+    }
+    let mut existing: HashMap<Vec<u8>, bool> = HashMap::new();
+    for r in db_rows(db, "issues").iter() {
+        if let Some(id) = text_of(&r.values, 0) {
+            existing.insert(id.to_vec(), true);
+        }
+    }
+    let mut merged: HashMap<Vec<u8>, u64> = HashMap::new();
+    if let Some(known) = known {
+        for id in existing.keys() {
+            if known.contains(id) {
+                continue;
+            }
+            if let Some((parent, n)) = place_under(id) {
+                if existing.contains_key(parent) && merged.get(parent).copied().unwrap_or(0) < n {
+                    merged.insert(parent.to_vec(), n);
+                }
+            }
+        }
+    } else {
+        for r in db_rows(db, "child_counters").iter() {
+            if let (Some(pid), Some(Value::Number(n))) = (text_of(&r.values, 0), r.values.get(1)) {
+                merged.insert(pid.to_vec(), *n);
+            }
+        }
+    }
+    for (pid, n) in old_counters.iter() {
+        if existing.contains_key(pid) {
+            let cur = merged.get(pid).copied().unwrap_or(0);
+            if *n > cur {
+                merged.insert(pid.clone(), *n);
+            }
+        }
+    }
+    put_child_counters(db, merged);
 }
 
 fn reorder_issue_deps(db: &mut Database, issue_id: &[u8], dep_order: &[(Vec<u8>, Vec<u8>)]) {
@@ -2634,87 +2867,12 @@ fn reorder_issue_deps(db: &mut Database, issue_id: &[u8], dep_order: &[(Vec<u8>,
     db_set_rows(db, "dependencies", out);
 }
 
-/// Like `apply_deferred_mutation`, also applying `path_update` (`Some(b"")` clears, `Some(p)` sets) on `target_ids`
-/// and preserving existing DB `source_repo_path` values on untouched rows.
-#[unconfined]
-#[partial]
-pub fn apply_deferred_mutation_with_paths(
-    state: Option<&State>,
-    old_jsonl: &[u8],
-    new_jsonl: &[u8],
-    dirty_ids: &[Vec<u8>],
-    target_ids: &[Vec<u8>],
-    path_update: Option<&[u8]>,
-    now_db: &[u8],
-    prefix: Option<&[u8]>,
-) -> bool {
-    apply_deferred_mutation_with_paths_ordered(
-        state,
-        old_jsonl,
-        new_jsonl,
-        dirty_ids,
-        target_ids,
-        path_update,
-        b"",
-        &[],
-        false,
-        now_db,
-        prefix,
-    )
-}
-
-/// Like `apply_deferred_mutation_with_paths`, also preserving CLI dependency insertion order for `order_id`
-/// and optionally keeping ephemeral / `-wisp-` rows in `beads.db`.
-#[unconfined]
-#[partial]
-pub fn apply_deferred_mutation_with_paths_ordered(
-    state: Option<&State>,
-    old_jsonl: &[u8],
-    new_jsonl: &[u8],
-    dirty_ids: &[Vec<u8>],
-    target_ids: &[Vec<u8>],
-    path_update: Option<&[u8]>,
-    order_id: &[u8],
-    dep_order: &[(Vec<u8>, Vec<u8>)],
-    keep_wisps: bool,
-    now_db: &[u8],
-    prefix: Option<&[u8]>,
-) -> bool {
-    // One writer (the join of slices 51/52's receipt and 69's order of dependencies and kept wisps)
-    apply_deferred_mutation_full(
-        state, old_jsonl, old_jsonl, false, new_jsonl, dirty_ids, target_ids, path_update, order_id, dep_order, keep_wisps, now_db, prefix,
-    )
-}
-
-/// Full deferred-mutation DB writer combining `disk_jsonl` / `was_imported` receipt tracking (S72.1)
-/// with `source_repo_path` updates and own-comment-date preservation.
-#[unconfined]
-#[partial]
-pub fn apply_deferred_mutation_full(
-    state: Option<&State>,
-    old_jsonl: &[u8],
-    disk_jsonl: &[u8],
-    was_imported: bool,
-    new_jsonl: &[u8],
-    dirty_ids: &[Vec<u8>],
-    target_ids: &[Vec<u8>],
-    path_update: Option<&[u8]>,
-    order_id: &[u8],
-    dep_order: &[(Vec<u8>, Vec<u8>)],
-    keep_wisps: bool,
-    now_db: &[u8],
-    prefix: Option<&[u8]>,
-) -> bool {
-    apply_deferred_mutation_full_ex(
-        state, old_jsonl, disk_jsonl, was_imported, new_jsonl, dirty_ids, target_ids, path_update, order_id, dep_order,
-        keep_wisps, now_db, prefix, None, &HashSet::new(),
-    )
-}
-
-/// `apply_deferred_mutation_full`, where the write may have added comments: those above `own_above` take br's
+/// Stores a write that exports nothing: `new_jsonl` is the text of the database after it, and `issues.jsonl` stays as it is.
+/// `path_update` goes on the issues of `target_ids` (`Some(b"")` clears, `Some(p)` sets), and the links of `order_id` keep the
+/// order `dep_order`. The write may have added comments: those above `own_above` take br's
 /// `CURRENT_TIMESTAMP` form, as `apply_flushed_source_paths_ordered_ex` gives them (add_db_collided: an export that declines
-/// leaves the new comment in the database alone, and `show` orders comments by that text). `rewritten` names the issues
-/// the auto-import stored again, whose old dates of their own aren't kept.
+/// leaves the new comment in the database alone, and `show` orders comments by that text). `basis` is what the database held before
+/// the write, and `marks` what the import left noted of the file, or what was noted before (`dbread::marks_kept`).
 #[unconfined]
 #[partial]
 pub fn apply_deferred_mutation_full_ex(
@@ -2731,20 +2889,22 @@ pub fn apply_deferred_mutation_full_ex(
     keep_wisps: bool,
     now_db: &[u8],
     prefix: Option<&[u8]>,
-    own_above: Option<u64>,
-    rewritten: &HashSet<Vec<u8>>,
+    basis: &Basis,
+    carried: &[Vec<u8>],
+    marks: Option<Marks>,
 ) -> bool {
-    let mut db = match state {
-        Some(s) if !store::is_replaced(s) && s.olds.is_none() && !s.is_empty_db => db_from_state(s),
-        _ => db_empty(),
+    let (mut db, made_new) = match state {
+        Some(s) if !store::is_replaced(s) && s.olds.is_none() && !s.is_empty_db => (db_from_state(s), false),
+        _ => (db_empty(), true),
     };
     let old_paths = collect_existing_source_paths(&db);
     let old_null_orig = collect_null_orig_size_ids(&db);
+    let old_blank = blank_assignees(&db);
     let mut old_own_comments = collect_own_comment_dates(&db);
-    if !rewritten.is_empty() {
-        old_own_comments.retain(|key, _| !rewritten.contains(&key.1));
-    }
+    old_own_comments.retain(|key, _| !basis.resaid.contains(&key.1));
     let old_child_counters = collect_child_counters(&db);
+    let known = if made_new || was_imported { None } else { Some(ids_in(&db)) };
+    let old_hashes = db_rows(&db, "export_hashes").to_vec();
     let fresh_hash = was_imported || db_get_metadata(&db, b"jsonl_content_hash").is_none();
     let old_hash = if fresh_hash {
         store::file_hash(disk_jsonl)
@@ -2761,6 +2921,8 @@ pub fn apply_deferred_mutation_full_ex(
     } else {
         db_get_metadata(&db, b"last_import_time").unwrap_or_else(|| now_db.to_vec())
     };
+    // Lines of the file that nobody imported stay so: a write that exports nothing brings none of them in
+    let has_unseen = !fresh_hash && db_get_metadata(&db, b"jsonl_unimported_source").as_deref() == Some(b"true".as_slice());
     let old_export = db_get_metadata(&db, b"last_export_time").unwrap_or(Vec::new());
     let old_dirty = db_rows(&db, "dirty_issues").to_vec();
     let old_events = db_rows(&db, "events").to_vec();
@@ -2770,22 +2932,30 @@ pub fn apply_deferred_mutation_full_ex(
     let old_chist = db_rows(&db, "capacity_exemption_history").to_vec();
     let old_cocc = db_rows(&db, "capacity_occupancy").to_vec();
     let old_cfg = db_rows(&db, "config").to_vec();
-    let wisps = wisps_beside(&db, new_jsonl, keep_wisps);
+    // With the issues that no line can carry, as in a write that exports
+    let wisps = if made_new { Vec::new() } else { wisps_beside(&db, new_jsonl, keep_wisps) };
+    let mut kept_beside = wisps.clone();
+    if !made_new {
+        kept_beside.extend(carried.iter().filter(|id| !wisps.contains(id)).cloned());
+    }
     let mut changed = crate::events::changed();
-    changed.staying.extend(wisps.iter().cloned());
-    let old_wisps = rows_of_issues(&db, &wisps, &changed);
+    changed.staying.extend(kept_beside.iter().cloned());
+    changed.numbered = numbered_in(&db, &basis.stood);
+    changed.imported.extend(basis.rewritten.iter().cloned());
+    let old_beside = rows_of_issues(&db, &kept_beside, &changed);
 
-    forget_order(&mut db, rewritten);
+    forget_order(&mut db, &basis.rewritten);
     if !populate_from_jsonl_opts(&mut db, new_jsonl, now_db, prefix, false, keep_wisps, &changed) {
         return false;
     }
     apply_source_repo_paths(&mut db, &old_paths, target_ids, path_update);
     restore_null_orig_size(&mut db, &old_null_orig);
+    keep_blank_assignees(&mut db, &old_blank, &basis.rewritten, &changed);
     restore_own_comment_dates(&mut db, &old_own_comments);
-    if let Some(above) = own_above {
+    if let Some(above) = basis.own_above {
         mark_new_comment_dates(&mut db, above);
     }
-    preserve_child_counters(&mut db, &old_child_counters);
+    preserve_child_counters(&mut db, &old_child_counters, known.as_ref());
     reorder_issue_deps(&mut db, order_id, dep_order);
     db_set_rows(&mut db, "events", old_events);
     db_set_rows(&mut db, "gate_results", old_gates);
@@ -2793,11 +2963,12 @@ pub fn apply_deferred_mutation_full_ex(
     db_set_rows(&mut db, "capacity_exemptions", old_cexs);
     db_set_rows(&mut db, "capacity_exemption_history", old_chist);
     db_set_rows(&mut db, "capacity_occupancy", old_cocc);
-    if !old_cfg.is_empty() {
+    // As in a write that exports: a setting comes only into a database that is made new
+    if !made_new {
         db_set_rows(&mut db, "config", old_cfg);
     }
-    put_back_rows(&mut db, old_wisps);
-    doubt_blocked(&mut db, &wisps);
+    put_back_rows(&mut db, old_beside);
+    reblock(&mut db, &wisps, now_db);
     db_set_metadata(&mut db, b"jsonl_content_hash", &old_hash);
     // The base's `old_row_hashes` (fresh from the file on disk when the database had no hash) with slice 69's `else`: a stored hash
     // without row hashes, and a changed file, take the receipt of the old file (join-40).
@@ -2809,6 +2980,13 @@ pub fn apply_deferred_mutation_full_ex(
     }
     db_set_metadata(&mut db, b"last_import_time", &old_import);
     db_set_metadata(&mut db, b"last_export_time", &old_export);
+    if has_unseen {
+        db_set_metadata(&mut db, b"jsonl_unimported_source", b"true");
+    }
+    let is_marked = marks.is_some();
+    if let Some(marks) = marks {
+        put_marks(&mut db, marks, &old_hashes, &basis.stood, now_db);
+    }
 
     let mut existing_ids: HashMap<Vec<u8>, bool> = HashMap::new();
     for r in db_rows(&db, "issues").iter() {
@@ -2816,13 +2994,15 @@ pub fn apply_deferred_mutation_full_ex(
             existing_ids.insert(id.to_vec(), true);
         }
     }
+    // One that waited already is marked anew, with the time of this write (`mutate`)
+    let anew: HashSet<&Vec<u8>> = dirty_ids.iter().collect();
     let mut dirty_rows: Vec<Row> = Vec::new();
     let mut seen_dirty: HashMap<Vec<u8>, bool> = HashMap::new();
     let mut rid = 1u64;
     for r in old_dirty.iter() {
         if let Some(id) = text_of(&r.values, 0) {
             let key = id.to_vec();
-            if existing_ids.contains_key(&key) && !seen_dirty.contains_key(&key) {
+            if existing_ids.contains_key(&key) && !seen_dirty.contains_key(&key) && !anew.contains(&key) {
                 seen_dirty.insert(key, true);
                 dirty_rows.push(Row { number: rid, values: r.values.clone() });
                 rid = rid.saturating_add(1);
@@ -2839,72 +3019,33 @@ pub fn apply_deferred_mutation_full_ex(
             rid = rid.saturating_add(1);
         }
     }
-    if dirty_rows.is_empty() && !is_same(old_jsonl, new_jsonl) {
+    // The marks say it where there are some
+    if !is_marked && dirty_rows.is_empty() && !is_same(old_jsonl, new_jsonl) {
         db_set_metadata(&mut db, b"needs_flush", b"true");
     }
     db_set_rows(&mut db, "dirty_issues", dirty_rows);
+    note_purged(&mut db, &crate::events::purged());
     db_save(&mut db, "beads.db")
 }
 
-/// Persists `beads.db` after an auto-flushed `create`, `create --file`, or `update --source-repo-path` so
-/// machine-local `source_repo_path` is stored in the database while `issues.jsonl` stays machine-independent.
+/// Notes issues that are deleted for good while the file still has them (`record_purged_id_pending_export_in_tx`): the next export
+/// writes the whole file without them, and its guard against a loss lets them go. Without the note they stay in the file, and the
+/// next import brings them back.
 #[unconfined]
 #[partial]
-pub fn apply_flushed_source_paths(
-    state: Option<&State>,
-    db_jsonl: &[u8],
-    disk_jsonl: &[u8],
-    target_ids: &[Vec<u8>],
-    path_update: Option<&[u8]>,
-    now_db: &[u8],
-    prefix: Option<&[u8]>,
-) -> bool {
-    apply_flushed_source_paths_ordered(
-        state,
-        db_jsonl,
-        disk_jsonl,
-        target_ids,
-        path_update,
-        b"",
-        &[],
-        false,
-        now_db,
-        prefix,
-    )
-}
-
-/// Like `apply_flushed_source_paths`, also preserving CLI dependency insertion order for `order_id`
-/// and optionally keeping ephemeral / `-wisp-` rows in `beads.db`.
-#[unconfined]
-#[partial]
-pub fn apply_flushed_source_paths_ordered(
-    state: Option<&State>,
-    db_jsonl: &[u8],
-    disk_jsonl: &[u8],
-    target_ids: &[Vec<u8>],
-    path_update: Option<&[u8]>,
-    order_id: &[u8],
-    dep_order: &[(Vec<u8>, Vec<u8>)],
-    keep_wisps: bool,
-    now_db: &[u8],
-    prefix: Option<&[u8]>,
-) -> bool {
-    apply_flushed_source_paths_ordered_ex(
-        state,
-        db_jsonl,
-        disk_jsonl,
-        target_ids,
-        path_update,
-        order_id,
-        dep_order,
-        keep_wisps,
-        now_db,
-        prefix,
-        None,
-        &HashSet::new(),
-        None,
-        &[],
-    )
+fn note_purged(db: &mut Database, ids: &[Vec<u8>]) {
+    if ids.is_empty() {
+        return;
+    }
+    let mut all: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for id in crate::syncrest::parse_metadata_id_set(db, b"purged_ids_pending_export").unwrap_or_default().iter() {
+        all.insert(id.clone());
+    }
+    for id in ids.iter() {
+        all.insert(id.clone());
+    }
+    crate::syncrest::write_metadata_id_set(db, b"purged_ids_pending_export", &all);
+    db_set_metadata(db, b"needs_flush", b"true");
 }
 
 /// The first `width` texts of a row as one, which name it.
@@ -3119,6 +3260,54 @@ fn wisps_beside(db: &Database, jsonl: &[u8], is_taking: bool) -> Vec<Vec<u8>> {
     wisps
 }
 
+/// Issues of a database, and their rows, that go into another one beside what comes from a text.
+#[derive(Drop)]
+pub(crate) struct Beside {
+    pub(crate) ids: Vec<Vec<u8>>,
+    rows: Vec<(&'static str, Vec<Row>)>,
+}
+
+/// The issues `ids` of `db`, to be put into another database.
+#[unconfined]
+#[partial]
+pub(crate) fn beside_of(db: &Database, ids: Vec<Vec<u8>>) -> Beside {
+    let rows = rows_of_issues(db, &ids, &crate::events::no_change());
+    Beside { ids, rows }
+}
+
+/// Puts them into `db` as an import stores issues: in place of those with their ids, and with the import's form of the comments' dates.
+#[unconfined]
+#[partial]
+pub(crate) fn put_beside(db: &mut Database, beside: Beside, now_db: &[u8]) {
+    if beside.ids.is_empty() {
+        return;
+    }
+    let mut asked: HashSet<Vec<u8>> = HashSet::new();
+    for id in beside.ids.iter() {
+        asked.insert(id.clone());
+    }
+    let mut rows = beside.rows;
+    for (table, own) in rows.iter_mut() {
+        let column = if *table == "comments" { 1usize } else { 0 };
+        let mut there = db_rows(db, table).to_vec();
+        there.retain(|row| !text_of(&row.values, column).is_some_and(|id| asked.contains(id)));
+        db_set_rows(db, table, there);
+        if *table == "comments" {
+            for row in own.iter_mut() {
+                let written = text_of(&row.values, 4).map(date_written);
+                if let (Some(slot), Some(date)) = (row.values.get_mut(4), written) {
+                    *slot = Value::Text(date);
+                }
+            }
+        }
+        if *table == "blocked_issues_cache" {
+            own.clear();
+        }
+    }
+    put_back_rows(db, rows);
+    reblock(db, &beside.ids, now_db);
+}
+
 /// `populate_from_jsonl` for a database that is there already: its ephemeral issues stay.
 #[unconfined]
 #[partial]
@@ -3131,13 +3320,14 @@ pub fn repopulate_from_jsonl(db: &mut Database, jsonl: &[u8], now_db: &[u8], pre
         return false;
     }
     put_back_rows(db, saved);
-    doubt_blocked(db, &wisps);
+    reblock(db, &wisps, now_db);
     true
 }
 
-/// Has `br` make its table of blocked issues again before it next reads it, where a kept ephemeral issue has a link or is the
-/// target of one: the table is made here from the file's issues alone.
-fn doubt_blocked(db: &mut Database, wisps: &[Vec<u8>]) {
+/// Makes the table of blocked issues again, where a kept ephemeral issue has a link or is the target of one: it was made from the
+/// file's issues alone.
+#[partial]
+fn reblock(db: &mut Database, wisps: &[Vec<u8>], now_db: &[u8]) {
     let mut asked: HashSet<Vec<u8>> = HashSet::new();
     for id in wisps.iter() {
         asked.insert(id.clone());
@@ -3147,7 +3337,7 @@ fn doubt_blocked(db: &mut Database, wisps: &[Vec<u8>]) {
         _ => false,
     });
     if is_tied {
-        db_set_metadata(db, b"blocked_cache_state", b"stale");
+        rebuild_blocked(db, now_db);
     }
 }
 
@@ -3176,10 +3366,14 @@ fn put_back_rows(db: &mut Database, saved: Vec<(&'static str, Vec<Row>)>) {
     }
 }
 
-/// Like `apply_flushed_source_paths_ordered`, with the comments' dates as br leaves them: a comment numbered above
-/// `own_above` is the write's own, which br inserts with SQL's `CURRENT_TIMESTAMP` (`insert_comment_row`); the comments
-/// of an issue in `rewritten`, which the auto-import before the write stored again, have the import's form
-/// (`to_rfc3339`), and not the one they had (slice 89: 114 `show` reads after `comments add`, whose order is the dates')
+/// Stores a write that exports: `db_jsonl` is the text of the database after it, and `disk_jsonl` the file. `path_update` goes on
+/// the issues of `target_ids`, since the file never has a machine's own paths, and the links of `order_id` keep the order
+/// `dep_order`. The comments' dates are as br leaves them: a comment numbered above
+/// `basis.own_above` is the write's own, which br inserts with SQL's `CURRENT_TIMESTAMP` (`insert_comment_row`); the comments
+/// of an issue in `basis.resaid`, which the auto-import before the write stored again, have the import's form
+/// (`to_rfc3339`), and not the one they had (slice 89: 114 `show` reads after `comments add`, whose order is the dates').
+/// `basis.stood` has the numbers of the comments: the file's own don't tell them where two issues claim one. `marks` is what the
+/// database notes of the file. Without it the database knows all of the file, and the file all of the database.
 #[unconfined]
 #[partial]
 pub fn apply_flushed_source_paths_ordered_ex(
@@ -3193,10 +3387,10 @@ pub fn apply_flushed_source_paths_ordered_ex(
     keep_wisps: bool,
     now_db: &[u8],
     prefix: Option<&[u8]>,
-    own_above: Option<u64>,
-    rewritten: &HashSet<Vec<u8>>,
+    basis: &Basis,
     imported: Option<&[u8]>,
     carried: &[Vec<u8>],
+    marks: Option<Marks>,
 ) -> bool {
     // A database with two rows of one setting is made new from the file too (S39), with the prefix of the file's issues
     // (add_db_rich_prefix: br's next `config list` had `issue_prefix` "a", the port's both old rows). So is one whose `config`
@@ -3216,11 +3410,15 @@ pub fn apply_flushed_source_paths_ordered_ex(
     };
     let old_all_paths = collect_all_source_paths(&db);
     let old_null_orig = collect_null_orig_size_ids(&db);
+    let old_blank = blank_assignees(&db);
     let mut old_own_comments = collect_own_comment_dates(&db);
-    if !rewritten.is_empty() {
-        old_own_comments.retain(|key, _| !rewritten.contains(&key.1));
-    }
+    old_own_comments.retain(|key, _| !basis.resaid.contains(&key.1));
     let old_child_counters = collect_child_counters(&db);
+    let is_imported = match &marks {
+        Some(marks) => marks.was_imported,
+        None => true,
+    };
+    let known = if made_new || is_imported { None } else { Some(ids_in(&db)) };
     let old_events = db_rows(&db, "events").to_vec();
     let old_gates = db_rows(&db, "gate_results").to_vec();
     let old_ghist = db_rows(&db, "gate_result_history").to_vec();
@@ -3228,6 +3426,8 @@ pub fn apply_flushed_source_paths_ordered_ex(
     let old_chist = db_rows(&db, "capacity_exemption_history").to_vec();
     let old_cocc = db_rows(&db, "capacity_occupancy").to_vec();
     let old_cfg = db_rows(&db, "config").to_vec();
+    let old_hashes = db_rows(&db, "export_hashes").to_vec();
+    let old_export = db_get_metadata(&db, b"last_export_time");
     // The database's own issues that no line can carry, as an id that the core doesn't read (`with_db_only`: add_db_upper_new_to_a_9,
     // the database's A-9), stay as their rows are, with their labels, links and comments. So do its ephemeral ones
     let wisps = if made_new { Vec::new() } else { wisps_beside(&db, db_jsonl, keep_wisps) };
@@ -3237,24 +3437,27 @@ pub fn apply_flushed_source_paths_ordered_ex(
     }
     let mut changed = crate::events::changed();
     changed.staying.extend(kept_beside.iter().cloned());
+    changed.numbered = numbered_in(&db, &basis.stood);
+    changed.imported.extend(basis.rewritten.iter().cloned());
     let old_carried = rows_of_issues(&db, &kept_beside, &changed);
 
-    forget_order(&mut db, rewritten);
+    forget_order(&mut db, &basis.rewritten);
     if !populate_from_jsonl_opts(&mut db, db_jsonl, now_db, prefix, true, keep_wisps, &changed) {
         return false;
     }
     apply_source_repo_paths(&mut db, &old_paths, target_ids, path_update);
     if !made_new {
         if let Some(text) = imported {
-            keep_unimported_paths(&mut db, &old_all_paths, rewritten, &source_paths_in(text), target_ids, path_update);
+            keep_unimported_paths(&mut db, &old_all_paths, &basis.rewritten, &source_paths_in(text), target_ids, path_update);
         }
     }
     restore_null_orig_size(&mut db, &old_null_orig);
+    keep_blank_assignees(&mut db, &old_blank, &basis.rewritten, &changed);
     restore_own_comment_dates(&mut db, &old_own_comments);
-    if let Some(above) = own_above {
+    if let Some(above) = basis.own_above {
         mark_new_comment_dates(&mut db, above);
     }
-    preserve_child_counters(&mut db, &old_child_counters);
+    preserve_child_counters(&mut db, &old_child_counters, known.as_ref());
     reorder_issue_deps(&mut db, order_id, dep_order);
     db_set_rows(&mut db, "events", old_events);
     db_set_rows(&mut db, "gate_results", old_gates);
@@ -3262,74 +3465,169 @@ pub fn apply_flushed_source_paths_ordered_ex(
     db_set_rows(&mut db, "capacity_exemptions", old_cexs);
     db_set_rows(&mut db, "capacity_exemption_history", old_chist);
     db_set_rows(&mut db, "capacity_occupancy", old_cocc);
-    if !old_cfg.is_empty() {
+    // Only a database that is made new gets the prefix of the file's issues as a setting (`rebuild_database_family`)
+    if !made_new {
         db_set_rows(&mut db, "config", old_cfg);
     }
     put_back_rows(&mut db, old_carried);
-    doubt_blocked(&mut db, &wisps);
+    reblock(&mut db, &wisps, now_db);
     if !is_same(db_jsonl, disk_jsonl) {
         sync_jsonl_receipt(&mut db, disk_jsonl);
+    }
+    if let Some(marks) = marks {
+        if !marks.is_published {
+            match &old_export {
+                Some(date) => db_set_metadata(&mut db, b"last_export_time", date),
+                None => db_delete_metadata(&mut db, b"last_export_time"),
+            }
+        }
+        put_marks(&mut db, marks, &old_hashes, &basis.stood, now_db);
     }
     db_save(&mut db, "beads.db")
 }
 
-/// Applies a mutating command's resulting JSONL to `beads.db` when `--no-auto-flush` is set (keeping `issues.jsonl` untouched).
+/// Notes in the database what it knows of the file (`dbread::Marks`). `old` are the rows of `export_hashes` from before the write, and
+/// `stood` is the text of what the database held then, an import included: an issue that the write changed and didn't export keeps the
+/// hash of what the file has of it.
 #[unconfined]
 #[partial]
-pub fn apply_deferred_mutation(
-    state: Option<&State>,
-    old_jsonl: &[u8],
-    new_jsonl: &[u8],
-    dirty_ids: &[Vec<u8>],
-    keep_wisps: bool,
-    now_db: &[u8],
-    prefix: Option<&[u8]>,
-) -> bool {
-    apply_deferred_mutation_full(
-        state, old_jsonl, old_jsonl, false, new_jsonl, dirty_ids, &[], None, b"", &[], keep_wisps, now_db, prefix,
-    )
+fn put_marks(db: &mut Database, marks: Marks, old: &[Row], stood: &[u8], now_db: &[u8]) {
+    let mut marks = marks;
+    if marks.was_imported {
+        db_set_metadata(db, b"last_import_time", now_db);
+    }
+    match &marks.file {
+        Some(hash) => db_set_metadata(db, b"jsonl_content_hash", hash),
+        None => db_delete_metadata(db, b"jsonl_content_hash"),
+    }
+    if marks.is_receipted || !marks.lines.is_empty() {
+        db_set_metadata(db, b"jsonl_row_hashes", &format_row_hashes(&mut marks.lines));
+    }
+    if !marks.is_receipted {
+        db_delete_metadata(db, b"jsonl_row_receipt_version");
+    }
+    db_set_metadata(db, b"jsonl_unimported_source", if marks.has_unseen { b"true" } else { b"false" });
+    if !marks.is_receipted && marks.lines.is_empty() && !marks.has_unseen && marks.file.as_ref().is_none_or(|hash| hash.is_empty()) {
+        // It has never met a file
+        db_delete_metadata(db, b"jsonl_row_hashes");
+        db_delete_metadata(db, b"jsonl_unimported_source");
+    }
+    db_set_metadata(db, b"needs_flush", if marks.needs_flush { b"true" } else { b"false" });
+    let mut omitted: Vec<Vec<u8>> = Vec::new();
+    for id in marks.omitted.iter() {
+        omitted.push(id.clone());
+    }
+    if omitted.is_empty() {
+        db_delete_metadata(db, b"import_omitted_ids");
+    } else {
+        let mut text = vec![91u8];
+        push_listed(&mut text, &omitted);
+        db_set_metadata(db, b"import_omitted_ids", &text);
+    }
+    crate::syncrest::write_metadata_id_set(db, b"purged_ids_pending_export", &marks.purged);
+    let mut was: HashMap<Vec<u8>, Row> = HashMap::new();
+    for row in old.iter() {
+        if let Some(id) = text_of(&row.values, 0) {
+            was.insert(id.to_vec(), row.clone());
+        }
+    }
+    let mut then: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    let mut rest = if marks.was_imported { stood } else { b"".as_slice() };
+    while !rest.is_empty() {
+        let parts = parts_of_line(first_line(rest));
+        let id = text_in(b"id", &parts);
+        if !marks.written.contains(id) {
+            then.insert(id.to_vec(), content_hash_of_parts(&parts));
+        }
+        rest = after_line(rest);
+    }
+    let mut rows: Vec<Row> = Vec::new();
+    for row in db_rows(db, "export_hashes").iter() {
+        let Some(id) = text_of(&row.values, 0) else {
+            continue;
+        };
+        if !marks.exported.contains(id) {
+            continue;
+        }
+        // As it was, unless the import before the write noted all anew, or the import or the write another content
+        // (`set_changed_export_hashes_in_tx`)
+        let mut next = row.clone();
+        if let Some(hash) = then.get(id) {
+            if let Some(slot) = next.values.get_mut(1) {
+                *slot = Value::Text(hash.clone());
+            }
+        }
+        if let Some(before) = was.get(id) {
+            let is_noted = marks.was_imported || marks.written.contains(id);
+            if !marks.is_anew && marks.stayed.contains(id) && (!is_noted || text_of(&before.values, 1) == text_of(&next.values, 1)) {
+                next = before.clone();
+            }
+        }
+        next.number = (rows.len() as u64).saturating_add(1);
+        rows.push(next);
+    }
+    db_set_rows(db, "export_hashes", rows);
 }
 
 /// Updates `beads.db` after a flush export (`sync --flush-only`).
 #[unconfined]
 #[partial]
-pub fn finalize_flush(state: Option<&State>, exported_jsonl: &[u8], now_db: &[u8], prefix: Option<&[u8]>) -> bool {
-    let mut db = match state {
-        Some(s) if !store::is_replaced(s) && s.olds.is_none() => db_from_state(s),
-        _ => {
-            let mut fresh = db_empty();
-            if !populate_from_jsonl(&mut fresh, exported_jsonl, now_db, prefix, true) {
-                return false;
-            }
-            return db_save(&mut fresh, "beads.db");
-        }
-    };
-    db_set_rows(&mut db, "dirty_issues", Vec::new());
-    db_set_metadata(&mut db, b"needs_flush", b"false");
-    db_set_metadata(&mut db, b"jsonl_unimported_source", b"false");
-    db_delete_metadata(&mut db, b"purged_ids_pending_export");
-    if db_get_metadata(&db, b"sync_merge_pending_v1").is_none()
-        && db_get_metadata(&db, b"sync_merge_pending_v2").is_none()
-    {
-        db_delete_metadata(&mut db, b"import_omitted_ids");
-    }
-    db_set_metadata(&mut db, b"jsonl_content_hash", &store::file_hash(exported_jsonl));
-    db_set_metadata(&mut db, b"last_export_time", now_db);
-    db_set_metadata(&mut db, b"jsonl_row_receipt_version", b"1");
-    if let Ok(all) = beads_rattle::fast::read(exported_jsonl) {
-        let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        let (mut rest, mut line_no) = (exported_jsonl, 1usize);
-        for it in all.iter() {
-            while line_no < it.line {
-                rest = after_line(rest);
-                line_no = line_no.wrapping_add(1);
-            }
-            pairs.push((it.id.clone(), write::sha256(write::trimmed(first_line(rest)))));
-        }
-        let rh = format_row_hashes(&mut pairs);
-        db_set_metadata(&mut db, b"jsonl_row_hashes", &rh);
-    }
+pub fn finalize_flush(state: &State, exported_jsonl: &[u8], now_db: &[u8]) -> bool {
+    let mut db = db_from_state(state);
+    note_flushed(&mut db, exported_jsonl, now_db);
     db_save(&mut db, "beads.db")
+}
+
+/// Notes in the database that the file is now `exported_jsonl`, made from every issue that a file gets (`finalize_export`).
+#[unconfined]
+#[partial]
+pub(crate) fn note_flushed(db: &mut Database, exported_jsonl: &[u8], now_db: &[u8]) {
+    db_set_rows(db, "dirty_issues", Vec::new());
+    db_set_metadata(db, b"needs_flush", b"false");
+    db_set_metadata(db, b"jsonl_unimported_source", b"false");
+    db_delete_metadata(db, b"purged_ids_pending_export");
+    if db_get_metadata(db, b"sync_merge_pending_v1").is_none()
+        && db_get_metadata(db, b"sync_merge_pending_v2").is_none()
+    {
+        db_delete_metadata(db, b"import_omitted_ids");
+    }
+    db_set_metadata(db, b"jsonl_content_hash", &store::file_hash(exported_jsonl));
+    db_set_metadata(db, b"last_export_time", now_db);
+    db_set_metadata(db, b"jsonl_row_receipt_version", b"1");
+    let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    // `export_hashes` has just the issues of the new file (`finalize_export`). One that it had already keeps its time, unless
+    // its content is another one
+    let mut was: HashMap<Vec<u8>, Row> = HashMap::new();
+    for row in db_rows(db, "export_hashes").iter() {
+        if let Some(id) = text_of(&row.values, 0) {
+            was.insert(id.to_vec(), row.clone());
+        }
+    }
+    let mut hashes: Vec<Row> = Vec::new();
+    for line in exported_jsonl.split(|byte| *byte == 10) {
+        let line = write::trimmed(line);
+        // Each line was made from a row, and its hash is that row's, whatever an import would make of the line
+        let said = store::merge::as_rows(line);
+        let parts = parts_of_line(write::trimmed(&said));
+        let id = text_in(b"id", &parts).to_vec();
+        if id.is_empty() {
+            continue;
+        }
+        pairs.push((id.clone(), write::sha256(line)));
+        let hash = content_hash_of_parts(&parts);
+        let mut row = match was.get(&id) {
+            Some(before) if text_of(&before.values, 1) == Some(hash.as_slice()) => before.clone(),
+            _ => Row {
+                number: 0,
+                values: vec![Value::Text(id), Value::Text(hash), Value::Text(now_db.to_vec())],
+            },
+        };
+        row.number = (hashes.len() as u64).saturating_add(1);
+        hashes.push(row);
+    }
+    db_set_rows(db, "export_hashes", hashes);
+    let rh = format_row_hashes(&mut pairs);
+    db_set_metadata(db, b"jsonl_row_hashes", &rh);
 }
 
 /// Records a scoped gate verdict in `gate_result_history` and mirrors it in `gate_results` (`gate report`).
@@ -3508,91 +3806,6 @@ pub fn apply_capacity_exemption(
     });
     db_set_rows(db, "capacity_exemption_history", hist);
     db_set_sequence(db, b"capacity_exemption_history", next_id);
-}
-
-/// Ends active capacity exemptions for issues leaving their applicable status/group (`left_status`),
-/// and persists the updated `issues.jsonl` + exemption tables to `beads.db` in sync with a flushed JSONL.
-#[unconfined]
-#[partial]
-pub fn apply_left_status_exemptions(
-    state: &State,
-    flushed_jsonl: &[u8],
-    departures: &[(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)], // (issue_id, kind, name, from_st, to_st)
-    actor: &[u8],
-    now_db: &[u8],
-    now_sqlite: &[u8],
-    prefix: Option<&[u8]>,
-) -> bool {
-    let mut db = db_from_state(state);
-    let old_paths = collect_existing_source_paths(&db);
-    let old_null_orig = collect_null_orig_size_ids(&db);
-    let old_own_comments = collect_own_comment_dates(&db);
-    let old_events = db_rows(&db, "events").to_vec();
-    let old_gates = db_rows(&db, "gate_results").to_vec();
-    let old_ghist = db_rows(&db, "gate_result_history").to_vec();
-    let mut cexs = db_rows(&db, "capacity_exemptions").to_vec();
-    let mut chist = db_rows(&db, "capacity_exemption_history").to_vec();
-    let old_cocc = db_rows(&db, "capacity_occupancy").to_vec();
-    let old_cfg = db_rows(&db, "config").to_vec();
-    let mut next_id = db_next_autoincrement(&db, "capacity_exemption_history");
-
-    for (issue_id, kind, name, from_st, to_st) in departures.iter() {
-        for r in cexs.iter_mut() {
-            let ended_is_null = matches!(r.values.get(8), None | Some(Value::Null));
-            if ended_is_null
-                && text_of(&r.values, 0) == Some(issue_id.as_slice())
-                && text_of(&r.values, 1) == Some(kind.as_slice())
-                && text_of(&r.values, 2) == Some(name.as_slice())
-            {
-                let prov = text_of(&r.values, 3).unwrap_or(b"").to_vec();
-                let exp_v = r.values.get(7).cloned().unwrap_or(Value::Null);
-                if let Some(s) = r.values.get_mut(8) { *s = Value::Text(now_sqlite.to_vec()); }
-                if let Some(s) = r.values.get_mut(9) { *s = Value::Text(b"left_status".to_vec()); }
-                if let Some(s) = r.values.get_mut(10) { *s = Value::Text(actor.to_vec()); }
-                let mut reason = b"issue left the applicable status set (".to_vec();
-                reason.extend_from_slice(from_st);
-                reason.extend_from_slice(b" -> ");
-                reason.extend_from_slice(to_st);
-                reason.push(41);
-                chist.push(Row {
-                    number: next_id,
-                    values: vec![
-                        Value::Null,
-                        Value::Text(issue_id.clone()),
-                        Value::Text(kind.clone()),
-                        Value::Text(name.clone()),
-                        Value::Text(b"left_status".to_vec()),
-                        Value::Text(prov),
-                        Value::Text(reason),
-                        Value::Text(actor.to_vec()),
-                        exp_v,
-                        Value::Text(now_sqlite.to_vec()),
-                    ],
-                });
-                next_id = next_id.saturating_add(1);
-            }
-        }
-    }
-
-    if !populate_from_jsonl(&mut db, flushed_jsonl, now_db, prefix, true) {
-        return false;
-    }
-    apply_source_repo_paths(&mut db, &old_paths, &[], None);
-    restore_null_orig_size(&mut db, &old_null_orig);
-    restore_own_comment_dates(&mut db, &old_own_comments);
-    db_set_rows(&mut db, "events", old_events);
-    db_set_rows(&mut db, "gate_results", old_gates);
-    db_set_rows(&mut db, "gate_result_history", old_ghist);
-    db_set_rows(&mut db, "capacity_exemptions", cexs);
-    db_set_rows(&mut db, "capacity_exemption_history", chist);
-    if next_id > 1 {
-        db_set_sequence(&mut db, b"capacity_exemption_history", next_id.saturating_sub(1));
-    }
-    db_set_rows(&mut db, "capacity_occupancy", old_cocc);
-    if !old_cfg.is_empty() {
-        db_set_rows(&mut db, "config", old_cfg);
-    }
-    db_save(&mut db, "beads.db")
 }
 
 /// Removes rows belonging to `deleted_ids` across all issue-scoped tables (`delete --hard`).

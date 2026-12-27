@@ -2,6 +2,8 @@
 //! `blocked_issues_cache` overrides, and `show` JSONL fallback. Follows `br` 0.7.6 (`src/sync/mod.rs`,
 //! `src/storage/sqlite.rs`, `src/cli/commands/show.rs`, `src/cli/commands/close.rs`).
 
+use crate::brerror::{self, BrError};
+use crate::jsonlerr;
 use crate::store;
 use crate::store::merge::{
     self, content_hash, detect_collision, entries_of, known_of, places_of, stored, ties_renamed, united, with_id,
@@ -19,7 +21,7 @@ use beads_rattle::answer::{
 use beads_rattle::comments::{all_given, push_said, said_from};
 use beads_rattle::dates::{date, is_earlier, no_date};
 use beads_rattle::edgetext::{str_width, uni_lower, uni_upper};
-use beads_rattle::fields::{find, flag_in, number_in, text_in, text_of as field_text_of};
+use beads_rattle::fields::{find, flag_in, has, number_in, text_in, text_of as field_text_of};
 use beads_rattle::graph::{blockers as graph_blockers, position, spread};
 use beads_rattle::issues::{
     bonds_of, date_in, deps_in, is_among, is_beaten, is_terminal, is_text, kept, kind_of, labels_from, priority_in,
@@ -33,7 +35,7 @@ use beads_rattle::record::{
 };
 use beads_rattle::relations::{is_there, push_parent, push_ties, ties_in, ties_out};
 use beads_rattle::rollup::{one_more, push_rollup};
-use beads_rattle::show::{all_lowered, comments_page};
+use beads_rattle::show::all_lowered;
 use beads_rattle::tasks::{push_tasks, tasks};
 use beads_rattle::text::{behind, contains, front, is_external_exact, is_same, lowered, natural, white_at, within};
 use beads_rattle::update::push_clean;
@@ -1172,17 +1174,24 @@ pub(crate) fn export_loss_message(
 }
 
 /// `br`'s refusal of an incremental export where the file's row ID changed since the database last exported it
-/// (`certify_incremental_source_changes`, `sync/mod.rs` 13729–13735): the message of its sync conflict.
-fn changed_row_conflict(id: &[u8]) -> Vec<u8> {
+/// (`certify_incremental_source_changes`, `sync/mod.rs` 13729–13735): its sync conflict.
+#[unconfined]
+#[partial]
+fn changed_row_conflict(id: &[u8]) -> BrError {
     let mut msg = b"JSONL changed for issue '".to_vec();
     msg.extend_from_slice(id);
     msg.extend_from_slice(b"'; refusing automatic export. Run `br sync --merge` to preserve local and peer changes");
-    msg
+    brerror::sync_conflict(&msg)
 }
 
 /// `br`'s refusal of a full export that would publish again the rows its last import left out
 /// (`ensure_full_export_preserves_imported_omissions`, `sync/mod.rs` 12161–12185): the message of its sync conflict.
 const OMISSION_CONFLICT: &[u8] = b"Full export would republish rows omitted by the imported JSONL. Run `br sync --merge` to reconcile branch-local issues and peer purges";
+
+/// `br`'s refusals of a full export beside a file with lines that nobody imported, and beside one whose lines the database never noted
+/// (`automatic_full_export_previous_hash`, `sync/mod.rs` 12194–12217).
+const UNIMPORTED_CONFLICT: &[u8] = b"JSONL contains unimported peer changes; refusing full automatic export. Run `br sync --merge` first";
+const UNRECEIPTED_CONFLICT: &[u8] = b"JSONL has no complete source receipt; import or merge before automatic export";
 
 /// `br`'s refusal of a full export where the file's hash isn't the one the database last exported (`sync/mod.rs`
 /// 11505–11516): the message of its sync conflict.
@@ -1196,12 +1205,12 @@ pub enum FlushOutcome {
     NoChange,
     /// Auto-flush declined or hit merge-conflict markers before backup (exit 0, no backup, file untouched).
     Skipped,
-    /// Auto-flush refused with `br`'s `SyncConflict` of this message, before backup (exit 0, no backup, file untouched): the
-    /// write warns with it (`brerror::sync_conflict`, `doctordb::report_auto_flush_failure`).
-    Refused(Vec<u8>),
-    /// Full export backed up `.beads/issues.jsonl` to `.br_history/`, then refused on stale-DB/empty-DB safety guard (exit 0,
-    /// file untouched), with the message of that guard's configuration error (`brerror::config`).
-    BackupOnly(Vec<u8>),
+    /// Auto-flush refused with this error of `br`'s, before backup (exit 0, no backup, file untouched): the write warns with it
+    /// (`doctordb::report_auto_flush_failure`).
+    Refused(BrError),
+    /// Full export backed up `.beads/issues.jsonl` to `.br_history/`, then refused, on its stale-DB/empty-DB safety guard or because
+    /// it can't read the file (exit 0, file untouched), with this error of `br`'s.
+    BackupOnly(BrError),
     /// Replace `.beads/issues.jsonl` with these bytes after backing up the original disk file (if `has_disk`).
     Write(Vec<u8>),
 }
@@ -1233,9 +1242,8 @@ fn compute_row_hashes(raw: &[u8]) -> BTreeMap<Vec<u8>, Vec<u8>> {
             continue;
         }
         let parts = parts_of_line(line);
-        let id = text_in(b"id", &parts);
-        if !id.is_empty() {
-            out.insert(id.to_vec(), sha256(line));
+        if has(b"id", &parts) {
+            out.insert(text_in(b"id", &parts).to_vec(), sha256(line));
         }
     }
     out
@@ -1330,6 +1338,11 @@ fn entry_sync_equals(
     let mut stored_obj = stored_entry.shown.clone();
     stored_obj.push(125);
     let stored_parts = parts_of_line(&stored_obj);
+    // `normalize_issue` gives each closed line a `closed_at`, the last change where it says none, and a deletion stores a
+    // tombstone without one: the two are never the same.
+    if is_same(&status_in(&stored_parts), b"tombstone") && text_in(b"closed_at", &stored_parts).is_empty() {
+        return Some(false);
+    }
     let mut inc = clone_parts(incoming_parts);
     if text_in(b"id", &inc) != target_id {
         inc = with_id(inc, target_id)?;
@@ -1557,6 +1570,22 @@ pub fn prepare_write(
     clock: &Date,
     retention_days: Option<u64>,
 ) -> Option<WritePlan> {
+    prepare(state, raw_file, has_disk, has_disk && merge::is_importing(state, no_import), clock, retention_days)
+}
+
+/// Like `prepare_write`, for an import of the file, whether or not the database has seen it (`sync --import-only`).
+pub(crate) fn prepare_import(state: &State, file: &[u8], clock: &Date, retention_days: Option<u64>) -> Option<WritePlan> {
+    prepare(state, file, true, true, clock, retention_days)
+}
+
+fn prepare(
+    state: &State,
+    raw_file: &[u8],
+    has_disk: bool,
+    did_import: bool,
+    clock: &Date,
+    retention_days: Option<u64>,
+) -> Option<WritePlan> {
     if state.merging || state.is_aged || state.is_replaced || state.olds.is_some() {
         return None;
     }
@@ -1663,7 +1692,6 @@ pub fn prepare_write(
     let mut rewritten_ids: HashSet<Vec<u8>> = HashSet::new();
     let mut resaid: HashSet<Vec<u8>> = HashSet::new();
     let mut has_stored = false;
-    let did_import = has_disk && merge::is_importing(state, no_import);
     let (needs_flush, unimported_source, is_receipted, stored_content_hash, row_hashes, omitted_ids, export_hashes, counter, child_counters, active_waits) =
         if did_import {
             let known = known_of(state)?;
@@ -2317,7 +2345,8 @@ fn lines_map_of(raw: &[u8], skip_id: Option<&[u8]>) -> BTreeMap<Vec<u8>, Vec<u8>
         }
         let parts = parts_of_line(line);
         let id = text_in(b"id", &parts);
-        if id.is_empty() || skip_id.is_some_and(|s| s == id) {
+        // An empty id is one for `br`: its line stays in the file
+        if !has(b"id", &parts) || skip_id.is_some_and(|s| s == id) {
             continue;
         }
         out.insert(id.to_vec(), line.to_vec());
@@ -2329,9 +2358,9 @@ fn lines_map_of(raw: &[u8], skip_id: Option<&[u8]>) -> BTreeMap<Vec<u8>, Vec<u8>
 /// open issue has no `closed_at` in the database, and the export writes it as its row is. Only an import gives it one (S2.6.5), so the
 /// core's is left out but for the issues that the import stored (`imported`).
 fn canonical_export_map(post_jsonl: &[u8], imported: &HashSet<Vec<u8>>) -> Option<BTreeMap<Vec<u8>, Vec<u8>>> {
-    let issues = kept(own_issues(post_jsonl)?);
+    // With the ephemeral ones: a link to such an issue is exported, though the issue isn't
     let mut known_ids: HashSet<Vec<u8>> = HashSet::new();
-    for it in issues.iter() {
+    for it in own_issues(post_jsonl)?.iter() {
         known_ids.insert(it.id.clone());
     }
     let mut out: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
@@ -2347,21 +2376,26 @@ fn canonical_export_map(post_jsonl: &[u8], imported: &HashSet<Vec<u8>>) -> Optio
         if id.is_empty() {
             continue;
         }
-        let status = status_in(&parts);
-        let upd = if imported.contains(id) { updated(&parts) } else { own_updated(&parts) };
-        let saids = raw_said_from_parts(&parts);
-        let links = kept_links(&parts, &known_ids);
-        let mut canonical = export_linked(&upd, &status, &parts, &links, &saids);
-        if text_in(b"closed_at", &parts).is_empty() && !imported.contains(id) {
-            if let Some((from, to)) = crate::deleting::closing_at(&canonical) {
-                let mut open = canonical.get(..from).unwrap_or(b"").to_vec();
-                open.extend_from_slice(canonical.get(to..).unwrap_or(b""));
-                canonical = open;
-            }
-        }
-        out.insert(id.to_vec(), canonical);
+        out.insert(id.to_vec(), exported_line(&parts, &known_ids, imported.contains(id)));
     }
     Some(out)
+}
+
+/// The line that an export makes of an issue, beside those of `known_ids`.
+pub(crate) fn exported_line(parts: &[Part], known_ids: &HashSet<Vec<u8>>, is_imported: bool) -> Vec<u8> {
+    let status = status_in(parts);
+    let upd = if is_imported { updated(parts) } else { own_updated(parts) };
+    let saids = raw_said_from_parts(parts);
+    let links = kept_links(parts, known_ids);
+    let mut canonical = export_linked(&upd, &status, parts, &links, &saids);
+    if text_in(b"closed_at", parts).is_empty() && !is_imported {
+        if let Some((from, to)) = crate::deleting::closing_at(&canonical) {
+            let mut open = canonical.get(..from).unwrap_or(b"").to_vec();
+            open.extend_from_slice(canonical.get(to..).unwrap_or(b""));
+            canonical = open;
+        }
+    }
+    canonical
 }
 
 #[partial]
@@ -2523,13 +2557,17 @@ fn adjust_orig_size(plan: &WritePlan, id: &Vec<u8>, raw: &[u8]) -> Vec<u8> {
 }
 
 /// Exact 2-branch `auto_flush_with_authority` (`br-src/src/sync/mod.rs`).
-/// Returns `(needs_file_lock, FlushOutcome)`.
+/// Returns `(needs_file_lock, FlushOutcome)`. RAW_FILE is the text of the file JPATH.
+#[unconfined]
+#[partial]
 pub fn plan_flush(
     plan: &WritePlan,
     raw_file: &[u8],
+    jpath: &str,
     mutated_db_jsonl: Option<&[u8]>,
     dummy_id: Option<&[u8]>,
     is_ephemeral_create: bool,
+    has_more: bool,
     clock: &Date,
 ) -> (bool, FlushOutcome) {
     let pre_map = lines_map_of(&plan.db_jsonl, None);
@@ -2574,8 +2612,8 @@ pub fn plan_flush(
 
     // `pending_export_state`: also where the file is missing and the database has issues (`missing_jsonl_with_data`), after a
     // write that changed nothing too (merge_check seed 61 pairs 493 and 68: `reopen` of an open issue and `dep remove` of no
-    // link, and br wrote issues.jsonl from its database)
-    let db_newer = !all_dirty.is_empty() || plan.needs_flush || (!plan.has_disk && !post_map.is_empty());
+    // link, and br wrote issues.jsonl from its database). `has_more` says that it has issues that the file never gets: they count too
+    let db_newer = !all_dirty.is_empty() || plan.needs_flush || (!plan.has_disk && (has_more || !post_map.is_empty()));
     if !db_newer {
         return (false, FlushOutcome::NoChange);
     }
@@ -2637,6 +2675,11 @@ pub fn plan_flush(
         let has_any_tombstone = !retained_tombs.is_empty() || !expired_tombs.is_empty();
         let mut raw_by_id_opt: Option<BTreeMap<Vec<u8>, Vec<u8>>> = None;
         if has_any_tombstone {
+            // `br` reads each line before it adds to the file, and leaves a file as it is that it can't read: what the port doesn't
+            // find in a line would be gone from the file otherwise
+            if let Err(err) = jsonlerr::partial_ids(raw_file, jpath) {
+                return (true, FlushOutcome::Refused(err));
+            }
             let raw_by_id = lines_map_of(raw_file, None);
             for id in retained_tombs.iter() {
                 if !raw_by_id.contains_key(id)
@@ -2670,6 +2713,9 @@ pub fn plan_flush(
         }
         // `certify_incremental_source_changes`
         // (`sync/mod.rs` 13713–13737: a row that is gone from the file, and that the export removes, isn't a conflict)
+        if let Some(err) = jsonlerr::unread_line_err(raw_file) {
+            return (true, FlushOutcome::Refused(err));
+        }
         let current_hashes = compute_row_hashes(raw_file);
         for (id, repl) in replacement_lines.iter() {
             let already = sha256(without_space(repl));
@@ -2683,6 +2729,10 @@ pub fn plan_flush(
             if cur != plan.row_hashes.get(id) && cur.is_some() {
                 return (true, FlushOutcome::Refused(changed_row_conflict(id)));
             }
+        }
+        // Two lines of one issue: only now, after the look for lines that changed
+        if let Err(err) = jsonlerr::partial_ids(raw_file, jpath) {
+            return (true, FlushOutcome::Refused(err));
         }
         // Try in-place line replacement when no tombstones exist, no removals, and every replacement ID is in `raw_file`.
         if raw_by_id_opt.is_none() && removed_hash_ids.is_empty() && !replacement_lines.is_empty() {
@@ -2753,25 +2803,42 @@ pub fn plan_flush(
     }
     // `ensure_full_export_preserves_imported_omissions`
     if plan.unportable_omitted {
-        return (false, FlushOutcome::Refused(OMISSION_CONFLICT.to_vec()));
+        return (false, FlushOutcome::Refused(brerror::sync_conflict(OMISSION_CONFLICT)));
     }
     if plan.needs_flush {
+        // `delete --hard` gives every line anew: an issue is changed only if its line says something else
+        let is_dirty = |id: &Vec<u8>, before: &Option<BTreeMap<Vec<u8>, Vec<u8>>>| -> bool {
+            let is_said_anew = match before {
+                Some(before) => before.get(id) != canonical_map.get(id),
+                None => true,
+            };
+            plan.dirty_before.contains(id) || (all_dirty.contains(id) && is_said_anew)
+        };
+        let before = if plan.omitted_ids.is_empty() { None } else { canonical_export_map(&plan.db_jsonl, &plan.rewritten) };
         for id in non_ephemeral_ids.iter() {
-            if plan.omitted_ids.contains(id) && !all_dirty.contains(id) && !plan.export_hashes.contains(id) {
-                return (false, FlushOutcome::Refused(OMISSION_CONFLICT.to_vec()));
+            if plan.omitted_ids.contains(id) && !is_dirty(id, &before) && !plan.export_hashes.contains(id) {
+                return (false, FlushOutcome::Refused(brerror::sync_conflict(OMISSION_CONFLICT)));
             }
         }
     }
     if plan.unimported_source {
-        return (false, FlushOutcome::Skipped);
+        return (false, FlushOutcome::Refused(brerror::sync_conflict(UNIMPORTED_CONFLICT)));
     }
     if plan.has_disk {
         let stored_nonempty = plan.stored_content_hash.as_ref().is_some_and(|h| !h.is_empty());
         if !plan.is_receipted && stored_nonempty {
-            return (false, FlushOutcome::Skipped);
+            return (false, FlushOutcome::Refused(brerror::sync_conflict(UNRECEIPTED_CONFLICT)));
         }
-        if stored_nonempty && plan.stored_content_hash.as_deref() != Some(file_hash(raw_file).as_slice()) {
-            return (true, FlushOutcome::Refused(STALE_REPLACEMENT_CONFLICT.to_vec()));
+        // A database that knows of no file expects an empty one (`automatic_full_export_previous_hash`)
+        let expected = match &plan.stored_content_hash {
+            Some(known) if stored_nonempty => known.clone(),
+            _ => file_hash(b""),
+        };
+        if expected.as_slice() != file_hash(raw_file).as_slice() {
+            return (true, FlushOutcome::Refused(brerror::sync_conflict(STALE_REPLACEMENT_CONFLICT)));
+        }
+        if let Err(err) = jsonlerr::partial_ids(raw_file, jpath) {
+            return (true, FlushOutcome::BackupOnly(err));
         }
         // In `export_to_jsonl_with_policy_expected_authority`, `.br_history` backup happens BEFORE the
         // empty-DB and stale-DB data-loss guards. Check whether any JSONL ID is missing from `non_ephemeral_ids`
@@ -2783,7 +2850,7 @@ pub fn plan_flush(
             purged.insert(id.clone());
         }
         if let Some(msg) = export_loss_message(&raw_ids, &non_ephemeral_ids, &purged) {
-            return (true, FlushOutcome::BackupOnly(msg));
+            return (true, FlushOutcome::BackupOnly(brerror::config(&msg)));
         }
     }
     let mut out: Vec<u8> = Vec::new();
@@ -2823,6 +2890,8 @@ pub struct Marks {
     /// The issues that the file has as the database had them (`export_hashes`), and those of them that this write exported.
     pub exported: BTreeSet<Vec<u8>>,
     pub written: BTreeSet<Vec<u8>>,
+    /// Those that were noted before the export: an import takes the note from an issue whose line says something else.
+    pub stayed: BTreeSet<Vec<u8>>,
     /// Whether the auto-import ran before the write, and whether it notes all of `exported` anew, as the issues were then
     /// (`stream_import_actions_in_tx`: only where it stores a line; else the notes that still hold keep their time).
     pub was_imported: bool,
@@ -2843,6 +2912,7 @@ pub fn marks_kept(plan: &WritePlan) -> Marks {
         purged: plan.purged_ids.clone(),
         exported: plan.export_hashes.clone(),
         written: BTreeSet::new(),
+        stayed: plan.export_hashes.clone(),
         was_imported: plan.was_imported,
         is_anew: plan.has_stored,
         is_published: false,
@@ -2854,7 +2924,15 @@ pub fn marks_kept(plan: &WritePlan) -> Marks {
 /// `old_file` and `new_file` the file before and after it. Beside a file with somebody else's changes, after `--no-auto-import`,
 /// these stay marked as not imported. Without the mark no command would show them, and the next full export would drop them from the
 /// file. `is_published`: the write made `new_file`. Else that is the file as it was, whose hash and date `br` doesn't note again.
-pub fn marks_after(plan: &WritePlan, held: &[u8], old_file: &[u8], new_file: &[u8], is_published: bool) -> Marks {
+/// `seen` is the text that the command had: an issue that isn't there, and so not in `held`, is as it was.
+pub fn marks_after(
+    plan: &WritePlan,
+    seen: &[u8],
+    held: &[u8],
+    old_file: &[u8],
+    new_file: &[u8],
+    is_published: bool,
+) -> Marks {
     let published = compute_row_hashes(new_file);
     if plan.needs_flush || !plan.has_disk {
         let ids: BTreeSet<Vec<u8>> = published.keys().cloned().collect();
@@ -2868,6 +2946,7 @@ pub fn marks_after(plan: &WritePlan, held: &[u8], old_file: &[u8], new_file: &[u
             purged: BTreeSet::new(),
             exported: ids.clone(),
             written: ids,
+            stayed: plan.export_hashes.clone(),
             was_imported: plan.was_imported,
             is_anew: plan.has_stored,
             is_published,
@@ -2880,8 +2959,9 @@ pub fn marks_after(plan: &WritePlan, held: &[u8], old_file: &[u8], new_file: &[u
             written.insert(id.clone());
         }
     }
+    let seen = lines_map_of(seen, None);
     for id in was.keys() {
-        if !is.contains_key(id) {
+        if !is.contains_key(id) && seen.contains_key(id) {
             written.insert(id.clone());
         }
     }
@@ -2922,6 +3002,7 @@ pub fn marks_after(plan: &WritePlan, held: &[u8], old_file: &[u8], new_file: &[u
         purged: BTreeSet::new(),
         exported,
         written,
+        stayed: plan.export_hashes.clone(),
         was_imported: plan.was_imported,
         is_anew: plan.has_stored,
         is_published,
@@ -3161,61 +3242,6 @@ pub fn show_all_rows_with_prefix(
     out.push(93);
     out.push(10);
     Ok(out)
-}
-
-/// `br ready --json` over all DB rows: ephemeral/`-wisp-` rows still block dependents in SQLite,
-/// while themselves being excluded from ready output (`ephemeral = 0 AND id NOT LIKE '%-wisp-%'`).
-pub fn ready_all_rows(
-    now: u64,
-    limit: u64,
-    order: beads_rattle::Order,
-    deferred_too: bool,
-    text: &[u8],
-    waits: Option<&[Wait]>,
-) -> Result<Vec<u8>, usize> {
-    let issues = beads_rattle::fast::read(text)?;
-    let mut reasons = match waits {
-        Some(waits) => {
-            let mut blocked_ids: HashSet<Vec<u8>> = HashSet::new();
-            for w in waits.iter() {
-                blocked_ids.insert(w.id.clone());
-            }
-            let mut r: Vec<Vec<Vec<u8>>> = Vec::new();
-            for it in issues.iter() {
-                let mut entry: Vec<Vec<u8>> = Vec::new();
-                if blocked_ids.contains(&it.id) {
-                    entry.push(b"x".to_vec());
-                }
-                r.push(entry);
-            }
-            r
-        }
-        None => graph_blockers(&issues, &beads_rattle::fast::all_links(&issues)),
-    };
-    let mut at = 0usize;
-    for it in issues.iter() {
-        if it.wisp {
-            if let Some(slot) = reasons.get_mut(at) {
-                if slot.is_empty() {
-                    slot.push(b"w".to_vec());
-                }
-            }
-        }
-        at = at.wrapping_add(1);
-    }
-    let items = ready_items(now, deferred_too, order, &issues, &reasons);
-    let mut out: Vec<u8> = Vec::new();
-    out.push(91);
-    push_ready_rows(&mut out, &issues, &first(limit, sort_items(items)));
-    out.push(93);
-    out.push(10);
-    Ok(out)
-}
-
-/// `br comments --json` over all DB rows (including ephemeral and `-wisp-` rows stored in SQLite).
-pub fn comments_all_rows(own: &[u64], text: &[u8], id: &[u8]) -> Result<Vec<u8>, usize> {
-    let issues = beads_rattle::fast::read(text)?;
-    comments_page(own, text, &lowered(id), &issues)
 }
 
 // ---- Slice 68 (`68-review-show`, S88): prefix-aware ID resolution, relaxed `--no-db` show,

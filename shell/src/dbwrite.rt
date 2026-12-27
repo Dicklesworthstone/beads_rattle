@@ -20,7 +20,7 @@ use beads_rattle::issues::kept;
 use beads_rattle::record::{after_line, first_line, parts_of_line};
 use beads_rattle::sync::has_mark;
 use beads_rattle::text::{is_blank, is_same, lowered, natural, starts};
-use beads_rattle::{Date, Named};
+use beads_rattle::{Date, Named, Part, Token};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
@@ -34,6 +34,16 @@ fn write_out(out: &[u8]) -> u8 {
     match io::stdout().write_all(out) {
         Ok(()) => 0,
         Err(_) => 1,
+    }
+}
+
+/// For a command that writes only what no file has: what others did to the file is stored first, by itself. Where that can't be done, the
+/// command takes it in on its own way.
+#[unconfined]
+#[partial]
+fn import_before(it: &Asked, wait: u64) {
+    if !it.no_db && !it.no_import {
+        let _ = crate::store_import(".beads/issues.jsonl", wait, write::now(it.now));
     }
 }
 
@@ -67,15 +77,10 @@ fn hydrate_db_with_import(
             Ok(db)
         }
         _ => {
-            let mut fresh = sqlwrite::db_empty();
-            if let Some(src) = file_opt {
-                if !sqlwrite::populate_from_jsonl(&mut fresh, src, now_db, cfg_prefix, false) {
-                    return Err(jsonlerr::report_jsonl_err(line, ".beads/issues.jsonl", src, true, 1));
-                }
-            } else if let Some(p) = cfg_prefix {
-                sqlwrite::db_set_config(&mut fresh, b"issue_prefix", p);
+            match crate::dbmade::new_here(file_opt, now_db) {
+                Some(fresh) => Ok(fresh),
+                None => Err(jsonlerr::report_jsonl_err(line, ".beads/issues.jsonl", file_opt.unwrap_or(b""), true, 1)),
             }
-            Ok(fresh)
         }
     }
 }
@@ -1439,52 +1444,23 @@ pub fn evaluate_capacity(
     Ok(warnings)
 }
 
-/// Collects active `capacity_exemptions` rows departed by `transitions` (`left_status`).
-#[unconfined]
+/// Whether an issue that goes from the status `from` to `to`, both in lower case, leaves what the limit is for: the status `name`, or
+/// the group of statuses of that name.
 #[partial]
-pub fn collect_departed_exemptions(
-    cap: &WorkflowCapacity,
-    state: &store::State,
-    transitions: &[(Vec<u8>, Option<Vec<u8>>, Vec<u8>)],
-) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> {
-    let mut out = Vec::new();
-    if transitions.is_empty() {
-        return out;
+pub(crate) fn is_limit_left(limits: &WorkflowCapacity, kind: &[u8], name: &[u8], from: &[u8], to: &[u8]) -> bool {
+    if from.is_empty() || is_same(from, to) {
+        return false;
     }
-    let (exs, _) = store::capacity_tables(state);
-    for (iid, from_opt, to_st) in transitions {
-        let Some(from_st) = from_opt else {
-            continue;
-        };
-        let from_c = lowered(write::trimmed(from_st));
-        let to_c = lowered(write::trimmed(to_st));
-        if from_c.is_empty() || is_same(&from_c, &to_c) {
-            continue;
-        }
-        for ex in &exs {
-            if ex.ended_at.is_some() || !is_same(&ex.issue_id, iid) {
-                continue;
-            }
-            let departed = if is_same(&ex.kind, b"status") {
-                is_same(&ex.name, &from_c) && !is_same(&ex.name, &to_c)
-            } else if is_same(&ex.kind, b"group") {
-                cap.groups
-                    .iter()
-                    .find(|g| is_same(&lowered(write::trimmed(&g.name)), &lowered(&ex.name)))
-                    .is_some_and(|g| {
-                        let has_from = g.statuses.iter().any(|s| is_same(&lowered(write::trimmed(s)), &from_c));
-                        let has_to = g.statuses.iter().any(|s| is_same(&lowered(write::trimmed(s)), &to_c));
-                        has_from && !has_to
-                    })
-            } else {
-                false
-            };
-            if departed {
-                out.push((iid.clone(), ex.kind.clone(), ex.name.clone(), from_c.clone(), to_c.clone()));
-            }
-        }
+    if is_same(kind, b"status") {
+        return is_same(name, from);
     }
-    out
+    if !is_same(kind, b"group") {
+        return false;
+    }
+    limits.groups.iter().find(|group| is_same(&lowered(write::trimmed(&group.name)), &lowered(name))).is_some_and(|group| {
+        let has = |status: &[u8]| group.statuses.iter().any(|one| is_same(&lowered(write::trimmed(one)), status));
+        has(from) && !has(to)
+    })
 }
 
 /// Wraps `update --json` array output with `{"updated":...,"warnings":[...]}` when soft capacity warnings fired.
@@ -1531,11 +1507,57 @@ pub fn wrap_update_warnings_json(updated_out: &[u8], warnings: &[CapWarning]) ->
 
 // ---- Flexible timestamp parser for `capacity --expires` delegates to `beads_rattle::changing::flexible_date`.
 
+#[partial]
+fn is_same_token(one: &Token, other: &Token) -> bool {
+    match (one, other) {
+        (Token::Mark(a), Token::Mark(b)) => a == b,
+        (Token::Text(a), Token::Text(b)) => is_same(a, b),
+        (Token::Number(a), Token::Number(b)) => is_same(a, b),
+        (Token::Yes, Token::Yes) | (Token::No, Token::No) | (Token::Null, Token::Null) => true,
+        _ => false,
+    }
+}
+
+/// Whether two lines of an issue say the same, but for the folder where it was made. Only the database keeps that, and `delete
+/// --hard` writes every line again without it.
+#[partial]
+fn is_said_alike(one: &[Part], other: &[Part]) -> bool {
+    let folder: &[u8] = b"source_repo_path";
+    let mut rest = other.iter().filter(|part| part.key.as_slice() != folder);
+    for part in one.iter().filter(|part| part.key.as_slice() != folder) {
+        let Some(next) = rest.next() else {
+            return false;
+        };
+        if !is_same(&next.key, &part.key) || next.value.len() != part.value.len() {
+            return false;
+        }
+        for (a, b) in next.value.iter().zip(part.value.iter()) {
+            if !is_same_token(a, b) {
+                return false;
+            }
+        }
+    }
+    rest.next().is_none()
+}
+
+/// Whether the issue `id` of `text` was last changed at the moment of `clock`.
+#[unconfined]
+#[partial]
+pub(crate) fn is_of_now(text: &[u8], id: &[u8], clock: &Date) -> bool {
+    for raw in text.split(|&b| b == 10) {
+        let parts = parts_of_line(write::trimmed(raw));
+        if text_in(b"id", &parts) == id {
+            return date(text_in(b"updated_at", &parts)).is_some_and(|updated| updated.at == clock.at && updated.nanos == clock.nanos);
+        }
+    }
+    false
+}
+
 /// Collects issue IDs that were added or changed between `old_text` and `new_text` (plus `fallback_id` if non-empty),
 /// for marking `dirty_issues` on `--no-auto-flush` mutations (DISC-019).
 #[unconfined]
 #[partial]
-pub fn dirty_ids_between(old_text: &[u8], new_text: &[u8], fallback_id: &[u8]) -> Vec<Vec<u8>> {
+pub fn dirty_ids_between(old_text: &[u8], new_text: &[u8], fallback_id: &[u8], clock: &Date) -> Vec<Vec<u8>> {
     let mut old_lines: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
     for raw in old_text.split(|&b| b == 10) {
         let line = write::trimmed(raw);
@@ -1550,26 +1572,48 @@ pub fn dirty_ids_between(old_text: &[u8], new_text: &[u8], fallback_id: &[u8]) -
     }
     let mut dirty: Vec<Vec<u8>> = Vec::new();
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    let mut again: Vec<(Vec<u8>, Vec<Part>)> = Vec::new();
     for raw in new_text.split(|&b| b == 10) {
         let line = write::trimmed(raw);
         if line.is_empty() {
             continue;
         }
         let parts = parts_of_line(line);
-        let id = text_in(b"id", &parts);
-        if id.is_empty() {
+        let id = text_in(b"id", &parts).to_vec();
+        if id.is_empty() || !seen.insert(id.clone()) {
             continue;
         }
-        let changed = match old_lines.get(id) {
-            Some(prev) => prev.as_slice() != line,
-            None => true,
-        };
-        if changed && seen.insert(id.to_vec()) {
-            dirty.push(id.to_vec());
+        match old_lines.get(&id) {
+            Some(prev) if prev.as_slice() == line => {}
+            Some(prev) if is_said_alike(&parts_of_line(prev), &parts) => {}
+            Some(_) => again.push((id, parts)),
+            None => dirty.push(id),
+        }
+    }
+    if !again.is_empty() {
+        // `delete --hard` writes every line again, as an export does: with the labels in another order, say
+        let old_ids: HashSet<Vec<u8>> = old_lines.keys().cloned().collect();
+        for (id, parts) in again.iter() {
+            let was = old_lines.get(id).map(|prev| crate::dbread::exported_line(&parts_of_line(prev), &old_ids, false));
+            if was != Some(crate::dbread::exported_line(parts, &seen, false)) {
+                dirty.push(id.clone());
+            }
         }
     }
     if dirty.is_empty() && !fallback_id.is_empty() {
-        dirty.push(lowered(fallback_id));
+        // The issue is as it was: a write that changed nothing marks nothing. But one that gave it the time that it had already did
+        // write it, and of an issue that no line has nobody can tell here
+        let id = lowered(fallback_id);
+        let is_untouched = match old_lines.get(&id) {
+            Some(line) => match date(text_in(b"updated_at", &parts_of_line(line))) {
+                Some(updated) => updated.at != clock.at || updated.nanos != clock.nanos,
+                None => false,
+            },
+            None => false,
+        };
+        if !is_untouched {
+            dirty.push(id);
+        }
     }
     dirty
 }
@@ -1739,6 +1783,7 @@ pub fn run_flush_only_ex(
     let Some(mut locks) = write::locked_at(workspace, wait, no_db, true, true, false, jpath) else {
         return crate::doctordb::report_write_failure_ex(LOCKED, db_name.as_str(), jpath, no_db, true, err_json, asked_now, None);
     };
+    crate::note_missing(no_db, &locks, jpath);
     if setup::is_link(jpath) || setup::is_jsonl_unusable(jpath) {
         return crate::doctordb::report_sync_setup_err(SET_UP_OTHERWISE, no_db, jpath, err_json);
     }
@@ -1774,10 +1819,6 @@ pub fn run_flush_only_ex(
         return fail("error: the clock doesn't give a date\n", 7);
     };
     let retention = setup::retention_days();
-    let cfg_prefix = match write::prefix(locks.state.as_ref()) {
-        Ok(p) => p,
-        Err(()) => None,
-    };
     let file_opt = match crate::file_there_at_io(jpath) {
         Ok(f) => f,
         Err(Some(io_err)) => return brerror::report(&jsonlerr::pinned_jsonl_open_err(jpath, &io_err), err_json, false),
@@ -1835,10 +1876,9 @@ pub fn run_flush_only_ex(
                     return report_retention_conflict_err(&bad_id, err_json);
                 }
             }
-            let mut fresh = sqlwrite::db_empty();
-            if !sqlwrite::populate_from_jsonl(&mut fresh, text, &now_db, cfg_prefix.as_deref(), false) {
+            let Some(mut fresh) = crate::dbmade::new_here(Some(text), &now_db) else {
                 return fail("error: failed to rebuild database from .beads/issues.jsonl\n", 7);
-            }
+            };
             if !sqlwrite::db_save(&mut fresh, "beads.db") {
                 return fail("error: failed to write rebuilt .beads/beads.db\n", 7);
             }
@@ -1859,7 +1899,8 @@ pub fn run_flush_only_ex(
                 if !write::write_base(&exp.file, wait) {
                     return report_base_write_err("error: could not write exported files\n", err_json);
                 }
-                let _ = sqlwrite::finalize_flush(None, &exp.file, &now_db, cfg_prefix.as_deref());
+                crate::dbmade::note_exported(&mut fresh, &exp.file, &now_db);
+                let _ = sqlwrite::db_save(&mut fresh, "beads.db");
                 if manifest {
                     return crate::syncrest::finish_manifest_export(
                         json, quiet, policy_word, &exp.file, at, exp.issues, exp.dependencies, exp.labels, exp.comments, 0,
@@ -1888,9 +1929,10 @@ pub fn run_flush_only_ex(
             }
             // No issues.jsonl -> export empty tracker (0 issues), no .br_history!
             if !no_db {
-                let mut fresh = sqlwrite::db_empty();
-                let _ = sqlwrite::populate_from_jsonl(&mut fresh, b"", &now_db, cfg_prefix.as_deref(), true);
-                let _ = sqlwrite::db_save(&mut fresh, "beads.db");
+                if let Some(mut fresh) = crate::dbmade::new_here(None, &now_db) {
+                    crate::dbmade::note_exported(&mut fresh, b"", &now_db);
+                    let _ = sqlwrite::db_save(&mut fresh, "beads.db");
+                }
             }
             if !write::replace_at(b"", jpath) || !write::write_base(b"", wait) {
                 return fail("error: could not write .beads/issues.jsonl or beads.base.jsonl\n", 7);
@@ -1920,7 +1962,10 @@ pub fn run_flush_only_ex(
                 return fail("error: could not write exported files\n", 7);
             }
             if !no_db {
-                let _ = sqlwrite::finalize_flush(None, &exported.file, &now_db, cfg_prefix.as_deref());
+                if let Some(mut fresh) = crate::dbmade::new_here(Some(text), &now_db) {
+                    crate::dbmade::note_exported(&mut fresh, &exported.file, &now_db);
+                    let _ = sqlwrite::db_save(&mut fresh, "beads.db");
+                }
             }
             if manifest {
                 return crate::syncrest::finish_manifest_export(
@@ -1944,8 +1989,7 @@ pub fn run_flush_only_ex(
             return report_retention_conflict_err(&bad_id, err_json);
         }
         if !no_db {
-            let mut fresh = sqlwrite::db_empty();
-            if sqlwrite::populate_from_jsonl(&mut fresh, text, &now_db, cfg_prefix.as_deref(), false) {
+            if let Some(mut fresh) = crate::dbmade::new_here(Some(text), &now_db) {
                 let _ = sqlwrite::db_save(&mut fresh, "beads.db");
             }
         }
@@ -2344,7 +2388,7 @@ pub fn run_flush_only_ex(
     if !write::write_base(&exp.file, wait) {
         return report_base_write_err("error: could not write .beads/beads.base.jsonl\n", err_json);
     }
-    if !sqlwrite::finalize_flush(Some(state), &exp.file, &now_db, cfg_prefix.as_deref()) {
+    if !sqlwrite::finalize_flush(state, &exp.file, &now_db) {
         return fail("error: could not update .beads/beads.db\n", 7);
     }
     if manifest {
@@ -2514,6 +2558,7 @@ pub fn run_gate_report(line: &Line) -> u8 {
         return fail(SHUT, 7);
     }
     let wait = it.lock_timeout.unwrap_or(30000);
+    import_before(&it, wait);
     let Some(workspace) = write::workspace_locked(wait) else {
         return fail(LOCKED, 7);
     };
@@ -2662,6 +2707,7 @@ pub(crate) fn run_query_mutate(
     has_no_color: bool,
 ) -> u8 {
     let wait = it.lock_timeout.unwrap_or(30000);
+    import_before(it, wait);
     let Some(workspace) = write::workspace_locked(wait) else {
         return fail(LOCKED, 7);
     };
@@ -2727,17 +2773,10 @@ pub(crate) fn run_query_mutate(
             }
             db
         }
-        _ => {
-            let mut fresh = sqlwrite::db_empty();
-            if let Some(src) = file_opt.as_deref() {
-                if !sqlwrite::populate_from_jsonl(&mut fresh, src, &now_db, cfg_prefix.as_deref(), false) {
-                    return jsonlerr::report_jsonl_err(line, ".beads/issues.jsonl", src, true, 1);
-                }
-            } else if let Some(p) = cfg_prefix.as_deref() {
-                sqlwrite::db_set_config(&mut fresh, b"issue_prefix", p);
-            }
-            fresh
-        }
+        _ => match crate::dbmade::new_here(file_opt.as_deref(), &now_db) {
+            Some(fresh) => fresh,
+            None => return jsonlerr::report_jsonl_err(line, ".beads/issues.jsonl", file_opt.as_deref().unwrap_or(b""), true, 1),
+        },
     };
     let mut existing: Vec<Named> = Vec::new();
     for r in sqlwrite::db_rows(&db, "config").iter() {
@@ -3050,6 +3089,7 @@ pub(crate) fn run_capacity_mutate(
         }
     }
     let wait = it.lock_timeout.unwrap_or(30000);
+    import_before(&it, wait);
     let Some(workspace) = write::workspace_locked(wait) else {
         return fail(LOCKED, 7);
     };
@@ -3161,17 +3201,10 @@ pub(crate) fn run_capacity_mutate(
             }
             db
         }
-        _ => {
-            let mut fresh = sqlwrite::db_empty();
-            if let Some(src) = file_opt.as_deref() {
-                if !sqlwrite::populate_from_jsonl(&mut fresh, src, &now_db, cfg_prefix.as_deref(), false) {
-                    return jsonlerr::report_jsonl_err(line, ".beads/issues.jsonl", src, true, 1);
-                }
-            } else if let Some(p) = cfg_prefix.as_deref() {
-                sqlwrite::db_set_config(&mut fresh, b"issue_prefix", p);
-            }
-            fresh
-        }
+        _ => match crate::dbmade::new_here(file_opt.as_deref(), &now_db) {
+            Some(fresh) => fresh,
+            None => return jsonlerr::report_jsonl_err(line, ".beads/issues.jsonl", file_opt.as_deref().unwrap_or(b""), true, 1),
+        },
     };
 
     // Resolve issue ID (exact ci, prefix-expanded, or unique partial match)
@@ -3366,31 +3399,54 @@ fn emit_import_full_ex(
     write_out(&import_full_answer_ex(json, quiet, created, updated, skipped, tomb_skipped, dedup_comments, renames))
 }
 
+/// The ephemeral issues of the database that a rebuild from the file keeps: its tombstones, and with `is_dirty_kept` those that
+/// wait for an export too, though no export writes them. `ended` are the file's tombstones and `living` its other issues, with their
+/// dates: what the file has as new or as over isn't kept.
 #[unconfined]
 #[partial]
-fn detect_prefix_from_issues(issues: &[crate::syncrest::RichIssue]) -> Option<Vec<u8>> {
-    let mut counts: HashMap<Vec<u8>, usize> = HashMap::new();
-    for it in issues.iter() {
-        if let Some((pref, _, _)) = crate::syncrest::parse_id_valid(&it.id) {
-            let e = counts.entry(pref).or_insert(0);
-            *e = e.saturating_add(1);
+fn wisps_to_keep(
+    db: &Database,
+    is_dirty_kept: bool,
+    ended: &HashSet<Vec<u8>>,
+    living: &HashMap<Vec<u8>, Date>,
+) -> Vec<Vec<u8>> {
+    let mut waiting: HashSet<Vec<u8>> = HashSet::new();
+    for row in sqlwrite::db_rows(db, "dirty_issues").iter() {
+        if let Some(id) = store::text_of(&row.values, 0) {
+            waiting.insert(id.to_vec());
         }
     }
-    let mut best: Option<(Vec<u8>, usize)> = None;
-    for (p, c) in counts.into_iter() {
-        let take = match &best {
-            None => true,
-            Some((bp, bc)) => c > *bc || (c == *bc && p < *bp),
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for row in sqlwrite::db_rows(db, "issues").iter() {
+        let Some(id) = store::text_of(&row.values, store::ISSUE_ID) else {
+            continue;
         };
-        if take {
-            best = Some((p, c));
+        if !sqlwrite::is_wisp_row(&row.values) || ended.contains(id) {
+            continue;
+        }
+        let is_kept = if store::text_of(&row.values, store::ISSUE_STATUS) == Some(b"tombstone".as_slice()) {
+            true
+        } else if is_dirty_kept && waiting.contains(id) {
+            let updated = store::text_of(&row.values, 15).and_then(store::date_shown).and_then(|shown| date(&shown));
+            match (living.get(id), updated) {
+                (Some(theirs), Some(ours)) => is_earlier(theirs, &ours),
+                (Some(_), None) => false,
+                (None, _) => true,
+            }
+        } else {
+            false
+        };
+        if is_kept {
+            out.push(id.to_vec());
         }
     }
-    best.map(|(p, _)| p)
+    out.sort();
+    out
 }
 
 /// Puts back what the file lacks, as `restore_preserved_issues_with_omissions` does: each row as it was, and marked as not written
-/// yet, so that the next flush writes it. Not so the tombstones in `omitted`: the file had them, and somebody took them out.
+/// yet, so that the next flush writes it. Not so the tombstones in `omitted`: the file had them, and somebody took them out. `beside`
+/// has the ephemeral ones, which no export writes and which are marked all the same.
 #[unconfined]
 #[partial]
 fn restore_preserved_into_db(
@@ -3399,11 +3455,12 @@ fn restore_preserved_into_db(
     preserved: &[crate::syncrest::RichIssue],
     omitted: &BTreeSet<Vec<u8>>,
     preserved_paths: &HashMap<Vec<u8>, Vec<u8>>,
+    beside: sqlwrite::Beside,
     now_db: &[u8],
     now_secs: u64,
     cfg_prefix: Option<&[u8]>,
 ) -> bool {
-    if preserved.is_empty() {
+    if preserved.is_empty() && beside.ids.is_empty() {
         return true;
     }
     let Some(cur_exp) = sqlwrite::export_db_jsonl(db, now_secs, None) else {
@@ -3421,16 +3478,21 @@ fn restore_preserved_into_db(
     let mut rows: Vec<crate::syncrest::RichIssue> = map.values().cloned().collect();
     rows.sort_by(|a, b| a.id.cmp(&b.id));
     let mut merged = Vec::new();
+    // A link comes back whether or not its target is there (`insert_dependency_refs_for_import`)
+    let mut changed = crate::events::no_change();
     for r in rows.iter() {
         merged.extend_from_slice(&crate::syncrest::serialize_rich_issue_line(r));
+        changed.staying.extend(r.dependencies.iter().map(|link| link.depends_on_id.clone()));
     }
     let mut ids: Vec<Vec<u8>> = preserved.iter().map(|it| it.id.clone()).collect();
     ids.sort();
     // The kept tombstones have no `closed_at` if `delete` left them without one
-    if !sqlwrite::populate_from_jsonl_keeping(db, &merged, now_db, cfg_prefix, false, &ids, false, &crate::events::no_change()) {
+    if !sqlwrite::populate_from_jsonl_keeping(db, &merged, now_db, cfg_prefix, false, &ids, false, &changed) {
         return false;
     }
     crate::syncrest::restore_db_extras(db, &extras, false);
+    ids.extend(beside.ids.iter().cloned());
+    sqlwrite::put_beside(db, beside, now_db);
     sqlwrite::db_set_rows(db, "export_hashes", exported);
     let mut keep_paths: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
     for it in preserved.iter() {
@@ -3472,14 +3534,21 @@ pub fn run_import_db_write(
     asked_now: Option<write::Moment>,
 ) -> u8 {
     let err_json = json || matches!(crate::toon::env_format(), Some(crate::toon::Format::Json | crate::toon::Format::Toon));
+    // Where the database is made anew, `br` checks the whole file before; with `--force` or `--rename-prefix` it has read it once by then
+    let is_gone = match state_opt {
+        Some(st) => st.is_empty_db,
+        None => true,
+    };
+    let is_checked = force || rebuild || (is_gone && !rename_prefix);
+    let is_read = if rename_prefix { force || rebuild } else { force && !rebuild && !is_gone };
     if has_mark(text) {
-        return jsonlerr::report_jsonl_err_mode(err_json, ".beads/issues.jsonl", text, false, 1);
+        return jsonlerr::report_import_err(err_json, text, is_read, is_checked);
     }
     if !rename_prefix && beads_rattle::importing::reconcile_seeds(text).is_err() {
-        return jsonlerr::report_jsonl_err_mode(err_json, ".beads/issues.jsonl", text, false, 1);
+        return jsonlerr::report_import_err(err_json, text, is_read, is_checked);
     }
     let Some((parsed_issues, _)) = crate::syncrest::parse_rich_jsonl_list(text, true, true, rename_prefix) else {
-        return jsonlerr::report_jsonl_err_mode(err_json, ".beads/issues.jsonl", text, false, 1);
+        return jsonlerr::report_import_err(err_json, text, is_read, is_checked);
     };
     let at = write::now(asked_now);
     let Some(now_db) = write::stamp_of(at) else {
@@ -3489,6 +3558,8 @@ pub fn run_import_db_write(
         Ok(p) => p,
         Err(()) => None,
     };
+    // A database that is made anew takes its prefix from the setup or the file, whatever the one before had
+    let new_prefix = crate::dbmade::prefix_for_new(text);
     let retention = setup::retention_days();
 
     // Case 1: Missing or 0-byte DB (without --rename-prefix) -> automatic recovery!
@@ -3501,10 +3572,9 @@ pub fn run_import_db_write(
                 kept_count = kept_count.saturating_add(1);
             }
         }
-        let mut fresh = sqlwrite::db_empty();
-        if !sqlwrite::populate_from_jsonl(&mut fresh, text, &now_db, cfg_prefix.as_deref(), false) {
+        let Some(mut fresh) = crate::dbmade::new_here(Some(text), &now_db) else {
             return fail("error: failed to populate .beads/beads.db\n", 7);
-        }
+        };
         if !sqlwrite::db_save(&mut fresh, "beads.db") {
             return fail("error: failed to write .beads/beads.db\n", 7);
         }
@@ -3519,10 +3589,9 @@ pub fn run_import_db_write(
                     return fail("error: older schema database holds rows not in .beads/issues.jsonl\n", 7);
                 }
             }
-            let mut fresh = sqlwrite::db_empty();
-            if !sqlwrite::populate_from_jsonl(&mut fresh, text, &now_db, cfg_prefix.as_deref(), false) {
+            let Some(mut fresh) = crate::dbmade::new_here(Some(text), &now_db) else {
                 return fail("error: failed to rebuild .beads/beads.db\n", 7);
-            }
+            };
             if !sqlwrite::db_save(&mut fresh, "beads.db") {
                 return fail("error: failed to write .beads/beads.db\n", 7);
             }
@@ -3582,19 +3651,20 @@ pub fn run_import_db_write(
                 }
             }
         }
-        let mut fresh = sqlwrite::db_empty();
-        if !sqlwrite::populate_from_jsonl(&mut fresh, text, &now_db, cfg_prefix.as_deref(), false) {
+        let beside = sqlwrite::beside_of(&db, wisps_to_keep(&db, true, &jsonl_tomb_ids, &jsonl_live_upd));
+        let Some(mut fresh) = crate::dbmade::new_here(Some(text), &now_db) else {
             return fail("error: failed to rebuild .beads/beads.db\n", 7);
-        }
+        };
         if !restore_preserved_into_db(
             &mut fresh,
             text,
             &preserved,
             &omitted,
             &old_paths,
+            beside,
             &now_db,
             at.seconds,
-            cfg_prefix.as_deref(),
+            Some(&new_prefix),
         ) {
             return fail("error: failed to restore preserved issues during rebuild\n", 7);
         }
@@ -3636,13 +3706,25 @@ pub fn run_import_db_write(
         }
     }
 
+    // The configured prefix, and the one of the file's first living issue where there is none. `br` takes its default `br` for no
+    // prefix at all, and then asks the database's own setting and the file once more, and stores what the file says
+    let mut found_prefix: Option<Vec<u8>> = None;
     let eff_prefix: Option<Vec<u8>> = if rename_prefix {
-        if let Some(p) = &cfg_prefix {
-            Some(lowered(p))
-        } else if let Some(d) = detect_prefix_from_issues(&parsed_issues) {
-            Some(d)
+        let in_file = crate::dbmade::first_jsonl_prefix(text);
+        let given = match (&cfg_prefix, &in_file) {
+            (Some(p), _) => write::normalize_prefix(p),
+            (None, Some(p)) => p.clone(),
+            (None, None) => b"br".to_vec(),
+        };
+        if !is_same(&given, b"br") {
+            Some(given)
+        } else if let Some(p) = sqlwrite::db_get_config(&db, b"issue_prefix") {
+            Some(p)
+        } else if let Some(p) = in_file {
+            found_prefix = Some(p.clone());
+            Some(p)
         } else {
-            Some(b"br".to_vec())
+            Some(given)
         }
     } else {
         None
@@ -3651,12 +3733,12 @@ pub fn run_import_db_write(
     // Case 5: `--force` or `--rebuild --rename-prefix` -> replace DB from JSONL preserving unflushed DB tombstones!
     if force || (rebuild && rename_prefix) {
         let mut jsonl_tomb_ids: HashSet<Vec<u8>> = HashSet::new();
-        let mut jsonl_live_ids: HashSet<Vec<u8>> = HashSet::new();
+        let mut jsonl_live_upd: HashMap<Vec<u8>, Date> = HashMap::new();
         for it in parsed_issues.iter() {
             if is_same(&it.status, b"tombstone") {
                 jsonl_tomb_ids.insert(it.id.clone());
             } else {
-                jsonl_live_ids.insert(it.id.clone());
+                jsonl_live_upd.insert(it.id.clone(), it.updated_at.clone());
             }
         }
         let old_paths = sqlwrite::collect_existing_source_paths(&db);
@@ -3666,12 +3748,18 @@ pub fn run_import_db_write(
             if let Some(old_map) = crate::syncrest::parse_rich_jsonl(&old_exp.file) {
                 for (id, row) in old_map.into_iter() {
                     if is_same(&row.status, b"tombstone") && !jsonl_tomb_ids.contains(&id) {
-                        if jsonl_live_ids.contains(&id) {
+                        if jsonl_live_upd.contains_key(&id) {
                             res_attempts = res_attempts.saturating_add(1);
                         }
                         preserved_tombs.push(row);
                     }
                 }
+            }
+        }
+        let beside = sqlwrite::beside_of(&db, wisps_to_keep(&db, false, &jsonl_tomb_ids, &jsonl_live_upd));
+        for id in beside.ids.iter() {
+            if jsonl_live_upd.contains_key(id) {
+                res_attempts = res_attempts.saturating_add(1);
             }
         }
         let mut fresh = sqlwrite::db_empty();
@@ -3680,7 +3768,7 @@ pub fn run_import_db_write(
             text,
             &now_db,
             at.seconds,
-            eff_prefix.as_deref().or(cfg_prefix.as_deref()),
+            eff_prefix.as_deref().or(Some(new_prefix.as_slice())),
             retention,
             false,
             rename_prefix,
@@ -3696,9 +3784,10 @@ pub fn run_import_db_write(
             &preserved_tombs,
             &BTreeSet::new(),
             &old_paths,
+            beside,
             &now_db,
             at.seconds,
-            eff_prefix.as_deref().or(cfg_prefix.as_deref()),
+            eff_prefix.as_deref().or(Some(new_prefix.as_slice())),
         ) {
             return fail("error: failed to restore preserved tombstones\n", 7);
         }
@@ -3724,7 +3813,7 @@ pub fn run_import_db_write(
         text,
         &now_db,
         at.seconds,
-        eff_prefix.as_deref().or(cfg_prefix.as_deref()),
+        if rename_prefix { None } else { cfg_prefix.as_deref() },
         retention,
         false,
         rename_prefix,
@@ -3734,7 +3823,12 @@ pub fn run_import_db_write(
         Ok(res) => res,
         Err(wrong) => return crate::syncrest::report_import_wrong(wrong, err_json),
     };
-    if !sqlwrite::db_save(&mut db, "beads.db") {
+    if let Some(p) = &found_prefix {
+        sqlwrite::db_set_config(&mut db, b"issue_prefix", p);
+    }
+    // What is stored is what any command stores that finds the file changed; `imp` has the counts of the answer
+    let is_stored = !rename_prefix && state_opt.is_some_and(|state| crate::put_import(state, text, at).is_some());
+    if !is_stored && !sqlwrite::db_save(&mut db, "beads.db") {
         return fail("error: failed to write .beads/beads.db\n", 7);
     }
     emit_import_full_ex(
@@ -3804,14 +3898,15 @@ pub fn run_reconcile_apply(
         let msg = format!("Cannot reconcile: JSONL file not found at {}", abs.display());
         return brerror::report(&brerror::config(msg.as_bytes()), err_json, false);
     };
+    let is_gone = !no_db && locks.state.is_none();
     if has_mark(&text) {
-        return jsonlerr::report_jsonl_err_mode(err_json, ".beads/issues.jsonl", &text, false, 1);
+        return jsonlerr::report_import_err(err_json, &text, false, is_gone);
     }
     let Ok(seeds) = beads_rattle::importing::reconcile_seeds(&text) else {
-        return jsonlerr::report_jsonl_err_mode(err_json, ".beads/issues.jsonl", &text, false, 1);
+        return jsonlerr::report_import_err(err_json, &text, false, is_gone);
     };
     let Ok(all) = beads_rattle::fast::read(&text) else {
-        return jsonlerr::report_jsonl_err_mode(err_json, ".beads/issues.jsonl", &text, false, 1);
+        return jsonlerr::report_import_err(err_json, &text, false, is_gone);
     };
     let at = write::now(asked_now);
     let Some(now_db) = write::stamp_of(at) else {
@@ -4022,12 +4117,10 @@ pub fn run_merge(
 
     let mut db = match locks.state.as_ref() {
         Some(st) if !store::is_replaced(st) && st.olds.is_none() => sqlwrite::db_from_state(st),
-        _ => {
-            let mut fresh = sqlwrite::db_empty();
-            let src = file_opt.as_deref().unwrap_or(b"");
-            let _ = sqlwrite::populate_from_jsonl(&mut fresh, src, &now_db, cfg_prefix.as_deref(), false);
-            fresh
-        }
+        _ => match crate::dbmade::new_here(file_opt.as_deref(), &now_db) {
+            Some(fresh) => fresh,
+            None => sqlwrite::db_empty(),
+        },
     };
     let base_opt = match fs::read(".beads/beads.base.jsonl") {
         Ok(b) => Some(b),
@@ -4483,14 +4576,9 @@ pub fn run_doctor_migrate_heal(line: &Line, wait: u64, asked_now: Option<write::
     let Some(now_db) = write::stamp_of(at) else {
         return fail("error: the clock doesn't give a date\n", 7);
     };
-    let cfg_prefix = match write::prefix(Some(st)) {
-        Ok(p) => p,
-        Err(()) => None,
-    };
-    let mut fresh = sqlwrite::db_empty();
-    if !sqlwrite::populate_from_jsonl(&mut fresh, &text, &now_db, cfg_prefix.as_deref(), false) {
+    let Some(mut fresh) = crate::dbmade::new_here(Some(&text), &now_db) else {
         return fail("error: failed to rebuild .beads/beads.db\n", 7);
-    }
+    };
     if !sqlwrite::db_save(&mut fresh, "beads.db") {
         return fail("error: failed to write .beads/beads.db\n", 7);
     }
