@@ -5,6 +5,7 @@ use std::ffi::{CString, c_char, c_int};
 use std::io::{Error, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// The target that `br version` names: `br`'s own, for this system.
@@ -79,6 +80,22 @@ pub fn name_refused(path: &Path) -> Option<&'static [u8]> {
         Some(_) => None,
         None => Some(b"Illegal byte sequence (os error 92)"),
     }
+}
+
+/// Whether this program can start another one here.
+pub const CAN_START: bool = true;
+
+/// What another program answered: its exit status, unless a signal ended it, and what it wrote.
+pub struct Ran {
+    pub code: Option<i32>,
+    pub out: Vec<u8>,
+    pub err: Vec<u8>,
+}
+
+/// Runs PROGRAM, found as a shell finds it, with these words and nothing to read. `None` if it can't be started.
+pub fn ran(program: &str, words: &[String]) -> Option<Ran> {
+    let done = Command::new(program).args(words).stdin(Stdio::null()).output().ok()?;
+    Some(Ran { code: done.status.code(), out: done.stdout, err: done.stderr })
 }
 
 /// Whether this process can't make files in the folder at `path`. Linux asks for a file without a name (`O_TMPFILE`), which macOS
