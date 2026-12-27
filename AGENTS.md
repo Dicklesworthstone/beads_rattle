@@ -73,8 +73,12 @@ is a success**: one line, revert, next lever.
 
 ## Toolchain: Rattle, AnTT and Bazel
 
-- **Rattle** at commit `3237c149`, x86-64-v3 Linux only. Each checkout says where Rattle is in its own `.bazelrc`
+- **Rattle** at commit `3237c149`, whose only target is x86-64-v3 Linux. Each checkout says where Rattle is in its own `.bazelrc`
   (`common --override_module=rattle=/path/to/checkout/rattle`), which git ignores.
+- **macOS on Apple silicon** is a system of this port, too: `bash macos/build.sh` compiles the same `.rt` files with a nightly
+  `rustc`. Say "tested" of that program and never "proved". What differs between the systems goes into `shell/src/host.rt` and
+  `macos/host.rs`, with the same names in both. Rattle refuses some code that `rustc` takes (a function without `#[unconfined]` that
+  calls one that has it), so a build on the Mac says nothing about the one on Linux.
 - **The verdict** is `bazel build //...` with exit status 0. A `.dev` trial is not a proof.
 - **The spec alone** checks with `antt`, without the Rattle compiler, against the stand-in types in `alone/types.antt`.
   Keep them in step with `beads_rattle/src/lib.rt`.
@@ -185,7 +189,8 @@ beads_rattle/            the core crate, #![total]
 shell/                   files, the clock, arguments
 tool/                    the program, //tool:beads and //tool:beads.o3
 alone/types.antt         stand-ins for the core's types
-legacy/                  oracle.py, fixed_clock.c, LICENSE.beads_rust
+legacy/                  oracle.py, fixed_clock.c, LICENSE.beads_rust, and the checks of what a write leaves (db_*_check.py)
+macos/                   the program for macOS: how it is built, and its cases
 docs/                    SPEC.md, DISCREPANCIES.md, PARITY.md, REPORT.md, STATE.md, PLAN.md, SKILL-FRICTION.md, SURFACE.tsv
 ```
 
