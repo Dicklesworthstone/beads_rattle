@@ -9,13 +9,17 @@ runs the same reads run on a copy of the folder, and `files_in`, so that after i
 legacy/oracle_port.py), while keeping the files after and all reads intact.
 The reads are `list --json --all`, `show --json` of every id listed, `query list --json` and `config list --json`, by the same program
 (br under its clock, or the port with --now, at the case's time). Each is an entry ["<reads before>" or "<reads after>", ARGUMENTS,
-STATUS, OUTPUT] after the oracle's list of files. With DB_AFTER_DUMP=1 each .beads/*.db's rows, read by SQLite, follow too.
+STATUS, OUTPUT] after the oracle's list of files. No command shows all of a database, so before those SQLite reads each .beads/*.db, and
+three more entries say what it finds, in place of ARGUMENTS "<events>" (the rows of the audit history), "<added>" (the indexes, triggers
+and views that aren't `br`'s) and "<whole>" (its `integrity_check`). With DB_AFTER_DUMP=1 each one's rows of all tables follow too.
 Only for checks that run br and the port side by side (db_after_check.py): its output is no golden.
 """
+import contextlib
 import importlib.util
 import io
 import json
 import os
+import pathlib
 import re
 import shutil
 import sqlite3
@@ -65,6 +69,39 @@ def dump(path):
         con.close()
 
 
+def looked_at(folder, label):
+    """What SQLite finds in each database, in a copy of it: it would take the WAL away behind it, which the program reads next."""
+    writer = pathlib.Path(__file__).resolve().parent.parent / "shell" / "src" / "sqlwrite.rt"
+    own = set(re.findall(r'kind: "index", name: "([^"]+)"', writer.read_text(encoding="utf-8")))
+    found = []
+    for root, folders, files in os.walk(folder):
+        folders.sort()
+        for name in sorted(files) if os.path.basename(root) == ".beads" else []:
+            if not name.endswith(".db"):
+                continue
+            with tempfile.TemporaryDirectory() as place:
+                try:
+                    for end in ("", "-wal"):
+                        if os.path.exists(os.path.join(root, name + end)):
+                            shutil.copyfile(os.path.join(root, name + end), os.path.join(place, "one.db" + end))
+                except OSError as e:
+                    found.append([label, ["<events>"], 1, type(e).__name__])
+                    continue
+                for what, sql in (("<events>", "SELECT * FROM events ORDER BY id"),
+                                  ("<added>", "SELECT name, type, tbl_name, sql FROM sqlite_master ORDER BY name"),
+                                  ("<whole>", "PRAGMA integrity_check")):
+                    try:
+                        with contextlib.closing(sqlite3.connect(os.path.join(place, "one.db"), timeout=5)) as con:
+                            rows = con.execute(sql).fetchall()
+                    except sqlite3.Error as e:
+                        found.append([label, [what], 1, type(e).__name__])
+                        continue
+                    if what == "<added>":
+                        rows = [row for row in rows if row[1] != "table" and row[0] not in own]
+                    found.append([label, [what], 0, "\n".join(json.dumps([str(x) if isinstance(x, bytes) else x for x in row]) for row in rows)])
+    return found
+
+
 def program_and_env(now):
     """sys.argv holds the oracle's own words by now: BR CLOCK .. or --port PORT .."""
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "TZ": "UTC"}
@@ -78,7 +115,7 @@ def reads(folder, home, now, label, shown):
     program, env = program_and_env(now)
     env["HOME"] = home
     trackers = sorted(root for root, folders, _ in os.walk(folder) if ".beads" in folders)
-    found = []
+    found = looked_at(folder, label)
     for root in trackers[:1]:
         def run(*args):
             try:

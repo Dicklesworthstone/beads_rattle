@@ -5,15 +5,24 @@ Run in the port's folder, with ORACLE_WS set as for the gates, for example
 Each case of cases.tsv whose golden has a state after (a write), that differences.tsv doesn't list, and whose name starts with a PREFIX
 or is named in a FILE, if any are given, runs twice through oracle_db.py: once with br and CLOCK, once with the port. The status and the answer have to be
 equal, and so does each read after the write, unless the two programs' same read differed before it too. A read that fails counts as
-refused whatever it prints (DISC-001). Prints each case that differs, with the first read that does, and a JSON line last.
+refused whatever it prints (DISC-001). So do the rows of `events` and the indexes that somebody else made, as SQLite reads them, and
+SQLite has to find the port's database whole. Prints each case that differs, with the first read that does, and a JSON line last.
+
+With DB_AFTER_KEPT=FILE, what br did is taken from FILE where it has the case, and put there where not: br's part takes the most time
+and doesn't change. FILE begins with the hashes of br and the clock, of both oracles and of sqlwrite.rt, and is of no use with others.
 """
+import base64
 import collections
 import concurrent.futures
+import hashlib
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
+import threading
+import zlib
 
 HERE = pathlib.Path(__file__).resolve().parent
 br, clock, port = (os.path.abspath(a) for a in sys.argv[1:4])
@@ -57,6 +66,38 @@ def play(command, args, given):
     return run.returncode, run.stdout
 
 
+kept, keeper, turn = {}, None, threading.Lock()
+if os.environ.get("DB_AFTER_KEPT"):
+    place = pathlib.Path(os.environ["DB_AFTER_KEPT"])
+    own = re.findall(r'kind: "index", name: "([^"]+)"', (HERE.parent / "shell/src/sqlwrite.rt").read_text(encoding="utf-8"))
+    head = json.dumps([hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest() for p in (br, clock, HERE / "oracle.py", HERE / "oracle_db.py")]
+                      + [hashlib.sha256(json.dumps(own).encode()).hexdigest()])
+    lines = place.read_text(encoding="ascii").splitlines() if place.is_file() else []
+    if lines and lines[0] != head:
+        sys.exit(f"error: {place} was kept with another br, clock or oracle. Name another file.")
+    for line in lines[1:]:
+        try:
+            name, status, out = json.loads(line)
+        except ValueError:  # the last line of a run that was stopped
+            continue
+        kept[name] = status, zlib.decompress(base64.b64decode(out))
+    keeper = place.open("a", encoding="ascii")
+    if not lines:
+        print(head, file=keeper, flush=True)
+
+
+def play_br(name, args, given):
+    """What br did. The key has the case's arguments and input, so that a changed case runs again."""
+    key = name + " " + hashlib.sha256(json.dumps(args).encode() + b"\0" + given).hexdigest()
+    if key in kept:
+        return kept[key]
+    status, out = play([br, clock], args, given)
+    if keeper and status != "timeout":
+        with turn:
+            print(json.dumps([key, status, base64.b64encode(zlib.compress(out)).decode()]), file=keeper, flush=True)
+    return status, out
+
+
 def norm(entry):
     """A read as it counts: refused (any status but 0, whatever its text: DISC-001), or answered with its output."""
     return ("refused",) if entry[2] != 0 else ("answered", entry[3])
@@ -73,10 +114,18 @@ def first_difference(a, b):
             return []
     sa, sb = state(a), state(b)
     before = lambda s: {json.dumps(e[1]): e for e in s if e and e[0] == "<reads before>"}
-    after = lambda s: [e for e in s if e and e[0] == "<reads after>"]
+
+    def after(s):
+        """The reads, behind what the database itself holds. A program that refused may have made none, which is as good as an empty one."""
+        found = [e for e in s if e and e[0] == "<reads after>"]
+        own = [next((e for e in found if e[1] == [word]), ["<reads after>", [word], 0, ""]) for word in ("<events>", "<added>")]
+        return own + [e for e in found if e[1] == ["<whole>"] or not e[1][0].startswith("<")]
+
     ba, bb = before(sa), before(sb)
+    if not any(e[1] == ["<whole>"] for e in after(sa)) or not any(e[1] == ["<whole>"] for e in after(sb)):
+        sa, sb = ([e for e in s if e and e[1:2] != [["<whole>"]]] for s in (sa, sb))
     for x, y in zip(after(sa), after(sb)):
-        if norm(x) == norm(y):
+        if norm(x) == norm(y) or y[1:] == [["<whole>"], 0, '["ok"]']:
             continue
         key = json.dumps(x[1])
         if key in ba and key in bb and norm(ba[key]) != norm(bb[key]):
@@ -97,7 +146,7 @@ def first_difference(a, b):
 
 def check(case):
     name, args, given = case
-    a = play([br, clock], args, given)
+    a = play_br(name, args, given)
     b = play(["--port", port], args, given)
     if a[0] != b[0]:
         return name, False, f"status {a[0]} and {b[0]}"
