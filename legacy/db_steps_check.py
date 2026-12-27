@@ -5,13 +5,18 @@
 
 BR and CLOCK as for legacy/oracle.py. br makes a small tracker for each of COUNT runs (100), and then the same STEPS commands (8, a
 variable) are given in three copies of it: to br in the first, to the port in the second, and in the third to one of both by chance, as
-where the two are used side by side. Many steps don't export (--no-auto-flush) or don't import, and between them the file may change as by
-somebody else's work. After each step the exit status and the answer have to be the same as br's, and so do issues.jsonl and the rows of
-every table: what is wrong in a table shows in no answer, until a later command loses something by it.
+where the two are used side by side. Some read, many don't export (--no-auto-flush) or don't import, and between them the file may change
+as by somebody else's work, or the database may be gone, as in a new clone, or the file. After each step the exit status and the answer have
+to be the same as br's, and so do issues.jsonl, the base that `sync --merge` keeps, and the rows of every table: what is wrong in a table
+shows in no answer, until a later command loses something by it.
 
-A run ends early where the port refuses what br does (counted apart, and named), or where br keeps an import of a command that had nothing
-to write, which the port's next command makes again, at a later time. A difference ends it too, and its folder stays in WORK, a new one,
-best in a file system in memory. NUMBERs do those runs alone, and say each step.
+What isn't compared: what merge_check.held leaves out; and of a `delete` of more than one issue the order of its events, since br takes the
+issues in an order that differs from run to run (a HashSet; DISC-052 for its answer). Even the number of these events depends on it: where
+that differs, br does the `delete` again, up to 40 times, on a copy of what it had, and one of these has to be equal in all; then the run
+ends, and counts apart.
+
+A run ends early where the port refuses what br does (counted apart, and named). A difference ends it too, and its folder stays in WORK, a
+new one, best in a file system in memory. NUMBERs do those runs alone, and say each step.
 
 JOBS runs at a time (16). The last line is JSON. Exit status 1 if something differs.
 """
@@ -52,8 +57,13 @@ POLICY = """workflow:
 """
 
 
+READS = [["list"], ["list", "--status", "open"], ["ready"], ["blocked"], ["show", None], ["count"], ["stats"], ["stale"], ["search", "issue"],
+         ["label", "list-all"], ["label", "list", None], ["dep", "list", None], ["dep", "tree", None], ["comments", "list", None], ["graph", None],
+         ["epic", "status"], ["lint"], ["query", "list"], ["gate", "list", None], ["capacity", "exemptions"], ["changelog"], ["sync", "--status"]]
+
+
 def command(rng, ids, labels):
-    """A command that writes, mostly to issues that are there."""
+    """A command that writes, mostly to issues that are there, or one that reads."""
     def one():
         return rng.choice(ids) if ids and rng.random() < 0.97 else "a-gone"
 
@@ -89,8 +99,13 @@ def command(rng, ids, labels):
         (3, lambda: ["comments", "add", one(), text()]),
         (1, lambda: ["epic", "close-eligible"]),
         (2, lambda: ["sync", "--flush-only", *rng.choice([[], [], ["--force"]])]),
-        (2, lambda: ["sync", "--import-only", *rng.choice([[], [], ["--force"]])]),
+        (3, lambda: ["sync", "--import-only", *rng.choice([[], [], ["--force"], ["--rebuild"], ["--rename-prefix"]])]),
+        (2, lambda: ["sync", "--merge", *rng.choice([[], [], ["--force"], ["--force-db"], ["--force-jsonl"]])]),
+        (1, lambda: ["gate", "report", one(), "--gate", rng.choice(["tests", "review"]), "--provider", "ci", "--status", rng.choice(["pass", "fail"])]),
+        (1, lambda: ["q", *text().split(), *rng.choice([[], ["--labels", rng.choice(labels)], ["--priority", "1"]])]),
         (1, lambda: ["capacity", "exempt", one(), *rng.choice([["--status", "blocked"], ["--group", "busy"]]), "--provider", "operator", "--reason", "why"]),
+        (1, lambda: ["query", "save", rng.choice("mn"), "--status", "open"]),
+        (6, lambda: [one() if word is None else word for word in rng.choice(READS)]),
     ]
     words = rng.choices([way for _, way in ways], [weight for weight, _ in ways])[0]()
     if words[0] != "sync":
@@ -122,10 +137,27 @@ def by_others(rng, text, now):
     return merge_check.written(sorted(known.values(), key=lambda row: row["id"]))
 
 
-def held(folder):
-    """The rows of every table. The mark of the schema names the cookie of the file that it is in, which may be any."""
+def last_event(folder):
+    """The highest number of an event, or 0."""
+    path = folder / ".beads/beads.db"
+    if not path.exists():
+        return 0
+    db = sqlite3.connect(path)
+    (number,) = db.execute("SELECT max(id) FROM events").fetchone()
+    db.close()
+    return number or 0
+
+
+def held(folder, in_any_order=()):
+    """The rows of every table. The mark of the schema names the cookie of the file that it is in, which may be any. Events whose number
+    lies in one of the ranges, each (before the first, the last), all get the number of its start."""
     found = merge_check.held(str(folder))
     path = folder / ".beads/beads.db"
+    for start, end in in_any_order:
+        loose = collections.Counter()
+        for row, count in found.get("events", {}).items():
+            loose[(start, *row[1:]) if start < row[0] <= end else row] += count
+        found["events"] = loose
     if path.exists() and "metadata" in found:
         db = sqlite3.connect(path)
         cookie = db.execute("PRAGMA schema_version").fetchone()[0]
@@ -170,9 +202,24 @@ def main():
         done = subprocess.run([*before, *words], cwd=folder, env=own, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
         return done.returncode, store_check.anywhere(str(folder), done.stdout), done.stderr
 
-    def text_of(folder):
-        path = folder / ".beads/issues.jsonl"
+    def text_of(folder, name="issues.jsonl"):
+        path = folder / ".beads" / name
         return store_check.anywhere(str(folder), path.read_bytes()) if path.exists() else None
+
+    def texts_of(folder):
+        return text_of(folder), text_of(folder, "beads.base.jsonl")
+
+    def is_brs_too(place, words, now, in_any_order, found):
+        """Whether br, given a `delete` again on what it had before, ever leaves this answer, file and tables: how many events it writes
+        depends on the order in which it takes the issues, too. It tries up to 40 times, in its own folder, whose path its issues hold."""
+        own = place / "br" / "t"
+        for _ in range(40):
+            shutil.rmtree(own)
+            shutil.copytree(place / "again" / "t", own)
+            answer = run("br", own, words, now)
+            if (answer[:2], texts_of(own), held(own, in_any_order)) == found:
+                return True
+        return False
 
     def one_run(number):
         rng, counts, said = random.Random(f"{seed}/{number}"), collections.Counter(), []
@@ -194,24 +241,43 @@ def main():
             shutil.copytree(start, folder)
         first = folders["br"]
         tick = rng.choice([0, 1.5])
+        in_any_order, later = [], 0
         for step in range(STEPS):
-            now = f"{NOW + 100 + step * tick:.1f}"
+            now = f"{NOW + 100 + step * tick + later / 1000:.3f}"
+            what = rng.random()
+            if what < 0.04:
+                for folder in folders.values():
+                    for path in (folder / ".beads").glob("beads.db*"):
+                        path.unlink()
+                in_any_order = []
+            elif what < 0.06:
+                for folder in folders.values():
+                    (folder / ".beads/issues.jsonl").unlink(missing_ok=True)
             if rng.random() < 0.15 and (first / ".beads/issues.jsonl").exists():
                 text = by_others(rng, (first / ".beads/issues.jsonl").read_text(encoding="utf-8"), now)
                 for folder in folders.values():
                     (folder / ".beads/issues.jsonl").write_text(text, encoding="utf-8")
             words = command(rng, ids, labels)
+            if words[0] == "sync" and ("--force" in words or "--rebuild" in words):
+                # br names the copy that it keeps of the old database by the time, and refuses a second one of that name
+                later += 1
+                now = f"{NOW + 100 + step * tick + later / 1000:.3f}"
             shown = f"{number}: step {step}: {' '.join(words)}"
-            before = held(folders["port"]), held(folders["mixed"])
+            before, last = [held(folders[name], in_any_order) for name in ("port", "mixed")], last_event(first)
+            if words[0] == "delete":
+                shutil.rmtree(place / "again", ignore_errors=True)
+                shutil.copytree(first, place / "again" / "t")
             theirs = run("br", first, words, now)
-            tables, text = held(first), text_of(first)
+            if words[0] == "delete" and last_event(first) > last:
+                in_any_order.append((last, last_event(first)))
+            tables, texts = held(first, in_any_order), texts_of(first)
             if alone:
                 print(shown, "->", theirs[0], theirs[2][:200].decode("utf-8", "replace").strip(), flush=True)
             is_over = False
             for (name, was) in zip(("port", "mixed"), before):
                 who = "port" if name == "port" else rng.choice(["br", "port"])
-                ours, left = run(who, folders[name], words, now), None
-                left, wrong = held(folders[name]), []
+                ours = run(who, folders[name], words, now)
+                left, wrong = held(folders[name], in_any_order), []
                 if alone and ours[2] != theirs[2]:
                     print(f"    {name} (by {who}) says on stderr: {ours[2][:400].decode('utf-8', 'replace').strip()}", flush=True)
                 if who == "port" and ours[0] == 7 and theirs[0] != 7 and left == was:
@@ -221,17 +287,17 @@ def main():
                     continue
                 if ours[:2] != theirs[:2]:
                     wrong.append(f"the answer ({theirs[0]}, {ours[0]})")
-                if text_of(folders[name]) != text:
-                    wrong.append("issues.jsonl")
+                own_texts = texts_of(folders[name])
+                wrong += [file for file, one, other in zip(("issues.jsonl", "beads.base.jsonl"), texts, own_texts) if one != other]
                 apart = merge_check.tables_apart(tables, left)
-                if apart and not wrong and left == was:
-                    counts[f"{name}: nothing to write, and br kept its import"] += 1
-                    is_over = is_over or bool(tick)
-                elif apart:
+                if apart:
                     wrong.append("tables " + ", ".join(apart))
-                if wrong:
+                if wrong and words[0] == "delete" and is_brs_too(place, words, now, in_any_order, (ours[:2], own_texts, left)):
+                    counts[f"{name}: equal to another run of br"] += 1
+                    is_over = True
+                elif wrong:
                     if alone:
-                        show(name, tables, left, text, text_of(folders[name]), theirs, ours)
+                        show(name, tables, left, texts[0], own_texts[0], theirs, ours)
                     counts[f"{name}: DIFFERENT"] += 1
                     said.append(f"{shown}: {name}{' (by ' + who + ')' if name == 'mixed' else ''}: {'; '.join(wrong)}")
                     is_over = True
