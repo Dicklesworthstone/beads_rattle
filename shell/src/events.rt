@@ -1,0 +1,1264 @@
+//! The history that `br` keeps in its database, and in no file: a row in `events` for each thing that a write does (`record_event`
+//! and `record_field_change` in `storage/sqlite.rs`). `br history` and `br audit` don't show it, and a rebuild from the file
+//! loses it, so what a write doesn't put there is gone.
+//!
+//! A command says here what it did, before it saves anything: `tell` finds it in what was asked for and in the issues before and
+//! after, for the commands of `lib.rt`, and the others call the function of their own. Each save of the process then puts the
+//! rows into the database that it writes (`put_into`), with the same numbers each time: a command may save twice, and the second
+//! time from what it had read at its start.
+//!
+//! An import adds no row, in `br` neither.
+
+use crate::dbmade::raw_status_arg;
+use crate::sqlwrite::{
+    db_current_timestamp, db_next_autoincrement, db_rows, db_set_rows, db_set_sequence, delete_hard_rows, put_last, row_key,
+    Database,
+};
+use crate::store::{date_shown, rows_of, text_of, Row, State, Value, ISSUE_ID, ISSUE_STATUS};
+use crate::syncrest::{parse_rich_jsonl_list, MergeDep, RichIssue};
+use crate::{bytes_of, host, setup, write, Asked, Command, Opened};
+use beads_rattle::fields::text_in;
+use beads_rattle::issues::is_among;
+use beads_rattle::record::parts_of_line;
+use beads_rattle::text::is_same;
+use beads_rattle::Change;
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::sync::Mutex;
+
+/// Who did it, as the harness says of itself (`EventAttribution`): `--agent-name`, `--harness` and `--model`, or the environment.
+#[derive(Clone, Drop)]
+struct By {
+    agent: Option<Vec<u8>>,
+    harness: Option<Vec<u8>>,
+    model: Option<Vec<u8>>,
+    /// `BR_SESSION`, which no event has, but `capacity_occupancy` does.
+    session: Option<Vec<u8>>,
+}
+
+/// One row, without its number.
+#[derive(Clone, Drop)]
+struct Event {
+    issue: Vec<u8>,
+    kind: &'static str,
+    actor: Vec<u8>,
+    old: Option<Vec<u8>>,
+    new: Option<Vec<u8>>,
+    comment: Option<Vec<u8>>,
+    at: Vec<u8>,
+    by: By,
+    /// A row that the same command takes out again: `delete --hard` tells of the links, and then purges all that is told of the
+    /// issue. Its number is used up.
+    is_gone: bool,
+}
+
+/// A close under a policy, for `close_metadata`: who did it, which the file doesn't have.
+#[derive(Clone, Drop)]
+struct Closed {
+    issue: Vec<u8>,
+    by: By,
+    reason: Option<Vec<u8>>,
+    at: Vec<u8>,
+}
+
+/// What this process did.
+#[derive(Drop)]
+struct Told {
+    /// Whether the command has said what it did, be it nothing.
+    is_said: bool,
+    /// The number of the first event, once a save gave it one.
+    first: u64,
+    /// In `br`'s order.
+    events: Vec<Event>,
+    closed: Vec<Closed>,
+    /// Issues that were opened again or deleted, whose close is no more.
+    opened: Vec<Vec<u8>>,
+    /// For each issue that came into a status, new ones too, the event that says who brought it there: `capacity_occupancy` keeps
+    /// it, and the scopes of `workflow.capacity` count by it (`record_capacity_occupancy_in_tx`).
+    moved: Vec<Event>,
+    /// Issues that `delete --hard` took out, of which nothing stays.
+    purged: Vec<Vec<u8>>,
+    /// Issues that the command changed, or whose links it did: their rows stay where they are, as with `br`'s UPDATE, and an
+    /// import's don't.
+    touched: Vec<Vec<u8>>,
+    /// The rows that came, in their order, each by what names it (`row_key`): an issue's labels and links are listed by it.
+    labels: Vec<Vec<u8>>,
+    links: Vec<Vec<u8>>,
+    /// `label rename`: the old name and the new one.
+    renamed: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+static TOLD: Mutex<Told> = Mutex::new(Told {
+    is_said: false,
+    first: 0,
+    events: Vec::new(),
+    closed: Vec::new(),
+    opened: Vec::new(),
+    moved: Vec::new(),
+    purged: Vec::new(),
+    touched: Vec::new(),
+    labels: Vec::new(),
+    links: Vec::new(),
+    renamed: None,
+});
+
+// ---- The rows of a save
+
+#[partial]
+fn value_of(text: &Option<Vec<u8>>) -> Value {
+    match text {
+        Some(text) => Value::Text(text.clone()),
+        None => Value::Null,
+    }
+}
+
+/// Puts the closes of this process into `close_metadata`, and takes out those that are no more.
+#[unconfined]
+#[partial]
+fn put_closes(db: &mut Database, told: &Told) {
+    let mut rows = db_rows(db, "close_metadata").to_vec();
+    rows.retain(|row| match text_of(&row.values, 0) {
+        Some(id) => !told.opened.iter().any(|one| is_same(one, id)),
+        None => true,
+    });
+    for one in told.closed.iter() {
+        let mut is_there = false;
+        let mut last = 0u64;
+        for row in rows.iter_mut() {
+            if last < row.number {
+                last = row.number;
+            }
+            if text_of(&row.values, 0) != Some(one.issue.as_slice()) {
+                continue;
+            }
+            // The file said that a policy was passed by, which of its gates, and why
+            is_there = true;
+            let named = [value_of(&one.by.agent), value_of(&one.by.harness), value_of(&one.by.model)];
+            for (at, value) in named.into_iter().enumerate() {
+                if let Some(slot) = row.values.get_mut(at.saturating_add(1)) {
+                    *slot = value;
+                }
+            }
+            if let Some(slot) = row.values.get_mut(7) {
+                *slot = Value::Text(one.at.clone());
+            }
+        }
+        if !is_there {
+            rows.push(Row {
+                number: last.saturating_add(1),
+                values: vec![
+                    Value::Text(one.issue.clone()),
+                    value_of(&one.by.agent),
+                    value_of(&one.by.harness),
+                    value_of(&one.by.model),
+                    Value::Number(0),
+                    value_of(&one.reason),
+                    Value::Text(b"[]".to_vec()),
+                    Value::Text(one.at.clone()),
+                ],
+            });
+        }
+    }
+    db_set_rows(db, "close_metadata", rows);
+}
+
+/// Puts into `capacity_occupancy` who brought each issue to where it is, instead of who did before.
+#[unconfined]
+#[partial]
+fn put_moved(db: &mut Database, told: &Told) {
+    let mut rows = db_rows(db, "capacity_occupancy").to_vec();
+    for one in told.moved.iter() {
+        rows.retain(|row| text_of(&row.values, 0) != Some(one.issue.as_slice()));
+        let last = rows.iter().map(|row| row.number).max().unwrap_or(0);
+        let actor = trimmed_text(&one.actor);
+        rows.push(Row {
+            number: last.saturating_add(1),
+            values: vec![
+                Value::Text(one.issue.clone()),
+                if actor.is_empty() { Value::Null } else { Value::Text(actor) },
+                value_of(&one.by.agent),
+                value_of(&one.by.harness),
+                value_of(&one.by.session),
+                Value::Text(one.at.clone()),
+            ],
+        });
+    }
+    db_set_rows(db, "capacity_occupancy", rows);
+}
+
+/// Puts what the command did into a database that is about to be written, unless an earlier save of this process did.
+#[unconfined]
+#[partial]
+pub(crate) fn put_into(db: &mut Database) {
+    let mut told = host::taken(&TOLD);
+    if !told.purged.is_empty() {
+        delete_hard_rows(db, &told.purged);
+    }
+    put_last(db, "labels", 2, &told.labels);
+    put_last(db, "dependencies", 3, &told.links);
+    if !told.closed.is_empty() || !told.opened.is_empty() {
+        put_closes(db, &told);
+    }
+    if !told.moved.is_empty() {
+        put_moved(db, &told);
+    }
+    if told.events.is_empty() {
+        return;
+    }
+    if told.first == 0 {
+        told.first = db_next_autoincrement(db, "events");
+    }
+    let mut rows = db_rows(db, "events").to_vec();
+    let mut known: HashSet<u64> = HashSet::new();
+    for row in rows.iter() {
+        if told.first <= row.number {
+            known.insert(row.number);
+        }
+    }
+    let mut number = told.first;
+    for one in told.events.iter() {
+        if !one.is_gone && !known.contains(&number) {
+            rows.push(Row {
+                number,
+                values: vec![
+                    Value::Null,
+                    Value::Text(one.issue.clone()),
+                    Value::Text(one.kind.as_bytes().to_vec()),
+                    Value::Text(one.actor.clone()),
+                    value_of(&one.old),
+                    value_of(&one.new),
+                    value_of(&one.comment),
+                    Value::Text(one.at.clone()),
+                    value_of(&one.by.agent),
+                    value_of(&one.by.harness),
+                    value_of(&one.by.model),
+                ],
+            });
+        }
+        number = number.saturating_add(1);
+    }
+    db_set_rows(db, "events", rows);
+    db_set_sequence(db, b"events", number.saturating_sub(1));
+}
+
+// ---- Who, when, and the issues
+
+/// Blank is as nothing.
+#[unconfined]
+#[partial]
+fn said_of(given: &Option<Vec<u8>>, name: &str) -> Option<Vec<u8>> {
+    let text = match given {
+        Some(text) => text.clone(),
+        None => env::var(name).ok()?.into_bytes(),
+    };
+    let text = String::from_utf8_lossy(&text).trim().as_bytes().to_vec();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// For the commands that have the three options.
+#[unconfined]
+#[partial]
+fn by_of(it: &Asked) -> By {
+    By {
+        agent: said_of(&it.agent, "BR_AGENT_NAME"),
+        harness: said_of(&it.harness, "BR_HARNESS"),
+        model: said_of(&it.model, "BR_MODEL"),
+        session: said_of(&None, "BR_SESSION"),
+    }
+}
+
+#[partial]
+fn by_nobody() -> By {
+    By { agent: None, harness: None, model: None, session: None }
+}
+
+/// The events of one command, as they come together.
+#[derive(Drop)]
+struct Telling {
+    actor: Vec<u8>,
+    at: Vec<u8>,
+    by: By,
+    events: Vec<Event>,
+    labels: Vec<Vec<u8>>,
+    links: Vec<Vec<u8>>,
+}
+
+#[unconfined]
+#[partial]
+fn telling(actor: &[u8], at: write::Moment, by: By) -> Telling {
+    Telling {
+        actor: actor.to_vec(),
+        at: write::stamp_of(at).unwrap_or_default(),
+        by,
+        events: Vec::new(),
+        labels: Vec::new(),
+        links: Vec::new(),
+    }
+}
+
+#[partial]
+fn push(all: &mut Telling, issue: &[u8], kind: &'static str, comment: Option<Vec<u8>>) {
+    push_change(all, issue, kind, None, None, comment);
+}
+
+#[partial]
+fn push_change(
+    all: &mut Telling,
+    issue: &[u8],
+    kind: &'static str,
+    old: Option<Vec<u8>>,
+    new: Option<Vec<u8>>,
+    comment: Option<Vec<u8>>,
+) {
+    let one = Event {
+        issue: issue.to_vec(),
+        kind,
+        actor: all.actor.clone(),
+        old,
+        new,
+        comment,
+        at: all.at.clone(),
+        by: all.by.clone(),
+        is_gone: false,
+    };
+    all.events.push(one);
+}
+
+#[unconfined]
+#[partial]
+fn keep(all: Telling) {
+    let mut told = host::taken(&TOLD);
+    told.is_said = true;
+    for one in all.events.iter() {
+        if one.kind == "reopened" || one.kind == "deleted" {
+            told.opened.push(one.issue.clone());
+        }
+        if one.kind == "status_changed" || one.kind == "created" {
+            told.moved.push(one.clone());
+        }
+        told.touched.push(one.issue.clone());
+        told.events.push(one.clone());
+    }
+    told.labels.extend(all.labels.iter().cloned());
+    told.links.extend(all.links.iter().cloned());
+}
+
+/// Says that the command changed these issues, be it in a way that no event tells of.
+#[unconfined]
+#[partial]
+fn touch(ids: &[Vec<u8>]) {
+    let mut told = host::taken(&TOLD);
+    for id in ids.iter() {
+        told.touched.push(id.clone());
+    }
+}
+
+/// What a database that is made from the file again has to know beside the file.
+#[derive(Drop)]
+pub(crate) struct Changed {
+    /// The issues that the command of this process changed.
+    pub(crate) touched: HashSet<Vec<u8>>,
+    /// Those of them that it deleted.
+    pub(crate) deleted: HashSet<Vec<u8>>,
+    /// A label that got another name, and that name.
+    pub(crate) renamed: Option<(Vec<u8>, Vec<u8>)>,
+    /// Issues that the file hasn't and the database keeps: a link to one of them stays.
+    pub(crate) staying: HashSet<Vec<u8>>,
+}
+
+pub(crate) fn no_change() -> Changed {
+    Changed { touched: HashSet::new(), deleted: HashSet::new(), renamed: None, staying: HashSet::new() }
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn changed() -> Changed {
+    let told = host::taken(&TOLD);
+    let mut all = no_change();
+    for id in told.touched.iter() {
+        all.touched.insert(id.clone());
+    }
+    for one in told.moved.iter() {
+        if one.kind == "deleted" {
+            all.deleted.insert(one.issue.clone());
+        }
+    }
+    all.renamed = told.renamed.clone();
+    all
+}
+
+#[unconfined]
+#[partial]
+fn is_said() -> bool {
+    host::taken(&TOLD).is_said
+}
+
+#[partial]
+fn joined(parts: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for part in parts.iter() {
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+/// The id of a line, most often without a look at the rest of it.
+#[unconfined]
+#[partial]
+pub(crate) fn id_of(line: &[u8]) -> Vec<u8> {
+    if let Some(rest) = line.strip_prefix(b"{\"id\":\"") {
+        if let Some(end) = rest.iter().position(|byte| *byte == 34 || *byte == 92) {
+            if let (Some(34), Some(id)) = (rest.get(end), rest.get(..end)) {
+                return id.to_vec();
+            }
+        }
+    }
+    text_in(b"id", &parts_of_line(line)).to_vec()
+}
+
+/// The issues of `text` with these ids, and their links as the database has them: each kind by its name there, and none to an issue
+/// that isn't in the file, which the import leaves out. One that can't be read is left out: what isn't known can't be told.
+#[unconfined]
+#[partial]
+fn issues_in(text: &[u8], ids: &[Vec<u8>]) -> HashMap<Vec<u8>, RichIssue> {
+    let mut wanted: HashSet<Vec<u8>> = HashSet::new();
+    for id in ids.iter() {
+        wanted.insert(id.clone());
+    }
+    let mut found: Vec<RichIssue> = Vec::new();
+    let mut known: HashSet<Vec<u8>> = HashSet::new();
+    for raw in text.split(|byte| *byte == 10) {
+        let line = write::trimmed(raw);
+        if line.is_empty() {
+            continue;
+        }
+        let id = id_of(line);
+        if wanted.contains(&id) {
+            if let Some((list, _)) = parse_rich_jsonl_list(line, true, false, true) {
+                found.extend(list);
+            }
+        }
+        known.insert(id);
+    }
+    let mut out: HashMap<Vec<u8>, RichIssue> = HashMap::new();
+    for mut one in found.into_iter() {
+        one.dependencies.retain(|link| {
+            known.contains(&link.depends_on_id) || beads_rattle::text::starts(b"external:", &link.depends_on_id)
+        });
+        for link in one.dependencies.iter_mut() {
+            link.dep_type = beads_rattle::issues::kind_shown(beads_rattle::edgetext::uni_lower(&link.dep_type));
+        }
+        out.insert(one.id.clone(), one);
+    }
+    out
+}
+
+/// `issues_in` for the issues before the command, with what only the database says of them: the order of their labels, and a status
+/// such as `done`, which the file's reading makes `closed`.
+#[unconfined]
+#[partial]
+fn issues_before(state: Option<&State>, text: &[u8], ids: &[Vec<u8>]) -> HashMap<Vec<u8>, RichIssue> {
+    let mut found = issues_in(text, ids);
+    let Some(state) = state else {
+        return found;
+    };
+    for row in rows_of(b"issues", &state.tables).unwrap_or(&[]).iter() {
+        let (Some(id), Some(status), Some(updated)) =
+            (text_of(&row.values, ISSUE_ID), text_of(&row.values, ISSUE_STATUS), text_of(&row.values, 15))
+        else {
+            continue;
+        };
+        if let Some(one) = found.get_mut(id) {
+            let is_dated = match date_shown(updated) {
+                Some(shown) => is_same(&shown, &one.updated_at.shown),
+                None => false,
+            };
+            if is_dated && is_same(&one.status, b"closed") && !is_over(status) {
+                one.status = status.to_vec();
+            }
+        }
+    }
+    let mut stored: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
+    for row in rows_of(b"labels", &state.tables).unwrap_or(&[]).iter() {
+        if let (Some(id), Some(label)) = (text_of(&row.values, 0), text_of(&row.values, 1)) {
+            if found.contains_key(id) {
+                stored.entry(id.to_vec()).or_insert_with(Vec::new).push(label.to_vec());
+            }
+        }
+    }
+    for (id, one) in found.iter_mut() {
+        let Some(order) = stored.get(id) else {
+            continue;
+        };
+        let mut labels: Vec<Vec<u8>> = Vec::new();
+        for label in order.iter().chain(one.labels.iter()) {
+            if is_among(label, &one.labels) && !is_among(label, &labels) {
+                labels.push(label.clone());
+            }
+        }
+        one.labels = labels;
+    }
+    found
+}
+
+/// The ids that are meant, each once, in the order in which they were given.
+#[unconfined]
+#[partial]
+fn resolved(given: &[Vec<u8>], opened: &Opened, text: &[u8]) -> Vec<Vec<u8>> {
+    let mut ids: Vec<Vec<u8>> = Vec::new();
+    for id in crate::meant_ids(opened, given, text).into_iter() {
+        if !is_among(&id, &ids) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+// ---- One issue's change (`update_issue_in_tx`)
+
+#[partial]
+fn is_over(status: &[u8]) -> bool {
+    is_same(status, b"closed") || is_same(status, b"tombstone")
+}
+
+/// What a command asked for beyond the fields that changed.
+#[derive(Drop)]
+struct Wish<'a> {
+    /// `--transition-comment`, which counts where the status changes.
+    comment: Option<Vec<u8>>,
+    /// What `close` says of why.
+    reason: Option<Vec<u8>>,
+    /// `--bypass-reason`, with `--bypass-policy`.
+    bypass: Option<Vec<u8>>,
+    /// The options of `update`.
+    change: Option<&'a Change>,
+}
+
+#[partial]
+fn plain_wish<'a>(comment: Option<Vec<u8>>, reason: Option<Vec<u8>>) -> Wish<'a> {
+    Wish { comment, reason, bypass: None, change: None }
+}
+
+#[partial]
+fn trimmed_text(text: &[u8]) -> Vec<u8> {
+    beads_rattle::tasks::trimmed(text)
+}
+
+#[unconfined]
+#[partial]
+fn push_moved(all: &mut Telling, wish: &Wish, old: &RichIssue, new: &RichIssue) {
+    let id = new.id.as_slice();
+    if let Some(change) = wish.change {
+        if change.texts.iter().any(|named| is_same(&named.key, b"title")) {
+            push_change(all, id, "updated", Some(old.title.clone()), Some(new.title.clone()), Some(b"Title changed".to_vec()));
+        }
+    }
+    // `--status done` is no `closed`, and `--claim` goes before it
+    let status = match wish.change {
+        Some(change) if !change.claim => raw_status_arg(&change.status).unwrap_or_else(|| new.status.clone()),
+        _ => new.status.clone(),
+    };
+    if !is_same(&old.status, &status) {
+        push_change(all, id, "status_changed", Some(old.status.clone()), Some(status.clone()), None);
+        if let Some(comment) = &wish.comment {
+            push(all, id, "commented", Some(trimmed_text(comment)));
+        }
+        if let Some(reason) = &wish.bypass {
+            push(all, id, "workflow_policy_bypassed", Some(trimmed_text(reason)));
+        }
+        if is_same(&status, b"closed") {
+            if !is_over(&old.status) {
+                push(all, id, "closed", wish.reason.clone());
+            }
+        } else if is_same(&status, b"tombstone") {
+            if !is_over(&old.status) {
+                push(all, id, "deleted", wish.reason.clone());
+            }
+        } else if is_over(&old.status) {
+            push(all, id, "reopened", None);
+        }
+    }
+    if old.priority != new.priority {
+        let (was, is) = (old.priority.to_string().into_bytes(), new.priority.to_string().into_bytes());
+        push_change(all, id, "priority_changed", Some(was), Some(is), None);
+    }
+    let (was, is) = (filled(&old.assignee), filled(&new.assignee));
+    if was != is {
+        push_change(all, id, "assignee_changed", was, is, None);
+    }
+    if let Some(change) = wish.change {
+        let is_written = !all.events.is_empty()
+            || !change.labels_out.is_empty()
+            || change.texts.iter().any(|named| !is_same(&named.key, b"parent"))
+            || !change.added.is_empty()
+            || !change.ticked.is_empty()
+            || !change.unticked.is_empty()
+            || !change.more.is_empty();
+        push_labels(all, change, id, &old.labels, is_written);
+    }
+}
+
+/// `br` reads no text from the database as nothing.
+#[partial]
+fn filled(text: &Option<Vec<u8>>) -> Option<Vec<u8>> {
+    match text {
+        Some(text) if !text.is_empty() => Some(text.clone()),
+        _ => None,
+    }
+}
+
+// ---- Labels
+
+#[partial]
+fn push_label_in(all: &mut Telling, id: &[u8], label: &[u8]) {
+    all.labels.push(row_key(&[id, label]));
+    push(all, id, "label_added", Some(joined(&[b"Added label ", label])));
+}
+
+#[partial]
+fn push_label_out(all: &mut Telling, id: &[u8], label: &[u8]) {
+    push(all, id, "label_removed", Some(joined(&[b"Removed label ", label])));
+}
+
+/// The labels between commas, each once and without blanks around it, as `br` takes them.
+#[partial]
+fn labels_between_commas(given: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for text in given.iter() {
+        for piece in text.split(|byte| *byte == 44) {
+            let label = trimmed_text(piece);
+            if !label.is_empty() && !is_among(&label, &out) {
+                out.push(label);
+            }
+        }
+    }
+    out
+}
+
+#[partial]
+fn listed(labels: &[Vec<u8>]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for label in labels.iter() {
+        if !out.is_empty() {
+            out.extend_from_slice(b", ");
+        }
+        out.extend_from_slice(label);
+    }
+    out
+}
+
+/// `apply_label_update_in_tx`: those to add, those to remove, and then the new list, if one is given.
+#[unconfined]
+#[partial]
+fn push_labels(all: &mut Telling, change: &Change, id: &[u8], before: &[Vec<u8>], is_written: bool) {
+    let mut labels: Vec<Vec<u8>> = before.to_vec();
+    let mut is_sorted = is_written;
+    for label in change.labels_in.iter() {
+        if !is_among(label, &labels) {
+            labels.push(label.clone());
+            push_label_in(all, id, label);
+            is_sorted = true;
+        }
+    }
+    for label in change.labels_out.iter() {
+        if is_among(label, &labels) {
+            labels.retain(|one| !is_same(one, label));
+            push_label_out(all, id, label);
+        }
+    }
+    let Some(given) = &change.labels_set else {
+        return;
+    };
+    // `br` reads them in the order of the rows, but once it has written in the same transaction it finds them by the key
+    if is_sorted {
+        labels.sort_unstable();
+    }
+    let asked = labels_between_commas(&[given.clone()]);
+    let mut gone: Vec<Vec<u8>> = Vec::new();
+    for label in labels.iter() {
+        if !is_among(label, &asked) {
+            gone.push(label.clone());
+        }
+    }
+    let mut fresh: Vec<Vec<u8>> = Vec::new();
+    for label in asked.iter() {
+        if !is_among(label, &labels) {
+            fresh.push(label.clone());
+        }
+    }
+    let mut said: Vec<Vec<u8>> = Vec::new();
+    if !gone.is_empty() {
+        said.push(joined(&[b"removed: ", &listed(&gone)]));
+    }
+    if !fresh.is_empty() {
+        said.push(joined(&[b"added: ", &listed(&fresh)]));
+    }
+    if let Some(first) = said.first() {
+        // `br` takes all of them out, and puts the list in (`set_labels_in_tx`)
+        for label in asked.iter() {
+            all.labels.push(row_key(&[id, label]));
+        }
+        let mut comment = joined(&[b"Labels ", first]);
+        if let Some(second) = said.get(1) {
+            comment.extend_from_slice(b"; ");
+            comment.extend_from_slice(second);
+        }
+        push(all, id, "updated", Some(comment));
+    }
+}
+
+/// Whether `update` only adds labels, or only removes some: `br` then goes label by label, and not issue by issue, and doesn't say
+/// who did it (`can_use_bulk_label_only_route`).
+#[partial]
+fn is_labels_alone(it: &Asked) -> bool {
+    let change = &it.change;
+    change.labels_in.is_empty() != change.labels_out.is_empty()
+        && change.labels_set.is_none()
+        && change.texts.is_empty()
+        && change.status.is_none()
+        && change.level.is_none()
+        && change.added.is_empty()
+        && change.ticked.is_empty()
+        && change.unticked.is_empty()
+        && change.more.is_empty()
+        && !change.claim
+        && it.agent_context.is_none()
+        && it.file.is_none()
+}
+
+/// `label add` and `label remove`: one for each label that an issue gets or loses.
+#[unconfined]
+#[partial]
+pub(crate) fn tell_labels(it: &Asked, opened: &Opened, is_add: bool, pairs: &[(Vec<u8>, Vec<u8>)]) {
+    if it.no_db {
+        return;
+    }
+    let mut all = telling(&write::actor_of(bytes_of(&opened.actor)), opened.at, by_nobody());
+    for (id, label) in pairs.iter() {
+        if is_add {
+            push_label_in(&mut all, id, label);
+        } else {
+            push_label_out(&mut all, id, label);
+        }
+    }
+    keep(all);
+}
+
+/// `label rename`: one for each issue that had the old label.
+#[unconfined]
+#[partial]
+pub(crate) fn tell_renamed(it: &Asked, opened: &Opened, old: &[u8], new: &[u8]) {
+    if it.no_db || is_same(old, new) {
+        return;
+    }
+    let mut all = telling(&write::actor_of(bytes_of(&opened.actor)), opened.at, by_nobody());
+    if let Ok(issues) = beads_rattle::fast::read(&opened.text) {
+        for one in issues.iter() {
+            if !is_same(&one.status, b"tombstone") && is_among(old, &one.labels) {
+                push(&mut all, &one.id, "label_removed", Some(joined(&[b"Renamed label ", old, b" to ", new])));
+            }
+        }
+    }
+    keep(all);
+    host::taken(&TOLD).renamed = Some((old.to_vec(), new.to_vec()));
+}
+
+// ---- Links
+
+#[partial]
+fn link_said(verb: &[u8], target: &[u8], kind: &[u8]) -> Option<Vec<u8>> {
+    Some(joined(&[verb, target, b" (", kind, b")"]))
+}
+
+#[partial]
+fn push_link_in(all: &mut Telling, id: &[u8], target: &[u8], kind: &[u8]) {
+    all.links.push(row_key(&[id, target, kind]));
+    push(all, id, "dependency_added", link_said(b"Added dependency on ", target, kind));
+}
+
+#[partial]
+fn has_link(link: &MergeDep, links: &[MergeDep]) -> bool {
+    links.iter().any(|one| is_same(&one.depends_on_id, &link.depends_on_id) && is_same(&one.dep_type, &link.dep_type))
+}
+
+#[unconfined]
+#[partial]
+fn push_links(all: &mut Telling, old: &RichIssue, new: &RichIssue) {
+    for link in old.dependencies.iter() {
+        if !has_link(link, &new.dependencies) {
+            push(all, &new.id, "dependency_removed", link_said(b"Removed dependency on ", &link.depends_on_id, &link.dep_type));
+        }
+    }
+    for link in new.dependencies.iter() {
+        if !has_link(link, &old.dependencies) {
+            push_link_in(all, &new.id, &link.depends_on_id, &link.dep_type);
+        }
+    }
+}
+
+#[partial]
+fn parents(issue: &RichIssue) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for link in issue.dependencies.iter() {
+        if is_same(&link.dep_type, b"parent-child") {
+            out.push(link.depends_on_id.clone());
+        }
+    }
+    out
+}
+
+/// `update --parent` (`set_parent_with_options`).
+#[unconfined]
+#[partial]
+fn push_parent(all: &mut Telling, old: &RichIssue, new: &RichIssue) {
+    let (was, is) = (parents(old), parents(new));
+    if was == is {
+        return;
+    }
+    match is.first() {
+        Some(parent) => {
+            all.links.push(row_key(&[&new.id, parent, b"parent-child"]));
+            push(all, &new.id, "dependency_added", Some(joined(&[b"Set parent to ", parent])));
+        }
+        None => push(all, &new.id, "dependency_removed", Some(b"Removed parent".to_vec())),
+    }
+}
+
+/// `dep import`, with the links in the order of the file that is imported.
+#[unconfined]
+#[partial]
+pub(crate) fn tell_links(it: &Asked, opened: &Opened, links: &[(Vec<u8>, Vec<u8>, Vec<u8>)]) {
+    if it.no_db {
+        return;
+    }
+    let mut all = telling(&write::actor_of(bytes_of(&opened.actor)), opened.at, by_nobody());
+    for (id, target, kind) in links.iter() {
+        push_link_in(&mut all, id, target, kind);
+    }
+    keep(all);
+}
+
+// ---- New issues (`create_issue`)
+
+/// `labels` and `links` say in which order they were asked for. What an issue has beyond them comes after.
+#[unconfined]
+#[partial]
+fn push_made(all: &mut Telling, made: &RichIssue, labels: &[Vec<u8>], links: &[(Vec<u8>, Vec<u8>)]) {
+    let id = made.id.as_slice();
+    let mut ordered: Vec<Vec<u8>> = Vec::new();
+    for label in labels.iter() {
+        if is_among(label, &made.labels) && !is_among(label, &ordered) {
+            ordered.push(label.clone());
+        }
+    }
+    for label in made.labels.iter() {
+        if !is_among(label, &ordered) {
+            ordered.push(label.clone());
+        }
+    }
+    for label in ordered.iter() {
+        push_label_in(all, id, label);
+    }
+    let mut done: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for (target, kind) in links.iter() {
+        let is_there = made.dependencies.iter().any(|one| is_same(&one.depends_on_id, target) && is_same(&one.dep_type, kind));
+        if is_there && !done.iter().any(|(to, of)| is_same(to, target) && is_same(of, kind)) {
+            done.push((target.clone(), kind.clone()));
+        }
+    }
+    for link in made.dependencies.iter() {
+        if !done.iter().any(|(to, of)| is_same(to, &link.depends_on_id) && is_same(of, &link.dep_type)) {
+            done.push((link.depends_on_id.clone(), link.dep_type.clone()));
+        }
+    }
+    for (target, kind) in done.iter() {
+        push_link_in(all, id, target, kind);
+    }
+    for comment in made.comments.iter() {
+        push(all, id, "commented", Some(comment.text.clone()));
+    }
+    push(all, id, "created", Some(joined(&[b"Created issue: ", &made.title])));
+}
+
+/// `create` and `q`: `text` has the new issue, on a line of its own.
+#[unconfined]
+#[partial]
+pub(crate) fn tell_made(it: &Asked, opened: &Opened, text: &[u8], id: &[u8], labels: &[Vec<u8>], links: &[(Vec<u8>, Vec<u8>)]) {
+    if it.no_db {
+        return;
+    }
+    // `q` has no word for who did it
+    let by = if it.command == Some(Command::Create) { by_of(it) } else { by_nobody() };
+    let mut all = telling(&write::actor_of(bytes_of(&opened.actor)), opened.at, by);
+    let ids = vec![id.to_vec()];
+    if let Some(made) = issues_in(text, &ids).get(id) {
+        push_made(&mut all, made, &labels_between_commas(labels), links);
+    }
+    keep(all);
+}
+
+/// `create --file`: each issue, with who did it, and then the links between them, without (`create.rs` 975-1420).
+#[unconfined]
+#[partial]
+pub(crate) fn tell_imported(
+    it: &Asked,
+    opened: &Opened,
+    text: &[u8],
+    made: &[(Vec<u8>, Vec<Vec<u8>>)],
+    links: &[(Vec<u8>, Vec<u8>, Vec<u8>)],
+) {
+    if it.no_db {
+        return;
+    }
+    let mut ids: Vec<Vec<u8>> = Vec::new();
+    for (id, _) in made.iter() {
+        ids.push(id.clone());
+    }
+    let issues = issues_in(text, &ids);
+    let mut all = telling(&write::actor_of(bytes_of(&opened.actor)), opened.at, by_of(it));
+    for (id, labels) in made.iter() {
+        let Some(issue) = issues.get(id) else {
+            continue;
+        };
+        // A link of the second step isn't there yet as the issue is made
+        let mut whole = issue.clone();
+        whole.dependencies.retain(|one| {
+            !links.iter().any(|(from, to, kind)| {
+                is_same(from, id) && is_same(to, &one.depends_on_id) && is_same(kind, &one.dep_type)
+            })
+        });
+        push_made(&mut all, &whole, &labels_between_commas(labels), &[]);
+    }
+    all.by = by_nobody();
+    let mut done: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
+    for (from, to, kind) in links.iter() {
+        let is_there = match issues.get(from) {
+            Some(issue) => {
+                issue.dependencies.iter().any(|one| is_same(&one.depends_on_id, to) && is_same(&one.dep_type, kind))
+            }
+            None => false,
+        };
+        if is_there && !done.iter().any(|(a, b, c)| is_same(a, from) && is_same(b, to) && is_same(c, kind)) {
+            push_link_in(&mut all, from, to, kind);
+            done.push((from.clone(), to.clone(), kind.clone()));
+        }
+    }
+    keep(all);
+}
+
+// ---- Those that go
+
+/// `delete`: first the links of all of them, on either side, and then each issue.
+#[unconfined]
+#[partial]
+pub(crate) fn tell_deleted(it: &Asked, opened: &Opened, ids: &[Vec<u8>], reason: &[u8], is_hard: bool) {
+    if it.no_db {
+        return;
+    }
+    let mut all = telling(&write::actor_of(bytes_of(&opened.actor)), opened.at, by_nobody());
+    let issues = match beads_rattle::fast::read(&opened.text) {
+        Ok(issues) => issues,
+        Err(_) => Vec::new(),
+    };
+    let mut counts: HashMap<Vec<u8>, u64> = HashMap::new();
+    let mut gone: HashSet<Vec<u8>> = HashSet::new();
+    let mut losing: Vec<Vec<u8>> = Vec::new();
+    // A link between two of them goes with the first
+    let mut order: HashMap<Vec<u8>, usize> = HashMap::new();
+    for id in ids.iter() {
+        let next = order.len();
+        order.entry(id.clone()).or_insert(next);
+    }
+    for one in issues.iter() {
+        if is_over(&one.status) {
+            gone.insert(one.id.clone());
+        }
+        for link in one.bonds.iter() {
+            let from = order.get(&one.id).copied();
+            let to = order.get(&link.target).copied();
+            let owner = match (from, to) {
+                (Some(from), Some(to)) => {
+                    if to < from {
+                        &link.target
+                    } else {
+                        &one.id
+                    }
+                }
+                (Some(_), None) => &one.id,
+                (None, Some(_)) => &link.target,
+                (None, None) => continue,
+            };
+            let count = counts.entry(owner.clone()).or_insert(0);
+            *count = count.saturating_add(1);
+            if from.is_none() {
+                losing.push(one.id.clone());
+            }
+        }
+    }
+    touch(ids);
+    touch(&losing);
+    for id in ids.iter() {
+        if let Some(count) = counts.get(id) {
+            let said = format!("Removed {count} dependency links").into_bytes();
+            push(&mut all, id, "dependency_removed", Some(said));
+        }
+    }
+    if is_hard {
+        for one in all.events.iter_mut() {
+            one.is_gone = true;
+        }
+    } else {
+        for id in ids.iter() {
+            if !gone.contains(id) {
+                push(&mut all, id, "deleted", Some(joined(&[b"Deleted issue: ", reason])));
+            }
+        }
+    }
+    // One that was closed gets no event, but whoever deleted it is the one who brought it there
+    let mut moved = telling(&all.actor, opened.at, by_nobody());
+    if !is_hard {
+        for id in ids.iter() {
+            push(&mut moved, id, "deleted", None);
+        }
+    }
+    keep(all);
+    let mut told = host::taken(&TOLD);
+    for one in moved.events.iter() {
+        told.opened.push(one.issue.clone());
+        told.moved.push(one.clone());
+    }
+}
+
+/// `sync --merge`: the issues that it deletes, but for those that were closed, and then its notes
+/// (`apply_sync_merge_atomically`). It doesn't say who brought an issue into its status.
+#[unconfined]
+#[partial]
+pub(crate) fn tell_merged(actor: &[u8], at: write::Moment, deleted: &[Vec<u8>], notes: &[beads_rattle::Named]) {
+    let mut all = telling(actor, at, by_nobody());
+    for id in deleted.iter() {
+        push(&mut all, id, "deleted", Some(b"Deleted issue: merge deletion".to_vec()));
+    }
+    for note in notes.iter() {
+        push(&mut all, &note.key, "commented", Some(note.text.clone()));
+    }
+    keep(all);
+}
+
+/// A date of `update --due` or `defer --until` that `br` stores and can't read again: it fails after its write, whose events stay.
+#[unconfined]
+#[partial]
+pub(crate) fn tell_out_of_range(opened: &Opened, ids: &[Vec<u8>], is_defer: bool) {
+    let mut all = telling(&write::actor_of(bytes_of(&opened.actor)), opened.at, by_nobody());
+    if is_defer {
+        let before = issues_before(opened.locks.state.as_ref(), &opened.text, ids);
+        for id in ids.iter() {
+            if let Some(was) = before.get(id) {
+                push_change(&mut all, id, "status_changed", Some(was.status.clone()), Some(b"deferred".to_vec()), None);
+            }
+        }
+    }
+    keep(all);
+}
+
+/// `delete --hard`: nothing stays of these in any table (`purge_issue`).
+#[unconfined]
+#[partial]
+pub(crate) fn tell_purged(it: &Asked, ids: &[Vec<u8>]) {
+    if it.no_db {
+        return;
+    }
+    let mut told = host::taken(&TOLD);
+    for id in ids.iter() {
+        told.purged.push(id.clone());
+    }
+}
+
+// ---- The commands
+
+/// `defer` and `undefer`.
+#[unconfined]
+#[partial]
+pub(crate) fn tell_moved(it: &Asked, opened: &Opened, new: &[u8], ids: &[Vec<u8>], comment: &Option<Vec<u8>>) {
+    if it.no_db {
+        return;
+    }
+    let actor = write::actor_of(bytes_of(&opened.actor));
+    let mut all = telling(&actor, opened.at, by_of(it));
+    push_all_moved(&mut all, &plain_wish(comment.clone(), None), opened, ids, &opened.text, new);
+    keep(all);
+    touch(ids);
+}
+
+/// `epic close-eligible`, which doesn't say who did it.
+#[unconfined]
+#[partial]
+pub(crate) fn tell_epics(actor: &[u8], at: write::Moment, old: &[u8], new: &[u8], ids: &[Vec<u8>], comment: &Option<Vec<u8>>) {
+    let mut all = telling(actor, at, by_nobody());
+    let after = issues_in(new, ids);
+    let before = issues_in(old, ids);
+    for id in ids.iter() {
+        if let (Some(was), Some(is)) = (before.get(id), after.get(id)) {
+            push_moved(&mut all, &plain_wish(comment.clone(), is.close_reason.clone()), was, is);
+        }
+    }
+    keep(all);
+}
+
+#[unconfined]
+#[partial]
+fn push_all_moved(all: &mut Telling, wish: &Wish, opened: &Opened, ids: &[Vec<u8>], old: &[u8], new: &[u8]) {
+    let (before, after) = (issues_before(opened.locks.state.as_ref(), old, ids), issues_in(new, ids));
+    for id in ids.iter() {
+        if let (Some(was), Some(is)) = (before.get(id), after.get(id)) {
+            push_moved(all, wish, was, is);
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn push_updated(all: &mut Telling, it: &Asked, opened: &Opened, old: &[u8], new: &[u8]) {
+    let ids = resolved(&it.ids, opened, old);
+    let (before, after) = (issues_before(opened.locks.state.as_ref(), old, &ids), issues_in(new, &ids));
+    if is_labels_alone(it) {
+        all.by = by_nobody();
+        let is_add = !it.change.labels_in.is_empty();
+        let labels = if is_add { &it.change.labels_in } else { &it.change.labels_out };
+        let mut done: Vec<Vec<u8>> = Vec::new();
+        for label in labels.iter() {
+            if is_among(label, &done) {
+                continue;
+            }
+            done.push(label.clone());
+            for id in ids.iter() {
+                let (Some(was), Some(is)) = (before.get(id), after.get(id)) else {
+                    continue;
+                };
+                if is_among(label, &was.labels) == is_among(label, &is.labels) {
+                    continue;
+                }
+                if is_add {
+                    push_label_in(all, id, label);
+                } else {
+                    push_label_out(all, id, label);
+                }
+            }
+        }
+        return;
+    }
+    let wish = Wish { comment: it.change.comment.clone(), reason: None, bypass: None, change: Some(&it.change) };
+    for id in ids.iter() {
+        if let (Some(was), Some(is)) = (before.get(id), after.get(id)) {
+            push_moved(all, &wish, was, is);
+        }
+    }
+    // The parents come after all else, and nobody is named for them
+    if it.change.texts.iter().any(|named| is_same(&named.key, b"parent")) {
+        all.by = by_nobody();
+        for id in ids.iter() {
+            if let (Some(was), Some(is)) = (before.get(id), after.get(id)) {
+                push_parent(all, was, is);
+            }
+        }
+    }
+}
+
+/// What a command of `lib.rt` did, by the file that it writes: `new`, and `id` is the issue that it touched last. The first call
+/// counts. The commands of the other modules have said it before.
+#[unconfined]
+#[partial]
+pub(crate) fn tell(it: &Asked, opened: &Opened, new: &[u8], id: &[u8]) {
+    if it.no_db || is_said() {
+        return;
+    }
+    let old = match &opened.ahead_text {
+        Some(text) => text.as_slice(),
+        None => opened.text.as_slice(),
+    };
+    let actor = write::actor_of(bytes_of(&opened.actor));
+    let mut all = telling(&actor, opened.at, by_nobody());
+    let touched = vec![id.to_vec()];
+    match &it.command {
+        Some(Command::Add) => {
+            all.actor = write::author_of(bytes_of(&it.author), bytes_of(&opened.actor));
+            let (before, after) = (issues_in(old, &touched), issues_in(new, &touched));
+            if let Some(is) = after.get(id) {
+                // The new one has the highest number. Another may have a new number too, which it shared before
+                let mut last: Option<usize> = None;
+                for (at, comment) in is.comments.iter().enumerate() {
+                    let is_old = match before.get(id) {
+                        Some(was) => was.comments.iter().any(|one| one.id == comment.id),
+                        None => false,
+                    };
+                    let is_later = match last.and_then(|place| is.comments.get(place)) {
+                        Some(found) => found.id < comment.id,
+                        None => true,
+                    };
+                    if !is_old && is_later {
+                        last = Some(at);
+                    }
+                }
+                if let Some(comment) = last.and_then(|place| is.comments.get(place)) {
+                    push(&mut all, id, "commented", Some(comment.text.clone()));
+                }
+            }
+        }
+        Some(Command::Update) => {
+            all.by = by_of(it);
+            push_updated(&mut all, it, opened, old, new);
+        }
+        Some(Command::Close) => {
+            // Who did it is said where the policy asks for it (`resolve_attribution_for_close`)
+            let policy = setup::load_policy().unwrap_or_else(|_| setup::Policy::empty());
+            let by = by_of(it);
+            if policy.is_capturing {
+                all.by = by;
+            } else {
+                all.by.session = by.session;
+            }
+            let wish = Wish {
+                comment: it.closing.comment.clone(),
+                reason: Some(it.closing.reason.clone().unwrap_or_else(|| b"done".to_vec())),
+                bypass: if it.bypass { it.bypass_reason.clone() } else { None },
+                change: None,
+            };
+            push_all_moved(&mut all, &wish, opened, &resolved(&it.ids, opened, old), old, new);
+            if policy.is_close_recorded() {
+                let mut told = host::taken(&TOLD);
+                for one in all.events.iter() {
+                    if one.kind == "closed" {
+                        told.closed.push(Closed {
+                            issue: one.issue.clone(),
+                            by: all.by.clone(),
+                            reason: wish.bypass.clone(),
+                            at: db_current_timestamp(&opened.clock.shown),
+                        });
+                    }
+                }
+            }
+        }
+        Some(Command::Reopen) => {
+            all.by = by_of(it);
+            let comment = it.closing.reason.as_ref().map(|reason| joined(&[b"Reopened: ", reason]));
+            push_all_moved(&mut all, &plain_wish(comment, None), opened, &resolved(&it.ids, opened, old), old, new);
+        }
+        Some(Command::Link) | Some(Command::Unlink) => {
+            let (before, after) = (issues_in(old, &touched), issues_in(new, &touched));
+            if let (Some(was), Some(is)) = (before.get(id), after.get(id)) {
+                push_links(&mut all, was, is);
+            }
+        }
+        Some(Command::Create) => {
+            tell_made(it, opened, new, id, &it.new.labels, &crate::created_dep_order(it, new));
+            return;
+        }
+        _ => return,
+    }
+    keep(all);
+    touch(&touched);
+    touch(&resolved(&it.ids, opened, old));
+}

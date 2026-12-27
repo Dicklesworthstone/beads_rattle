@@ -1,0 +1,250 @@
+//! The lease by which the processes that have a database open know of each other: `br`'s `DatabaseOpenerLease` (`sync/mod.rs`
+//! 1396-1660). A process shares it while it reads the database's files, and has it alone while it changes files that another one
+//! would read. `br` takes a checkpoint only while it is alone, and lets nobody in until that is done.
+//!
+//! The port reads the database, its WAL and the index in one go, and then needs them no more: so it shares the lease for as long as
+//! that takes (`reading`), and not while its answer waits in a pipe. A write puts another file in the database's place
+//! (`sqlwrite::put_in_place`), which nobody may see half done: it has the lease alone from its locks on, until the process ends
+//! (`alone`). No other process has a file open then that is about to go, and what a peer wrote is not lost with it.
+
+use crate::doctordb::sidecar_path;
+use crate::host;
+use beads_rattle::text::is_same;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Write};
+use std::mem;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::thread;
+use std::time::Duration;
+
+/// How long `br` waits for a process that has the lease alone, in milliseconds (`OPENER_LEASE_WAIT_MS`).
+const MOST_WAITED: u64 = 5_000;
+
+const PAUSE: u64 = 10;
+
+/// The paths of the leases that this process has alone. It has them until it ends: their files are never closed.
+static ALONE: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+/// What `br` says where the lease can't be shared, once that has happened: nobody waits for it a second time.
+static SAID: Mutex<Option<String>> = Mutex::new(None);
+
+/// A share of the lease, until it is dropped.
+#[derive(Drop)]
+pub(crate) struct Reading {
+    _file: Option<File>,
+}
+
+#[unconfined]
+#[partial]
+fn path_of(db: &Path) -> Option<PathBuf> {
+    crate::doctordb::lock_authority_abs(b"beads-rust-database-openers-v1\0", db, ".br-db-openers-")
+}
+
+/// `None` where `br` takes no lease either: a link is there, a folder, or a file that this process may not write to.
+#[unconfined]
+#[partial]
+fn opened(path: &Path, makes: bool) -> Option<File> {
+    if crate::store::is_no_file_path(path) {
+        return None;
+    }
+    OpenOptions::new().read(true).write(true).create(makes).custom_flags(host::NO_FOLLOW).open(path).ok()
+}
+
+#[unconfined]
+#[partial]
+fn has_alone(path: &Path) -> bool {
+    host::taken(&ALONE).iter().any(|one| one.as_slice() == path.as_os_str().as_bytes())
+}
+
+#[unconfined]
+#[partial]
+fn share(path: &Path, file: &File) -> Result<(), String> {
+    let mut waited = 0u64;
+    loop {
+        match file.try_lock_shared() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(error)) => {
+                return Err(format!("Database opener admission failed at {}: {error}", path.display()));
+            }
+        }
+        if MOST_WAITED <= waited {
+            return Err(format!(
+                "Database opener admission timed out after {MOST_WAITED}ms at {}; a peer is performing exclusive maintenance",
+                path.display()
+            ));
+        }
+        thread::sleep(Duration::from_millis(PAUSE));
+        waited = waited.saturating_add(PAUSE);
+    }
+}
+
+/// Shares the lease of the database at DB while its files are read. `None` where another process has it alone for longer than `br`
+/// waits: `refusal` then has `br`'s words. Where there is no lease yet, no `br` has had the database open, and none is made: that
+/// is for `make`, where `br` makes it.
+#[unconfined]
+#[partial]
+pub(crate) fn reading(db: &Path) -> Option<Reading> {
+    if refusal().is_some() {
+        return None;
+    }
+    let Some(path) = path_of(db) else {
+        return Some(Reading { _file: None });
+    };
+    if has_alone(&path) {
+        return Some(Reading { _file: None });
+    }
+    let Some(file) = opened(&path, false) else {
+        return Some(Reading { _file: None });
+    };
+    match share(&path, &file) {
+        Ok(()) => Some(Reading { _file: Some(file) }),
+        Err(said) => {
+            *host::taken(&SAID) = Some(said);
+            None
+        }
+    }
+}
+
+/// What `br` says of the lease that this process couldn't share, if there was one.
+#[unconfined]
+#[partial]
+pub(crate) fn refusal() -> Option<String> {
+    host::taken(&SAID).clone()
+}
+
+/// Makes the lease's file if there is none, as `br` does where it opens a database. It stays.
+#[unconfined]
+#[partial]
+pub(crate) fn make(db: &Path) {
+    if let Some(path) = path_of(db) {
+        let _ = opened(&path, true);
+    }
+}
+
+/// Takes the lease of the database at DB alone, for as long as the process runs, as `br` does (`try_exclusive`): the barrier first,
+/// so that of two that wait for each other one goes on. Waits WAIT milliseconds for those that have the database open. A lease that
+/// can't be opened nobody has: `br` opens no such database.
+#[unconfined]
+#[partial]
+pub(crate) fn alone(db: &Path, wait: u64) -> bool {
+    let Some(path) = path_of(db) else {
+        return true;
+    };
+    if has_alone(&path) {
+        return true;
+    }
+    let mut waited = 0u64;
+    while !is_taken(&path) {
+        if wait <= waited {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(PAUSE));
+        waited = waited.saturating_add(PAUSE);
+    }
+    host::taken(&ALONE).push(path.as_os_str().as_bytes().to_vec());
+    true
+}
+
+/// Whether nobody else has the lease now. Then both files stay locked: to drop one would unlock it.
+#[unconfined]
+#[partial]
+fn is_taken(path: &Path) -> bool {
+    let barrier = opened(&path.with_extension("transition.lock"), true);
+    if let Some(barrier) = &barrier {
+        if barrier.try_lock().is_err() {
+            return false;
+        }
+    }
+    let file = opened(path, true);
+    if let Some(file) = &file {
+        if file.try_lock().is_err() {
+            return false;
+        }
+    }
+    mem::forget(barrier);
+    mem::forget(file);
+    true
+}
+
+/// The engine's own two locks on a database, while the port puts another file in its place. `br` takes them after the lease, so none
+/// has them then; another program with the same engine, which knows nothing of the lease, may.
+#[derive(Drop)]
+pub(crate) struct Namespace {
+    _gate: Option<File>,
+    _users: Option<File>,
+}
+
+/// What the engine has at the start of `-fsqlite-ns-use`: its mark, its version, and that a device and an inode follow.
+const RECORD: &[u8] = b"FSQLNS01\x01\x01";
+
+const RECORD_SIZE: usize = 40;
+
+/// Takes both locks alone, as the engine does before it writes who the database is (`begin_attempt`, `fsqlite-vfs/src/namespace.rs`).
+/// `None` where somebody has had the database open for WAIT milliseconds. A file that isn't there nobody has.
+#[unconfined]
+#[partial]
+pub(crate) fn namespace(db: &Path, wait: u64) -> Option<Namespace> {
+    let gate = opened(&sidecar_path(db, "-fsqlite-ns-gate"), false);
+    let users = opened(&sidecar_path(db, "-fsqlite-ns-use"), false);
+    for file in [&gate, &users] {
+        let Some(file) = file else {
+            continue;
+        };
+        let mut waited = 0u64;
+        while file.try_lock().is_err() {
+            if wait <= waited {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(PAUSE));
+            waited = waited.saturating_add(PAUSE);
+        }
+    }
+    Some(Namespace { _gate: gate, _users: users })
+}
+
+/// Writes the device and the inode of the file that is now at DB into the engine's record, as the engine does where it finds another
+/// one there (`replace_quiescent_identity_record`). Without it `br doctor` takes the database for a foreign one until `br` opens it
+/// for a write. The record changes in one write, so no other process and no kill finds half of it. One that has grown a history of
+/// transitions stays: the engine sees to it when it opens the database.
+#[unconfined]
+#[partial]
+pub(crate) fn name_file(db: &Path, _held: &Namespace) {
+    let path = sidecar_path(db, "-fsqlite-ns-use");
+    let (Ok(was), Ok(meta)) = (fs::read(&path), fs::symlink_metadata(db)) else {
+        return;
+    };
+    if was.len() != RECORD_SIZE || !was.starts_with(RECORD) || crate::store::is_no_file_path(&path) {
+        return;
+    }
+    let mut record = RECORD.to_vec();
+    record.extend_from_slice(&meta.dev().to_be_bytes());
+    record.extend_from_slice(&meta.ino().to_be_bytes());
+    record.resize(RECORD_SIZE, 0);
+    if is_same(&was, &record) {
+        return;
+    }
+    if let Some(mut file) = opened(&path, false) {
+        let _ = file.write_all(&record);
+        let _ = file.sync_all();
+    }
+}
+
+/// `alone` for a write that has changed nothing yet. Where others have the database open for longer than that, this ends the
+/// program: `br` would go on and add to the WAL, and the port, which puts a whole file in the database's place, must not (DISC-306).
+#[unconfined]
+#[partial]
+pub(crate) fn alone_or_end(db: &Path, wait: u64) {
+    if alone(db, wait) {
+        return;
+    }
+    let said = format!(
+        "error: another process has had the database open for {wait} ms. The port replaces the database's file, so it waits until \
+         nobody reads it, and has changed nothing. Try again, or wait longer with --lock-timeout.\n"
+    );
+    let _ = io::stderr().write_all(said.as_bytes());
+    std::process::exit(7);
+}

@@ -21,7 +21,7 @@ use beads_rattle::record::{after_line, first_line, parts_of_line};
 use beads_rattle::sync::has_mark;
 use beads_rattle::text::{is_blank, is_same, lowered, natural, starts};
 use beads_rattle::{Date, Named};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::Path;
@@ -58,7 +58,7 @@ fn hydrate_db_with_import(
                         Some(store::merge::Source::Rows(text, _)) => text,
                         None => return Err(fail("error: cannot auto-import .beads/issues.jsonl\n", 7)),
                     };
-                    if !sqlwrite::populate_from_jsonl(&mut db, &merged, now_db, cfg_prefix, false) {
+                    if !sqlwrite::repopulate_from_jsonl(&mut db, &merged, now_db, cfg_prefix) {
                         return Err(jsonlerr::report_jsonl_err(line, ".beads/issues.jsonl", src, false, 1));
                     }
                     sqlwrite::db_set_metadata(&mut db, b"jsonl_content_hash", &store::file_hash(src));
@@ -2719,7 +2719,7 @@ pub(crate) fn run_query_mutate(
                         Some(store::merge::Source::Rows(text, _)) => text,
                         None => return jsonlerr::report_jsonl_err(line, ".beads/issues.jsonl", src, false, 1),
                     };
-                    if !sqlwrite::populate_from_jsonl(&mut db, &merged, &now_db, cfg_prefix.as_deref(), false) {
+                    if !sqlwrite::repopulate_from_jsonl(&mut db, &merged, &now_db, cfg_prefix.as_deref()) {
                         return jsonlerr::report_jsonl_err(line, ".beads/issues.jsonl", src, false, 1);
                     }
                     sqlwrite::db_set_metadata(&mut db, b"jsonl_content_hash", &store::file_hash(src));
@@ -3150,7 +3150,7 @@ pub(crate) fn run_capacity_mutate(
                     let old_cexs = sqlwrite::db_rows(&db, "capacity_exemptions").to_vec();
                     let old_chist = sqlwrite::db_rows(&db, "capacity_exemption_history").to_vec();
                     let old_cocc = sqlwrite::db_rows(&db, "capacity_occupancy").to_vec();
-                    if !sqlwrite::populate_from_jsonl(&mut db, &merged, &now_db, cfg_prefix.as_deref(), false) {
+                    if !sqlwrite::repopulate_from_jsonl(&mut db, &merged, &now_db, cfg_prefix.as_deref()) {
                         return jsonlerr::report_jsonl_err(line, ".beads/issues.jsonl", src, false, 1);
                     }
                     sqlwrite::db_set_rows(&mut db, "capacity_exemptions", old_cexs);
@@ -3389,13 +3389,15 @@ fn detect_prefix_from_issues(issues: &[crate::syncrest::RichIssue]) -> Option<Ve
     best.map(|(p, _)| p)
 }
 
+/// Puts back what the file lacks, as `restore_preserved_issues_with_omissions` does: each row as it was, and marked as not written
+/// yet, so that the next flush writes it. Not so the tombstones in `omitted`: the file had them, and somebody took them out.
 #[unconfined]
 #[partial]
 fn restore_preserved_into_db(
     db: &mut Database,
     disk_jsonl: &[u8],
     preserved: &[crate::syncrest::RichIssue],
-    preserved_dirty_ids: &HashSet<Vec<u8>>,
+    omitted: &BTreeSet<Vec<u8>>,
     preserved_paths: &HashMap<Vec<u8>, Vec<u8>>,
     now_db: &[u8],
     now_secs: u64,
@@ -3411,6 +3413,8 @@ fn restore_preserved_into_db(
         return false;
     };
     let extras = crate::syncrest::save_db_extras(db);
+    // What the file has. The rows that come back aren't in it as they are, or not at all
+    let exported = sqlwrite::db_rows(db, "export_hashes").to_vec();
     for it in preserved.iter() {
         map.insert(it.id.clone(), it.clone());
     }
@@ -3420,10 +3424,14 @@ fn restore_preserved_into_db(
     for r in rows.iter() {
         merged.extend_from_slice(&crate::syncrest::serialize_rich_issue_line(r));
     }
-    if !sqlwrite::populate_from_jsonl(db, &merged, now_db, cfg_prefix, false) {
+    let mut ids: Vec<Vec<u8>> = preserved.iter().map(|it| it.id.clone()).collect();
+    ids.sort();
+    // The kept tombstones have no `closed_at` if `delete` left them without one
+    if !sqlwrite::populate_from_jsonl_keeping(db, &merged, now_db, cfg_prefix, false, &ids, false, &crate::events::no_change()) {
         return false;
     }
     crate::syncrest::restore_db_extras(db, &extras, false);
+    sqlwrite::db_set_rows(db, "export_hashes", exported);
     let mut keep_paths: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
     for it in preserved.iter() {
         if let Some(p) = preserved_paths.get(&it.id) {
@@ -3431,19 +3439,17 @@ fn restore_preserved_into_db(
         }
     }
     sqlwrite::apply_source_repo_paths(db, &keep_paths, &[], None);
-    if !preserved_dirty_ids.is_empty() {
-        let mut dirty_rows: Vec<store::Row> = Vec::new();
-        let mut rid = 1u64;
-        let mut sorted: Vec<Vec<u8>> = preserved_dirty_ids.iter().cloned().collect();
-        sorted.sort();
-        for id in sorted.into_iter() {
-            dirty_rows.push(store::Row {
-                number: rid,
-                values: vec![store::Value::Text(id), store::Value::Text(now_db.to_vec())],
-            });
-            rid = rid.saturating_add(1);
-        }
+    let mut dirty_rows: Vec<store::Row> = Vec::new();
+    let mut rid = 1u64;
+    for id in ids.into_iter().filter(|id| !omitted.contains(id)) {
+        dirty_rows.push(store::Row { number: rid, values: vec![store::Value::Text(id), store::Value::Text(now_db.to_vec())] });
+        rid = rid.saturating_add(1);
+    }
+    if !dirty_rows.is_empty() {
         sqlwrite::db_set_rows(db, "dirty_issues", dirty_rows);
+    }
+    if !omitted.is_empty() {
+        crate::syncrest::write_metadata_id_set(db, b"import_omitted_ids", omitted);
     }
     sqlwrite::sync_jsonl_receipt(db, disk_jsonl);
     sqlwrite::db_set_metadata(db, b"last_import_time", now_db);
@@ -3552,12 +3558,16 @@ pub fn run_import_db_write(
         }
         let old_paths = sqlwrite::collect_existing_source_paths(&db);
         let mut preserved: Vec<crate::syncrest::RichIssue> = Vec::new();
-        let mut preserved_dirty: HashSet<Vec<u8>> = HashSet::new();
+        let was_omitted = crate::syncrest::parse_metadata_id_set(&db, b"import_omitted_ids").unwrap_or_default();
+        let mut omitted: BTreeSet<Vec<u8>> = BTreeSet::new();
         if let Some(old_exp) = sqlwrite::export_db_jsonl(&db, at.seconds, None) {
             if let Some(old_map) = crate::syncrest::parse_rich_jsonl(&old_exp.file) {
                 for (id, row) in old_map.into_iter() {
                     if is_same(&row.status, b"tombstone") {
                         if !jsonl_tomb_ids.contains(&id) {
+                            if was_omitted.contains(&id) && !old_dirty_ids.contains(&id) {
+                                omitted.insert(id);
+                            }
                             preserved.push(row);
                         }
                     } else if old_dirty_ids.contains(&id) && !jsonl_tomb_ids.contains(&id) {
@@ -3566,7 +3576,6 @@ pub fn run_import_db_write(
                             None => true,
                         };
                         if keep {
-                            preserved_dirty.insert(id);
                             preserved.push(row);
                         }
                     }
@@ -3581,7 +3590,7 @@ pub fn run_import_db_write(
             &mut fresh,
             text,
             &preserved,
-            &preserved_dirty,
+            &omitted,
             &old_paths,
             &now_db,
             at.seconds,
@@ -3681,12 +3690,11 @@ pub fn run_import_db_write(
             Ok(res) => res,
             Err(wrong) => return crate::syncrest::report_import_wrong(wrong, err_json),
         };
-        let empty_dirty: HashSet<Vec<u8>> = HashSet::new();
         if !restore_preserved_into_db(
             &mut fresh,
             text,
             &preserved_tombs,
-            &empty_dirty,
+            &BTreeSet::new(),
             &old_paths,
             &now_db,
             at.seconds,
@@ -3913,7 +3921,7 @@ pub fn run_reconcile_apply(
             _ => sqlwrite::db_empty(),
         };
         if from_file {
-            let _ = sqlwrite::populate_from_jsonl(&mut db, &text, &now_db, cfg_prefix.as_deref(), false);
+            let _ = sqlwrite::repopulate_from_jsonl(&mut db, &text, &now_db, cfg_prefix.as_deref());
             needs_flush = false;
             orphan_deps = 0;
         } else {
@@ -4079,7 +4087,7 @@ pub fn run_merge(
             b"Convergent creation - kept external"
         };
         if force_jsonl {
-            let _ = sqlwrite::populate_from_jsonl(&mut db, right_bytes, &now_db, cfg_prefix.as_deref(), false);
+            let _ = sqlwrite::repopulate_from_jsonl(&mut db, right_bytes, &now_db, cfg_prefix.as_deref());
         }
         let mut shared_ids: Vec<Vec<u8>> = Vec::new();
         for it in left_kept.iter() {
@@ -4133,7 +4141,7 @@ pub fn run_merge(
             return fail("error: merge conflicts require --force-db or --force-jsonl (DISC-060)\n", 7);
         }
         if force_jsonl {
-            let _ = sqlwrite::populate_from_jsonl(&mut db, right_bytes, &now_db, cfg_prefix.as_deref(), false);
+            let _ = sqlwrite::repopulate_from_jsonl(&mut db, right_bytes, &now_db, cfg_prefix.as_deref());
         }
     } else {
         return fail("error: beads.base.jsonl is missing; pass --force-db or --force-jsonl\n", 7);

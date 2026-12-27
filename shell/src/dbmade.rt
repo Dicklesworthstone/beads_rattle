@@ -28,10 +28,9 @@ use beads_rattle::{Bond, Count, Date, Filter, Issue, Part, Token};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions, Permissions};
+use std::fs;
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// Extra write metadata passed from command entry points to `persist_new_db`.
@@ -95,31 +94,7 @@ pub(crate) fn delete_loss_err(deleted: &[Vec<u8>], disk: &[u8]) -> Option<crate:
 #[unconfined]
 #[partial]
 pub fn db_save_at(db: &mut Database, target: &Path) -> bool {
-    let bytes = sqlwrite::db_to_bytes(db);
-    let Some(parent) = target.parent() else {
-        return false;
-    };
-    let Some(fname) = target.file_name() else {
-        return false;
-    };
-    let tmp = parent.join(format!(".{}.beads_rattle_tmp", fname.to_string_lossy()));
-    let mode = sqlwrite::kept_mode(target);
-    let Ok(mut file) = OpenOptions::new().create(true).write(true).truncate(true).mode(mode).open(&tmp) else {
-        return false;
-    };
-    let ok = file.set_permissions(Permissions::from_mode(mode)).is_ok()
-        && file.write_all(&bytes).is_ok()
-        && file.sync_all().is_ok();
-    drop(file);
-    if !ok || fs::rename(&tmp, target).is_err() {
-        let _ = fs::remove_file(&tmp);
-        return false;
-    }
-    let target_s = target.to_string_lossy();
-    for suf in ["-wal", "-shm", "-journal", "-wal-cert", "-wal-cert-head"] {
-        let _ = fs::remove_file(format!("{target_s}{suf}"));
-    }
-    true
+    sqlwrite::db_save_path(db, target)
 }
 
 #[partial]
@@ -266,18 +241,6 @@ pub fn resolve_bootstrap_prefix(beads_dir: &Path, disk: &[u8], fallback_jsonl: O
         }
     }
     b"br".to_vec()
-}
-
-// ---- `init` DB creation (S60.2)
-
-/// Creates an empty schema-19 `.beads/beads.db` with `config('issue_prefix', normalized)` for `br init`.
-#[unconfined]
-#[partial]
-pub fn init_db(beads_dir: &Path, prefix: &[u8]) -> bool {
-    let mut db = sqlwrite::db_empty();
-    let norm = normalize_prefix(prefix);
-    sqlwrite::db_set_config(&mut db, b"issue_prefix", &norm);
-    db_save_at(&mut db, &beads_dir.join("beads.db"))
 }
 
 // ---- `config delete` DB bootstrap (S60.3)
@@ -763,7 +726,7 @@ fn content_hash_from_row(vals: &[Value]) -> Vec<u8> {
     write::sha256(&key)
 }
 
-fn raw_status_arg(opt: &Option<Vec<u8>>) -> Option<Vec<u8>> {
+pub(crate) fn raw_status_arg(opt: &Option<Vec<u8>>) -> Option<Vec<u8>> {
     // Matches `br-src/src/model/mod.rs:88-144` (`Status::from_str`): `"inprogress"` -> `"in_progress"`,
     // every other string (including `""` and `"done"`) is lowercased verbatim, by Unicode's rule (`to_lowercase`: `ÉTAT`
     // is `état`, update_status_wide).
@@ -972,7 +935,7 @@ fn parse_jsonl_lines(jsonl: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
 
 /// Splits a JSON object (`{...}`) or array of JSON objects (`[{...},{...}]`) into individual object byte slices.
 #[partial]
-fn split_json_objects(raw: &[u8]) -> Vec<Vec<u8>> {
+pub(crate) fn split_json_objects(raw: &[u8]) -> Vec<Vec<u8>> {
     let s = write::trimmed(raw);
     let mut out: Vec<Vec<u8>> = Vec::new();
     if s.is_empty() {
@@ -1263,7 +1226,7 @@ fn apply_close_metadata_from_parts(close_rows: &mut Vec<Row>, id: &[u8], parts: 
                 Value::Number(1),
                 reason,
                 gates_val,
-                Value::Text(now_db.to_vec()),
+                Value::Text(sqlwrite::db_current_timestamp(now_db)),
             ],
         });
     }
@@ -1924,6 +1887,9 @@ pub fn persist_new_db(
     if it.no_db || opened.locks.state.is_some() || opened.plan.is_some() {
         return true;
     }
+    if let Some(new) = new_file {
+        crate::events::tell(it, opened, new, _touched_id);
+    }
     let Some(now_db) = write::stamp_of(opened.at) else {
         return false;
     };
@@ -1983,110 +1949,6 @@ pub fn persist_new_db(
         &now_db,
         &now_sql,
     )
-}
-
-/// Persists a fresh `.beads/beads.db` after `epic close-eligible` when no DB existed before.
-#[unconfined]
-#[partial]
-pub fn persist_epic_close_db(
-    at: write::Moment,
-    clock: &Date,
-    disk: &[u8],
-    new_file: &[u8],
-    flushed: bool,
-) -> bool {
-    let Some(now_db) = write::stamp_of(at) else {
-        return false;
-    };
-    let now_sql = sqlwrite::db_current_timestamp(&clock.shown);
-    let bootstrap_prefix = resolve_bootstrap_prefix(Path::new(setup::beads_dir()), disk, Some(new_file));
-    let (importable_disk, skipped_ephemeral) = filter_importable_jsonl(disk);
-    let mut db = sqlwrite::db_empty();
-    if !sqlwrite::populate_from_jsonl(&mut db, &importable_disk, &now_db, Some(&bootstrap_prefix), false) {
-        return false;
-    }
-    if !disk.is_empty() {
-        sqlwrite::db_set_metadata(&mut db, b"jsonl_content_hash", &store::file_hash(disk));
-    }
-    let old_lines_vec = parse_jsonl_lines(disk);
-    let mut old_lines: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
-    for (id, line) in old_lines_vec.iter() {
-        old_lines.insert(id.clone(), line.clone());
-    }
-    let new_lines_vec = parse_jsonl_lines(new_file);
-    let mut issue_rows = sqlwrite::db_rows(&db, "issues").to_vec();
-    let mut comment_rows = sqlwrite::db_rows(&db, "comments").to_vec();
-    let mut existing_cids: HashMap<Vec<u8>, HashSet<u64>> = HashMap::new();
-    let mut max_cid = 0u64;
-    for r in comment_rows.iter() {
-        if r.number > max_cid { max_cid = r.number; }
-        if let Some(iid) = text_of(&r.values, 1) {
-            existing_cids.entry(iid.to_vec()).or_insert(HashSet::new()).insert(r.number);
-        }
-    }
-    let mut mutated: Vec<Vec<u8>> = Vec::new();
-    for (id, line) in new_lines_vec.iter() {
-        if skipped_ephemeral.contains(id) {
-            continue;
-        }
-        if old_lines.get(id) == Some(line) {
-            continue;
-        }
-        mutated.push(id.clone());
-        let parts = parts_of_line(line);
-        let srp = issue_rows
-            .iter()
-            .find(|r| text_of(&r.values, 0) == Some(id.as_slice()))
-            .and_then(|r| r.values.get(36).cloned())
-            .unwrap_or(Value::Null);
-        let vals = build_issue_values(&parts, None, Some(now_db.as_slice()), None, srp, None);
-        for r in issue_rows.iter_mut() {
-            if text_of(&r.values, 0) == Some(id.as_slice()) {
-                r.values = vals.clone();
-                break;
-            }
-        }
-        let old_c = existing_cids.get(id);
-        for (cid, author, text, _) in extract_raw_comments_from_parts(&parts).iter() {
-            if !old_c.is_some_and(|s| *cid > 0 && s.contains(cid)) {
-                let actual = if *cid > 0 { *cid } else { max_cid.saturating_add(1) };
-                if actual > max_cid { max_cid = actual; }
-                comment_rows.push(Row {
-                    number: actual,
-                    values: vec![
-                        Value::Null,
-                        Value::Text(id.clone()),
-                        Value::Text(author.clone()),
-                        Value::Text(text.clone()),
-                        Value::Text(now_sql.clone()),
-                    ],
-                });
-            }
-        }
-    }
-    sqlwrite::db_set_rows(&mut db, "issues", issue_rows);
-    sqlwrite::db_set_rows(&mut db, "comments", comment_rows);
-    if max_cid > 0 {
-        sqlwrite::db_set_sequence(&mut db, b"comments", max_cid);
-    }
-    rebuild_derived_tables(&mut db, &now_db);
-    update_export_hashes(&mut db, &now_db, at.seconds);
-    if flushed {
-        sqlwrite::db_set_rows(&mut db, "dirty_issues", Vec::new());
-        sqlwrite::db_set_metadata(&mut db, b"needs_flush", b"false");
-        sqlwrite::db_set_metadata(&mut db, b"jsonl_content_hash", &store::file_hash(new_file));
-        sqlwrite::db_set_metadata(&mut db, b"jsonl_row_hashes", &format_row_hashes(new_file));
-        sqlwrite::db_set_metadata(&mut db, b"last_export_time", &now_db);
-    } else {
-        let mut dirty: Vec<Row> = Vec::new();
-        let mut did = 1u64;
-        for id in mutated.iter() {
-            dirty.push(Row { number: did, values: vec![Value::Text(id.clone()), Value::Text(now_db.clone())] });
-            did = did.wrapping_add(1);
-        }
-        sqlwrite::db_set_rows(&mut db, "dirty_issues", dirty);
-    }
-    sqlwrite::db_save(&mut db, "beads.db")
 }
 
 /// Checks whether a failed `update` had a tombstone `--parent` alongside valid field updates
@@ -2156,6 +2018,7 @@ pub fn maybe_persist_out_of_range_date_db(
     ids: &[Vec<u8>],
     raw_val: Option<&[u8]>,
     is_defer: bool,
+    is_status: bool,
 ) {
     if no_db || opened.locks.state.is_some() || opened.plan.is_some() {
         return;
@@ -2221,18 +2084,29 @@ pub fn maybe_persist_out_of_range_date_db(
         target_lows.insert(lowered(&res));
     }
     let mut issue_rows = sqlwrite::db_rows(&db, "issues").to_vec();
-    let mut touched = false;
+    let mut found: Vec<Vec<u8>> = Vec::new();
     for r in issue_rows.iter_mut() {
-        if let Some(id) = text_of(&r.values, 0) {
-            if target_lows.contains(&lowered(id)) {
-                if let Some(slot) = r.values.get_mut(col) {
-                    *slot = Value::Text(bad_ts.to_vec());
-                    touched = true;
-                }
-            }
+        let id = text_of(&r.values, 0).unwrap_or(b"").to_vec();
+        if !target_lows.contains(&lowered(&id)) {
+            continue;
         }
+        if let Some(slot) = r.values.get_mut(col) {
+            *slot = Value::Text(bad_ts.to_vec());
+        }
+        if let (true, Some(slot)) = (is_status, r.values.get_mut(store::ISSUE_STATUS)) {
+            *slot = Value::Text(b"deferred".to_vec());
+        }
+        found.push(id);
     }
-    if touched {
+    if !found.is_empty() {
+        // It fails after its write, which stays: the issue still has to go into the file
+        let mut dirty: Vec<Row> = Vec::new();
+        for id in found.iter() {
+            let number = (dirty.len() as u64).saturating_add(1);
+            dirty.push(Row { number, values: vec![Value::Text(id.clone()), Value::Text(now_db.clone())] });
+        }
+        sqlwrite::db_set_rows(&mut db, "dirty_issues", dirty);
+        crate::events::tell_out_of_range(opened, &found, is_status);
         sqlwrite::db_set_rows(&mut db, "issues", issue_rows);
         let _ = sqlwrite::db_save(&mut db, "beads.db");
     }

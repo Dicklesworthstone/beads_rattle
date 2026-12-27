@@ -2,13 +2,14 @@
 //!
 //! Writes standards-compliant SQLite 3 files (4096-byte pages, rollback journal mode 1/1, `user_version = 19`,
 //! `schema_format = 4`, `schema_cookie = 62`, exact 73-row schema-19 `sqlite_master` matching `store::OWN_ROWS`,
-//! and all 55 indexes rebuilt deterministically via `store::INDEXES` and `store::is_taken`).
-//! Every write is atomic: temp file -> sync -> rename -> remove stale WAL/SHM/cert sidecars.
+//! all 55 indexes rebuilt deterministically via `store::INDEXES` and `store::is_taken`, then the indexes of others).
+//! A write leaves the old database or the new one, wherever it is stopped (`put_in_place`), and nobody reads meanwhile (`lease.rt`).
 
 use crate::store::{
     self, date_shown, date_written, is_taken, link_shown, push_key, text_of, Row, State, Value, INDEXES, NUMBER, SCHEMA,
     WITNESS,
 };
+use crate::events::Changed;
 use crate::write;
 use beads_rattle::answer::{
     push_always, push_behind, push_count, push_listed, push_name, push_number, push_plain, push_quoted,
@@ -21,7 +22,7 @@ use beads_rattle::text::{contains, is_same, lowered};
 use beads_rattle::Part;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions, Permissions};
-use std::io::{Read as _, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
@@ -30,6 +31,9 @@ const USABLE: usize = 4096;
 const SCHEMA_COOKIE: u32 = 62;
 const SQLITE_VERSION: u32 = 3052000;
 const TO_1970: u64 = 865565 * 86400;
+/// How long a save waits for those that read the database, in milliseconds, where the command didn't as it took its locks: `br`'s
+/// own `--lock-timeout`, if none is given.
+const MOST_WAITED: u64 = 30_000;
 
 /// One row of `sqlite_master` for schema 19 (verbatim from `br` 0.7.6 `clean/beads.db`).
 struct MasterEntry {
@@ -762,6 +766,162 @@ fn pager_finish(mut p: Pager) -> Vec<u8> {
 #[derive(Drop)]
 pub struct Database {
     pub tables: HashMap<String, Vec<Row>>,
+    /// The indexes of others. A write into a database keeps them, as `br`'s does, so `db_from_state` has them. A database that `br`
+    /// makes anew from the file has none (`sync --import-only --force` and `--rebuild`, an older schema), nor has `db_empty`.
+    added: Vec<AddedIndex>,
+}
+
+/// An index that somebody else made on a table of `br`'s, in the plain form that `store::is_added_index` takes.
+#[derive(Clone, Drop)]
+pub(crate) struct AddedIndex {
+    name: Vec<u8>,
+    table: &'static str,
+    /// As `sqlite_master` has it.
+    text: Vec<u8>,
+    parts: Vec<AddedPart>,
+}
+
+/// What such an index has of each row.
+#[derive(Clone, Drop)]
+enum AddedPart {
+    /// The value at this place. The second one stands for it in a row from before its table had that column.
+    Column(usize, Value),
+    RowNumber,
+    /// A number that the index's text has where a column's name could stand.
+    Constant(u64),
+}
+
+/// The index of a row of `sqlite_master` that `store::is_added_index` takes. `None` where a write couldn't make it again.
+pub(crate) fn added_index(values: &[Value]) -> Option<AddedIndex> {
+    let (name, on, text) = (text_of(values, 1)?, text_of(values, 2)?, text_of(values, 4)?);
+    let table = MASTER_19.iter().find(|one| one.kind == "table" && one.name.as_bytes() == on)?;
+    let columns = columns_in(table.sql?.as_bytes());
+    let open = text.iter().position(|byte| *byte == b'(')?;
+    let inside = text.get(open.wrapping_add(1)..)?.strip_suffix(b")")?;
+    let mut parts: Vec<AddedPart> = Vec::new();
+    for one in inside.split(|byte| *byte == b',') {
+        let word = one.trim_ascii();
+        if word.iter().all(|byte| byte.is_ascii_digit()) {
+            let number = std::str::from_utf8(word).ok()?.parse::<u64>().ok()?;
+            if number > 9_223_372_036_854_775_807 {
+                return None;
+            }
+            parts.push(AddedPart::Constant(number));
+            continue;
+        }
+        let at = columns.iter().position(|column| first_word(column) == word)?;
+        let column = columns.get(at)?;
+        parts.push(if contains(b"INTEGER PRIMARY KEY", column) {
+            AddedPart::RowNumber
+        } else {
+            AddedPart::Column(at, default_in(column))
+        });
+    }
+    Some(AddedIndex { name: name.to_vec(), table: table.name, text: text.to_vec(), parts })
+}
+
+/// What stands between the commas of a table's text, without its comments: the columns, then what holds for more than one of them.
+fn columns_in(table: &[u8]) -> Vec<Vec<u8>> {
+    let mut columns: Vec<Vec<u8>> = Vec::new();
+    let mut piece: Vec<u8> = Vec::new();
+    let mut depth = 0usize;
+    let mut is_comment = false;
+    let mut at = 0usize;
+    for byte in table.iter() {
+        let begins = table.get(at..).is_some_and(|rest| rest.starts_with(b"--"));
+        at = at.wrapping_add(1);
+        is_comment = if is_comment { *byte != b'\n' } else { begins };
+        if is_comment {
+            continue;
+        }
+        if *byte == b')' {
+            depth = depth.saturating_sub(1);
+        }
+        if depth == 0 || depth == 1 && *byte == b',' {
+            if !piece.is_empty() {
+                columns.push(piece.trim_ascii().to_vec());
+                piece.clear();
+            }
+        } else {
+            piece.push(*byte);
+        }
+        if *byte == b'(' {
+            depth = depth.saturating_add(1);
+        }
+    }
+    columns
+}
+
+fn first_word(text: &[u8]) -> &[u8] {
+    text.split(|byte| byte.is_ascii_whitespace()).next().unwrap_or(b"")
+}
+
+/// What a column's text gives a row that has no value for it. `br`'s tables have texts and numbers there, and the current time, which
+/// none of the columns has that came later.
+fn default_in(column: &[u8]) -> Value {
+    let mark = b"DEFAULT ".as_slice();
+    let Some(at) = column.windows(mark.len()).position(|part| part == mark) else {
+        return Value::Null;
+    };
+    let given = column.get(at.saturating_add(mark.len())..).unwrap_or(b"");
+    if let Some(text) = given.strip_prefix(b"'") {
+        return Value::Text(text.split(|byte| *byte == b'\'').next().unwrap_or(b"").to_vec());
+    }
+    match std::str::from_utf8(first_word(given)).ok().and_then(|word| word.parse::<u64>().ok()) {
+        Some(number) => Value::Number(number),
+        None => Value::Null,
+    }
+}
+
+/// A value of any column behind a key whose bytes have the order of SQLite: NULL, numbers, texts. (`store::push_key` takes only what
+/// `br`'s own indexes have.) `encode_record` writes `Other` as NULL.
+fn push_order(key: &mut Vec<u8>, value: &Value) {
+    match value {
+        Value::Null | Value::Other => key.push(0),
+        Value::Below(size) => {
+            key.push(1);
+            key.extend_from_slice(&(!*size).to_be_bytes());
+        }
+        Value::Number(number) => {
+            key.push(2);
+            key.extend_from_slice(&number.to_be_bytes());
+        }
+        Value::Text(text) => {
+            key.push(3);
+            for byte in text.iter() {
+                key.push(*byte);
+                if *byte == 0 {
+                    key.push(255);
+                }
+            }
+            key.extend_from_slice(&[0, 0]);
+        }
+    }
+}
+
+/// The entries of an index of somebody else's, in their order.
+fn added_entries(index: &AddedIndex, rows: &[Row]) -> Vec<Vec<Value>> {
+    let mut order: Vec<(Vec<u8>, usize)> = Vec::new();
+    let mut entries: Vec<Vec<Value>> = Vec::new();
+    for row in rows.iter() {
+        let mut entry: Vec<Value> = Vec::new();
+        for part in index.parts.iter() {
+            entry.push(match part {
+                AddedPart::Column(at, missing) => row.values.get(*at).unwrap_or(missing).clone(),
+                AddedPart::RowNumber => Value::Number(row.number),
+                AddedPart::Constant(number) => Value::Number(*number),
+            });
+        }
+        entry.push(Value::Number(row.number));
+        let mut key: Vec<u8> = Vec::new();
+        for value in entry.iter() {
+            push_order(&mut key, value);
+        }
+        order.push((key, entries.len()));
+        entries.push(entry);
+    }
+    order.sort_unstable();
+    order.iter().filter_map(|(_, at)| entries.get(*at).cloned()).collect()
 }
 
 pub fn db_empty() -> Database {
@@ -771,7 +931,7 @@ pub fn db_empty() -> Database {
             tables.insert(m.name.to_string(), Vec::new());
         }
     }
-    let mut db = Database { tables };
+    let mut db = Database { tables, added: Vec::new() };
     db_stamp_witness(&mut db);
     db
 }
@@ -790,6 +950,7 @@ pub fn db_from_state(state: &State) -> Database {
             db.tables.insert(name.to_string(), t.rows.clone());
         }
     }
+    db.added = store::added_of(state).to_vec();
     db_stamp_witness(&mut db);
     db
 }
@@ -1041,6 +1202,11 @@ pub fn db_to_bytes(db: &mut Database) -> Vec<u8> {
         let root = write_index_btree(&mut pager, &entries);
         roots.insert(idx_name.to_string(), root);
     }
+    let mut added_roots: Vec<usize> = Vec::new();
+    for index in db.added.iter() {
+        let entries = added_entries(index, norm_tables.get(index.table).map(|rows| rows.as_slice()).unwrap_or(&[]));
+        added_roots.push(write_index_btree(&mut pager, &entries));
+    }
 
     let mut master_rows: Vec<Row> = Vec::new();
     let mut rowid = 1u64;
@@ -1058,6 +1224,19 @@ pub fn db_to_bytes(db: &mut Database) -> Vec<u8> {
                 Value::Text(m.tbl.as_bytes().to_vec()),
                 Value::Number(root),
                 sql_val,
+            ],
+        });
+        rowid = rowid.saturating_add(1);
+    }
+    for (index, root) in db.added.iter().zip(added_roots.iter()) {
+        master_rows.push(Row {
+            number: rowid,
+            values: vec![
+                Value::Text(b"index".to_vec()),
+                Value::Text(index.name.clone()),
+                Value::Text(index.table.as_bytes().to_vec()),
+                Value::Number(*root as u64),
+                Value::Text(index.text.clone()),
             ],
         });
         rowid = rowid.saturating_add(1);
@@ -1093,25 +1272,90 @@ pub fn kept_mode(target: &Path) -> u32 {
 #[unconfined]
 #[partial]
 pub fn db_save_path(db: &mut Database, target: &Path) -> bool {
+    crate::events::put_into(db);
     let bytes = db_to_bytes(db);
-    let target_str = target.to_string_lossy().into_owned();
-    let tmp = format!("{target_str}.beads_rattle_tmp");
-    let mode = kept_mode(target);
-    let Ok(mut file) = OpenOptions::new().create(true).write(true).truncate(true).mode(mode).open(&tmp) else {
+    put_in_place(&bytes, target)
+}
+
+/// Writes a file next to a database, and has it on the disk before anything else is done.
+#[unconfined]
+#[partial]
+fn is_written(path: &str, bytes: &[u8], mode: u32) -> bool {
+    let Ok(mut file) = OpenOptions::new().create(true).write(true).truncate(true).mode(mode).open(path) else {
         return false;
     };
-    let ok = file.set_permissions(Permissions::from_mode(mode)).is_ok()
-        && file.write_all(&bytes).is_ok()
+    let is_whole = file.set_permissions(Permissions::from_mode(mode)).is_ok()
+        && file.write_all(bytes).is_ok()
         && file.sync_all().is_ok();
     drop(file);
-    if !ok || fs::rename(&tmp, target).is_err() {
-        let _ = fs::remove_file(&tmp);
+    if !is_whole {
+        let _ = fs::remove_file(path);
+    }
+    is_whole
+}
+
+/// Has the names of the folder of `target` on the disk, in the order in which they changed. Some file systems can't, and lose none.
+#[unconfined]
+#[partial]
+fn settle_names(target: &Path) {
+    let folder = match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    if let Ok(folder) = fs::File::open(folder) {
+        let _ = folder.sync_all();
+    }
+}
+
+/// Puts `bytes`, a database without a WAL, in the place of the one at `target`, such that wherever the machine stops, `br` finds the
+/// old database or the new one, whole. A new file beside the old WAL is neither: `br` lays the WAL's pages over it, reads it once, and
+/// finds it malformed at its next write. And an old file without its WAL lacks what was written last. So the old file first gets the
+/// WAL's pages, after which the WAL says nothing new, and may go. It goes before its index: a WAL without one `br` opens no more, and
+/// an index without a WAL it makes anew (`legacy/db_crash_check.py` asks `br` about each of these steps).
+#[unconfined]
+#[partial]
+fn put_in_place(bytes: &[u8], target: &Path) -> bool {
+    if !crate::lease::alone(target, MOST_WAITED) {
         return false;
     }
-    for suf in ["-wal", "-shm", "-journal", "-wal-cert", "-wal-cert-head"] {
-        let side = format!("{target_str}{suf}");
-        let _ = fs::remove_file(&side);
+    let Some(held) = crate::lease::namespace(target, MOST_WAITED) else {
+        return false;
+    };
+    let name = target.to_string_lossy().into_owned();
+    let mode = kept_mode(target);
+    // Both files are written before the first change: a full disk changes nothing.
+    let new = format!("{name}.beads_rattle_tmp");
+    if !is_written(&new, bytes, mode) {
+        return false;
     }
+    if let Some(merged) = store::merged(target) {
+        let old = format!("{name}.beads_rattle_old");
+        if !is_written(&old, &merged, mode) || fs::rename(&old, target).is_err() {
+            let _ = fs::remove_file(&old);
+            let _ = fs::remove_file(&new);
+            return false;
+        }
+        settle_names(target);
+    }
+    for end in ["-wal", "-shm", "-journal", "-wal-cert", "-wal-cert-head"] {
+        let side = format!("{name}{end}");
+        if let Err(error) = fs::remove_file(&side) {
+            // What can't go is in the way of the new file, and the old one is whole.
+            if error.kind() != ErrorKind::NotFound && end == "-wal" {
+                let _ = fs::remove_file(&new);
+                return false;
+            }
+        } else if end == "-wal" {
+            settle_names(target);
+        }
+    }
+    settle_names(target);
+    if fs::rename(&new, target).is_err() {
+        let _ = fs::remove_file(&new);
+        return false;
+    }
+    settle_names(target);
+    crate::lease::name_file(target, &held);
     true
 }
 
@@ -1312,9 +1556,10 @@ pub fn populate_from_jsonl(
     prefix: Option<&[u8]>,
     mark_exported: bool,
 ) -> bool {
-    populate_from_jsonl_opts(db, jsonl, now_db, prefix, mark_exported, false)
+    populate_from_jsonl_opts(db, jsonl, now_db, prefix, mark_exported, false, &crate::events::no_change())
 }
 
+/// `changed` has the issues that the command itself changed, whose rows the file's lines are newer than.
 fn populate_from_jsonl_opts(
     db: &mut Database,
     jsonl: &[u8],
@@ -1322,8 +1567,18 @@ fn populate_from_jsonl_opts(
     prefix: Option<&[u8]>,
     mark_exported: bool,
     keep_wisps: bool,
+    changed: &Changed,
 ) -> bool {
-    populate_from_jsonl_keeping(db, jsonl, now_db, prefix, mark_exported, &[], keep_wisps)
+    populate_from_jsonl_keeping(db, jsonl, now_db, prefix, mark_exported, &[], keep_wisps, changed)
+}
+
+/// What a database had of an issue before it is made from the file again.
+#[derive(Drop)]
+struct Stood {
+    hash: Vec<u8>,
+    /// `updated_at`, as the file writes it.
+    shown: Vec<u8>,
+    status: Vec<u8>,
 }
 
 /// `populate_from_jsonl`, where the issues named in `merge_tombs` keep the `closed_at` of their line, also when it has none.
@@ -1338,6 +1593,7 @@ pub fn populate_from_jsonl_keeping(
     mark_exported: bool,
     merge_tombs: &[Vec<u8>],
     keep_wisps: bool,
+    changed: &Changed,
 ) -> bool {
     let Ok(all) = beads_rattle::fast::read(jsonl) else {
         return false;
@@ -1348,6 +1604,27 @@ pub fn populate_from_jsonl_keeping(
     let mut id_set: HashMap<Vec<u8>, bool> = HashMap::new();
     for it in all.iter() {
         id_set.insert(it.id.clone(), true);
+    }
+
+    // The database's own tombstones of issues that were open: `delete` leaves their `closed_at` as nothing (`delete_issue`). An
+    // import that brings a newer line gives them one
+    let mut open_tombs: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    // What the database has of each issue, to see which lines are as they were
+    let mut stood: HashMap<Vec<u8>, Stood> = HashMap::new();
+    let mut kept_ids: HashSet<Vec<u8>> = HashSet::new();
+    for row in db_rows(db, "issues").iter() {
+        let (Some(id), Some(updated)) = (text_of(&row.values, store::ISSUE_ID), text_of(&row.values, 15)) else {
+            continue;
+        };
+        let Some(shown) = date_shown(updated) else {
+            continue;
+        };
+        if text_of(&row.values, store::ISSUE_STATUS) == Some(b"tombstone".as_slice()) && matches!(row.values.get(16), Some(Value::Null)) {
+            open_tombs.insert(id.to_vec(), shown.clone());
+        }
+        let hash = text_of(&row.values, 1).unwrap_or(b"").to_vec();
+        let status = text_of(&row.values, store::ISSUE_STATUS).unwrap_or(b"").to_vec();
+        stood.insert(id.to_vec(), Stood { hash, shown, status });
     }
 
     let mut issue_rows: Vec<Row> = Vec::new();
@@ -1385,8 +1662,33 @@ pub fn populate_from_jsonl_keeping(
         };
         let created_db = rfc3339_to_db(&it.created.shown);
         let updated_db = rfc3339_to_db(&it.updated.shown);
+        // `update --status done` keeps the word in the database and in the file, where only an import reads it as `closed`
+        // (S2.6): it stays as it is while neither changes
+        let said = beads_rattle::edgetext::uni_lower(text_in(b"status", &parts));
+        let mut is_kept = false;
+        let mut is_as_said = false;
+        if let Some(was) = stood.get(&it.id) {
+            let is_dated = is_same(&was.shown, &it.updated.shown);
+            is_as_said = is_dated && is_same(&was.status, &said) && !is_same(&said, &status);
+            is_kept = is_as_said || (is_dated && is_same(&was.hash, &chash)) || changed.touched.contains(&it.id);
+        }
+        if is_kept {
+            kept_ids.insert(it.id.clone());
+        }
+        let (chash, status) = match stood.get(&it.id) {
+            Some(was) if is_as_said => (was.hash.clone(), said),
+            _ => (chash, status),
+        };
+        let is_open_tomb = is_same(&status, b"tombstone")
+            && text_in(b"closed_at", &parts).is_empty()
+            && match open_tombs.get(&it.id) {
+                Some(shown) => is_same(shown, &it.updated.shown),
+                None => changed.deleted.contains(&it.id),
+            };
         let closed_val = if merge_tombs.iter().any(|t| t == &it.id) {
             opt_date_val(b"closed_at", &parts)
+        } else if is_open_tomb {
+            Value::Null
         } else if beads_rattle::issues::is_terminal(&status) {
             let c = beads_rattle::issues::date_or(
                 beads_rattle::issues::date_in(b"updated_at", &parts),
@@ -1492,6 +1794,7 @@ pub fn populate_from_jsonl_keeping(
                 || beads_rattle::issues::is_beaten(false, bond, back);
             if !beaten {
                 let target_ok = id_set.contains_key(&bond.target)
+                    || changed.staying.contains(&bond.target)
                     || beads_rattle::text::starts(b"external:", &bond.target);
                 if target_ok {
                     if let Some(dep_parts) = deps.get(bi) {
@@ -1582,7 +1885,7 @@ pub fn populate_from_jsonl_keeping(
                     Value::Number(1),
                     reason,
                     gates_val,
-                    Value::Text(now_db.to_vec()),
+                    Value::Text(db_current_timestamp(now_db)),
                 ],
             });
             close_rowid = close_rowid.saturating_add(1);
@@ -1630,11 +1933,14 @@ pub fn populate_from_jsonl_keeping(
     }
 
     let rh_json = format_row_hashes(&mut row_hashes);
+    let issue_rows = keep_numbers(db_rows(db, "issues"), issue_rows, 1, None);
+    let label_rows = keep_numbers(&renamed_rows(db_rows(db, "labels"), changed), label_rows, 2, Some(&kept_ids));
+    let dep_rows = keep_numbers(db_rows(db, "dependencies"), dep_rows, 3, Some(&kept_ids));
     db_set_rows(db, "issues", issue_rows);
     db_set_rows(db, "labels", label_rows);
     db_set_rows(db, "dependencies", dep_rows);
     db_set_rows(db, "comments", comment_rows);
-    db_set_rows(db, "close_metadata", close_rows);
+    put_closes_beside(db, close_rows);
     db_set_rows(db, "blocked_issues_cache", blocked_rows);
     db_set_rows(db, "child_counters", counter_rows);
     db_set_rows(db, "export_hashes", hash_rows);
@@ -2221,23 +2527,6 @@ fn row_hashes_of_jsonl(jsonl: &[u8]) -> Option<Vec<u8>> {
     Some(format_row_hashes(&mut pairs))
 }
 
-/// Applies a mutating command's resulting JSONL to `beads.db` when `--no-auto-flush` is set or auto-flush fails
-/// (keeping `issues.jsonl` on disk untouched).
-#[unconfined]
-#[partial]
-pub fn apply_deferred_mutation_ex(
-    state: Option<&State>,
-    old_jsonl: &[u8],
-    disk_jsonl: &[u8],
-    was_imported: bool,
-    new_jsonl: &[u8],
-    dirty_ids: &[Vec<u8>],
-    now_db: &[u8],
-    prefix: Option<&[u8]>,
-) -> bool {
-    apply_deferred_mutation_full(state, old_jsonl, disk_jsonl, was_imported, new_jsonl, dirty_ids, &[], None, b"", &[], false, now_db, prefix)
-}
-
 fn collect_child_counters(db: &Database) -> HashMap<Vec<u8>, u64> {
     let mut map: HashMap<Vec<u8>, u64> = HashMap::new();
     for r in db_rows(db, "child_counters").iter() {
@@ -2336,12 +2625,12 @@ fn reorder_issue_deps(db: &mut Database, issue_id: &[u8], dep_order: &[(Vec<u8>,
         }
         j = j.wrapping_add(1);
     }
-    out.extend(ordered_own);
-    let mut rid = 1u64;
-    for r in out.iter_mut() {
-        r.number = rid;
-        rid = rid.saturating_add(1);
+    // The issue's own numbers, in another order
+    for (row, was) in ordered_own.iter_mut().zip(own.iter()) {
+        row.number = was.number;
     }
+    out.extend(ordered_own);
+    out.sort_by_key(|row| row.number);
     db_set_rows(db, "dependencies", out);
 }
 
@@ -2481,8 +2770,13 @@ pub fn apply_deferred_mutation_full_ex(
     let old_chist = db_rows(&db, "capacity_exemption_history").to_vec();
     let old_cocc = db_rows(&db, "capacity_occupancy").to_vec();
     let old_cfg = db_rows(&db, "config").to_vec();
+    let wisps = wisps_beside(&db, new_jsonl, keep_wisps);
+    let mut changed = crate::events::changed();
+    changed.staying.extend(wisps.iter().cloned());
+    let old_wisps = rows_of_issues(&db, &wisps, &changed);
 
-    if !populate_from_jsonl_opts(&mut db, new_jsonl, now_db, prefix, false, keep_wisps) {
+    forget_order(&mut db, rewritten);
+    if !populate_from_jsonl_opts(&mut db, new_jsonl, now_db, prefix, false, keep_wisps, &changed) {
         return false;
     }
     apply_source_repo_paths(&mut db, &old_paths, target_ids, path_update);
@@ -2502,6 +2796,8 @@ pub fn apply_deferred_mutation_full_ex(
     if !old_cfg.is_empty() {
         db_set_rows(&mut db, "config", old_cfg);
     }
+    put_back_rows(&mut db, old_wisps);
+    doubt_blocked(&mut db, &wisps);
     db_set_metadata(&mut db, b"jsonl_content_hash", &old_hash);
     // The base's `old_row_hashes` (fresh from the file on disk when the database had no hash) with slice 69's `else`: a stored hash
     // without row hashes, and a changed file, take the receipt of the old file (join-40).
@@ -2611,23 +2907,248 @@ pub fn apply_flushed_source_paths_ordered(
     )
 }
 
+/// The first `width` texts of a row as one, which name it.
+#[partial]
+pub(crate) fn row_key(texts: &[&[u8]]) -> Vec<u8> {
+    let mut key = Vec::new();
+    for text in texts.iter() {
+        key.extend_from_slice(text);
+        key.push(0);
+    }
+    key
+}
+
+#[partial]
+fn key_of(values: &[Value], width: usize) -> Vec<u8> {
+    let mut texts: Vec<&[u8]> = Vec::new();
+    for at in 0..width {
+        texts.push(text_of(values, at).unwrap_or(b""));
+    }
+    row_key(&texts)
+}
+
+/// Gives each row of `made` the number that it has in `old`, and the ones that `old` hasn't, or whose first text is not in `kept`,
+/// higher ones in their order. `br` changes rows where they are, and `list` and `show` have an issue's labels and links in the
+/// order of the rows, so a table that is made from the file again has to come out in the order that it had.
+fn keep_numbers(old: &[Row], made: Vec<Row>, width: usize, kept: Option<&HashSet<Vec<u8>>>) -> Vec<Row> {
+    if old.is_empty() {
+        return made;
+    }
+    let mut numbers: HashMap<Vec<u8>, u64> = HashMap::new();
+    let mut last = 0u64;
+    for row in old.iter() {
+        if last < row.number {
+            last = row.number;
+        }
+        let is_kept = match kept {
+            Some(ids) => ids.contains(text_of(&row.values, 0).unwrap_or(b"")),
+            None => true,
+        };
+        if is_kept {
+            numbers.insert(key_of(&row.values, width), row.number);
+        }
+    }
+    let mut rows = made;
+    for row in rows.iter_mut() {
+        row.number = match numbers.remove(&key_of(&row.values, width)) {
+            Some(number) => number,
+            None => {
+                last = last.saturating_add(1);
+                last
+            }
+        };
+    }
+    rows.sort_by_key(|row| row.number);
+    rows
+}
+
+/// The rows of `labels` with the new name that a label got, as `rename_label` writes it over the old one. Where an issue had both,
+/// the row of the old name goes.
+#[partial]
+fn renamed_rows(rows: &[Row], changed: &Changed) -> Vec<Row> {
+    let mut out: Vec<Row> = rows.to_vec();
+    let Some((old, new)) = &changed.renamed else {
+        return out;
+    };
+    let mut both: HashSet<Vec<u8>> = HashSet::new();
+    for row in rows.iter() {
+        if let (Some(id), Some(label)) = (text_of(&row.values, 0), text_of(&row.values, 1)) {
+            if is_same(label, new) {
+                both.insert(id.to_vec());
+            }
+        }
+    }
+    let is_old = |row: &Row| -> bool {
+        match (text_of(&row.values, 0), text_of(&row.values, 1)) {
+            (Some(id), Some(label)) => is_same(label, old) && changed.touched.contains(id),
+            _ => false,
+        }
+    };
+    out.retain(|row| !(is_old(row) && both.contains(text_of(&row.values, 0).unwrap_or(b""))));
+    for row in out.iter_mut() {
+        if is_old(row) {
+            if let Some(slot) = row.values.get_mut(1) {
+                *slot = Value::Text(new.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Puts the rows with these keys behind all others, in the order of the keys, as the last ones that came.
+pub(crate) fn put_last(db: &mut Database, table: &str, width: usize, keys: &[Vec<u8>]) {
+    if keys.is_empty() {
+        return;
+    }
+    let mut places: HashMap<Vec<u8>, u64> = HashMap::new();
+    let mut place = 1u64;
+    for key in keys.iter() {
+        places.insert(key.clone(), place);
+        place = place.saturating_add(1);
+    }
+    let mut rows = db_rows(db, table).to_vec();
+    let last = rows.iter().map(|row| row.number).max().unwrap_or(0);
+    for row in rows.iter_mut() {
+        if let Some(place) = places.get(&key_of(&row.values, width)) {
+            row.number = last.saturating_add(*place);
+        }
+    }
+    rows.sort_by_key(|row| row.number);
+    db_set_rows(db, table, rows);
+}
+
+/// Forgets the labels and links of issues that an import wrote again before the command: they come anew, in the file's order.
+fn forget_order(db: &mut Database, rewritten: &HashSet<Vec<u8>>) {
+    if rewritten.is_empty() {
+        return;
+    }
+    for table in ["labels", "dependencies"].iter() {
+        let mut rows = db_rows(db, table).to_vec();
+        rows.retain(|row| !rewritten.contains(text_of(&row.values, 0).unwrap_or(b"")));
+        db_set_rows(db, table, rows);
+    }
+}
+
+/// Puts the closes that the file tells of into `close_metadata`, beside those that are there. The file has only the closes that
+/// passed a policy by, and not who did them, so a row that is there counts (`INSERT OR IGNORE` in
+/// `persist_imported_close_bypass_audit_in_tx`). What the command itself did to them comes after (`events::put_into`).
+fn put_closes_beside(db: &mut Database, told: Vec<Row>) {
+    let mut rows = db_rows(db, "close_metadata").to_vec();
+    let mut known: HashSet<Vec<u8>> = HashSet::new();
+    for row in rows.iter() {
+        if let Some(id) = text_of(&row.values, 0) {
+            known.insert(id.to_vec());
+        }
+    }
+    let mut last = rows.iter().map(|row| row.number).max().unwrap_or(0);
+    for row in told.iter() {
+        if let Some(id) = text_of(&row.values, 0) {
+            if known.insert(id.to_vec()) {
+                last = last.saturating_add(1);
+                rows.push(Row { number: last, values: row.values.clone() });
+            }
+        }
+    }
+    db_set_rows(db, "close_metadata", rows);
+}
+
 /// The rows that the issues `ids` have in `issues`, `labels`, `dependencies` and `comments`, each table's own.
 #[unconfined]
 #[partial]
-fn rows_of_issues(db: &Database, ids: &[Vec<u8>]) -> Vec<(&'static str, Vec<Row>)> {
+fn rows_of_issues(db: &Database, ids: &[Vec<u8>], changed: &Changed) -> Vec<(&'static str, Vec<Row>)> {
     let mut out: Vec<(&'static str, Vec<Row>)> = Vec::new();
-    for &(table, column) in [("issues", 0usize), ("labels", 0), ("dependencies", 0), ("comments", 1)].iter() {
+    if ids.is_empty() {
+        return out;
+    }
+    let mut asked: HashSet<Vec<u8>> = HashSet::new();
+    for id in ids.iter() {
+        asked.insert(id.clone());
+    }
+    for &(table, column) in
+        [("issues", 0usize), ("labels", 0), ("dependencies", 0), ("comments", 1), ("blocked_issues_cache", 0)].iter()
+    {
         let mut rows: Vec<Row> = Vec::new();
         for r in db_rows(db, table).iter() {
-            if let Some(id) = text_of(&r.values, column) {
-                if ids.iter().any(|one| one.as_slice() == id) {
-                    rows.push(r.clone());
-                }
+            let is_asked = match text_of(&r.values, column) {
+                Some(id) => asked.contains(id),
+                None => false,
+            };
+            // A link to an issue that the command deletes goes with it (`remove_all_dependencies`)
+            let is_cut = table == "dependencies"
+                && match text_of(&r.values, 1) {
+                    Some(target) => changed.deleted.contains(target),
+                    None => false,
+                };
+            if is_asked && !is_cut {
+                rows.push(r.clone());
             }
         }
         out.push((table, rows));
     }
     out
+}
+
+/// Whether `br` never writes the issue of this row into the file (S12.11): it is in the database alone.
+pub(crate) fn is_wisp_row(values: &[Value]) -> bool {
+    let is_named = match text_of(values, store::ISSUE_ID) {
+        Some(id) => contains(b"-wisp-", &lowered(id)),
+        None => false,
+    };
+    is_named || matches!(values.get(store::ISSUE_EPHEMERAL), Some(Value::Number(1)))
+}
+
+/// The ephemeral issues of the database that a filling from `jsonl` leaves out, which is all of them unless it takes such lines
+/// (`is_taking`). A write leaves them as they are: a database made from the file alone would lose them, and nothing else has them.
+fn wisps_beside(db: &Database, jsonl: &[u8], is_taking: bool) -> Vec<Vec<u8>> {
+    let mut wisps: Vec<Vec<u8>> = Vec::new();
+    for row in db_rows(db, "issues").iter() {
+        if let (true, Some(id)) = (is_wisp_row(&row.values), text_of(&row.values, store::ISSUE_ID)) {
+            wisps.push(id.to_vec());
+        }
+    }
+    if wisps.is_empty() || !is_taking {
+        return wisps;
+    }
+    let mut known: HashSet<Vec<u8>> = HashSet::new();
+    if let Ok(all) = beads_rattle::issues::read(jsonl) {
+        for one in all.iter() {
+            known.insert(one.id.clone());
+        }
+    }
+    wisps.retain(|id| !known.contains(id));
+    wisps
+}
+
+/// `populate_from_jsonl` for a database that is there already: its ephemeral issues stay.
+#[unconfined]
+#[partial]
+pub fn repopulate_from_jsonl(db: &mut Database, jsonl: &[u8], now_db: &[u8], prefix: Option<&[u8]>) -> bool {
+    let wisps = wisps_beside(db, jsonl, false);
+    let mut changed = crate::events::no_change();
+    changed.staying.extend(wisps.iter().cloned());
+    let saved = rows_of_issues(db, &wisps, &changed);
+    if !populate_from_jsonl_opts(db, jsonl, now_db, prefix, false, false, &changed) {
+        return false;
+    }
+    put_back_rows(db, saved);
+    doubt_blocked(db, &wisps);
+    true
+}
+
+/// Has `br` make its table of blocked issues again before it next reads it, where a kept ephemeral issue has a link or is the
+/// target of one: the table is made here from the file's issues alone.
+fn doubt_blocked(db: &mut Database, wisps: &[Vec<u8>]) {
+    let mut asked: HashSet<Vec<u8>> = HashSet::new();
+    for id in wisps.iter() {
+        asked.insert(id.clone());
+    }
+    let is_tied = db_rows(db, "dependencies").iter().any(|row| match (text_of(&row.values, 0), text_of(&row.values, 1)) {
+        (Some(from), Some(to)) => asked.contains(from) || asked.contains(to),
+        _ => false,
+    });
+    if is_tied {
+        db_set_metadata(db, b"blocked_cache_state", b"stale");
+    }
 }
 
 /// Puts `saved` (`rows_of_issues`) back into a database made from the file, each row with its number where that is free and
@@ -2708,10 +3229,18 @@ pub fn apply_flushed_source_paths_ordered_ex(
     let old_cocc = db_rows(&db, "capacity_occupancy").to_vec();
     let old_cfg = db_rows(&db, "config").to_vec();
     // The database's own issues that no line can carry, as an id that the core doesn't read (`with_db_only`: add_db_upper_new_to_a_9,
-    // the database's A-9), stay as their rows are, with their labels, links and comments
-    let old_carried = if made_new || carried.is_empty() { Vec::new() } else { rows_of_issues(&db, carried) };
+    // the database's A-9), stay as their rows are, with their labels, links and comments. So do its ephemeral ones
+    let wisps = if made_new { Vec::new() } else { wisps_beside(&db, db_jsonl, keep_wisps) };
+    let mut kept_beside = wisps.clone();
+    if !made_new {
+        kept_beside.extend(carried.iter().filter(|id| !wisps.contains(id)).cloned());
+    }
+    let mut changed = crate::events::changed();
+    changed.staying.extend(kept_beside.iter().cloned());
+    let old_carried = rows_of_issues(&db, &kept_beside, &changed);
 
-    if !populate_from_jsonl_opts(&mut db, db_jsonl, now_db, prefix, true, keep_wisps) {
+    forget_order(&mut db, rewritten);
+    if !populate_from_jsonl_opts(&mut db, db_jsonl, now_db, prefix, true, keep_wisps, &changed) {
         return false;
     }
     apply_source_repo_paths(&mut db, &old_paths, target_ids, path_update);
@@ -2737,6 +3266,7 @@ pub fn apply_flushed_source_paths_ordered_ex(
         db_set_rows(&mut db, "config", old_cfg);
     }
     put_back_rows(&mut db, old_carried);
+    doubt_blocked(&mut db, &wisps);
     if !is_same(db_jsonl, disk_jsonl) {
         sync_jsonl_receipt(&mut db, disk_jsonl);
     }
@@ -2751,10 +3281,13 @@ pub fn apply_deferred_mutation(
     old_jsonl: &[u8],
     new_jsonl: &[u8],
     dirty_ids: &[Vec<u8>],
+    keep_wisps: bool,
     now_db: &[u8],
     prefix: Option<&[u8]>,
 ) -> bool {
-    apply_deferred_mutation_ex(state, old_jsonl, old_jsonl, false, new_jsonl, dirty_ids, now_db, prefix)
+    apply_deferred_mutation_full(
+        state, old_jsonl, old_jsonl, false, new_jsonl, dirty_ids, &[], None, b"", &[], keep_wisps, now_db, prefix,
+    )
 }
 
 /// Updates `beads.db` after a flush export (`sync --flush-only`).
