@@ -7,7 +7,7 @@
 #
 # Rattle has one target, x86-64 Linux. So here rustc compiles: as_rust.py writes the three crates as Rust without their contracts,
 # and host.rs stands in for shell/src/host.rt, which holds all that depends on the system. No verdict covers this program. What
-# was proved of the sources is proved on Linux, by `bazel build //...`; macos/conform.sh tests this program against br's own for macOS.
+# was proved of the sources is proved on Linux, by `bazel build //...`; macos/cases.py tests this program against br's own for macOS.
 #
 # It needs a nightly rustc, since the core uses `std::simd`: `rustup toolchain install nightly`. TOOLCHAIN names another one.
 # exit: 0 built, 1 it doesn't compile, 2 wrong use, 3 this machine can't

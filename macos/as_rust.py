@@ -9,7 +9,7 @@ in bounds, and the attributes that only Rattle has. Comments, strings and line n
 process with it, and `thread::join`, which Rust's library lacks, is written with its scoped threads. `--in-place-of host.rt=macos/host.rs` takes FILE, which is Rust already, instead of the source's `host.rt`.
 
 What Rattle proves of these files holds for the program that Rattle compiles. rustc gives no verdict: that the two languages mean
-the same by this code is trusted, and tested by `macos/conform.sh`.
+the same by this code is trusted, and tested by `macos/cases.py`.
 
 exit status: 0 written, 1 a clause without its closing brace, 2 wrong use
 """
