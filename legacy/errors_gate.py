@@ -30,6 +30,7 @@ printed ("differs NAME: varies").
 """
 import concurrent.futures
 import difflib
+import importlib.util
 import json
 import os
 import pathlib
@@ -38,6 +39,10 @@ import subprocess
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
+SPEC = importlib.util.spec_from_file_location("oracle", HERE / "oracle.py")
+ORACLE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(ORACLE)
+WITHOUT_DATABASE = ORACLE.WITHOUT_DATABASE
 MASKS = [(re.compile(p), r) for p, r in [
     (r"sha256=[0-9a-f]{64}", "sha256=<hash>"),                                   # of the run's folder
     (r"-[0-9a-f]{24}\.lock", "-<hash>.lock"),                                   # a lease file named by the folder's hash
@@ -212,11 +217,21 @@ def play(command, run_args, given):
     return {"status": record["status"], "err": record["err"]} if warnings else record
 
 
+def for_the_port(run_args):
+    """RUN_ARGS as the port gets them. The oracle asks br of `ready` and `blocked` with --no-db, and beside a file that it can't take br
+    says something else then than where it makes its database of it. So the port is asked with --no-db too. What the plain two say is
+    compared by the cases that have an option before the command, which the oracle leaves as they are."""
+    first = next((at for at, word in enumerate(run_args) if not word.startswith("@")), len(run_args))
+    if run_args[first:] and run_args[first] not in WITHOUT_DATABASE:
+        return run_args
+    return [*run_args[:first], "--no-db", *run_args[first:]]
+
+
 if mode == "show":
     print(json.dumps({"br": known.get(shown_name, two.get(shown_name, "no answer of br's captured")), "varies": shown_name in unstable},
                      indent=1))
     if port and cases:
-        print(json.dumps({"port": play(["--port", port], cases[0][1], cases[0][2])}, indent=1))
+        print(json.dumps({"port": play(["--port", port], for_the_port(cases[0][1]), cases[0][2])}, indent=1))
     sys.exit(0)
 
 if mode == "capture":
@@ -265,12 +280,12 @@ missing = sorted(n for n in answered if n not in known and n not in unstable and
 
 def compare(case):
     name, run_args, given = case
-    return name, play(["--port", port], run_args, given) == known[name]
+    return name, play(["--port", port], for_the_port(run_args), given) == known[name]
 
 
 def compare_varying(case):
     name, run_args, given = case
-    got = play(["--port", port], run_args, given)
+    got = play(["--port", port], for_the_port(run_args), given)
     first, second = two[name]
     for key, value in first.items():
         other = second.get(key)

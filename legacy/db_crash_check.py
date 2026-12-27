@@ -8,13 +8,16 @@ Linux the steps are CALLS, each call counted by itself, and one that was never h
 on in one tracker, and the port in another that was treated the same. SQLite has to find the database whole, its issues have to be the
 old ones or the new ones, the first list has to have every issue, a `create` has to work, the list after it has to have the new issue
 too, and the program's `doctor` has to find nothing wrong. Without a kill both doctors have to find nothing wrong right after the
-command. Prints each step that fails, and a JSON line last. The status is 1 if a step failed.
+command. A `sync` runs once more right after the kill, and has to end with the change that was made here and with the peer's: a merge that
+writes the file before the database takes the old rows for changes then, and undoes the peer's. Prints each step that fails, and a JSON
+line last. The status is 1 if a step failed.
 
 Each tracker is made in its place: br's engine knows a database by its device and inode, so doctor calls every copy a foreign one.
 On Linux strace kills. On macOS STOPPER does, the library of macos/stop_at.c. This shows a killed program, not a power cut: what a
 disk forgets, no kill shows.
 """
 import concurrent.futures
+import datetime
 import fcntl
 import json
 import os
@@ -30,7 +33,10 @@ COMMANDS = (  # a number stands for the id of the issue with that number
     ("create", "One more"),
     ("close", 2),
     ("delete", 3, "--force"),
+    ("sync", "--merge"),
+    ("sync", "--reconcile"),
 )
+OURS, THEIRS = "Changed here", "Changed by a peer"  # what a `sync` finds: the first in the database alone, the second in the file alone
 CALLS = "rename,renameat,renameat2,unlink,unlinkat,write,pwrite64,writev,ftruncate,fsync,fdatasync"
 MOST = 200  # steps of one call in one command
 AT_ONCE = 4
@@ -82,6 +88,12 @@ def create(folder, title):
     return (made[0] if isinstance(made, list) else made)["id"]
 
 
+def done_by_br(folder, *words):
+    status, out, err = run(br, folder, *words)
+    if status != 0:
+        sys.exit(f"br {' '.join(words)} ends with {status}: {(out + err).strip()[:300]}")
+
+
 def make(folder, command):
     """Makes a tracker with 33 issues in the database's file and three in its WAL alone. The command, with the ids of the first three.
     The other 30 are long, so that a table has many pages, and most of them aren't in the WAL. In a small tracker the WAL has every page
@@ -95,14 +107,26 @@ def make(folder, command):
     status, out, err = run(br, folder, "create", "--file", str(page))
     if status != 0:
         sys.exit(f"br create --file ends with {status}: {(out + err).strip()[:300]}")
+    is_sync = command[0] == "sync"
+    if is_sync:
+        done_by_br(folder, "sync", "--merge", "--force-db")  # which makes the base that a merge compares with
     lease = next(one for one in (folder / ".beads").glob(".br-db-openers-*.lock") if "transition" not in one.name)
     with lease.open("r+") as peer:
         fcntl.flock(peer, fcntl.LOCK_SH)
         for n in range(3):
             create(folder, f"In the WAL {n}")
+        if is_sync:
+            done_by_br(folder, "update", ids[1], "--title", OURS, "--no-auto-flush")
     wal = folder / ".beads/beads.db-wal"
     if not wal.exists() or wal.stat().st_size == 0:
         sys.exit("br left no WAL, so this would test nothing")
+    if is_sync:
+        file = folder / ".beads/issues.jsonl"
+        said = [json.loads(line) for line in file.read_text(encoding="utf-8").splitlines()]
+        for issue in said:
+            if issue["id"] == ids[2]:
+                issue.update(title=THEIRS, updated_at=datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
+        file.write_text("".join(json.dumps(issue, ensure_ascii=False, separators=(",", ":")) + "\n" for issue in said), encoding="utf-8")
     return [ids.get(word, word) for word in command]
 
 
@@ -136,11 +160,28 @@ def killed(command, folder, call, count):
 
 
 def health(name, folder):
-    status, out, err = run(dict(PROGRAMS)[name], folder, "doctor")
-    return [] if status == 0 else [f"{name} doctor ends with {status}: {(out + err).strip()[-300:]}"]
+    program, wrong = dict(PROGRAMS)[name], []
+    if (folder / ".beads/beads.base.jsonl").exists():  # doctor warns of one that is older than the file, as it is after each later write
+        status, out, err = run(program, folder, "sync", "--merge")
+        wrong += [f"{name} sync --merge at last ends with {status}: {(out + err).strip()[:300]}"] if status != 0 else []
+    status, out, err = run(program, folder, "doctor")
+    said = " ".join(line for line in (out + err).splitlines() if not line.startswith("OK"))
+    return wrong + ([f"{name} doctor ends with {status}: {said[-300:]}"] if status != 0 else [])
 
 
-def after(name, folder, old, new):
+def again(program, folder, command):
+    """What the same `sync` leaves out when it runs once more: it has to end with both changes, whatever the kill left it"""
+    status, out, err = run(program, folder, *command)
+    if status != 0:
+        return [f"{' '.join(command)} again ends with {status}: {(out + err).strip()[:300]}"]
+    places = {"the database": {title for title, _ in rows(folder, ".again")[1]}}
+    if "--merge" in command:
+        places["the file"] = {json.loads(line)["title"] for line in (folder / ".beads/issues.jsonl").read_text(encoding="utf-8").splitlines()}
+    return [f"{' '.join(command)} again: {place} lost what was {title.lower()}"
+            for place, titles in places.items() for title in (OURS, THEIRS) if title not in titles]
+
+
+def after(name, folder, command, old, new):
     """What is wrong with the tracker for this program"""
     program, wrong = dict(PROGRAMS)[name], []
     whole, found = rows(folder, ".look")
@@ -148,9 +189,11 @@ def after(name, folder, old, new):
         wrong.append(f"SQLite: {whole[:2]}")
     if found not in (old, new):
         wrong.append(f"the database has neither the old issues nor the new ones: {found}")
+    if command[0] == "sync":
+        wrong += again(program, folder, command)
     titles, why = listed(program, folder)
-    # The command itself may rename the first issue, and delete the third
-    if titles is None or not {title for title, _ in old} <= titles | {"Issue 1", "Issue 3"}:
+    # What the command itself doesn't rename or delete
+    if titles is None or not {title for title, _ in old} & {title for title, state in new if state != "tombstone"} <= titles:
         wrong.append(why or f"the list lacks issues: {sorted(titles)}")
     status, out, err = run(program, folder, "create", "After the kill", "--json")
     if status != 0:
@@ -177,6 +220,8 @@ def play_whole(at_command):
         if status != 0:
             wrong.append(f"without a kill it ends with {status}: {(out + err).strip()[:300]}")
         _, new = rows(folder, ".after")
+        if command[0] == "sync":
+            wrong += [f"without a kill, {one}" for one in again(dict(PROGRAMS)[name], folder, command)]
         wrong += [f"without a kill, {one}" for one in health(name, folder)]
     return old, new, wrong, sorted(calls)
 
@@ -187,7 +232,7 @@ def play_stop(job):
     status, step = killed(make(folder, COMMANDS[place]), folder, call, count)
     if not step:
         return "", ([] if status == 0 else [f"{call} {count}: no kill, and the status is {status}"])
-    return step, [f"{call} {count}, before {step}, then {name}: {one}" for one in after(name, folder, old, new)]
+    return step, [f"{call} {count}, before {step}, then {name}: {one}" for one in after(name, folder, COMMANDS[place], old, new)]
 
 
 def play_command(at_command):

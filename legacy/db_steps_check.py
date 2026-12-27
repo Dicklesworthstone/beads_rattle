@@ -18,7 +18,7 @@ ends, and counts apart.
 A run ends early where the port refuses what br does (counted apart, and named). A difference ends it too, and its folder stays in WORK, a
 new one, best in a file system in memory. NUMBERs do those runs alone, and say each step.
 
-JOBS runs at a time (16). The last line is JSON. Exit status 1 if something differs.
+JOBS runs at a time (16). The last line is JSON. Exit status 1 if something differs, or the port refuses.
 """
 import collections
 import concurrent.futures
@@ -32,6 +32,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 
 HERE = pathlib.Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("merge_check", HERE / "merge_check.py")
@@ -101,6 +102,7 @@ def command(rng, ids, labels):
         (2, lambda: ["sync", "--flush-only", *rng.choice([[], [], ["--force"]])]),
         (3, lambda: ["sync", "--import-only", *rng.choice([[], [], ["--force"], ["--rebuild"], ["--rename-prefix"]])]),
         (2, lambda: ["sync", "--merge", *rng.choice([[], [], ["--force"], ["--force-db"], ["--force-jsonl"]])]),
+        (2, lambda: ["sync", "--reconcile", *rng.choice([[], [], ["--dry-run"]])]),
         (1, lambda: ["gate", "report", one(), "--gate", rng.choice(["tests", "review"]), "--provider", "ci", "--status", rng.choice(["pass", "fail"])]),
         (1, lambda: ["q", *text().split(), *rng.choice([[], ["--labels", rng.choice(labels)], ["--priority", "1"]])]),
         (1, lambda: ["capacity", "exempt", one(), *rng.choice([["--status", "blocked"], ["--group", "busy"]]), "--provider", "operator", "--reason", "why"]),
@@ -135,6 +137,13 @@ def by_others(rng, text, now):
     for row in rows:
         known.setdefault(row["id"], row)
     return merge_check.written(sorted(known.values(), key=lambda row: row["id"]))
+
+
+def written_at(path):
+    """When the file was written, as br says it: with no, 3, 6 or 9 digits of the second."""
+    seconds, nanos = divmod(path.stat().st_mtime_ns, 10**9)
+    digits = "" if nanos == 0 else f".{nanos // 10**6:03}" if nanos % 10**6 == 0 else f".{nanos // 10**3:06}" if nanos % 10**3 == 0 else f".{nanos:09}"
+    return (time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(seconds)) + digits + "+00:00").encode()
 
 
 def last_event(folder):
@@ -180,8 +189,10 @@ def show(name, tables, left, text, own_text, theirs, ours):
         for line in lines[:4]:
             print(f"    issues.jsonl, only {who}: {line.decode()[:700]}")
     if theirs[:2] != ours[:2]:
+        # From a little before the place where they part
+        at = max(len(os.path.commonprefix([theirs[1], ours[1]])) - 60, 0)
         for who, one in (("br", theirs), (name, ours)):
-            print(f"    answer of {who}: {one[0]} {one[1].decode()[:500]} {one[2].decode('utf-8', 'replace')[:300]}")
+            print(f"    answer of {who}: {one[0]} {'...' * (at > 0)}{one[1][at:at + 500].decode('utf-8', 'replace')} {one[2].decode('utf-8', 'replace')[:300]}")
 
 
 def main():
@@ -197,10 +208,16 @@ def main():
     loader = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
 
     def run(who, folder, words, now):
-        """The status and the answer, as in any other folder."""
+        """The status and the answer, as in any other folder. `sync --reconcile` says when the file was written, which is another time in each
+        folder: it stands as `<own>` where it is that of the folder's file."""
         before, own = ([br], env | {loader: clock, "FIXED_CLOCK": now}) if who == "br" else ([port, "--now", now], env)
         done = subprocess.run([*before, *words], cwd=folder, env=own, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
-        return done.returncode, store_check.anywhere(str(folder), done.stdout), done.stderr
+        said = done.stdout
+        if "--reconcile" in words and (folder / ".beads/issues.jsonl").exists():
+            said = said.replace(b'"mtime":"%s"' % written_at(folder / ".beads/issues.jsonl"), b'"mtime":"<own>"')
+        # br names the issues that its database lacks in the order of a HashSet, another one in each run
+        said = re.sub(rb"(absent from the database: )([^\n\"]*?)(\. Run `br)", lambda it: it[1] + b", ".join(sorted(it[2].split(b", "))) + it[3], said)
+        return done.returncode, store_check.anywhere(str(folder), said), done.stderr
 
     def text_of(folder, name="issues.jsonl"):
         path = folder / ".beads" / name
@@ -321,7 +338,7 @@ def main():
             said += words
     for line in said:
         print(line)
-    is_wrong = any("DIFFERENT" in key for key in counts)
+    is_wrong = any("DIFFERENT" in key or "refuses" in key and "port" in key for key in counts)
     print(json.dumps({"verdict": "FAIL" if is_wrong else "PASS", "seed": seed, "runs": len(alone) or count, **dict(sorted(counts.items()))}))
     return 1 if is_wrong else 0
 
