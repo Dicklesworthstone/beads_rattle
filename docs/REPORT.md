@@ -3,7 +3,9 @@
 **Version**: this report is of e52763c (2026-12-22), when the port had 16 of `br`'s commands. Since then two rounds of slices have
 answered all 101 commands in their cases (`docs/SURFACE.tsv` has each one's state, worked out from the cases), and each round's gates
 are in `CHANGELOG.md` and `docs/STATE.md`. The checks below that only this report has (random runs, real trackers, planted wrong
-versions) were run on that version; it will be written again when they have run on the last.
+versions) were run on that version; it will be written again when they have run on the last. What it says of the database and of the systems is
+out of date: the port writes `br`'s database, with its history (DISC-018, S12.13), and there is a program for macOS on Apple silicon,
+compiled from the same sources, tested and not proved (`README.md`, Building).
 
 **Hold**: nobody has agreed yet to the differences in `docs/DISCREPANCIES.md`, where the port refuses what `br` answers. The
 command line, open in the last report, is read as `br` reads it now (`docs/PARITY.md`, rounds 15 and 16).

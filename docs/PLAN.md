@@ -36,7 +36,7 @@ It is also a test of the two skills that it was made with, so `docs/SKILL-FRICTI
 | # | Question | Answer, and what I ran to find out |
 |---|---|---|
 | 1 | Runs, and answers the same each time? | Yes, with the clock pinned. 553 cases, three equal runs of each |
-| 2 | Target is x86-64-v3 Linux? | For this port, yes. `br` itself also runs on macOS and Windows |
+| 2 | On which systems does it have to run? | Linux and macOS on Apple silicon, by the owner's word of 2026-12-26. The first answer here was "x86-64-v3 Linux, for this port, yes", which nobody had asked the owner about. Rattle has that target alone, so the program for macOS is compiled from the same sources by `rustc`, and is tested and not proved (`macos/`). `br` also runs on Windows; the port doesn't |
 | 3 | A machine to build on? | Yes, with a built checkout |
 | 4 | Which part decides the output? | All of `br` is far too much: an SQL database, sync, dozens of commands. With `--no-db` these two commands are functions of one file, the clock and the options |
 | 5 | Numbers | `i32`, `i64`, dates of the years 0 to 9999. Nothing without bound |
@@ -151,7 +151,9 @@ The shell of the goldens will be one script for both: a fresh folder, an environ
 write a line `\x1e` with every file, its mode and its bytes, but `beads.db*` and `.br_recovery/`. A lock's name is shown as
 `<path-hash>` when it is the hash of that folder's path.
 
-To decide, by the owner:
+To decide, by the owner, as it stood then. Items 1 and 2 are settled: the port writes `br`'s database, and with `--no-auto-flush` that
+alone. By the owner's word of 2026-12-26 it writes the history (`events`) too, replaces the file such that a stop leaves the old
+database or the new one, takes `br`'s lock for an open database, and keeps indexes that somebody else made (DISC-018, S12.12 to S12.14).
 
 1. **`--no-auto-flush`** (with 12,423 of 71,033 `comments add` in 30 days). `br` then changes only its database, and the file later.
    The port has no database. Until it has a store of its own, it has to refuse that option.

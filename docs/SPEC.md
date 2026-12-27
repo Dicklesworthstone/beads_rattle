@@ -173,6 +173,11 @@ Cases: comment_*
 An issue with `ephemeral`, or with `-wisp-` in its id, is checked, and then it is as if it weren't there. DISC-009: its dependencies and
 comments are checked, too. Cases: wisp_*
 
+That is so for the file. `br`'s database has such issues, and there a command changes the ephemeral ones as any other; `issues.jsonl`
+never gets them. The shell hands them to the core without the word `ephemeral`, and puts it back before it stores them
+(`shell/src/guests.rt`). No case shows it, since the state after a case leaves the database out; compared with `br` on lists of
+commands (docs/STATE.md). One with `-wisp-` in its id no command finds for a change: DISC-307.
+
 ## S3. What is kept in memory
 
 - **S3.1** For each issue what S4 to S6 need, in the order of the file. The order of the file shows nowhere.
@@ -416,8 +421,18 @@ read the file writes. The answer is standard output, the status, and the files a
   keep their `updated_at` (S2.6.4). Refused if the file has a wisp: `br` won't write a file that lost issues. What a database
   beside the file holds doesn't matter. Cases: add_no_db, add_deps_gone_no_db, add_deps_gone_tombstone, add_export_others_no_db,
   add_export_others_updated_first_no_db, add_tomb_*_no_db, add_db_*_no_db, add_random_*
-- **S12.12** With `--no-auto-flush` `br` writes its database and not the file. The port has none, and refuses (DISC-019).
+- **S12.12** With `--no-auto-flush` `br` writes its database and not the file, and so does the port (DISC-019).
   Cases: add_no_auto_flush
+- **S12.13** A write beside a database changes that, too: the issue and its parts, `dirty_issues`, `export_hashes`, `metadata`, and in
+  `events` what happened, in `br`'s words and order (`shell/src/events.rt`). Rows keep their numbers, and new ones come last. What
+  only the database has stays: old events, `close_metadata`, `capacity_occupancy`, ephemeral issues, and an index that somebody else
+  made (DISC-308). No case shows this; `legacy/db_after_check.py` and `legacy/db_index_check.py` compare it with `br`.
+- **S12.14** The port writes the whole database into a new file and puts that in the old one's place (`put_in_place` in
+  `shell/src/sqlwrite.rt`). Before that it is alone: it has `br`'s lease of the database's openers (`shell/src/lease.rt`) and the two
+  locks of `br`'s engine, so that nobody has the old file open (DISC-306). What the WAL holds goes into the old file first, then the
+  WAL and what belongs to it go, then the new file comes. So at each moment either the old database or the new one is there, whole.
+  At last the engine's record of the database's identity gets the new file's inode, without which `br doctor` calls it foreign.
+  Tested by `legacy/db_crash_check.py`, which kills the port before each step, and by the wrong orders of `crash-bugs.toml`.
 
 ## S13. The folder around the file
 
