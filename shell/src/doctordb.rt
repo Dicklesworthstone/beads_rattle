@@ -4,9 +4,9 @@
 use crate::store;
 use crate::store::doctor::{
     DoctorDb, RawVal, all_metadata_rows_for_key, check_projection_parity, col_int, col_str,
-    compute_logical_witness, find_table, latest_metadata, read_doctor_db, table_has_column,
+    compute_logical_witness, find_table, latest_metadata, opened, table_fault, table_has_column,
 };
-use crate::{fail, write};
+use crate::{fail, host, write};
 use beads_rattle::answer::push_quoted;
 use beads_rattle::doctordb::{
     ExplainObs, PlanInput, RawComp, doctor_explain_observed, is_historical_cycle_label,
@@ -98,6 +98,35 @@ fn u16_le(s: &[u8], at: usize) -> u16 {
 #[partial]
 fn path_str(p: &Path) -> String {
     p.to_string_lossy().into_owned()
+}
+
+/// Why `br`'s engine can't open the database at DB, in its own words.
+#[unconfined]
+#[partial]
+pub(crate) fn engine_fault(db: &Path) -> String {
+    let name = path_str(db);
+    if let Some(said) = store::diagnose_db_header_or_engine(&name, true) {
+        return said;
+    }
+    let mut head = [0u8; 100];
+    let mut len = 0usize;
+    if let Ok(mut file) = File::open(db) {
+        while let Some(rest) = head.get_mut(len..) {
+            match file.read(rest) {
+                Ok(0) | Err(_) => break,
+                Ok(more) => len = len.saturating_add(more),
+            }
+        }
+    }
+    if len < 100 {
+        return format!("database disk image is malformed: database file too small for header: {len} bytes (< 100)");
+    }
+    if !head.starts_with(b"SQLite format 3\0") {
+        return "database disk image is malformed: invalid database header: invalid database header magic".to_string();
+    }
+    store::diagnose_btree_schema_open(&name, true, true)
+        .or_else(|| store::diagnose_sqlite_master(&name, true, true))
+        .unwrap_or_else(|| "database disk image is malformed".to_string())
 }
 
 #[unconfined]
@@ -370,60 +399,40 @@ fn push_check_fid(
 
 #[unconfined]
 #[partial]
-pub fn check_namespace_identity(db_path: &Path, checks: &mut Vec<CheckItem>) -> Result<bool, ()> {
-    let gate = sidecar_path(db_path, "-fsqlite-ns-gate");
-    let use_p = sidecar_path(db_path, "-fsqlite-ns-use");
-    let gate_meta = fs::symlink_metadata(&gate);
-    let use_meta = fs::symlink_metadata(&use_p);
-    let gate_exists = gate_meta.is_ok();
-    let use_exists = use_meta.is_ok();
+pub fn check_namespace_identity(db_path: &Path, checks: &mut Vec<CheckItem>) -> bool {
     let dp = path_str(db_path);
-    let sidecars = vec![path_str(&gate), path_str(&use_p)];
-
-    if !gate_exists && !use_exists {
-        push_check_fid(
-            checks,
-            "db.namespace_identity",
-            0,
-            Some("No persistent namespace sidecars; identity comparison is not applicable".to_string()),
-            Some(format!("\"state\":\"not_applicable\",\"database\":{}", json_str(&dp))),
-        );
-        return Ok(true);
-    }
-    if gate_exists != use_exists {
-        let reason = "Configuration error: Namespace sidecar pair is incomplete; identity cannot be established";
-        push_check_fid(
-            checks,
-            "db.namespace_identity",
-            1,
-            Some(format!(
-                "Namespace identity evidence is unavailable: {reason}. This does not establish a foreign sidecar family; preserve all database-family files."
-            )),
-            Some(format!(
-                "\"state\":\"unavailable\",\"database\":{},\"sidecars\":{},\"reason\":{},\"automatic_repair\":false",
-                json_str(&dp),
-                json_str_array(&sidecars),
-                json_str(reason)
-            )),
-        );
-        return Ok(false);
-    }
-    let Ok(gm) = gate_meta else { return Err(()) };
-    let Ok(um) = use_meta else { return Err(()) };
-    let Ok(dbm) = fs::symlink_metadata(db_path) else { return Err(()) };
-    if gm.file_type().is_symlink() || !gm.is_file() || um.file_type().is_symlink() || !um.is_file() {
-        return Err(());
-    }
-    if dbm.file_type().is_symlink() || !dbm.is_file() {
-        return Err(());
-    }
-    let Ok(bytes) = fs::read(&use_p) else { return Err(()) };
-    if bytes.len() != 40 || bytes.get(..8) != Some(b"FSQLNS01".as_slice()) || byte_at(&bytes, 8) != 1 || byte_at(&bytes, 9) != 1 {
-        return Err(());
-    }
-    let rec_dev = u64_be(&bytes, 10);
-    let rec_ino = u64_be(&bytes, 18);
-    let matched = rec_dev == dbm.dev() && rec_ino == dbm.ino();
+    let sidecars =
+        vec![path_str(&sidecar_path(db_path, "-fsqlite-ns-gate")), path_str(&sidecar_path(db_path, "-fsqlite-ns-use"))];
+    let matched = match crate::lease::is_named(db_path) {
+        Ok(Some(matched)) => matched,
+        Ok(None) => {
+            push_check_fid(
+                checks,
+                "db.namespace_identity",
+                0,
+                Some("No persistent namespace sidecars; identity comparison is not applicable".to_string()),
+                Some(format!("\"state\":\"not_applicable\",\"database\":{}", json_str(&dp))),
+            );
+            return true;
+        }
+        Err(reason) => {
+            push_check_fid(
+                checks,
+                "db.namespace_identity",
+                1,
+                Some(format!(
+                    "Namespace identity evidence is unavailable: {reason}. This does not establish a foreign sidecar family; preserve all database-family files."
+                )),
+                Some(format!(
+                    "\"state\":\"unavailable\",\"database\":{},\"sidecars\":{},\"reason\":{},\"automatic_repair\":false",
+                    json_str(&dp),
+                    json_str_array(&sidecars),
+                    json_str(&reason)
+                )),
+            );
+            return false;
+        }
+    };
     if matched {
         push_check_fid(
             checks,
@@ -436,7 +445,7 @@ pub fn check_namespace_identity(db_path: &Path, checks: &mut Vec<CheckItem>) -> 
                 json_str_array(&sidecars)
             )),
         );
-        Ok(true)
+        true
     } else {
         push_check_fid(
             checks,
@@ -452,7 +461,7 @@ pub fn check_namespace_identity(db_path: &Path, checks: &mut Vec<CheckItem>) -> 
                 json_str_array(&sidecars)
             )),
         );
-        Ok(false)
+        false
     }
 }
 
@@ -645,20 +654,27 @@ fn sidecar_mode_is_admitted(sidecar_mode: u32, sidecar_gid: u32, db_path: &Path)
     ((sidecar_mode & 0o077) & !most) == 0
 }
 
+/// The engine's side files that others may use more freely than it admits, with their modes.
 #[unconfined]
 #[partial]
-fn ns_sidecars_need_mode_repair(db_path: &Path) -> bool {
-    for suf in ["-fsqlite-ns-gate", "-fsqlite-ns-use"] {
-        let p = sidecar_path(db_path, suf);
-        if let Ok(m) = fs::symlink_metadata(&p) {
-            if m.file_type().is_file() && !m.file_type().is_symlink() {
-                if !sidecar_mode_is_admitted(m.mode() & 0o7777, m.gid(), db_path) {
-                    return true;
-                }
+pub(crate) fn open_sidecars(db_path: &Path) -> Vec<(PathBuf, u32)> {
+    let mut out = Vec::new();
+    for end in ["-fsqlite-ns-gate", "-fsqlite-ns-use"] {
+        let path = sidecar_path(db_path, end);
+        if let Ok(info) = fs::symlink_metadata(&path) {
+            let mode = info.mode() & 0o7777;
+            if info.file_type().is_file() && !sidecar_mode_is_admitted(mode, info.gid(), db_path) {
+                out.push((path, mode));
             }
         }
     }
-    false
+    out
+}
+
+#[unconfined]
+#[partial]
+fn ns_sidecars_need_mode_repair(db_path: &Path) -> bool {
+    !open_sidecars(db_path).is_empty()
 }
 
 #[unconfined]
@@ -681,16 +697,8 @@ fn octal4(val: u32) -> String {
 #[partial]
 pub fn check_db_sidecar_modes(db_path: &Path, checks: &mut Vec<CheckItem>) {
     let mut offenders: Vec<(String, u32)> = Vec::new();
-    for suf in ["-fsqlite-ns-gate", "-fsqlite-ns-use"] {
-        let p = sidecar_path(db_path, suf);
-        if let Ok(m) = fs::symlink_metadata(&p) {
-            if m.file_type().is_file() && !m.file_type().is_symlink() {
-                let mode = m.permissions().mode() & 0o7777;
-                if !sidecar_mode_is_admitted(mode, m.gid(), db_path) {
-                    offenders.push((path_str(&p), mode));
-                }
-            }
-        }
+    for (path, mode) in open_sidecars(db_path) {
+        offenders.push((path_str(&path), mode));
     }
     if offenders.is_empty() {
         push_check_fid(checks, "permissions.db_sidecars", 0, None, None);
@@ -750,34 +758,125 @@ fn read_hdr_user_version(db_path: &Path) -> Option<u32> {
     Some(u32_be(&bytes, 60))
 }
 
+/// Why a database can't be looked at, as far as its files say it without the engine (`DatabaseAdmissionHint`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Why {
+    PoisonedIndex,
+    StaleIndex,
+    Schema,
+    Unknown,
+}
+
+/// That, what to do about it, if it is known, and the members of the report that tell it, without braces.
+#[derive(Drop)]
+pub(crate) struct Hint {
+    pub(crate) why: Why,
+    pub(crate) advice: Option<String>,
+    pub(crate) members: String,
+}
+
+/// The index of the log comes before the schema's number.
 #[unconfined]
 #[partial]
-fn stalled_migration_details(db_path: &Path) -> (String, String) {
-    let found = read_hdr_user_version(db_path);
-    match found {
+pub(crate) fn hint_of(db_path: &Path) -> Hint {
+    if poisoned_index_present(db_path) {
+        return Hint {
+            why: Why::PoisonedIndex,
+            advice: Some("The database and WAL are present, but the derived WAL index is in the known initialized-zero-page poison state from GitHub #507. Preserve the complete database family and run `br doctor migrate-schema recover`; that command retains the poisoned index as evidence and requires the main database and WAL to come out unchanged (when the WAL holds frames it first rehearses on a private copy of the whole family). If the database also has corrupt indexes, recovery says so and `br doctor --repair-indexes` then rebuilds them. Do not run generic `br doctor --repair` or delete the WAL: committed records may exist only in WAL.".to_string()),
+            members: "\"wal_index_state\":\"initialized_zero_page_poison\",\"wal_index_recovery\":\"explicit\",\"recovery_command\":\"br doctor migrate-schema recover\",\"generic_repair_safe\":false,\"schema_state\":\"independent_of_schema_version\"".to_string(),
+        };
+    }
+    if stale_index_present(db_path) {
+        return Hint {
+            why: Why::StaleIndex,
+            advice: Some("The database and WAL are intact, but the derived WAL index (`-shm`) was left by an engine that did not maintain it (br 0.6.0 or earlier) and no read-only open can use it. Any ordinary br command that writes or auto-imports rebuilds it automatically; to do it explicitly, close other br processes and run `br doctor migrate-schema recover`, which keeps the complete pre-recovery family under .beads/.br_recovery. If the database also has corrupt indexes, recovery says so and `br doctor --repair-indexes` then rebuilds them. Do not delete the WAL.".to_string()),
+            members: "\"wal_index_state\":\"stale_foreign_engine_index\",\"wal_index_recovery\":\"automatic\",\"recovery_command\":\"br doctor migrate-schema recover\",\"generic_repair_safe\":false,\"schema_state\":\"independent_of_schema_version\"".to_string(),
+        };
+    }
+    let (advice, state, version) = match read_hdr_user_version(db_path) {
         Some(v) if v >= 13 && v <= 18 => (
             format!(
                 "The checkpointed database header is still at schema {v} while this binary expects 19, so a schema migration is unfinished — read access is not the problem. Run `br doctor migrate-schema plan`, then `br doctor migrate-schema apply --plan-token <token>` using the token that plan prints; `plan` re-reads the effective version and says so if no migration is actually needed. Do not run generic `br doctor --repair` first: it rebuilds from JSONL and cannot finish a migration."
             ),
-            format!("\"schema_user_version\":{v},\"schema_expected\":19,\"schema_state\":\"migration_unfinished\""),
+            "migration_unfinished",
+            v,
         ),
         Some(v) if v > 0 && v < 13 => (
             format!(
                 "The database header is at schema {v}, which predates the reviewed migration range (13, 14, 15, 16, 17, 18), so `br doctor migrate-schema` will refuse it. Recreate the workspace from its JSONL export instead: `br init` in a fresh directory, then `br import`."
             ),
-            format!("\"schema_user_version\":{v},\"schema_expected\":19,\"schema_state\":\"older_than_reviewed_range\""),
+            "older_than_reviewed_range",
+            v,
         ),
         Some(v) if v > 19 => (
             format!(
                 "The database header is at schema {v}, newer than the 19 this binary supports, so it was written by a newer `br`. Upgrade with `br upgrade` rather than repairing — an older binary must not migrate a newer database."
             ),
-            format!("\"schema_user_version\":{v},\"schema_expected\":19,\"schema_state\":\"newer_than_binary\""),
+            "newer_than_binary",
+            v,
         ),
-        _ => (
-            "Restore read-only access to the database family, then rerun `br doctor`. Mutating commands must remain disabled until pending merge state can be inspected.".to_string(),
-            "\"schema_user_version\":null,\"schema_expected\":19,\"schema_state\":\"indeterminate\"".to_string(),
-        ),
+        _ => {
+            return Hint {
+                why: Why::Unknown,
+                advice: None,
+                members: "\"schema_user_version\":null,\"schema_expected\":19,\"schema_state\":\"indeterminate\"".to_string(),
+            };
+        }
+    };
+    Hint {
+        why: Why::Schema,
+        advice: Some(advice),
+        members: format!("\"schema_user_version\":{version},\"schema_expected\":19,\"schema_state\":\"{state}\""),
     }
+}
+
+/// Whether the file at PATH begins as a database does. `br` asks this before it lets its engine open one.
+#[unconfined]
+#[partial]
+pub(crate) fn begins_as_database(path: &Path) -> bool {
+    read_prefix_bytes(path, 16).as_deref() == Some(b"SQLite format 3\0".as_slice())
+}
+
+/// The database, if it is one of the current schema (`open_current_read_only`), or why the engine doesn't open it.
+#[unconfined]
+#[partial]
+fn current_of<'a>(db_path: &Path, db: Result<&'a DoctorDb, &str>) -> Result<Option<&'a DoctorDb>, String> {
+    match db {
+        _ if !begins_as_database(db_path) => Ok(None),
+        Ok(db) => Ok(if db.is_current() { Some(db) } else { None }),
+        Err(said) => Err(said.to_string()),
+    }
+}
+
+/// Adds that `br` can't say whether a merge is pending, for the reason SAID.
+#[unconfined]
+#[partial]
+fn push_unknown_merge(checks: &mut Vec<CheckItem>, db_path: &Path, said: &str) {
+    let hint = hint_of(db_path);
+    let begin = match hint.why {
+        Why::PoisonedIndex => {
+            "Could not inspect pending sync-merge state because the derived WAL index is in the initialized-zero-page poison state"
+        }
+        Why::StaleIndex => {
+            "Could not inspect pending sync-merge state because the derived WAL index was left stale by an engine that did not maintain it"
+        }
+        _ => "Could not prove that no sync merge is pending",
+    };
+    let advice = hint.advice.as_deref().unwrap_or(
+        "Restore read-only access to the database family, then rerun `br doctor`. Mutating commands must remain disabled until pending merge state can be inspected.",
+    );
+    push_check_fid(
+        checks,
+        "sync.merge_pending",
+        2,
+        Some(format!("{begin}: {said}")),
+        Some(format!(
+            "\"pending\":\"unknown\",\"database_path\":{},\"remediation\":{},{}",
+            json_str(&path_str(db_path)),
+            json_str(advice),
+            hint.members
+        )),
+    );
 }
 
 #[unconfined]
@@ -785,7 +884,7 @@ fn stalled_migration_details(db_path: &Path) -> (String, String) {
 pub fn check_sync_merge_pending_db(
     db_path: &Path,
     live_inspectable: bool,
-    db_opt: Option<&DoctorDb>,
+    db_opt: Result<&DoctorDb, &str>,
     checks: &mut Vec<CheckItem>,
 ) -> Result<(), ()> {
     if !live_inspectable {
@@ -802,51 +901,45 @@ pub fn check_sync_merge_pending_db(
         return Ok(());
     }
     let dp = path_str(db_path);
+    if fs::symlink_metadata(db_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        let said = format!("Sync conflict: Cannot inspect pending sync-merge state because database path '{dp}' is a symlink");
+        push_unknown_merge(checks, db_path, &said);
+        return Ok(());
+    }
+    if !db_path.is_file() {
+        let said = format!("Sync conflict: Cannot inspect pending sync-merge state because database path '{dp}' is not a regular file");
+        push_unknown_merge(checks, db_path, &said);
+        return Ok(());
+    }
     if ns_sidecars_need_mode_repair(db_path) {
-        let (remed, hint_json) = stalled_migration_details(db_path);
-        push_check_fid(
+        push_unknown_merge(
             checks,
-            "sync.merge_pending",
-            2,
-            Some(format!(
-                "Could not prove that no sync merge is pending: Sync conflict: Pending sync-merge state is unknown because an fsqlite namespace sidecar beside database '{dp}' is group/other accessible; the repair to owner-only (0600) runs once the database-family authority is held"
-            )),
-            Some(format!(
-                "\"pending\":\"unknown\",\"database_path\":{},\"remediation\":{},{hint_json}",
-                json_str(&dp),
-                json_str(&remed)
-            )),
+            db_path,
+            &format!("Sync conflict: Pending sync-merge state is unknown because an fsqlite namespace sidecar beside database '{dp}' is group/other accessible; the repair to owner-only (0600) runs once the database-family authority is held"),
         );
         return Ok(());
     }
-    if poisoned_index_present(db_path) || stale_index_present(db_path) {
-        return Err(());
-    }
-    let Some(db) = db_opt else {
-        return Err(());
+    let db = match current_of(db_path, db_opt) {
+        Ok(Some(db)) => db,
+        Ok(None) => {
+            push_unknown_merge(
+                checks,
+                db_path,
+                &format!("Sync conflict: Pending sync-merge state is unknown because database '{dp}' does not have the current supported schema"),
+            );
+            return Ok(());
+        }
+        Err(said) => {
+            push_unknown_merge(checks, db_path, &format!("Database error: {said}"));
+            return Ok(());
+        }
     };
-    if !db.is_canonical_v19 {
-        let (remed, hint_json) = stalled_migration_details(db_path);
-        push_check_fid(
-            checks,
-            "sync.merge_pending",
-            2,
-            Some(format!(
-                "Could not prove that no sync merge is pending: Sync conflict: Pending sync-merge state is unknown because database '{dp}' does not have the current supported schema"
-            )),
-            Some(format!(
-                "\"pending\":\"unknown\",\"database_path\":{},\"remediation\":{},{hint_json}",
-                json_str(&dp),
-                json_str(&remed)
-            )),
-        );
+    if let Some(said) = table_fault(db, "metadata") {
+        push_unknown_merge(checks, db_path, &format!("Database error: {said}"));
         return Ok(());
     }
 
-    let current_rows = all_metadata_rows_for_key(db, "sync_merge_pending_v2");
-    let legacy_rows = all_metadata_rows_for_key(db, "sync_merge_pending_v1");
-
-    if current_rows.is_empty() && legacy_rows.is_empty() {
+    let Some(pending) = crate::pending::pending_of(db) else {
         push_check_fid(
             checks,
             "sync.merge_pending",
@@ -855,134 +948,18 @@ pub fn check_sync_merge_pending_db(
             None,
         );
         return Ok(());
-    }
+    };
 
     let remed = "Run `br sync --merge` to validate and resume the exact pending merge. Do not run generic repair, import, flush, or tracker mutation commands first.";
-    if !legacy_rows.is_empty() && !current_rows.is_empty() {
-        let diag = format!(
-            "Found both legacy ({}) and current ({}) pending sync-merge metadata row(s); competing receipts are ambiguous and automatic mutation is disabled",
-            legacy_rows.len(),
-            current_rows.len()
-        );
-        let state_json = format!(
-            "{{\"condition\":\"malformed\",\"metadata_key\":\"sync_merge_pending_v1,sync_merge_pending_v2\",\"diagnostic\":{}}}",
-            json_str(&diag)
-        );
-        push_check_fid(
-            checks,
-            "sync.merge_pending",
-            2,
-            Some("Pending sync merge state is malformed; generic repair and non-merge mutations are disabled".to_string()),
-            Some(format!("\"pending\":true,\"state\":{state_json},\"remediation\":{}", json_str(remed))),
-        );
-        return Ok(());
-    }
-    if !legacy_rows.is_empty() {
-        if legacy_rows.len() > 1 {
-            let diag = format!(
-                "Found {} legacy pending sync-merge metadata rows; duplicate receipts are ambiguous and automatic mutation is disabled",
-                legacy_rows.len()
-            );
-            let state_json = format!(
-                "{{\"condition\":\"malformed\",\"metadata_key\":\"sync_merge_pending_v1\",\"diagnostic\":{}}}",
-                json_str(&diag)
-            );
-            push_check_fid(
-                checks,
-                "sync.merge_pending",
-                2,
-                Some("Pending sync merge state is malformed; generic repair and non-merge mutations are disabled".to_string()),
-                Some(format!("\"pending\":true,\"state\":{state_json},\"remediation\":{}", json_str(remed))),
-            );
-            return Ok(());
-        }
-        let is_empty_val = match legacy_rows.first() {
-            Some(Some(v)) => v.trim().is_empty(),
-            _ => true,
-        };
-        if is_empty_val {
-            let diag = "Legacy pending sync-merge metadata is NULL or empty; automatic mutation is disabled";
-            let state_json = format!(
-                "{{\"condition\":\"malformed\",\"metadata_key\":\"sync_merge_pending_v1\",\"diagnostic\":{}}}",
-                json_str(diag)
-            );
-            push_check_fid(
-                checks,
-                "sync.merge_pending",
-                2,
-                Some("Pending sync merge state is malformed; generic repair and non-merge mutations are disabled".to_string()),
-                Some(format!("\"pending\":true,\"state\":{state_json},\"remediation\":{}", json_str(remed))),
-            );
-            return Ok(());
-        }
-        let diag = "Legacy pending sync-merge state requires explicit `br sync --merge` reconciliation (1 metadata row(s))";
-        let state_json = format!(
-            "{{\"condition\":\"legacy\",\"metadata_key\":\"sync_merge_pending_v1\",\"diagnostic\":{}}}",
-            json_str(diag)
-        );
-        push_check_fid(
-            checks,
-            "sync.merge_pending",
-            2,
-            Some("Pending sync merge state is legacy; generic repair and non-merge mutations are disabled".to_string()),
-            Some(format!("\"pending\":true,\"state\":{state_json},\"remediation\":{}", json_str(remed))),
-        );
-        return Ok(());
-    }
-    // current_rows non-empty
-    if current_rows.len() > 1 {
-        let diag = format!(
-            "Found {} current pending sync-merge metadata rows; duplicate receipts are ambiguous and automatic mutation is disabled",
-            current_rows.len()
-        );
-        let state_json = format!(
-            "{{\"condition\":\"malformed\",\"metadata_key\":\"sync_merge_pending_v2\",\"diagnostic\":{}}}",
-            json_str(&diag)
-        );
-        push_check_fid(
-            checks,
-            "sync.merge_pending",
-            2,
-            Some("Pending sync merge state is malformed; generic repair and non-merge mutations are disabled".to_string()),
-            Some(format!("\"pending\":true,\"state\":{state_json},\"remediation\":{}", json_str(remed))),
-        );
-        return Ok(());
-    }
-    let val = match current_rows.first() {
-        Some(Some(v)) if !v.trim().is_empty() => v.as_str(),
-        _ => {
-            let diag = "Current pending sync-merge metadata is NULL or empty; automatic mutation is disabled";
-            let state_json = format!(
-                "{{\"condition\":\"malformed\",\"metadata_key\":\"sync_merge_pending_v2\",\"diagnostic\":{}}}",
-                json_str(diag)
-            );
-            push_check_fid(
-                checks,
-                "sync.merge_pending",
-                2,
-                Some("Pending sync merge state is malformed; generic repair and non-merge mutations are disabled".to_string()),
-                Some(format!("\"pending\":true,\"state\":{state_json},\"remediation\":{}", json_str(remed))),
-            );
-            return Ok(());
-        }
-    };
-    if val == "{}" {
-        let diag = "Current pending sync-merge receipt is not valid JSON for schema v2: missing field `schema_version` at line 1 column 2";
-        let state_json = format!(
-            "{{\"condition\":\"malformed\",\"metadata_key\":\"sync_merge_pending_v2\",\"diagnostic\":{}}}",
-            json_str(diag)
-        );
-        push_check_fid(
-            checks,
-            "sync.merge_pending",
-            2,
-            Some("Pending sync merge state is malformed; generic repair and non-merge mutations are disabled".to_string()),
-            Some(format!("\"pending\":true,\"state\":{state_json},\"remediation\":{}", json_str(remed))),
-        );
-        return Ok(());
-    }
-    // Arbitrary v2 receipt JSON requires serde_json + intent-hash verification (DISC-069).
-    Err(())
+    let state = String::from_utf8_lossy(&pending.json()).into_owned();
+    push_check_fid(
+        checks,
+        "sync.merge_pending",
+        if pending.receipt.is_some() { 1 } else { 2 },
+        Some(format!("Pending sync merge state is {}; generic repair and non-merge mutations are disabled", pending.condition)),
+        Some(format!("\"pending\":true,\"state\":{state},\"remediation\":{}", json_str(remed))),
+    );
+    Ok(())
 }
 
 // ---- S43.4: `db_bloat` and `db.sidecars` (supporting both missing and existing DB)
@@ -1192,7 +1169,7 @@ fn sum_observational_copied_bytes(db_path: &Path) -> Option<u64> {
 fn check_read_only_open_observational(
     db_path: &Path,
     live_inspectable: bool,
-    db_opt: Option<&DoctorDb>,
+    db_opt: Result<&DoctorDb, &str>,
     checks: &mut Vec<CheckItem>,
 ) -> Result<(), ()> {
     if !live_inspectable {
@@ -1225,10 +1202,20 @@ fn check_read_only_open_observational(
     let Some(copied_bytes) = sum_observational_copied_bytes(db_path) else {
         return Err(());
     };
-    let Some(db) = db_opt else {
-        return Err(());
+    let is_opened = match current_of(db_path, db_opt) {
+        Ok(current) => current.is_some(),
+        Err(said) => {
+            push_check_fid(
+                checks,
+                "db.read_only_open_observational",
+                2,
+                Some(format!("Failed to probe the read-only open contract: Database error: {said}")),
+                None,
+            );
+            return Ok(());
+        }
     };
-    if db.is_canonical_v19 {
+    if is_opened {
         push_check_fid(
             checks,
             "db.read_only_open_observational",
@@ -1375,6 +1362,18 @@ fn find_top_dup_key(db: &DoctorDb, table_name: &str) -> Option<(String, u64)> {
 #[unconfined]
 #[partial]
 fn check_recoverable_anomalies(db: &DoctorDb, now_secs: u64, checks: &mut Vec<CheckItem>) {
+    for name in ["config", "metadata"] {
+        if let Some(said) = table_fault(db, name) {
+            push_check_fid(
+                checks,
+                "db.recoverable_anomalies",
+                2,
+                Some(format!("Failed to inspect recoverable anomalies: Database error: {said}")),
+                None,
+            );
+            return;
+        }
+    }
     let mut findings: Vec<String> = Vec::new();
 
     // 1. Duplicate sqlite_master entries for blocked_issues_cache / idx_blocked_cache_blocked_at
@@ -1461,33 +1460,35 @@ fn check_recoverable_anomalies(db: &DoctorDb, now_secs: u64, checks: &mut Vec<Ch
     }
 }
 
+/// The columns that the schema gives a value where a row has none: the table, the column, its place, and what fills it.
+pub(crate) const NULL_DEFAULTS: &[(&str, &str, usize, &str)] = &[
+    ("issues", "description", 3, "UPDATE issues SET description = '' WHERE typeof(description) = 'null'"),
+    ("issues", "design", 4, "UPDATE issues SET design = '' WHERE typeof(design) = 'null'"),
+    ("issues", "acceptance_criteria", 5, "UPDATE issues SET acceptance_criteria = '' WHERE typeof(acceptance_criteria) = 'null'"),
+    ("issues", "notes", 6, "UPDATE issues SET notes = '' WHERE typeof(notes) = 'null'"),
+    ("issues", "status", 7, "UPDATE issues SET status = 'open' WHERE typeof(status) = 'null'"),
+    ("issues", "priority", 8, "UPDATE issues SET priority = 2 WHERE typeof(priority) = 'null'"),
+    ("issues", "issue_type", 9, "UPDATE issues SET issue_type = 'task' WHERE typeof(issue_type) = 'null'"),
+    ("issues", "source_repo", 23, "UPDATE issues SET source_repo = '.' WHERE typeof(source_repo) = 'null'"),
+    ("issues", "ephemeral", 33, "UPDATE issues SET ephemeral = 0 WHERE typeof(ephemeral) = 'null'"),
+    ("issues", "pinned", 34, "UPDATE issues SET pinned = 0 WHERE typeof(pinned) = 'null'"),
+    ("issues", "is_template", 35, "UPDATE issues SET is_template = 0 WHERE typeof(is_template) = 'null'"),
+    ("dependencies", "type", 2, "UPDATE dependencies SET type = 'blocks' WHERE typeof(type) = 'null'"),
+    ("dependencies", "created_by", 4, "UPDATE dependencies SET created_by = '' WHERE typeof(created_by) = 'null'"),
+    ("comments", "author", 2, "UPDATE comments SET author = '' WHERE typeof(author) = 'null'"),
+    ("comments", "text", 3, "UPDATE comments SET text = '' WHERE typeof(text) = 'null'"),
+    ("comments", "created_at", 4, "UPDATE comments SET created_at = CURRENT_TIMESTAMP WHERE typeof(created_at) = 'null'"),
+    ("events", "event_type", 2, "UPDATE events SET event_type = '' WHERE typeof(event_type) = 'null'"),
+    ("events", "actor", 3, "UPDATE events SET actor = '' WHERE typeof(actor) = 'null'"),
+    ("events", "created_at", 7, "UPDATE events SET created_at = CURRENT_TIMESTAMP WHERE typeof(created_at) = 'null'"),
+];
+
 #[unconfined]
 #[partial]
 fn check_null_defaults(db: &DoctorDb, checks: &mut Vec<CheckItem>) {
-    let specs: [(&str, &str, usize, &str); 19] = [
-        ("issues", "description", 3, "UPDATE issues SET description = '' WHERE typeof(description) = 'null'"),
-        ("issues", "design", 4, "UPDATE issues SET design = '' WHERE typeof(design) = 'null'"),
-        ("issues", "acceptance_criteria", 5, "UPDATE issues SET acceptance_criteria = '' WHERE typeof(acceptance_criteria) = 'null'"),
-        ("issues", "notes", 6, "UPDATE issues SET notes = '' WHERE typeof(notes) = 'null'"),
-        ("issues", "status", 7, "UPDATE issues SET status = 'open' WHERE typeof(status) = 'null'"),
-        ("issues", "priority", 8, "UPDATE issues SET priority = 2 WHERE typeof(priority) = 'null'"),
-        ("issues", "issue_type", 9, "UPDATE issues SET issue_type = 'task' WHERE typeof(issue_type) = 'null'"),
-        ("issues", "source_repo", 23, "UPDATE issues SET source_repo = '.' WHERE typeof(source_repo) = 'null'"),
-        ("issues", "ephemeral", 33, "UPDATE issues SET ephemeral = 0 WHERE typeof(ephemeral) = 'null'"),
-        ("issues", "pinned", 34, "UPDATE issues SET pinned = 0 WHERE typeof(pinned) = 'null'"),
-        ("issues", "is_template", 35, "UPDATE issues SET is_template = 0 WHERE typeof(is_template) = 'null'"),
-        ("dependencies", "type", 2, "UPDATE dependencies SET type = 'blocks' WHERE typeof(type) = 'null'"),
-        ("dependencies", "created_by", 4, "UPDATE dependencies SET created_by = '' WHERE typeof(created_by) = 'null'"),
-        ("comments", "author", 2, "UPDATE comments SET author = '' WHERE typeof(author) = 'null'"),
-        ("comments", "text", 3, "UPDATE comments SET text = '' WHERE typeof(text) = 'null'"),
-        ("comments", "created_at", 4, "UPDATE comments SET created_at = CURRENT_TIMESTAMP WHERE typeof(created_at) = 'null'"),
-        ("events", "event_type", 2, "UPDATE events SET event_type = '' WHERE typeof(event_type) = 'null'"),
-        ("events", "actor", 3, "UPDATE events SET actor = '' WHERE typeof(actor) = 'null'"),
-        ("events", "created_at", 7, "UPDATE events SET created_at = CURRENT_TIMESTAMP WHERE typeof(created_at) = 'null'"),
-    ];
     let mut objs: Vec<String> = Vec::new();
     let mut first_msg: Option<String> = None;
-    for &(tbl, col, idx, fix_sql) in &specs {
+    for &(tbl, col, idx, fix_sql) in NULL_DEFAULTS {
         let Some(rows) = find_table(db, tbl) else { continue };
         let mut count = 0u64;
         for row in rows {
@@ -1522,7 +1523,7 @@ fn check_null_defaults(db: &DoctorDb, checks: &mut Vec<CheckItem>) {
 
 #[unconfined]
 #[partial]
-fn jsonl_computed_hash(jsonl_path: Option<&Path>) -> Option<String> {
+pub(crate) fn jsonl_computed_hash(jsonl_path: Option<&Path>) -> Option<String> {
     let jp = jsonl_path?;
     if !jp.is_file() {
         return None;
@@ -1629,12 +1630,17 @@ fn check_base_jsonl_missing_post_flush(
 #[unconfined]
 #[partial]
 fn check_orphan_tables(db: &DoctorDb, checks: &mut Vec<CheckItem>) {
+    // `br` takes a query that fails for one without rows
+    let Some(issues) = find_table(db, "issues") else {
+        for name in ["dirty_bitmap", "comments.orphans", "labels.orphans", "dependencies.orphans"] {
+            push_check_fid(checks, name, 0, None, None);
+        }
+        return;
+    };
     let mut issue_ids: HashSet<String> = HashSet::new();
-    if let Some(issues) = find_table(db, "issues") {
-        for row in issues {
-            if let Some(id) = col_str(row, 0) {
-                issue_ids.insert(id.to_string());
-            }
+    for row in issues {
+        if let Some(id) = col_str(row, 0) {
+            issue_ids.insert(id.to_string());
         }
     }
 
@@ -1802,6 +1808,16 @@ fn check_orphan_tables(db: &DoctorDb, checks: &mut Vec<CheckItem>) {
 #[unconfined]
 #[partial]
 fn check_suspect_close_reasons(db: &DoctorDb, checks: &mut Vec<CheckItem>) {
+    if let Some(said) = table_fault(db, "issues").or_else(|| table_fault(db, "labels")) {
+        push_check_fid(
+            checks,
+            "audit.suspect_close_reasons",
+            1,
+            Some(format!("Failed to query closed beads for close_reason audit: {said}")),
+            None,
+        );
+        return;
+    }
     let mut labels_by_issue: HashMap<String, Vec<String>> = HashMap::new();
     if let Some(lrows) = find_table(db, "labels") {
         for row in lrows {
@@ -1902,137 +1918,51 @@ fn check_suspect_close_reasons(db: &DoctorDb, checks: &mut Vec<CheckItem>) {
     }
 }
 
+/// The statuses that the policy of BEADS_DIR holds everyone to, if it does, or why it can't be loaded (`load_for_beads_dir`).
 #[unconfined]
 #[partial]
-fn strip_yaml_quotes(s: &str) -> &str {
-    if let Some(r) = s.strip_prefix('"') {
-        if let Some(inner) = r.strip_suffix('"') {
-            return inner;
-        }
+fn allowed_statuses(beads_dir: &Path) -> Result<Option<Vec<String>>, String> {
+    let path = beads_dir.join("policy.yaml");
+    if let Some(err) = diagnose_policy_err_at(&path) {
+        return Err(String::from_utf8_lossy(&err.message).into_owned());
     }
-    if let Some(r) = s.strip_prefix('\'') {
-        if let Some(inner) = r.strip_suffix('\'') {
-            return inner;
-        }
-    }
-    s
-}
-
-#[unconfined]
-#[partial]
-fn strip_yaml_inline_comment(s: &str) -> &str {
-    let b = s.as_bytes();
-    let mut i = 0usize;
-    while i < b.len() {
-        if byte_at(b, i) == 35
-            && (i == 0 || byte_at(b, i.saturating_sub(1)) == 32 || byte_at(b, i.saturating_sub(1)) == 9)
-        {
-            return match s.get(..i) {
-                Some(front) => front.trim(),
-                None => s.trim(),
-            };
-        }
-        i = i.saturating_add(1);
-    }
-    s.trim()
-}
-
-/// Parses `workflow.strict` and `workflow.statuses` from `.beads/policy.yaml`.
-/// Returns `Ok(Some(statuses))` if strict workflow is enforced with non-empty statuses,
-/// `Ok(None)` if not enforced or no policy file, `Err(())` if unreadable/unparseable.
-#[unconfined]
-#[partial]
-fn load_strict_workflow_statuses(beads_dir: &Path) -> Result<Option<Vec<String>>, ()> {
-    let policy_path = beads_dir.join("policy.yaml");
-    if !policy_path.is_file() {
+    let Ok(policy) = setup::policy_at(&path_str(&path)) else {
+        return Err(format!("Configuration error: failed to parse {}: the port can't read all of it", path_str(&path)));
+    };
+    crate::examining::warn_policy_keys_in(beads_dir);
+    if !policy.strict || policy.statuses.is_empty() {
         return Ok(None);
     }
-    let Ok(bytes) = fs::read(&policy_path) else {
-        return Err(());
-    };
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return Err(());
-    };
-    let mut in_workflow = false;
-    let mut wf_indent = 0usize;
-    let mut in_statuses = false;
-    let mut st_indent = 0usize;
-    let mut strict = false;
-    let mut statuses: Vec<String> = Vec::new();
-
-    for raw in text.lines() {
-        let line = match raw.strip_suffix('\r') {
-            Some(l) => l,
-            None => raw,
-        };
-        let mut indent = 0usize;
-        for &c in line.as_bytes() {
-            if c == 32 {
-                indent = indent.saturating_add(1);
-            } else {
-                break;
-            }
-        }
-        let Some(rest) = line.get(indent..) else { continue };
-        let trimmed = rest.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || (indent == 0 && trimmed == "---") {
-            continue;
-        }
-        if in_statuses {
-            if indent > st_indent || (indent == st_indent && trimmed.starts_with("- ")) {
-                if let Some(item_raw) = trimmed.strip_prefix("- ") {
-                    let v = strip_yaml_quotes(strip_yaml_inline_comment(item_raw).trim());
-                    if !v.is_empty() {
-                        statuses.push(v.to_string());
-                    }
-                    continue;
-                }
-            }
-            in_statuses = false;
-        }
-        if in_workflow && indent <= wf_indent {
-            in_workflow = false;
-        }
-        if !in_workflow {
-            if trimmed == "workflow:" || trimmed.starts_with("workflow: #") {
-                in_workflow = true;
-                wf_indent = indent;
-            }
-            continue;
-        }
-        if let Some(after) = trimmed.strip_prefix("strict:") {
-            let v = str_lower(strip_yaml_quotes(strip_yaml_inline_comment(after).trim()));
-            strict = v == "true" || v == "yes" || v == "1";
-        } else if let Some(after) = trimmed.strip_prefix("statuses:") {
-            let val = strip_yaml_inline_comment(after).trim();
-            if val.is_empty() {
-                in_statuses = true;
-                st_indent = indent;
-            } else if let Some(rest_br) = val.strip_prefix('[') {
-                if let Some(inner) = rest_br.strip_suffix(']') {
-                    for part in inner.split(',') {
-                        let item = strip_yaml_quotes(part.trim());
-                        if !item.is_empty() {
-                            statuses.push(item.to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if strict && !statuses.is_empty() {
-        Ok(Some(statuses))
-    } else {
-        Ok(None)
-    }
+    Ok(Some(policy.statuses.iter().map(|one| String::from_utf8_lossy(one).into_owned()).collect()))
 }
 
 #[unconfined]
 #[partial]
 fn check_workflow_statuses(db: &DoctorDb, beads_dir: &Path, checks: &mut Vec<CheckItem>) -> Result<(), ()> {
-    let Some(allowed) = load_strict_workflow_statuses(beads_dir)? else {
-        return Ok(());
+    let allowed = match allowed_statuses(beads_dir) {
+        Ok(Some(allowed)) => allowed,
+        Ok(None) => return Ok(()),
+        Err(said) => {
+            push_check_fid(
+                checks,
+                "policy.workflow_statuses",
+                1,
+                Some(format!("Failed to load .beads/policy.yaml for workflow-status audit: {said}")),
+                None,
+            );
+            return Ok(());
+        }
     };
+    if let Some(said) = table_fault(db, "issues") {
+        push_check_fid(
+            checks,
+            "policy.workflow_statuses",
+            1,
+            Some(format!("Failed to query issue statuses for workflow audit: {said}")),
+            None,
+        );
+        return Ok(());
+    }
     let mut allowed_low: Vec<String> = Vec::new();
     for s in &allowed {
         allowed_low.push(str_lower(s));
@@ -2180,6 +2110,16 @@ fn check_counts_db_vs_jsonl(
     jsonl_count: usize,
     checks: &mut Vec<CheckItem>,
 ) {
+    if let Some(said) = table_fault(db, "issues") {
+        push_check_fid(
+            checks,
+            "counts.db_vs_jsonl",
+            2,
+            Some(format!("Failed to compare database and JSONL counts: Database error: {said}")),
+            None,
+        );
+        return;
+    }
     let mut db_ids: HashSet<String> = HashSet::new();
     let mut db_count = 0usize;
     if let Some(rows) = find_table(db, "issues") {
@@ -2405,7 +2345,13 @@ fn check_sync_metadata(
 
 #[unconfined]
 #[partial]
-fn check_db_write_probe(db: &DoctorDb, checks: &mut Vec<CheckItem>) {
+fn check_db_write_probe(db: &DoctorDb, has_file: bool, checks: &mut Vec<CheckItem>) {
+    // The check before this one opened the same copy for writing if there is an issue file, and `br` makes each missing table then
+    let is_made = has_file && db.effective_user_version <= 19 && !db.tables.iter().any(|table| table.name.as_slice() == b"issues");
+    if let Some(said) = table_fault(db, "issues").filter(|_| !is_made) {
+        push_check_fid(checks, "db.write_probe", 2, Some(format!("Failed to select probe issue: {said}")), None);
+        return;
+    }
     let mut lowest: Option<String> = None;
     if let Some(rows) = find_table(db, "issues") {
         for row in rows {
@@ -2431,6 +2377,19 @@ fn check_db_write_probe(db: &DoctorDb, checks: &mut Vec<CheckItem>) {
             );
         }
         Some(id) => {
+            // The write opens the table and all of its indexes first
+            if let Some(root) = db.roots_of("issues").into_iter().find(|root| !db.can_open(*root)) {
+                let said = format!(
+                    "Rollback-only issue write failed: internal error: OpenWrite failed: could not open storage cursor on root page {root}"
+                );
+                checks.push(CheckItem {
+                    name: b"db.write_probe".to_vec(),
+                    status: 2,
+                    message: Some(said.into_bytes()),
+                    details: Some(format!("\"issue_id\":{}", json_str(&id)).into_bytes()),
+                });
+                return;
+            }
             checks.push(CheckItem {
                 name: b"db.write_probe".to_vec(),
                 status: 0,
@@ -2441,28 +2400,147 @@ fn check_db_write_probe(db: &DoctorDb, checks: &mut Vec<CheckItem>) {
     }
 }
 
+/// The message of an integrity check that found something, with what to do if an index is all that is damaged (`integrity_check_message`).
 #[unconfined]
 #[partial]
-fn has_sqlite3_on_path() -> bool {
-    let Some(path_var) = env::var_os("PATH") else {
+fn integrity_said(messages: &[String]) -> String {
+    let joined = join_strings(messages, "; ");
+    let names_index = messages.iter().any(|message| {
+        let low = message.to_ascii_lowercase();
+        low.contains("index") && !low.contains("out of order")
+    });
+    if names_index {
+        format!(
+            "{joined} (if the damage is confined to indexes, `br doctor --repair-indexes` rebuilds them after taking a snapshot and restores it if the rebuild fails)"
+        )
+    } else {
+        joined
+    }
+}
+
+/// Whether an integrity check found only what `br` knows of its engine: unused pages, and rows that an index lacks or has in another
+/// order (`integrity_messages_only_benign`).
+#[unconfined]
+#[partial]
+pub(crate) fn is_benign(messages: &[String]) -> bool {
+    let is_known = |low: &str| low.contains("never used") || low.contains("missing from index") || low.contains("out of order");
+    let lows: Vec<String> = messages.iter().map(|message| str_lower(message)).collect();
+    lows.iter().any(|low| is_known(low)) && lows.iter().all(|low| is_known(low) || low.contains("*** in database"))
+}
+
+/// What an integrity check found, which is nothing, or the one line `ok`, if all is well.
+#[unconfined]
+#[partial]
+fn push_integrity(checks: &mut Vec<CheckItem>, name: &str, messages: &[String]) {
+    if messages.is_empty() {
+        push_check_fid(checks, name, 0, None, None);
+        return;
+    }
+    push_check_fid(
+        checks,
+        name,
+        if is_benign(messages) { 1 } else { 2 },
+        Some(integrity_said(messages)),
+        if messages.len() > 1 { Some(format!("\"messages\":{}", json_str_array(messages))) } else { None },
+    );
+}
+
+/// The name of the database for SQLite's own shell, which must neither lock nor change it (`sqlite_readonly_immutable_uri`).
+#[unconfined]
+#[partial]
+fn immutable_uri(db_path: &Path) -> String {
+    let whole = if db_path.is_absolute() {
+        db_path.to_path_buf()
+    } else {
+        env::current_dir().map_or_else(|_| db_path.to_path_buf(), |here| here.join(db_path))
+    };
+    let mut uri = "file:".to_string();
+    for byte in path_str(&whole).as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'/' | b'.' | b'_' | b'-' | b'~') {
+            uri.push(char::from(*byte));
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri.push_str("?mode=ro&immutable=1");
+    uri
+}
+
+/// Whether a shell finds the program `sqlite3`.
+#[unconfined]
+#[partial]
+fn has_sqlite3() -> bool {
+    let Some(places) = env::var_os("PATH") else {
         return false;
     };
-    if path_var.is_empty() {
-        return false;
+    env::split_paths(&places)
+        .any(|place| fs::metadata(place.join("sqlite3")).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0))
+}
+
+/// The check by SQLite's own shell, if this computer has one: `br` starts it too, with these words (`check_sqlite_cli_integrity`).
+/// Where the port can't start a program, its own check answers in its place, which found OWN.
+#[unconfined]
+#[partial]
+fn check_by_sqlite3(db_path: &Path, own: &[String], checks: &mut Vec<CheckItem>) {
+    const NAME: &str = "sqlite3.integrity_check";
+    let absent = "sqlite3 not available; skipping orthogonal integrity validation".to_string();
+    if !host::CAN_START && has_sqlite3() {
+        push_integrity(checks, NAME, own);
+        return;
     }
-    for dir in env::split_paths(&path_var) {
-        let cand = if dir.as_os_str().is_empty() {
-            PathBuf::from("sqlite3")
-        } else {
-            dir.join("sqlite3")
-        };
-        if let Ok(meta) = fs::metadata(&cand) {
-            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
-                return true;
+    let Some(ran) = host::ran("sqlite3", &[immutable_uri(db_path), "PRAGMA integrity_check;".to_string()]) else {
+        push_check_fid(checks, NAME, 0, Some(absent), None);
+        return;
+    };
+    let mut messages: Vec<String> = Vec::new();
+    for wrote in [&ran.out, &ran.err] {
+        for line in String::from_utf8_lossy(wrote).lines() {
+            if !line.trim().is_empty() {
+                messages.push(line.trim().to_string());
             }
         }
     }
-    false
+    if ran.code == Some(0) {
+        if messages.is_empty() {
+            push_check_fid(checks, NAME, 2, Some(String::new()), None);
+        } else if messages.len() == 1 && messages.iter().all(|message| message.eq_ignore_ascii_case("ok")) {
+            push_check_fid(checks, NAME, 0, None, None);
+        } else {
+            push_integrity(checks, NAME, &messages);
+        }
+        return;
+    }
+    if messages.is_empty() {
+        messages.push(format!("sqlite3 exited with status {}", ran.code.unwrap_or(-1)));
+    }
+    let said = join_strings(&messages, "; ");
+    if said.contains("No such file or directory") {
+        push_check_fid(checks, NAME, 0, Some(absent), None);
+    } else {
+        push_check_fid(checks, NAME, 2, Some(format!("Configuration error: {said}")), None);
+    }
+}
+
+/// Why `br` makes no copy of the database and its side files to look at (`copy_database_family_to_directory`).
+#[unconfined]
+#[partial]
+fn uncopied(db_path: &Path) -> Option<String> {
+    let mut paths = vec![db_path.to_path_buf()];
+    paths.extend(store::BESIDE.iter().map(|end| sidecar_path(db_path, end)));
+    for path in paths {
+        let Ok(info) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let must = if info.file_type().is_symlink() {
+            "must not be a symlink"
+        } else if !info.is_file() {
+            "must be a regular file"
+        } else {
+            continue;
+        };
+        return Some(format!("Configuration error: Database snapshot source '{}' {must}", path.display()));
+    }
+    None
 }
 
 #[unconfined]
@@ -2476,23 +2554,38 @@ pub fn inspect_existing_db(
     is_quick: bool,
     live_inspectable: bool,
     now_secs: u64,
-    db_opt: Option<&DoctorDb>,
+    db_opt: Result<&DoctorDb, &str>,
     checks: &mut Vec<CheckItem>,
 ) -> Result<(), ()> {
     check_read_only_open_observational(db_path, live_inspectable, db_opt, checks)?;
-    let Some(db) = db_opt else {
-        return Err(());
+    let seen = match (uncopied(db_path), db_opt) {
+        (Some(said), _) => Err(said),
+        (None, Ok(db)) => Ok(db),
+        (None, Err(said)) => Err(format!("Database error: {said}")),
     };
-    if !db.integrity_clean {
-        // Refuse rather than fabricating SQLite integrity_check diagnostic text (DISC-069).
-        return Err(());
-    }
+    let db = match seen {
+        Ok(db) => db,
+        Err(said) => {
+            push_check_fid(
+                checks,
+                "db.open",
+                2,
+                Some(format!("Failed to open DB snapshot for inspection: {said}")),
+                Some(format!("\"path\":{}", json_str(&path_str(db_path)))),
+            );
+            if !is_quick {
+                check_by_sqlite3(db_path, &[said], checks);
+            }
+            return Ok(());
+        }
+    };
     check_required_schema(db, checks);
     if !is_quick {
         check_recoverable_anomalies(db, now_secs, checks);
     }
     check_null_defaults(db, checks);
-    push_check_fid(checks, "sqlite.integrity_check", 0, None, None);
+    let faults = db.faults();
+    push_integrity(checks, "sqlite.integrity_check", &faults);
 
     let computed_hash = jsonl_computed_hash(jsonl_path);
     check_export_hash_cache(db, computed_hash.as_deref(), checks);
@@ -2504,18 +2597,8 @@ pub fn inspect_existing_db(
     if !is_quick {
         check_counts_db_vs_jsonl(db, jsonl_path, jsonl_count_state, jsonl_count, checks);
         check_sync_metadata(db, jsonl_path, computed_hash.as_deref(), checks);
-        check_db_write_probe(db, checks);
-        if has_sqlite3_on_path() {
-            push_check_fid(checks, "sqlite3.integrity_check", 0, None, None);
-        } else {
-            push_check_fid(
-                checks,
-                "sqlite3.integrity_check",
-                0,
-                Some("sqlite3 not available; skipping orthogonal integrity validation".to_string()),
-                None,
-            );
-        }
+        check_db_write_probe(db, jsonl_path.is_some(), checks);
+        check_by_sqlite3(db_path, &faults, checks);
     }
     Ok(())
 }
@@ -2593,6 +2676,35 @@ fn token_bool(tokens: &[Token]) -> Option<bool> {
         [Token::No] => Some(false),
         _ => None,
     }
+}
+
+/// The texts that a check's details have under KEY, alone or in a list.
+#[unconfined]
+#[partial]
+pub(crate) fn detail_texts(check: &CheckItem, key: &str) -> Vec<String> {
+    match check.details.as_deref().and_then(parse_json_obj_parts) {
+        Some(parts) => token_strings(find(key.as_bytes(), &parts)),
+        None => Vec::new(),
+    }
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn detail_truth(check: &CheckItem, key: &str) -> Option<bool> {
+    token_bool(find(key.as_bytes(), &parse_json_obj_parts(check.details.as_deref()?)?))
+}
+
+/// The issues that only the database has, by the check of the two counts, if the file has none of its own and the check names all.
+#[unconfined]
+#[partial]
+pub(crate) fn detail_only_in_db(check: &CheckItem) -> Option<Vec<String>> {
+    let parts = parse_json_obj_parts(check.details.as_deref()?)?;
+    let delta = parts_of(find(b"id_delta", &parts));
+    let only = token_strings(find(b"only_db", &delta));
+    if token_u64(find(b"only_jsonl_count", &delta))? != 0 || token_u64(find(b"only_db_count", &delta))? != only.len() as u64 {
+        return None;
+    }
+    Some(only)
 }
 
 #[unconfined]
@@ -2957,28 +3069,32 @@ fn raw_component_witness(db_path: &Path, suffix: &str) -> Result<RawComp, ()> {
 
 #[unconfined]
 #[partial]
-pub fn run_migrate_plan(
-    err_json: bool,
-    is_json: bool,
-    asked_now: Option<write::Moment>,
-    cli_db: Option<&Path>,
-) -> u8 {
-    let Some((beads_dir, db_name, db_path, _ws_lock, _db_lock)) =
-        crate::examining::prepare_for_migrate_plan(asked_now, cli_db)
-    else {
-        if !crate::examining::has_workspace_with_db(cli_db) {
-            return report_not_initialized_or_fail(cli_db, false, err_json);
-        }
-        return fail(DISC_069, 7);
+pub(crate) fn run_migrate_plan(f: &crate::examining::DoctorFlags) -> u8 {
+    let (is_json, err_json) = (f.is_json, f.err_json);
+    let (look, _locks) = match crate::examining::held(f) {
+        Ok(held) => held,
+        Err(code) => return code,
     };
-    let _ = (beads_dir, db_name);
+    let db_path = &look.places.db;
     if !db_path.is_file() {
         return brerror::report(&brerror::database_not_found(path_str(&db_path).as_bytes()), err_json, false);
     }
-    let Some(db) = read_doctor_db(&db_path) else {
-        return fail(DISC_069, 7);
+    if fs::metadata(db_path).is_ok_and(|meta| meta.len() == 0) {
+        let said = format!("unable to open database file: '{}'", path_str(db_path));
+        return brerror::report(&brerror::database(said.as_bytes()), err_json, false);
+    }
+    // For this command `br` opens the database itself, and not a copy, behind the index of its log
+    let has_log = fs::metadata(sidecar_path(db_path, "-wal")).is_ok_and(|meta| 32 <= meta.len());
+    let is_torn = read_prefix_bytes(&sidecar_path(db_path, "-shm"), 96).is_none_or(|head| head.get(..48) != head.get(48..));
+    if has_log && (is_torn || stale_index_present(db_path) || poisoned_index_present(db_path)) {
+        return brerror::report(&brerror::database_busy_recovery(), err_json, false);
+    }
+    let db = match opened(db_path) {
+        Ok(db) => db,
+        Err(said) => return brerror::report(&brerror::database(said.as_bytes()), err_json, false),
     };
     let v = db.effective_user_version;
+    let faults = db.faults();
     if v < 13 || v > 19 {
         return brerror::report(&crate::doctor_writes::unsupported_migration_version_err(v), err_json, false);
     }
@@ -2987,6 +3103,25 @@ pub fn run_migrate_plan(
             return crate::doctor_writes::report_migration_refusal(&reason, err_json);
         }
         return fail(DISC_069, 7);
+    }
+    if !db.is_canonical_v19 {
+        return brerror::report(
+            &brerror::internal(
+                b"database declares the current schema version but its runtime shape is not canonical; refusing to issue a migration no-op receipt",
+            ),
+            err_json,
+            false,
+        );
+    }
+    if !faults.is_empty() {
+        if is_benign(&faults) {
+            return fail(DISC_069, 7);
+        }
+        let said = format!(
+            "database declares the current schema version but its integrity diagnostics are not eligible for reviewed page-layout maintenance: {:?}",
+            faults.join("\n")
+        );
+        return brerror::report(&brerror::internal(said.as_bytes()), err_json, false);
     }
     let Some(lw) = compute_logical_witness(&db) else {
         return fail(DISC_069, 7);
@@ -3124,7 +3259,9 @@ fn merge_finding_id_into_details(name: &str, details: &Option<Vec<u8>>) -> Optio
 #[unconfined]
 #[partial]
 pub fn run_explain_in_workspace(
+    beads_dir: PathBuf,
     is_json: bool,
+    err_json: bool,
     target: &[u8],
     now_shown: &[u8],
     fixers: &[DocFixer],
@@ -3137,7 +3274,7 @@ pub fn run_explain_in_workspace(
     let Some(entry) = doctor_explain_lookup(target, findings) else {
         return fail("error: unknown finding id or check name for doctor explain\n", 7);
     };
-    let checks = match crate::examining::collect_for_explain(no_db_flag, asked_now, cli_db) {
+    let checks = match crate::examining::collect_for_explain(beads_dir, no_db_flag, asked_now, cli_db, err_json) {
         Ok(c) => c,
         Err(status) => return status,
     };
@@ -3332,33 +3469,10 @@ pub(crate) fn emit_pending_merge_warning(err: &BrError, json_mode: bool) {
 #[unconfined]
 #[partial]
 pub(crate) fn warn_pending_merge(name: &str, json_mode: bool) -> bool {
-    let Some((condition, key, diagnostic)) = crate::conflict::pending_merge_state(&canonical_db_path(name)) else {
+    let Some(pending) = crate::pending::pending_at(&canonical_db_path(name)) else {
         return false;
     };
-    let mut line = if json_mode {
-        let state = brerror::object(&[
-            ("condition", &brerror::jtext(condition.as_bytes())),
-            ("metadata_key", &brerror::jtext(key.as_bytes())),
-            ("diagnostic", &brerror::jtext(diagnostic.as_bytes())),
-        ]);
-        brerror::object(&[
-            ("level", &brerror::jtext(b"warning")),
-            ("code", &brerror::jtext(b"sync_merge_pending")),
-            (
-                "message",
-                &brerror::jtext(b"Read-only command is proceeding with auto-import and auto-flush disabled because a sync merge is pending"),
-            ),
-            ("pending_sync_merge", &state),
-            ("remediation", &brerror::jtext(b"Run `br sync --merge` before any tracker mutation.")),
-        ])
-    } else {
-        format!(
-            "warning: pending sync merge is {condition} (phase=unknown, receipt=unvalidated): {diagnostic}. Read-only command will proceed with automatic sync disabled; run `br sync --merge` before mutating."
-        )
-        .into_bytes()
-    };
-    line.push(b'\n');
-    let _ = io::stderr().write_all(&line);
+    let _ = io::stderr().write_all(&pending.warning(json_mode));
     true
 }
 
@@ -3461,7 +3575,12 @@ fn persistent_trigger_err(trigger: &[u8]) -> BrError {
 /// Never creates files on disk.
 #[unconfined]
 #[partial]
-fn check_lock_file_err(path: &Path, role: &str, redact_role: Option<&str>, unsafe_has_path_word: bool) -> Option<BrError> {
+pub(crate) fn check_lock_file_err(
+    path: &Path,
+    role: &str,
+    redact_role: Option<&str>,
+    unsafe_has_path_word: bool,
+) -> Option<BrError> {
     let disp = match redact_role {
         Some(r) => path_descriptor(path, r),
         None => path.to_string_lossy().into_owned(),
@@ -3886,8 +4005,8 @@ pub(crate) fn diagnose_config_and_metadata_err() -> Option<BrError> {
     }
     let meta_path = setup::beads_path("metadata.json");
     if let Ok(bytes) = fs::read(meta_path.as_str()) {
-        if let Some(err) = crate::jsonlerr::diagnose_metadata_json_err(&bytes) {
-            return Some(err);
+        if let Err(said) = crate::jsonlerr::metadata_in(&bytes) {
+            return Some(brerror::json_error(&said));
         }
     }
     None
@@ -4193,30 +4312,8 @@ pub(crate) fn report_not_initialized_or_fail(db_arg: Option<&Path>, no_db: bool,
                     );
                     return brerror::report(&brerror::config(msg.as_bytes()), json_mode, false);
                 }
-                let redir = cand.join("redirect");
-                if redir.is_file() {
-                    if let Ok(rtext) = fs::read_to_string(&redir) {
-                        let target_rel = rtext.trim();
-                        if !target_rel.is_empty() {
-                            let canon_cand = fs::canonicalize(&cand).unwrap_or(cand.clone());
-                            let target_path = if Path::new(target_rel).is_absolute() {
-                                PathBuf::from(target_rel)
-                            } else {
-                                canon_cand.join(target_rel)
-                            };
-                            if !target_path.is_dir() {
-                                let ctx = format!("database override '{}' is invalid", raw_db.display());
-                                let inner = brerror::config(format!("Redirect target not found: {}", target_path.display()).as_bytes());
-                                return brerror::report(&brerror::with_context(ctx.as_bytes(), &inner), json_mode, false);
-                            }
-                        }
-                    }
-                }
-                if let Some(bad_target) = invalid_redirect_target(&cand) {
+                if let Err(inner) = crate::setting::follow_redirects(&cand) {
                     let ctx = format!("database override '{}' is invalid", raw_db.display());
-                    let inner = brerror::config(
-                        format!("Redirect target must be a .beads or _beads directory: {}", bad_target.display()).as_bytes(),
-                    );
                     return brerror::report(&brerror::with_context(ctx.as_bytes(), &inner), json_mode, false);
                 }
             }
@@ -4437,6 +4534,14 @@ fn classify_private_recovery_failure(name: &str) -> Option<BrError> {
         return Some(brerror::with_context(wrapper.as_bytes(), &brerror::internal(inner_msg.as_bytes())));
     }
     None
+}
+
+/// Whether `br` ends at its start for the WAL's index of this database, before it looks at the age of the schema.
+#[unconfined]
+#[partial]
+pub(crate) fn is_start_refused(db_path: &Path) -> bool {
+    let Some(name) = db_path.to_str() else { return false };
+    classify_private_recovery_failure(name).is_some() || store::is_shm_busy_recovery(name, false, false)
 }
 
 /// Classifies a write-path DB/lock/schema failure into `br`'s exact `BrError` (read-only: creates no files).
@@ -5588,52 +5693,6 @@ pub(crate) fn report_read_failure_ex(
 
 #[unconfined]
 #[partial]
-fn is_beads_dir_basename(path: &Path) -> bool {
-    let Some(n) = path.file_name() else {
-        return false;
-    };
-    matches!(n.to_str(), Some(".beads") | Some("_beads"))
-}
-
-/// Follows symlinks and `.beads/redirect` chains starting at `start_dir`; returns `Some(bad_path)`
-/// when the resolved existing directory does not end in `.beads` or `_beads`.
-#[unconfined]
-#[partial]
-fn invalid_redirect_target(start_dir: &Path) -> Option<PathBuf> {
-    let mut current = fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
-    let mut visited: Vec<PathBuf> = vec![current.clone()];
-    let mut depth = 0usize;
-    while depth < 10 {
-        let redir = current.join("redirect");
-        if !redir.is_file() {
-            break;
-        }
-        let Ok(raw) = fs::read_to_string(&redir) else {
-            break;
-        };
-        let target = raw.trim();
-        if target.is_empty() {
-            break;
-        }
-        let tp = PathBuf::from(target);
-        let raw_next = if tp.is_absolute() { tp } else { current.join(tp) };
-        let next = fs::canonicalize(&raw_next).unwrap_or(raw_next);
-        if next == current || visited.iter().any(|p| p == &next) {
-            break;
-        }
-        visited.push(next.clone());
-        current = next;
-        depth = depth.saturating_add(1);
-    }
-    if current.is_dir() && !is_beads_dir_basename(&current) {
-        Some(current)
-    } else {
-        None
-    }
-}
-
-#[unconfined]
-#[partial]
 fn parse_u128_over_u64(raw: &[u8]) -> Option<u128> {
     let s = write::trimmed(raw);
     if s.is_empty() {
@@ -5809,72 +5868,6 @@ fn unquote_yaml_key_str(raw: &[u8]) -> String {
     String::from_utf8_lossy(t).into_owned()
 }
 
-/// br's `follow_redirects(start, 10)` (`br-src/src/config/routing.rs`), as the error it ends with, in its words, or none when the chain
-/// ends in a `.beads` or `_beads` folder. Each step reads `redirect` (at most 4,096 bytes, then UTF-8, trimmed; empty ends the chain),
-/// then checks the depth, then ends at a step to itself, then refuses a loop. The end has to be a folder, with a beads name.
-#[unconfined]
-#[partial]
-fn redirect_chain_err(start_dir: &Path) -> Option<BrError> {
-    let mut current = fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
-    let mut visited: Vec<PathBuf> = vec![current.clone()];
-    let mut depth = 0usize;
-    loop {
-        let redir = current.join("redirect");
-        if !redir.is_file() {
-            break;
-        }
-        let Ok(meta) = fs::metadata(&redir) else {
-            break;
-        };
-        let oversized = format!("Redirect file exceeds maximum size of 4096 bytes: {}", redir.display());
-        if meta.len() > 4096 {
-            return Some(brerror::config(oversized.as_bytes()));
-        }
-        let Ok(content) = fs::read(&redir) else {
-            break;
-        };
-        if content.len() > 4096 {
-            return Some(brerror::config(oversized.as_bytes()));
-        }
-        let text = match String::from_utf8(content) {
-            Ok(t) => t,
-            Err(e) => {
-                return Some(brerror::config(format!("Redirect file must be valid UTF-8: {}: {e}", redir.display()).as_bytes()));
-            }
-        };
-        let target = text.trim();
-        if target.is_empty() {
-            break;
-        }
-        if depth >= 10 {
-            return Some(brerror::config(format!("Redirect chain exceeds max depth (10): {}", start_dir.display()).as_bytes()));
-        }
-        let tp = PathBuf::from(target);
-        let raw_next = if tp.is_absolute() { tp } else { current.join(tp) };
-        let next = fs::canonicalize(&raw_next).unwrap_or_else(|_| raw_next.clone());
-        if next == current {
-            break;
-        }
-        if visited.iter().any(|p| p == &next) {
-            return Some(brerror::config(
-                format!("Redirect loop detected: {} -> {}", current.display(), raw_next.display()).as_bytes(),
-            ));
-        }
-        visited.push(next.clone());
-        current = next;
-        depth = depth.saturating_add(1);
-    }
-    if !current.is_dir() {
-        return Some(brerror::config(format!("Redirect target not found: {}", current.display()).as_bytes()));
-    }
-    if !is_beads_dir_basename(&current) {
-        return Some(brerror::config(
-            format!("Redirect target must be a .beads or _beads directory: {}", current.display()).as_bytes(),
-        ));
-    }
-    None
-}
-
 #[unconfined]
 #[partial]
 fn diagnose_redirect_init_err(db_arg: Option<&Path>, has_env: bool, start: &Path) -> Option<BrError> {
@@ -5885,7 +5878,7 @@ fn diagnose_redirect_init_err(db_arg: Option<&Path>, has_env: bool, start: &Path
             let cand = if p.is_absolute() { p.to_path_buf() } else { start.join(p) };
             if cand.is_dir() {
                 // Every error of br's chain, not only a target without a beads name (slice 90)
-                if let Some(inner) = redirect_chain_err(&cand) {
+                if let Err(inner) = crate::setting::follow_redirects(&cand) {
                     return Some(brerror::with_context(b"BEADS_DIR is invalid", &inner));
                 }
             }
@@ -5907,7 +5900,7 @@ fn diagnose_redirect_init_err(db_arg: Option<&Path>, has_env: bool, start: &Path
         };
         if let Some(cand) = found_cand {
             // br's discovery follows the chain from the folder it found, and ends in its error, whichever (slice 90)
-            return redirect_chain_err(&cand);
+            return crate::setting::follow_redirects(&cand).err();
         }
         if !here.pop() {
             return None;
@@ -6223,239 +6216,6 @@ fn is_plain_string_yaml_key(k: &str) -> bool {
 
 #[unconfined]
 #[partial]
-fn json_line_col_at(bytes: &[u8], idx: usize) -> (usize, usize) {
-    let mut line = 1usize;
-    let mut col = 1usize;
-    let limit = if idx < bytes.len() { idx } else { bytes.len() };
-    let mut i = 0usize;
-    while i < limit {
-        if byte_at(bytes, i) == b'\n' {
-            line = line.saturating_add(1);
-            col = 1;
-        } else {
-            col = col.saturating_add(1);
-        }
-        i = i.saturating_add(1);
-    }
-    (line, col)
-}
-
-#[unconfined]
-#[partial]
-fn json_skip_ws(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() {
-        let b = byte_at(bytes, i);
-        if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
-            i = i.saturating_add(1);
-        } else {
-            break;
-        }
-    }
-    i
-}
-
-#[unconfined]
-#[partial]
-fn json_scan_string_end(bytes: &[u8], start: usize) -> Option<usize> {
-    if byte_at(bytes, start) != b'"' {
-        return None;
-    }
-    let mut i = start.saturating_add(1);
-    while i < bytes.len() {
-        let b = byte_at(bytes, i);
-        if b == b'\\' {
-            i = i.saturating_add(2);
-            continue;
-        }
-        if b == b'"' {
-            return Some(i);
-        }
-        i = i.saturating_add(1);
-    }
-    None
-}
-
-#[unconfined]
-#[partial]
-fn json_scan_value_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let b = byte_at(bytes, start);
-    if b == b'"' {
-        return json_scan_string_end(bytes, start);
-    }
-    if b == b'{' || b == b'[' {
-        let mut depth = 0usize;
-        let mut i = start;
-        while i < bytes.len() {
-            let c = byte_at(bytes, i);
-            if c == b'"' {
-                i = json_scan_string_end(bytes, i)?.saturating_add(1);
-                continue;
-            }
-            if c == b'{' || c == b'[' {
-                depth = depth.saturating_add(1);
-            } else if c == b'}' || c == b']' {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            i = i.saturating_add(1);
-        }
-        return None;
-    }
-    let mut i = start;
-    while i < bytes.len() {
-        let c = byte_at(bytes, i);
-        if c == b',' || c == b'}' || c == b']' || c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
-            break;
-        }
-        i = i.saturating_add(1);
-    }
-    if i > start { Some(i.saturating_sub(1)) } else { None }
-}
-
-#[unconfined]
-#[partial]
-fn json_val_desc(raw: &[u8]) -> String {
-    let b = byte_at(raw, 0);
-    if b == b'"' {
-        return format!("string {}", String::from_utf8_lossy(raw));
-    }
-    if raw == b"null" {
-        return "null".to_string();
-    }
-    if raw == b"true" || raw == b"false" {
-        return format!("boolean `{}`", String::from_utf8_lossy(raw));
-    }
-    if b == b'[' {
-        return "sequence".to_string();
-    }
-    if b == b'{' {
-        return "map".to_string();
-    }
-    if raw.contains(&b'.') || raw.contains(&b'e') || raw.contains(&b'E') {
-        return format!("floating point `{}`", String::from_utf8_lossy(raw));
-    }
-    format!("integer `{}`", String::from_utf8_lossy(raw))
-}
-
-#[unconfined]
-#[partial]
-fn check_metadata_field_val(key_decoded: &[u8], val_raw: &[u8], vln: usize, vcol: usize) -> Option<BrError> {
-    let vb0 = byte_at(val_raw, 0);
-    if is_same(key_decoded, b"database") || is_same(key_decoded, b"jsonl_export") {
-        if vb0 != b'"' {
-            return Some(brerror::json_error(
-                format!("invalid type: {}, expected a string at line {vln} column {vcol}", json_val_desc(val_raw)).as_bytes(),
-            ));
-        }
-        return None;
-    }
-    if is_same(key_decoded, b"backend") {
-        if vb0 != b'"' && val_raw != b"null" {
-            return Some(brerror::json_error(
-                format!("invalid type: {}, expected a string at line {vln} column {vcol}", json_val_desc(val_raw)).as_bytes(),
-            ));
-        }
-        return None;
-    }
-    if is_same(key_decoded, b"deletions_retention_days") && val_raw != b"null" {
-        if vb0 == b'-' {
-            return Some(brerror::json_error(
-                format!("invalid value: {}, expected u64 at line {vln} column {vcol}", json_val_desc(val_raw)).as_bytes(),
-            ));
-        }
-        let all_digits = !val_raw.is_empty() && val_raw.iter().all(|&b| b'0' <= b && b <= b'9');
-        if !all_digits {
-            return Some(brerror::json_error(
-                format!("invalid type: {}, expected u64 at line {vln} column {vcol}", json_val_desc(val_raw)).as_bytes(),
-            ));
-        }
-    }
-    None
-}
-
-#[unconfined]
-#[partial]
-fn scan_metadata_entry(bytes: &[u8], i: &mut usize, seen: &mut HashSet<Vec<u8>>) -> Option<Option<BrError>> {
-    let key_start = *i;
-    let key_end = json_scan_string_end(bytes, key_start)?;
-    let key_raw = bytes.get(key_start..key_end.saturating_add(1)).unwrap_or(b"");
-    let key_decoded: Vec<u8> = match beads_rattle::json::scan(key_raw) {
-        Some(toks) => match toks.first() {
-            Some(Token::Text(t)) => t.clone(),
-            _ => bytes.get(key_start.saturating_add(1)..key_end).unwrap_or(b"").to_vec(),
-        },
-        None => bytes.get(key_start.saturating_add(1)..key_end).unwrap_or(b"").to_vec(),
-    };
-    let is_known = is_same(&key_decoded, b"database")
-        || is_same(&key_decoded, b"jsonl_export")
-        || is_same(&key_decoded, b"backend")
-        || is_same(&key_decoded, b"deletions_retention_days");
-    if is_known && !seen.insert(key_decoded.clone()) {
-        let (ln, col) = json_line_col_at(bytes, key_end);
-        let kstr = String::from_utf8_lossy(&key_decoded);
-        return Some(Some(brerror::json_error(
-            format!("duplicate field `{kstr}` at line {ln} column {col}").as_bytes(),
-        )));
-    }
-    let mut pos = json_skip_ws(bytes, key_end.saturating_add(1));
-    if byte_at(bytes, pos) != b':' {
-        return None;
-    }
-    pos = json_skip_ws(bytes, pos.saturating_add(1));
-    let val_start = pos;
-    let val_end = json_scan_value_end(bytes, val_start)?;
-    let val_raw = bytes.get(val_start..val_end.saturating_add(1)).unwrap_or(b"");
-    let (vln, vcol) = json_line_col_at(bytes, val_end);
-    if let Some(e) = check_metadata_field_val(&key_decoded, val_raw, vln, vcol) {
-        return Some(Some(e));
-    }
-    pos = json_skip_ws(bytes, val_end.saturating_add(1));
-    if byte_at(bytes, pos) == b',' {
-        pos = json_skip_ws(bytes, pos.saturating_add(1));
-    }
-    *i = pos;
-    Some(None)
-}
-
-/// Diagnoses `.beads/metadata.json` I/O, JSON syntax, duplicate field, and type errors matching `serde_json`.
-#[unconfined]
-#[partial]
-pub(crate) fn diagnose_metadata_err() -> Option<BrError> {
-    let path = canonical_beads_dir().join("metadata.json");
-    let bytes = match fs::read(&path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
-        Err(e) => return Some(brerror::io_error(format!("{e}").as_bytes())),
-    };
-    if std::str::from_utf8(&bytes).is_err() {
-        return Some(brerror::io_error(b"stream did not contain valid UTF-8"));
-    }
-    if let Some(jerr) = crate::jsonlerr::validate_strict_json_err(&bytes) {
-        return Some(brerror::json_error(&jerr));
-    }
-    let mut i = json_skip_ws(&bytes, 0);
-    if byte_at(&bytes, i) != b'{' {
-        let (ln, col) = json_line_col_at(&bytes, i);
-        return Some(brerror::json_error(
-            format!("invalid type: {}, expected struct Metadata at line {ln} column {col}", json_val_desc(bytes.get(i..).unwrap_or(b""))).as_bytes(),
-        ));
-    }
-    i = json_skip_ws(&bytes, i.saturating_add(1));
-    let mut seen: HashSet<Vec<u8>> = HashSet::new();
-    while i < bytes.len() && byte_at(&bytes, i) != b'}' {
-        match scan_metadata_entry(&bytes, &mut i, &mut seen) {
-            Some(Some(e)) => return Some(e),
-            Some(None) => {}
-            None => break,
-        }
-    }
-    None
-}
-
-#[unconfined]
-#[partial]
 fn yaml_scalar_type_desc(tok: &[u8]) -> String {
     let b0 = byte_at(tok, 0);
     if b0 == b'[' {
@@ -6530,13 +6290,19 @@ fn check_policy_top_line(line: &[u8], line_no: usize, policy_abs: &Path) -> Opti
 #[unconfined]
 #[partial]
 pub(crate) fn diagnose_policy_err() -> Option<BrError> {
-    let policy_abs = canonical_beads_dir().join("policy.yaml");
-    if let Err(e) = fs::metadata(&policy_abs) {
+    diagnose_policy_err_at(&canonical_beads_dir().join("policy.yaml"))
+}
+
+/// `diagnose_policy_err` for the policy at POLICY_ABS.
+#[unconfined]
+#[partial]
+fn diagnose_policy_err_at(policy_abs: &Path) -> Option<BrError> {
+    if let Err(e) = fs::metadata(policy_abs) {
         if e.kind() == io::ErrorKind::NotFound {
             return None;
         }
     }
-    let bytes = match fs::read(&policy_abs) {
+    let bytes = match fs::read(policy_abs) {
         Ok(b) => b,
         Err(e) => return Some(brerror::io_error(format!("{e}").as_bytes())),
     };
@@ -6564,7 +6330,7 @@ pub(crate) fn diagnose_policy_err() -> Option<BrError> {
             Some(&b'\r') => raw_line.get(..raw_line.len().saturating_sub(1)).unwrap_or(raw_line),
             _ => raw_line,
         };
-        if let Some(e) = check_policy_top_line(line, line_no, &policy_abs) {
+        if let Some(e) = check_policy_top_line(line, line_no, policy_abs) {
             return Some(e);
         }
     }
@@ -6897,53 +6663,32 @@ pub(crate) fn diagnose_update_session_capacity_err(
     Some(brerror::workflow_capacity_exceeded(message.as_bytes(), ctx))
 }
 
+/// The prefix and the path of each route in a `routes.jsonl`, or `br`'s error (`load_routes`). None where the file isn't there.
 #[unconfined]
 #[partial]
-fn diagnose_one_routes_file(routes_path: &Path) -> Option<BrError> {
+pub(crate) fn load_routes(routes_path: &Path) -> Result<Vec<(String, String)>, BrError> {
+    let mut routes = Vec::new();
     if !routes_path.is_file() {
-        return None;
+        return Ok(routes);
     }
-    let bytes = match fs::read(routes_path) {
-        Ok(b) => b,
-        Err(e) => return Some(brerror::io_error(format!("{e}").as_bytes())),
-    };
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return Some(brerror::io_error(b"stream did not contain valid UTF-8"));
-    };
+    let bytes = fs::read(routes_path).map_err(|e| brerror::io_error(e.to_string().as_bytes()))?;
+    let body = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
     let mut lnum = 0usize;
-    for raw_line in text.lines() {
+    for raw_line in body.split(|&b| b == b'\n') {
         lnum = lnum.saturating_add(1);
-        let trimmed = raw_line.trim();
+        let Ok(text) = std::str::from_utf8(raw_line.strip_suffix(b"\r").unwrap_or(raw_line)) else {
+            return Err(brerror::io_error(b"stream did not contain valid UTF-8"));
+        };
+        let trimmed = text.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if let Some(jerr) = crate::jsonlerr::validate_strict_json_err(raw_line.as_bytes()) {
-            let msg = format!(
-                "Invalid route at {}:{lnum}: {}",
-                routes_path.display(),
-                String::from_utf8_lossy(&jerr)
-            );
-            return Some(brerror::config(msg.as_bytes()));
-        }
-        let parts = beads_rattle::record::parts_of_line(raw_line.as_bytes());
-        if !beads_rattle::fields::has(b"prefix", &parts) {
-            let msg = format!(
-                "Invalid route at {}:{lnum}: missing field `prefix` at line 1 column {}",
-                routes_path.display(),
-                raw_line.len()
-            );
-            return Some(brerror::config(msg.as_bytes()));
-        }
-        if !beads_rattle::fields::has(b"path", &parts) {
-            let msg = format!(
-                "Invalid route at {}:{lnum}: missing field `path` at line 1 column {}",
-                routes_path.display(),
-                raw_line.len()
-            );
-            return Some(brerror::config(msg.as_bytes()));
-        }
+        routes.push(crate::jsonlerr::route_in(text.as_bytes()).map_err(|said| {
+            let said = String::from_utf8_lossy(&said).into_owned();
+            brerror::config(format!("Invalid route at {}:{lnum}: {said}", routes_path.display()).as_bytes())
+        })?);
     }
-    None
+    Ok(routes)
 }
 
 /// Diagnoses local and town `.beads/routes.jsonl` I/O, UTF-8, and JSON route entry errors.
@@ -6951,27 +6696,15 @@ fn diagnose_one_routes_file(routes_path: &Path) -> Option<BrError> {
 #[partial]
 pub(crate) fn diagnose_routes_err() -> Option<BrError> {
     let local_beads = canonical_beads_dir();
-    if let Some(e) = diagnose_one_routes_file(&local_beads.join("routes.jsonl")) {
+    if let Err(e) = load_routes(&local_beads.join("routes.jsonl")) {
         return Some(e);
     }
-    if let Ok(mut cur) = env::current_dir() {
-        loop {
-            if cur.join("mayor").join("town.json").is_file() {
-                let tb = cur.join(".beads");
-                let tb_canon = fs::canonicalize(&tb).unwrap_or(tb);
-                if tb_canon != local_beads && tb_canon.is_dir() {
-                    if let Some(e) = diagnose_one_routes_file(&tb_canon.join("routes.jsonl")) {
-                        return Some(e);
-                    }
-                }
-                break;
-            }
-            if !cur.pop() {
-                break;
-            }
-        }
+    let town = setup::find_town_root(&env::current_dir().ok()?)?.join(".beads");
+    let town = fs::canonicalize(&town).unwrap_or(town);
+    if town == local_beads || !town.is_dir() {
+        return None;
     }
-    None
+    load_routes(&town.join("routes.jsonl")).err()
 }
 
 #[unconfined]
@@ -7050,9 +6783,19 @@ pub(crate) fn diagnose_jsonl_path_err(jpath: &str, start: &Path, is_plain: bool)
     diagnose_jsonl_path_leaf_err(&bdir_canon, jpath, is_plain)
 }
 
+/// Why the settings of the tracker in `beads_dir` can't be read, if they can't (`resolve_paths`).
 #[unconfined]
 #[partial]
-fn diagnose_config_files_err() -> Option<BrError> {
+pub(crate) fn setup_err(beads_dir: &Path) -> Option<BrError> {
+    match diagnose_config_files_err(beads_dir) {
+        Some(err) => Some(err),
+        None => crate::setting::metadata_names(beads_dir).err(),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn diagnose_config_files_err(beads_dir: &Path) -> Option<BrError> {
     let mut cfg_paths: Vec<PathBuf> = Vec::new();
     if let Some(home) = env::var_os("HOME") {
         let hp = PathBuf::from(home);
@@ -7064,7 +6807,7 @@ fn diagnose_config_files_err() -> Option<BrError> {
             cfg_paths.push(hp.join(".config").join("bd").join("config.yaml"));
         }
     }
-    cfg_paths.push(canonical_beads_dir().join("config.yaml"));
+    cfg_paths.push(beads_dir.join("config.yaml"));
     for cp in cfg_paths.iter() {
         match fs::read(cp) {
             Ok(bytes) => {
@@ -7157,10 +6900,7 @@ pub(crate) fn diagnose_setup_failure(
     no_db: bool,
     check_prefix: bool,
 ) -> Option<BrError> {
-    if let Some(e) = diagnose_config_files_err() {
-        return Some(e);
-    }
-    if let Some(e) = diagnose_metadata_err() {
+    if let Some(e) = setup_err(&canonical_beads_dir()) {
         return Some(e);
     }
     if !has_cli_db {
