@@ -16,7 +16,7 @@ pub mod standing;
 use crate::host;
 use crate::lease;
 use crate::setup::{beads_path, is_creation_key, is_link, is_prefix_key, is_usable_prefix, normal};
-use crate::sqlwrite::{added_index, AddedIndex};
+use crate::sqlwrite::{added_index, AddedIndex, Layout, Need};
 use beads_rattle::answer::{push_always, push_behind, push_count, push_listed, push_name, push_number, push_plain, push_quoted};
 use beads_rattle::text::lowered;
 use std::collections::{HashMap, HashSet};
@@ -1069,6 +1069,7 @@ pub(crate) const ISSUE_KIND: usize = 9;
 pub(crate) const ISSUE_ASSIGNEE: usize = 10;
 pub(crate) const ISSUE_CREATED_BY: usize = 14;
 pub(crate) const ISSUE_EPHEMERAL: usize = 33;
+const ISSUE_REF: usize = 21;
 const ISSUE_PINNED: usize = 34;
 pub(crate) const ISSUE_TEMPLATE: usize = 35;
 pub(crate) const ISSUE_PATH: usize = 36;
@@ -1251,6 +1252,8 @@ pub struct State {
     pub(crate) auto_flush_fail: bool,
     /// The indexes that somebody else made, which a write keeps.
     added: Vec<AddedIndex>,
+    /// So it does with what else others made.
+    guests: Vec<Guest>,
 }
 
 /// A row of `blocked_issues_cache`: the issue, and a list in JSON of who holds it up, and by what.
@@ -2550,6 +2553,82 @@ fn is_added_index(values: &[Value]) -> bool {
     false
 }
 
+/// What somebody else made beside `br`'s tables: a table, an index of one, or a view. `br` asks for none of it, and keeps it.
+#[derive(Clone, Drop)]
+pub(crate) struct Guest {
+    /// Its row of `sqlite_master`.
+    pub(crate) values: Vec<Value>,
+    /// What its tree has, and whether that is an index's: a view and a virtual table have none.
+    pub(crate) tree: Option<(bool, Vec<Row>)>,
+    /// That its tree can't be read, so that no write could keep it.
+    pub(crate) is_lost: bool,
+}
+
+/// Whether a row of the schema is such a thing. A trigger isn't: `br` refuses each.
+fn is_guest(values: &[Value]) -> bool {
+    let kind = text_of(values, 0);
+    let is_kind = kind == Some(b"table".as_slice()) || kind == Some(b"index".as_slice()) || kind == Some(b"view".as_slice());
+    is_kind && text_of(values, 2).is_some_and(|on| !crate::sqlwrite::is_own_table(on))
+}
+
+/// Whether the table of an index of somebody else's is among those before it. The engine opens no schema with an index of no table.
+fn has_its_table(values: &[Value], before: &[Guest]) -> bool {
+    if text_of(values, 0) != Some(b"index".as_slice()) {
+        return true;
+    }
+    let on = text_of(values, 2).unwrap_or(b"");
+    before.iter().any(|guest| {
+        text_of(&guest.values, 0) == Some(b"table".as_slice())
+            && text_of(&guest.values, 1).is_some_and(|name| name.eq_ignore_ascii_case(on))
+    })
+}
+
+fn guest_of(pages: &Pages, values: &[Value], used: &mut Vec<bool>) -> Guest {
+    let root = match values.get(3) {
+        Some(Value::Number(root)) => *root as usize,
+        _ => 0,
+    };
+    let mut guest = Guest { values: values.to_vec(), tree: None, is_lost: false };
+    if root == 0 {
+        return guest;
+    }
+    let is_index = page(pages, root).is_some_and(|place| matches!(byte(place, 0), 0x0a | 0x02));
+    let rows = if is_index {
+        whole(pages, root, true, used)
+    } else {
+        whole_table_tree(pages, root, used, true).map(|(rows, _, _)| rows)
+    };
+    guest.is_lost = rows.is_none();
+    guest.tree = rows.map(|rows| (is_index, rows));
+    guest
+}
+
+/// The objects of `br` that a schema lacks, if `br` makes them again where it opens the database (`apply_schema`): an index that
+/// was dropped, and a table with its indexes. An index of SQLite's own can't go without its table. `metadata` is read before that,
+/// for a merge that isn't finished, and without it `br` refuses.
+fn missing_in(names: &[Vec<u8>]) -> Option<Vec<&'static str>> {
+    let is_there = |name: &str| names.iter().any(|one| one.as_slice() == name.as_bytes());
+    let mut missing: Vec<&'static str> = Vec::new();
+    for (name, table) in crate::sqlwrite::own_objects() {
+        if is_there(name) {
+            continue;
+        }
+        if name == "metadata" || name == "sqlite_sequence" || name.starts_with("sqlite_autoindex_") && is_there(table) {
+            return None;
+        }
+        missing.push(name);
+    }
+    Some(missing)
+}
+
+/// The rows of a table as `br` has them, where its text was changed.
+fn with_columns(layout: &Option<Layout>, rows: Vec<Row>) -> Option<Vec<Row>> {
+    match layout {
+        Some(layout) => crate::sqlwrite::laid(layout, rows),
+        None => Some(rows),
+    }
+}
+
 /// The facts that need no row of the tables.
 fn little(hash: Option<Vec<u8>>, merging: bool, late: bool, is_replaced: bool, is_aged: bool) -> State {
     State {
@@ -2591,6 +2670,7 @@ fn little(hash: Option<Vec<u8>>, merging: bool, late: bool, is_replaced: bool, i
         labels_aliases_schema: false,
         auto_flush_fail: false,
         added: Vec::new(),
+        guests: Vec::new(),
     }
 }
 
@@ -2921,6 +3001,7 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
     let mut roots: Vec<usize> = Vec::new();
     let mut added_roots: Vec<usize> = Vec::new();
     let mut added: Vec<AddedIndex> = Vec::new();
+    let mut guests: Vec<Guest> = Vec::new();
     let mut own_count = 0usize;
     let mut used: Vec<bool> = Vec::new();
     while used.len() <= pages.count {
@@ -2936,18 +3017,38 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
     let mut labels_tree: Option<crate::damaged_rest::TableTree> = None;
     let mut meta_tree: Option<crate::damaged_rest::TableTree> = None;
     let mut labels_aliases_schema = false;
+    let (mut is_odd, mut is_healed) = (false, false);
     for row in schema.iter() {
         // With `--no-db` `br` changes no row there, so a trigger is nothing to it.
         if is_without(how) && text_of(&row.values, 0) == Some(b"trigger".as_slice()) {
             continue;
         }
-        let is_own = is_known_row(&row.values, &OWN_ROWS);
+        let is_known = is_known_row(&row.values, &OWN_ROWS);
+        // One of `br`'s tables whose text somebody changed, which `br` may take or put right
+        let layout = if is_known || text_of(&row.values, 0) != Some(b"table".as_slice()) || text_of(&row.values, 1) != text_of(&row.values, 2) {
+            None
+        } else {
+            crate::sqlwrite::layout_of(text_of(&row.values, 1).unwrap_or(b""), text_of(&row.values, 4).unwrap_or(b""))
+        };
+        if let Some(layout) = &layout {
+            is_odd = is_odd || layout.need == Need::Witness;
+            is_healed = is_healed || layout.need == Need::NoWitness;
+        }
+        let is_own = is_known || layout.is_some();
         let is_added = !is_own && is_added_index(&row.values);
         if !is_own && !is_added {
             if how == Use::FlushWithout && text_of(&row.values, 0) == Some(b"index".as_slice()) {
                 continue;
             }
-            return None;
+            if !is_guest(&row.values) || !has_its_table(&row.values, &guests) {
+                return None;
+            }
+            let guest = guest_of(&pages, &row.values, &mut used);
+            if guest.is_lost && is_write_use(how) {
+                return None;
+            }
+            guests.push(guest);
+            continue;
         }
         let name = text_of(&row.values, 1)?;
         names.push(name.to_vec());
@@ -3000,6 +3101,10 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
             match whole_table_tree(&pages, root, &mut probe, allow_unordered) {
                 Some((rows, ordered, tree)) => {
                     used = probe;
+                    if !ordered && layout.is_some() {
+                        return None;
+                    }
+                    let rows = with_columns(&layout, rows)?;
                     if name == b"issues" {
                         issues_ordered = ordered;
                         issues_tree = Some(tree);
@@ -3019,10 +3124,14 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
             match whole_table_tree(&pages, root, &mut probe, false) {
                 Some((rows, _, tree)) => {
                     used = probe;
-                    if name == b"labels" {
-                        labels_tree = Some(tree);
-                    } else {
-                        meta_tree = Some(tree);
+                    let rows = with_columns(&layout, rows)?;
+                    // The ways around a damaged index read the tree with `br`'s own places
+                    if layout.is_none() {
+                        if name == b"labels" {
+                            labels_tree = Some(tree);
+                        } else {
+                            meta_tree = Some(tree);
+                        }
                     }
                     tables.push(Table { name: name.to_vec(), rows });
                 }
@@ -3036,6 +3145,7 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
             match whole(&pages, root, false, &mut probe) {
                 Some(rows) => {
                     used = probe;
+                    let rows = with_columns(&layout, rows)?;
                     tables.push(Table { name: name.to_vec(), rows });
                 }
                 None => {
@@ -3047,6 +3157,17 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
         }
     }
     // All 73 of `br`'s own objects, each once, plus any plain user indexes whose table and columns exist, each with a unique root page.
+    // What is missing of the 73 `br` makes again, with nothing in it but what its table has
+    let missing = missing_in(&names)?;
+    own_count = own_count.saturating_add(missing.len());
+    for name in missing.iter() {
+        if crate::sqlwrite::is_own_table(name.as_bytes()) {
+            tables.push(Table { name: name.as_bytes().to_vec(), rows: Vec::new() });
+        }
+    }
+    if missing.contains(&"idx_issues_external_ref_unique") && has_doubled_ref(rows_of(b"issues", &tables)) {
+        return None;
+    }
     let (mut one_name, mut one_root) = (names.clone(), roots.clone());
     one_name.sort_unstable();
     one_name.dedup();
@@ -3059,11 +3180,14 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
     {
         return None;
     }
-    if !added_roots.is_empty() && !is_fitting(&schema) {
-        return None;
+    if !added_roots.is_empty() {
+        let theirs: Vec<Row> = schema.iter().filter(|row| !is_guest(&row.values)).cloned().collect();
+        if !is_fitting(&theirs) {
+            return None;
+        }
     }
     if how == Use::Schema {
-        if !added_roots.is_empty() {
+        if !added_roots.is_empty() || is_odd {
             let mut witness: Option<Vec<u8>> = None;
             for Row { values, .. } in rows_of(b"metadata", &tables)?.iter() {
                 if text_of(values, 0) == Some(b"runtime_schema_witness_v1".as_slice()) {
@@ -3147,7 +3271,9 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
         let track_issues_seek = !issues_ordered && name == "sqlite_autoindex_issues_1";
         let track_deps_seek = !deps_ordered && is_write_use(how) && name == "idx_dependencies_issue";
         let track_alias_lbl = labels_aliases_schema && name == "sqlite_autoindex_labels_1";
-        if !required && !track_add_import && !track_dep && !track_dirty && !track_issues_seek && !track_deps_seek && !track_alias_lbl {
+        if !required && !track_add_import && !track_dep && !track_dirty && !track_issues_seek && !track_deps_seek && !track_alias_lbl
+            || missing.contains(&name)
+        {
             continue;
         }
         let root = root_of(name.as_bytes(), &names, &roots)?;
@@ -3313,7 +3439,11 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
     } else {
         witness != Some(format!("{WITNESS}{cookie}").into_bytes())
     };
-    if !added_roots.is_empty() && is_unchecked {
+    // Where the witness holds, `br` looks at no object, and misses what is gone only when it asks for it. Where it doesn't, `br` puts
+    // right what it can, and refuses an index of somebody else's on a table of its own, or other words in one
+    let wants_witness = !added_roots.is_empty() || is_odd;
+    let wants_none = !missing.is_empty() || is_healed;
+    if wants_witness && is_unchecked || wants_none && !is_unchecked {
         return None;
     }
     let (flushes, imports) = (flush.as_deref() == Some(b"true".as_slice()), unimported.as_deref() == Some(b"true".as_slice()));
@@ -3359,6 +3489,9 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
     } else if how != Use::Status {
         return None;
     }
+    // A label, a link or a comment of an issue that isn't there is in no answer of `br` and in no line that it writes
+    let ids: Option<HashSet<Vec<u8>>> = rows_of(b"issues", &tables).map(|_| all_issue_ids.iter().cloned().collect());
+    let is_of_none = |id: Option<&[u8]>| id.is_some_and(|id| ids.as_ref().is_some_and(|ids| !ids.contains(id)));
     // labels: issue_id, label.
     let mut has_labels = false;
     let mut labels_override: Option<HashMap<Vec<u8>, Vec<Vec<u8>>>> = None;
@@ -3446,7 +3579,7 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
         }
     } else if let Some(label_rows) = rows_of(b"labels", &tables) {
         has_labels = true;
-        for Row { values, .. } in label_rows.iter() {
+        for Row { values, .. } in label_rows.iter().filter(|row| !is_of_none(text_of(&row.values, 0))) {
             held.labels.push(pair_of(text_of(values, 0)?, text_of(values, 1)?));
         }
     }
@@ -3459,7 +3592,7 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
     if let Some(dep_rows) = rows_of(b"dependencies", &tables) {
         has_links = true;
         let mut seen: HashMap<Vec<u8>, u64> = HashMap::new();
-        for Row { values, .. } in dep_rows.iter() {
+        for Row { values, .. } in dep_rows.iter().filter(|row| !is_of_none(text_of(&row.values, 0))) {
             let shown = link_shown(values)?;
             push_link(&mut held.links, &mut seen, text_of(values, 0)?, text_of(values, 1)?, text_of(values, 2)?, &shown);
         }
@@ -3511,7 +3644,7 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
     let mut has_comments = false;
     if let Some(comment_rows) = rows_of(b"comments", &tables) {
         has_comments = true;
-        for Row { number, values } in comment_rows.iter() {
+        for Row { number, values } in comment_rows.iter().filter(|row| !is_of_none(text_of(&row.values, COMMENT_ISSUE))) {
             match values.get(COMMENT_NUMBER) {
                 Some(Value::Null) => {}
                 Some(Value::Number(value)) if value == number => {}
@@ -3555,7 +3688,7 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
         is_remade_shm: false, is_below_13_unexported: false, has_odd_bypass, held, waits, said, counter, lines,
         is_receipted, tables, olds: None, dirty_count, has_labels, has_links, has_comments, has_bad_add_import_idx,
         has_bad_dep_idx, labels_override, show_labels_broken_ids, labels_table_broken_nonempty, issues_seek,
-        labels_aliases_schema, auto_flush_fail, added,
+        labels_aliases_schema, auto_flush_fail, added, guests,
     })
 }
 
@@ -4138,6 +4271,17 @@ pub(crate) fn tables_of(state: &State) -> &[Table] {
 /// The indexes that somebody else made, for `sqlwrite::db_from_state`.
 pub(crate) fn added_of(state: &State) -> &[AddedIndex] {
     &state.added
+}
+
+/// What else they made there, for the same.
+pub(crate) fn guests_of(state: &State) -> &[Guest] {
+    &state.guests
+}
+
+/// Whether two issues have the same `external_ref`, over which `br` can't make its index again.
+fn has_doubled_ref(issues: Option<&[Row]>) -> bool {
+    let mut seen: HashSet<&[u8]> = HashSet::new();
+    issues.unwrap_or(&[]).iter().any(|row| text_of(&row.values, ISSUE_REF).is_some_and(|one| !seen.insert(one)))
 }
 
 /// Stored `jsonl_content_hash` from `state.metadata`, if any.
