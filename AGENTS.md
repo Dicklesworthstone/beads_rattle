@@ -116,8 +116,10 @@ the cases it explains. Any other difference is a bug.
 ### The gates
 
 The scripts are those of the skills porting-to-rattle (`$SKILL`) and rattle-mega-skill (`$RATTLE_SKILL`). Paste each one's last
-line into `docs/STATE.md`. `legacy/oracle.py` makes its workspaces in `ORACLE_WS`, by default `/var/tmp/beads-rattle`, where the
-goldens were captured: some show that folder, and another one gives other panel widths.
+line into `docs/STATE.md`. Set `ORACLE_WS=/var/tmp/beads-rattle` for `legacy/oracle.py`: the
+goldens were captured there, some show that folder, and another one gives other panel widths. Its default, `.oracle/`, is below this
+repository's `.beads/`, where it refuses. Don't change `oracle.py` for that: its sha256 is in the goldens' `identity`, and
+`golden-capture.sh --add` refuses an oracle with other bytes (12-27: a new default did, until it was taken out).
 
 ```bash
 python3 -I $SKILL/scripts/spec_cases.py docs/SPEC.md cases.tsv

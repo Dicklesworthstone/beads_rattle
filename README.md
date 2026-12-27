@@ -406,8 +406,9 @@ docs/                    SPEC, DISCREPANCIES, PARITY, REPORT, STATE, PLAN, SURFA
 
 `br` is run by `legacy/oracle.py`. It puts standard input in `.beads/issues.jsonl` of a fresh workspace, and runs
 `br --no-db` there with `TZ=UTC`, `LC_ALL=C.UTF-8`, and a clock fixed at 1790000000 by `legacy/fixed_clock.c`. The workspaces
-are made in `ORACLE_WS`, or in `/var/tmp/beads-rattle` without it: the goldens were captured there, and `br` shows the folder in
-some panels. A folder below a `.beads/` is refused, since `br` would find that tracker.
+are made in `ORACLE_WS`. Set it to `/var/tmp/beads-rattle`: the goldens were captured there, and `br` shows the folder in some
+panels. Without it the oracle takes `.oracle/` beside `legacy/`, below this repository's own `.beads/`, and refuses, since `br`
+would find that tracker.
 
 ---
 
