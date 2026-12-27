@@ -4,7 +4,7 @@
 
 WORK is a new folder. br makes trackers there whose newest issues are in the WAL alone, as they are while another program has the
 database open. In each the port runs one of COMMANDS and is killed before its Nth step, for N = 1, 2, .. until it comes to its end. On
-Linux the steps are CALLS, and a step that was never hit is a failure. On macOS they are the renames and unlinks alone. Then br goes
+Linux the steps are CALLS, each call counted by itself, and one that was never hit is a failure. On macOS they are the renames and unlinks alone. Then br goes
 on in one tracker, and the port in another that was treated the same. SQLite has to find the database whole, its issues have to be the
 old ones or the new ones, the first list has to have every issue, a `create` has to work, the list after it has to have the new issue
 too, and the program's `doctor` has to find nothing wrong. Without a kill both doctors have to find nothing wrong right after the
@@ -14,7 +14,6 @@ Each tracker is made in its place: br's engine knows a database by its device an
 On Linux strace kills. On macOS STOPPER does, the library of macos/stop_at.c. This shows a killed program, not a power cut: what a
 disk forgets, no kill shows.
 """
-import collections
 import concurrent.futures
 import fcntl
 import json
@@ -33,8 +32,9 @@ COMMANDS = (  # a number stands for the id of the issue with that number
     ("delete", 3, "--force"),
 )
 CALLS = "rename,renameat,renameat2,unlink,unlinkat,write,pwrite64,writev,ftruncate,fsync,fdatasync"
-MOST = 200  # steps of one command
-JOBS = 8
+MOST = 200  # steps of one call in one command
+AT_ONCE = 4
+JOBS = max(4, min(24, (os.cpu_count() or 8) // 3))
 
 br, port, work = (os.path.abspath(word) for word in sys.argv[1:4])
 stopper = os.path.abspath(sys.argv[4]) if len(sys.argv) > 4 else None
@@ -114,28 +114,22 @@ def traced(command, folder, *rule):
 
 
 def undisturbed(command, folder):
-    """What `run` gives, and on Linux each step, in order: the call, and which one of that call it is"""
+    """What `run` gives, and the system calls that are its steps. On macOS the stopper counts them all as one"""
     if stopper:
-        return run(port, folder, *command), []
+        return run(port, folder, *command), {"step"}
     done, lines = traced(command, folder)
-    seen, steps = collections.Counter(), []
-    for line in lines:
-        if call := re.match(r"(?:\d+ +)?(\w+)\(", line):
-            seen[call[1]] += 1
-            steps.append((call[1], seen[call[1]]))
-    return done, steps
+    return done, {call[1] for line in lines if (call := re.match(r"(?:\d+ +)?(\w+)\(", line))}
 
 
-def killed(command, folder, count, steps):
-    """The status, and the call before which the port was stopped"""
+def killed(command, folder, call, count):
+    """The status, and the step before which the port was stopped, the count-th of this call"""
     if stopper:
         status, _, err = run(port, folder, *command, more={"DYLD_INSERT_LIBRARIES": stopper, "STOP_AT": str(count)})
         said = re.findall(r"^stop_at: (.*)$", err, re.M)
     else:
-        # strace counts each call by itself: `when=3` for all calls at once is the third rename or the third unlink, and passes over
-        # the steps before whichever comes first.
-        call, which = steps[count - 1] if count <= len(steps) else ("", 0)
-        (status, _, _), lines = traced(command, folder, *(("-e", f"inject={call}:error=EIO:signal=SIGKILL:when={which}") if call else ()))
+        # One call at a time, since strace counts each by itself: `when=3` for several at once is the third rename or the third unlink,
+        # and passes over the steps before whichever comes first.
+        (status, _, _), lines = traced(command, folder, "-e", f"inject={call}:error=EIO:signal=SIGKILL:when={count}")
         # strace has no result for the call in which it killed the program
         said = [line for line in lines if line.endswith(" = ?")]
     return status, (said[-1].replace(str(folder), "") if said else "")
@@ -171,51 +165,61 @@ def after(name, folder, old, new):
 
 
 def play_whole(at_command):
-    """The issues before and after the command, what is wrong without a kill, and its steps"""
+    """The issues before and after the command, what is wrong without a kill, and the calls that are its steps"""
     place, command = at_command
-    wrong, steps = [], []
+    wrong, calls = [], set()
     for name, _ in PROGRAMS:
         folder = work / f"whole-{place}-{name}"
         words = make(folder, command)
         _, old = rows(folder, ".before")
-        (status, out, err), steps = undisturbed(words, folder)
+        (status, out, err), found = undisturbed(words, folder)
+        calls |= found
         if status != 0:
             wrong.append(f"without a kill it ends with {status}: {(out + err).strip()[:300]}")
         _, new = rows(folder, ".after")
         wrong += [f"without a kill, {one}" for one in health(name, folder)]
-    return old, new, wrong, steps
+    return old, new, wrong, sorted(calls)
 
 
 def play_stop(job):
-    place, name, count, old, new, known = job
-    folder = work / f"stop-{place}-{count}-{name}"
-    status, step = killed(make(folder, COMMANDS[place]), folder, count, known)
+    place, call, count, name, old, new = job
+    folder = work / f"stop-{place}-{call}-{count}-{name}"
+    status, step = killed(make(folder, COMMANDS[place]), folder, call, count)
     if not step:
-        return "", ([] if status == 0 else [f"stop {count}: no kill, and the status is {status}"])
-    return step, [f"stop {count}, before {step}, then {name}: {one}" for one in after(name, folder, old, new)]
+        return "", ([] if status == 0 else [f"{call} {count}: no kill, and the status is {status}"])
+    return step, [f"{call} {count}, before {step}, then {name}: {one}" for one in after(name, folder, old, new)]
+
+
+def play_command(at_command):
+    """How often the port was killed in this command, for each call, and what was wrong"""
+    before_it, after_it, problems, calls = play_whole(at_command)
+    # The steps of a call may be one more or less from run to run, as a backup of the file is due or not. So each call goes on until a
+    # count that no run comes to: then every step before it was hit, whichever there were.
+    stops, going, first = dict.fromkeys(calls, 0), calls, 1
+    while going and first < MOST:
+        last = first + AT_ONCE - 1
+        jobs = [(at_command[0], call, count, name, before_it, after_it)
+                for call in going for count in range(first, last + 1) for name, _ in PROGRAMS]
+        beyond = set()
+        for (_, call, count, *_), (stopped, found_wrong) in zip(jobs, STOPS.map(play_stop, jobs)):
+            stops[call] += bool(stopped)
+            problems += found_wrong
+            if stopped and count == last:
+                beyond.add(call)
+        going, first = sorted(beyond), last + 1
+    problems += [f"{call}: it never came to its end" for call in going]
+    problems += [f"{call}: nothing was killed" for call, kills in stops.items() if not kills]
+    return stops, problems if stops else problems + ["it has no steps"]
 
 
 failed, killings = 0, 0
-with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
-    wholes = list(pool.map(play_whole, enumerate(COMMANDS)))
-    for at, (before_it, after_it, problems, known) in enumerate(wholes):
-        steps, first = [], 1
-        while first < MOST and "" not in steps:
-            counts = range(first, first + JOBS // 2)
-            jobs = [(at, name, count, before_it, after_it, known) for count in counts for name, _ in PROGRAMS]
-            for stopped, found_wrong in pool.map(play_stop, jobs):
-                steps.append(stopped)
-                problems += found_wrong
-            first += JOBS // 2
-        stops = sum(1 for one in steps if one)
-        if stops == 0 or "" not in steps:
-            problems.append(f"killed {stops} times, and it never came to its end" if stops else "nothing was killed")
-        if known and stops != len(known) * len(PROGRAMS):
-            problems.append(f"killed {stops} times, for {len(known)} steps and {len(PROGRAMS)} programs")
-        killings += stops
-        failed += len(problems)
-        print(f"{' '.join(str(word) for word in COMMANDS[at])}: killed {stops} times, {len(problems)} wrong")
-        for problem in problems:
+with concurrent.futures.ThreadPoolExecutor(JOBS) as STOPS, concurrent.futures.ThreadPoolExecutor(len(COMMANDS)) as whole_ones:
+    for command_, (kills_of, wrong_ones) in zip(COMMANDS, whole_ones.map(play_command, enumerate(COMMANDS))):
+        killings += sum(kills_of.values())
+        failed += len(wrong_ones)
+        each = ", ".join(f"{call} {kills}" for call, kills in kills_of.items())
+        print(f"{' '.join(str(word) for word in command_)}: killed {sum(kills_of.values())} times ({each}), {len(wrong_ones)} wrong")
+        for problem in wrong_ones:
             print("  " + problem)
 print(json.dumps({"commands": len(COMMANDS), "kills": killings, "wrong": failed}))
 sys.exit(1 if failed else 0)

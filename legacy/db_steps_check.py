@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""Every table of the database after each step of random runs of the commands that write, against br's.
+
+    python3 -I legacy/db_steps_check.py BR CLOCK PORT WORK [COUNT [SEED [NUMBER..]]]
+
+BR and CLOCK as for legacy/oracle.py. br makes a small tracker for each of COUNT runs (100), and then the same STEPS commands (8, a
+variable) are given in three copies of it: to br in the first, to the port in the second, and in the third to one of both by chance, as
+where the two are used side by side. Many steps don't export (--no-auto-flush) or don't import, and between them the file may change as by
+somebody else's work. After each step the exit status and the answer have to be the same as br's, and so do issues.jsonl and the rows of
+every table: what is wrong in a table shows in no answer, until a later command loses something by it.
+
+A run ends early where the port refuses what br does (counted apart, and named), or where br keeps an import of a command that had nothing
+to write, which the port's next command makes again, at a later time. A difference ends it too, and its folder stays in WORK, a new one,
+best in a file system in memory. NUMBERs do those runs alone, and say each step.
+
+JOBS runs at a time (16). The last line is JSON. Exit status 1 if something differs.
+"""
+import collections
+import concurrent.futures
+import importlib.util
+import json
+import os
+import pathlib
+import random
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+
+HERE = pathlib.Path(__file__).resolve().parent.parent
+spec = importlib.util.spec_from_file_location("merge_check", HERE / "merge_check.py")
+merge_check = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(merge_check)
+store_check = merge_check.store_check
+
+NOW = 1790000000
+STEPS = int(os.environ.get("STEPS", "8"))
+KINDS = ["blocks", "blocks", "related", "parent-child", "discovered-from"]
+POLICY = """workflow:
+  statuses: [open, in_progress, blocked, deferred, closed]
+  capacity:
+    statuses:
+      blocked:
+        hard: 9
+    groups:
+      busy:
+        statuses: [in_progress, blocked]
+        hard: 9
+    exemptions:
+      providers: [operator]
+"""
+
+
+def command(rng, ids, labels):
+    """A command that writes, mostly to issues that are there."""
+    def one():
+        return rng.choice(ids) if ids and rng.random() < 0.97 else "a-gone"
+
+    def some():
+        return list(dict.fromkeys(one() for _ in range(rng.choice([1, 1, 1, 2, 3]))))
+
+    def text():
+        return rng.choice(["x", "two words", "ä\"\\", "line\nbreak"])
+
+    fields = [["--title", text()], ["--priority", str(rng.randint(0, 4))], ["--status", rng.choice(["open", "in_progress", "blocked", "deferred"])],
+              ["--claim"], ["--assignee", rng.choice(["", "ann", "bob"])], ["--owner", rng.choice(["", "ann"])], ["--notes", rng.choice(["", text()])],
+              ["--description", rng.choice(["", text()])], ["--design", text()], ["--type", rng.choice(["bug", "epic", "task"])],
+              ["--due", "2026-12-01"], ["--due", ""], ["--defer", "2027-01-01"], ["--estimate", str(rng.randint(1, 90))], ["--add-label", rng.choice(labels)],
+              ["--remove-label", rng.choice(labels)], ["--set-labels", ",".join(rng.sample(labels, 2))], ["--parent", rng.choice(["", one()])],
+              ["--external-ref", rng.choice(["", f"r-{rng.randint(1, 3)}"])], ["--source-repo-path", "/elsewhere"], ["--append-notes", text()]]
+    made = [[], [], ["--priority", "0"], ["--type", "epic"], ["--labels", rng.choice(labels)], ["--assignee", rng.choice(["", "ann"])], ["--parent", one()],
+            ["--deps", f"{rng.choice(KINDS)}:{one()}"], ["--description", text()], ["--ephemeral"], ["--defer", "+3d"], ["--external-ref", f"r-{rng.randint(1, 3)}"],
+            ["--status", rng.choice(["in_progress", "deferred"])], ["--estimate", "5"]]
+    ways = [
+        (6, lambda: ["create", "--title", text(), "--slug", rng.choice("pqrst"), *sum(rng.sample(made, 2), [])]),
+        (8, lambda: ["update", *some(), *sum(rng.sample(fields, rng.choice([1, 1, 2, 3])), [])]),
+        (4, lambda: ["close", *some(), *rng.choice([[], ["--reason", text()], ["--force"], ["--session", "s"]])]),
+        (2, lambda: ["reopen", *some(), *rng.choice([[], ["--reason", text()]])]),
+        (3, lambda: ["delete", *some(), *rng.choice([[], ["--force"], ["--force"], ["--cascade"], ["--reason", text(), "--force"]])]),
+        (2, lambda: ["delete", *some()[:1], "--hard", "--force"]),
+        (1, lambda: ["delete", "--hard", "--force"]),
+        (2, lambda: ["defer", *some(), *rng.choice([[], ["--until", "+3d"]])]),
+        (1, lambda: ["undefer", *some()]),
+        (3, lambda: ["label", rng.choice(["add", "add", "remove"]), one(), rng.choice(labels)]),
+        (1, lambda: ["label", "rename", *rng.sample(labels, 2)]),
+        (4, lambda: ["dep", "add", one(), one(), "--type", rng.choice(KINDS)]),
+        (2, lambda: ["dep", "remove", one(), one()]),
+        (3, lambda: ["comments", "add", one(), text()]),
+        (1, lambda: ["epic", "close-eligible"]),
+        (2, lambda: ["sync", "--flush-only", *rng.choice([[], [], ["--force"]])]),
+        (2, lambda: ["sync", "--import-only", *rng.choice([[], [], ["--force"]])]),
+        (1, lambda: ["capacity", "exempt", one(), *rng.choice([["--status", "blocked"], ["--group", "busy"]]), "--provider", "operator", "--reason", "why"]),
+    ]
+    words = rng.choices([way for _, way in ways], [weight for weight, _ in ways])[0]()
+    if words[0] != "sync":
+        words += rng.choice([[], [], [], [], ["--no-auto-flush"], ["--no-auto-flush"], ["--no-auto-flush"], ["--no-auto-import"], ["--allow-stale"]])
+    return words + ["--actor", rng.choice(["ann", "bob"])] * (rng.random() < 0.3) + ["--json"]
+
+
+def by_others(rng, text, now):
+    """The file after somebody else's work: an issue changed later, a comment more, a new issue, or a line gone."""
+    rows = [json.loads(line) for line in text.splitlines()]
+    late = f"2026-09-{rng.choice([21, 22])}T15:00:00Z"
+    for _ in range(rng.choice([1, 1, 2])):
+        what = rng.random()
+        if not rows or what < 0.3:
+            rows.append({"id": f"a-new{rng.randint(1, 9)}", "title": "theirs", "status": "open", "priority": 2, "issue_type": "task",
+                         "created_at": late, "updated_at": late, "source_repo": "."})
+        elif what < 0.6:
+            rng.choice(rows).update({"title": rng.choice("uvw"), "updated_at": late})
+        elif what < 0.85:
+            row = rng.choice(rows)
+            number = max((said["id"] for other in rows for said in other.get("comments") or []), default=0) + 1
+            row["comments"] = [*(row.get("comments") or []), {"id": number, "issue_id": row["id"], "author": "c", "text": "theirs", "created_at": late}]
+            row["updated_at"] = late
+        else:
+            rows.remove(rng.choice(rows))
+    known = {}
+    for row in rows:
+        known.setdefault(row["id"], row)
+    return merge_check.written(sorted(known.values(), key=lambda row: row["id"]))
+
+
+def held(folder):
+    """The rows of every table. The mark of the schema names the cookie of the file that it is in, which may be any."""
+    found = merge_check.held(str(folder))
+    path = folder / ".beads/beads.db"
+    if path.exists() and "metadata" in found:
+        db = sqlite3.connect(path)
+        cookie = db.execute("PRAGMA schema_version").fetchone()[0]
+        db.close()
+        found["metadata"] = collections.Counter({
+            (row[0], re.sub(rb"cookie-%d$" % cookie, b"cookie-<own>", row[1])) if row[0] == b"runtime_schema_witness_v1" else row: count
+            for row, count in found["metadata"].items()})
+    return found
+
+
+def show(name, tables, left, text, own_text, theirs, ours):
+    """The rows, lines and answers that differ, for a run that is done alone."""
+    for table in sorted(tables.keys() | left.keys()):
+        here, there = tables.get(table, collections.Counter()), left.get(table, collections.Counter())
+        for who, rows in (("br", here - there), (name, there - here)):
+            for row in list(rows)[:6]:
+                print(f"    {table}, only {who}: {str(row)[:700]}")
+    here, there = ((lines or b"").splitlines() for lines in (text, own_text))
+    for who, lines in (("br", [line for line in here if line not in there]), (name, [line for line in there if line not in here])):
+        for line in lines[:4]:
+            print(f"    issues.jsonl, only {who}: {line.decode()[:700]}")
+    if theirs[:2] != ours[:2]:
+        for who, one in (("br", theirs), (name, ours)):
+            print(f"    answer of {who}: {one[0]} {one[1].decode()[:500]} {one[2].decode('utf-8', 'replace')[:300]}")
+
+
+def main():
+    if len(sys.argv) < 5:
+        sys.exit(__doc__)
+    br, clock, port, work = (os.path.abspath(word) for word in sys.argv[1:5])
+    count, seed = (int(word) for word in (*sys.argv[5:7], *("100", "1")[len(sys.argv[5:7]):]))
+    alone = [int(word) for word in sys.argv[7:]]
+    work = pathlib.Path(work)
+    work.mkdir()
+    (work / "home").mkdir()
+    env = {"HOME": str(work / "home"), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "TZ": "UTC", "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
+    loader = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
+
+    def run(who, folder, words, now):
+        """The status and the answer, as in any other folder."""
+        before, own = ([br], env | {loader: clock, "FIXED_CLOCK": now}) if who == "br" else ([port, "--now", now], env)
+        done = subprocess.run([*before, *words], cwd=folder, env=own, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+        return done.returncode, store_check.anywhere(str(folder), done.stdout), done.stderr
+
+    def text_of(folder):
+        path = folder / ".beads/issues.jsonl"
+        return store_check.anywhere(str(folder), path.read_bytes()) if path.exists() else None
+
+    def one_run(number):
+        rng, counts, said = random.Random(f"{seed}/{number}"), collections.Counter(), []
+        place = work / str(number)
+        start = place / "start" / "t"  # An issue holds the name of its folder and the path, so none of the three is where they were made
+        start.mkdir(parents=True)
+        labels = ["l1", "l2", "l3"]
+        run("br", start, ["init", "--prefix", "a"], str(NOW))
+        ids = []
+        for at in range(rng.randint(2, 5)):
+            done = run("br", start, ["create", "--title", f"issue {at}", "--slug", f"s{at}", "--labels", rng.choice(labels), "--json"], str(NOW))
+            ids.append(json.loads(done[1])["id"])
+        for _ in range(rng.randint(0, 2)):
+            run("br", start, ["dep", "add", rng.choice(ids), rng.choice(ids), "--type", rng.choice(KINDS)], str(NOW))
+        if rng.random() < 0.3:
+            (start / ".beads/policy.yaml").write_text(POLICY)
+        folders = {name: place / name / "t" for name in ("br", "port", "mixed")}
+        for folder in folders.values():
+            shutil.copytree(start, folder)
+        first = folders["br"]
+        tick = rng.choice([0, 1.5])
+        for step in range(STEPS):
+            now = f"{NOW + 100 + step * tick:.1f}"
+            if rng.random() < 0.15 and (first / ".beads/issues.jsonl").exists():
+                text = by_others(rng, (first / ".beads/issues.jsonl").read_text(encoding="utf-8"), now)
+                for folder in folders.values():
+                    (folder / ".beads/issues.jsonl").write_text(text, encoding="utf-8")
+            words = command(rng, ids, labels)
+            shown = f"{number}: step {step}: {' '.join(words)}"
+            before = held(folders["port"]), held(folders["mixed"])
+            theirs = run("br", first, words, now)
+            tables, text = held(first), text_of(first)
+            if alone:
+                print(shown, "->", theirs[0], theirs[2][:200].decode("utf-8", "replace").strip(), flush=True)
+            is_over = False
+            for (name, was) in zip(("port", "mixed"), before):
+                who = "port" if name == "port" else rng.choice(["br", "port"])
+                ours, left = run(who, folders[name], words, now), None
+                left, wrong = held(folders[name]), []
+                if alone and ours[2] != theirs[2]:
+                    print(f"    {name} (by {who}) says on stderr: {ours[2][:400].decode('utf-8', 'replace').strip()}", flush=True)
+                if who == "port" and ours[0] == 7 and theirs[0] != 7 and left == was:
+                    counts[f"{name}: the port refuses"] += 1
+                    said.append(f"{shown}: {name}: REFUSED, br says {theirs[0]}: {ours[2][:150].decode('utf-8', 'replace').strip()}")
+                    is_over = True
+                    continue
+                if ours[:2] != theirs[:2]:
+                    wrong.append(f"the answer ({theirs[0]}, {ours[0]})")
+                if text_of(folders[name]) != text:
+                    wrong.append("issues.jsonl")
+                apart = merge_check.tables_apart(tables, left)
+                if apart and not wrong and left == was:
+                    counts[f"{name}: nothing to write, and br kept its import"] += 1
+                    is_over = is_over or bool(tick)
+                elif apart:
+                    wrong.append("tables " + ", ".join(apart))
+                if wrong:
+                    if alone:
+                        show(name, tables, left, text, text_of(folders[name]), theirs, ours)
+                    counts[f"{name}: DIFFERENT"] += 1
+                    said.append(f"{shown}: {name}{' (by ' + who + ')' if name == 'mixed' else ''}: {'; '.join(wrong)}")
+                    is_over = True
+                else:
+                    counts[f"{name}: equal"] += 1
+            counts["steps that br refuses"] += theirs[0] != 0
+            if is_over:
+                break
+            if (first / ".beads/beads.db").exists():
+                db = sqlite3.connect(first / ".beads/beads.db")
+                ids = [row[0] for row in db.execute("SELECT id FROM issues ORDER BY id")]
+                db.close()
+        if not any("DIFFERENT" in key for key in counts) and not alone:
+            shutil.rmtree(place)
+        return counts, said
+
+    counts, said = collections.Counter(), []
+    with concurrent.futures.ThreadPoolExecutor(1 if alone else int(os.environ.get("JOBS", "16"))) as pool:
+        for more, words in pool.map(one_run, alone or range(count)):
+            counts += more
+            said += words
+    for line in said:
+        print(line)
+    is_wrong = any("DIFFERENT" in key for key in counts)
+    print(json.dumps({"verdict": "FAIL" if is_wrong else "PASS", "seed": seed, "runs": len(alone) or count, **dict(sorted(counts.items()))}))
+    return 1 if is_wrong else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

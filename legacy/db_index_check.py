@@ -4,8 +4,9 @@
 
 WORK is a new folder. For each index and each command both programs work on a tracker of their own, which br made in its place: a
 copy would name another file in the engine's record of the database, and br doctor would call it foreign. Both have to end with the
-same status, and leave the same schema and titles; the index has to answer for each row of its table, by SQLite's
-integrity_check. The port may refuse with 7 where br answers, if it changes nothing: such pairs are counted, and named.
+same status, and leave the same schema, titles and comments of the history, which has BLOBs of somebody else's; the index has to
+answer for each row of its table, by SQLite's integrity_check. The port may refuse with 7 where br answers, if it changes nothing:
+such pairs are counted, and named.
 """
 
 import concurrent.futures
@@ -28,7 +29,15 @@ INDEXES = {
     "comments": "CREATE INDEX own ON comments(author)",
     "labels": "CREATE INDEX own ON labels(label, issue_id)",
     "events": "CREATE INDEX own ON events(actor)",
+    "odd values": "CREATE INDEX own ON events(comment, created_at)",
+    # Whole numbers and REALs in one order, some nearer to each other than a REAL can say
+    "numbers": "INSERT INTO capacity_occupancy(issue_id, recorded_at) VALUES ('n1', 1.5), ('n2', 1), ('n3', 2), ('n4', -1.5), ('n5', -2), "
+               "('n6', 0), ('n7', 1e300), ('n8', -1e300), ('n9', 5e-324), ('n10', -5e-324), ('n11', 9007199254740993), "
+               "('n12', 9007199254740992.0), ('n13', 9223372036854775807), ('n14', 9.3e18), ('n15', 'text'), ('n16', x'00'), ('n17', 0.5); "
+               "CREATE INDEX own ON capacity_occupancy(recorded_at)",
 }
+# Values that br writes nowhere, and keeps: put into the history of each tracker, one a row. An empty one, and one that begins as another
+ODD = ("x'00ff41'", "x'00ff'", "x''", "'x'")
 COMMANDS = (  # a number stands for the id of the issue with that number
     ("list", "--json"),
     ("update", 1, "--title", "Changed"),
@@ -58,6 +67,8 @@ def look(folder):
     try:
         schema = sorted(row for row in db.execute("SELECT type, name, tbl_name, sql FROM sqlite_master"))
         titles = sorted(row for row in db.execute("SELECT title, status FROM issues"))
+        titles += sorted(row for row in db.execute("SELECT typeof(comment), hex(comment) FROM events"))
+        titles += sorted(row for row in db.execute("SELECT issue_id, typeof(recorded_at), quote(recorded_at) FROM capacity_occupancy WHERE issue_id GLOB 'n[0-9]*'"))
         sound = [row[0] for row in db.execute("PRAGMA integrity_check")]
     except sqlite3.DatabaseError as error:
         return [], [], [f"{error}: {({name: (len(data), data[:20]) for name, data in read.items()})}"]
@@ -80,7 +91,9 @@ def make(folder, index):
         ids[number] = (made[0] if isinstance(made, list) else made)["id"]
     run(br, folder, "comments", "add", ids[1], "First")
     db = sqlite3.connect(folder / ".beads/beads.db")
-    db.execute(INDEXES[index])
+    db.executescript(INDEXES[index])
+    for number, value in enumerate(ODD, 1):
+        db.execute(f"UPDATE events SET comment = {value} WHERE id = {number}")
     # br opens such a database only if its witness of the schema names the schema's present generation. Else each command ends with 6
     (cookie,) = db.execute("PRAGMA schema_version").fetchone()
     (witness,) = db.execute("SELECT value FROM metadata WHERE key = 'runtime_schema_witness_v1'").fetchone()
@@ -116,7 +129,7 @@ def compare(job):
     if ours != theirs:
         return "wrong", f"{said}: br ends with {theirs}, the port with {ours}: {err.strip()[:160]}"
     if got[:2] != wanted[:2]:
-        return "wrong", f"{said}: another schema or other titles than br's"
+        return "wrong", f"{said}: another schema, other titles or another history than br's"
     return ("same" if ours == 0 else "failed alike"), f"{said}: both end with {ours}: {err.strip()[:160]}"
 
 
