@@ -3539,6 +3539,86 @@ fn issues_in(db: &Database, at: write::Moment) -> Option<std::collections::BTree
     crate::syncrest::issues_of(&sqlwrite::export_db_jsonl(db, at.seconds, None)?.file)
 }
 
+/// What only the database has, for the one that is made anew from the file (`snapshot_unflushed_state`).
+#[derive(Drop)]
+pub(crate) struct Kept {
+    /// The deleted issues by id, and then the changed ones in the order in which they were marked.
+    issues: Vec<crate::syncrest::RichIssue>,
+    /// The deleted ones that the file had, and that somebody took out of it.
+    pub(crate) omitted: BTreeSet<Vec<u8>>,
+    paths: HashMap<Vec<u8>, Vec<u8>>,
+    beside: sqlwrite::Beside,
+    /// How many are deleted.
+    pub(crate) gone: usize,
+    /// The ids of the changed ones, in the order in which they were marked.
+    pub(crate) waiting: Vec<Vec<u8>>,
+}
+
+/// What the file with the issues `parsed` lacks of `db`. `None` if the port can't read the issues of `db`.
+#[unconfined]
+#[partial]
+pub(crate) fn kept_of(db: &Database, parsed: &[crate::syncrest::RichIssue], at: write::Moment) -> Option<Kept> {
+    let mut ended: HashSet<Vec<u8>> = HashSet::new();
+    let mut living: HashMap<Vec<u8>, Date> = HashMap::new();
+    for it in parsed.iter() {
+        if is_same(&it.status, b"tombstone") {
+            ended.insert(it.id.clone());
+        } else {
+            living.insert(it.id.clone(), it.updated_at.clone());
+        }
+    }
+    let mut marked: Vec<(Vec<u8>, u64, Vec<u8>)> = Vec::new();
+    for row in sqlwrite::db_rows(db, "dirty_issues").iter() {
+        if let Some(id) = store::text_of(&row.values, 0) {
+            marked.push((store::text_of(&row.values, 1).unwrap_or(b"").to_vec(), row.number, id.to_vec()));
+        }
+    }
+    marked.sort();
+    let is_marked = |id: &[u8]| marked.iter().any(|(_, _, one)| one.as_slice() == id);
+    let was_omitted = crate::syncrest::parse_metadata_id_set(db, b"import_omitted_ids").unwrap_or_default();
+    let mut omitted: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut issues: Vec<crate::syncrest::RichIssue> = Vec::new();
+    for (id, row) in issues_in(db, at)?.into_iter() {
+        if ended.contains(&id) {
+            continue;
+        }
+        if is_same(&row.status, b"tombstone") {
+            if was_omitted.contains(&id) && !is_marked(&id) {
+                omitted.insert(id);
+            }
+            issues.push(row);
+        } else if is_marked(&id) && living.get(&id).is_none_or(|theirs| is_earlier(theirs, &row.updated_at)) {
+            issues.push(row);
+        }
+    }
+    issues.sort_by_cached_key(|it| {
+        let is_gone = is_same(&it.status, b"tombstone");
+        let place = if is_gone { None } else { marked.iter().position(|(_, _, id)| *id == it.id) };
+        (!is_gone, place, it.id.clone())
+    });
+    let beside = sqlwrite::beside_of(db, wisps_to_keep(db, true, &ended, &living));
+    let mut dead: HashSet<Vec<u8>> = HashSet::new();
+    for row in sqlwrite::db_rows(db, "issues").iter() {
+        if store::text_of(&row.values, store::ISSUE_STATUS) == Some(b"tombstone".as_slice()) {
+            dead.insert(store::text_of(&row.values, 0).unwrap_or(b"").to_vec());
+        }
+    }
+    let is_kept = |id: &Vec<u8>| beside.ids.contains(id) || issues.iter().any(|it| it.id == *id);
+    let waiting: Vec<Vec<u8>> =
+        marked.iter().map(|(_, _, id)| id.clone()).filter(|id| !dead.contains(id) && is_kept(id)).collect();
+    let gone = dead.iter().filter(|id| is_kept(id)).count();
+    let paths = sqlwrite::collect_existing_source_paths(db);
+    Some(Kept { issues, omitted, paths, beside, gone, waiting })
+}
+
+/// Puts what was kept into `db`, which was made anew from the file `text`.
+#[unconfined]
+#[partial]
+pub(crate) fn put_kept(db: &mut Database, text: &[u8], kept: Kept, now_db: &[u8], at: write::Moment, prefix: &[u8]) -> bool {
+    let Kept { issues, omitted, paths, beside, .. } = kept;
+    restore_preserved_into_db(db, text, &issues, &omitted, &paths, beside, now_db, at.seconds, Some(prefix))
+}
+
 /// Handles `sync --import-only` when writing/creating/updating `beads.db` on disk (DISC-059).
 #[unconfined]
 #[partial]
@@ -3637,70 +3717,13 @@ pub fn run_import_db_write(
     // Case 3: `--rebuild` without `--rename-prefix` on existing DB -> delegates to `recover_database_from_jsonl`!
     // Preserves unflushed DB tombstones AND dirty live DB issues whose latest edit is absent/newer than JSONL.
     if rebuild && !rename_prefix {
-        let mut jsonl_tomb_ids: HashSet<Vec<u8>> = HashSet::new();
-        let mut jsonl_live_upd: HashMap<Vec<u8>, Date> = HashMap::new();
-        for it in parsed_issues.iter() {
-            if is_same(&it.status, b"tombstone") {
-                jsonl_tomb_ids.insert(it.id.clone());
-            } else {
-                jsonl_live_upd.insert(it.id.clone(), it.updated_at.clone());
-            }
-        }
-        let mut old_dirty_ids: HashSet<Vec<u8>> = HashSet::new();
-        let mut marked: Vec<(Vec<u8>, u64, Vec<u8>)> = Vec::new();
-        for r in sqlwrite::db_rows(&db, "dirty_issues").iter() {
-            if let Some(id) = store::text_of(&r.values, 0) {
-                old_dirty_ids.insert(id.to_vec());
-                marked.push((store::text_of(&r.values, 1).unwrap_or(b"").to_vec(), r.number, id.to_vec()));
-            }
-        }
-        marked.sort();
-        let old_paths = sqlwrite::collect_existing_source_paths(&db);
-        let mut preserved: Vec<crate::syncrest::RichIssue> = Vec::new();
-        let was_omitted = crate::syncrest::parse_metadata_id_set(&db, b"import_omitted_ids").unwrap_or_default();
-        let mut omitted: BTreeSet<Vec<u8>> = BTreeSet::new();
-        let Some(old_map) = issues_in(&db, at) else {
+        let Some(kept) = kept_of(&db, &parsed_issues, at) else {
             return fail(UNSURE, 7);
         };
-        for (id, row) in old_map.into_iter() {
-            if is_same(&row.status, b"tombstone") {
-                if !jsonl_tomb_ids.contains(&id) {
-                    if was_omitted.contains(&id) && !old_dirty_ids.contains(&id) {
-                        omitted.insert(id);
-                    }
-                    preserved.push(row);
-                }
-            } else if old_dirty_ids.contains(&id) && !jsonl_tomb_ids.contains(&id) {
-                let keep = match jsonl_live_upd.get(&id) {
-                    Some(j_upd) => is_earlier(j_upd, &row.updated_at),
-                    None => true,
-                };
-                if keep {
-                    preserved.push(row);
-                }
-            }
-        }
-        // The tombstones first, by id, and then the others as they were marked
-        preserved.sort_by_cached_key(|it| {
-            let is_gone = is_same(&it.status, b"tombstone");
-            let place = if is_gone { None } else { marked.iter().position(|(_, _, id)| *id == it.id) };
-            (!is_gone, place, it.id.clone())
-        });
-        let beside = sqlwrite::beside_of(&db, wisps_to_keep(&db, true, &jsonl_tomb_ids, &jsonl_live_upd));
         let Some(mut fresh) = crate::dbmade::new_here(Some(text), &now_db) else {
             return fail("error: failed to rebuild .beads/beads.db\n", 7);
         };
-        if !restore_preserved_into_db(
-            &mut fresh,
-            text,
-            &preserved,
-            &omitted,
-            &old_paths,
-            beside,
-            &now_db,
-            at.seconds,
-            Some(&new_prefix),
-        ) {
+        if !put_kept(&mut fresh, text, kept, &now_db, at, &new_prefix) {
             return fail("error: failed to restore preserved issues during rebuild\n", 7);
         }
         let total_created = sqlwrite::db_rows(&fresh, "issues").len() as u64;
@@ -4360,231 +4383,3 @@ pub fn run_migrate_source_repo_path_quiet(
     0
 }
 
-// ---- 6. `doctor --repair-indexes`, `doctor undo`, `doctor migrate-schema heal` (DISC-070)
-
-#[unconfined]
-#[partial]
-pub fn run_doctor_repair_indexes(
-    is_json: bool,
-    is_quiet: bool,
-    dry_run: bool,
-    _wait: u64,
-    asked_now: Option<write::Moment>,
-    db_arg: Option<&Path>,
-) -> u8 {
-    let (beads_dir, _db_name, db_path, _ws_lock, _db_lock) =
-        match crate::examining::prepare_for_doctor_mutation(asked_now, db_arg, "--repair-indexes", is_json, is_quiet) {
-            Ok(v) => v,
-            Err(code) => return code,
-        };
-    if let Some(code) = crate::doctor_writes::check_refuse_gates(&beads_dir, &db_path, "--repair-indexes", dry_run, is_json) {
-        return code;
-    }
-    let quiet_out = is_json || is_quiet || crate::toon::env_format().is_some();
-    let db_disp = db_path.to_string_lossy().into_owned();
-    if dry_run {
-        if quiet_out {
-            return 0;
-        }
-        let out = doctor_repair_indexes_text(true, db_disp.as_bytes(), 44);
-        return write_out(&out);
-    }
-    if !db_path.exists() {
-        return fail("error: no database found to repair\n", 7);
-    }
-    let abs_db = fs::canonicalize(&db_path).unwrap_or_else(|_| db_path.clone());
-    let Some(st) = store::facts(abs_db.to_string_lossy().as_ref(), store::Use::Show) else {
-        return fail("error: cannot inspect database to repair indexes\n", 7);
-    };
-    if store::is_replaced(&st) || st.olds.is_some() {
-        return fail("error: database schema must be healed before repairing indexes\n", 7);
-    }
-    let snap = db_path.with_extension("db.pre-repair-indexes");
-    if store::is_no_file_path(&snap) {
-        return fail("error: refusing to overwrite non-file pre-snapshot target\n", 7);
-    }
-    let Ok(orig) = fs::read(&db_path) else {
-        return fail("error: cannot read database for pre-snapshot\n", 7);
-    };
-    let Ok(mut sf) = OpenOptions::new().create(true).write(true).truncate(true).open(&snap) else {
-        return fail("error: cannot write pre-snapshot backup\n", 7);
-    };
-    if sf.write_all(&orig).is_err() || sf.sync_all().is_err() {
-        return fail("error: cannot write pre-snapshot backup\n", 7);
-    }
-    drop(sf);
-    let mut db = sqlwrite::db_from_state(&st);
-    if !sqlwrite::db_save_path(&mut db, &db_path) {
-        return fail("error: failed to rebuild database indexes\n", 7);
-    }
-    if quiet_out {
-        return 0;
-    }
-    let out = doctor_repair_indexes_text(false, db_disp.as_bytes(), 44);
-    write_out(&out)
-}
-
-#[unconfined]
-#[partial]
-pub fn run_doctor_undo(line: &Line, wait: u64, db_arg: Option<&Path>) -> u8 {
-    let mut dry_run = false;
-    let mut is_json = false;
-    for one in line.given.iter() {
-        if one.opt.key == Key::Json {
-            is_json = true;
-        } else if one.opt.name == "--dry-run" {
-            dry_run = true;
-        }
-    }
-    if is_json || !dry_run {
-        return fail("error: doctor undo live/json is not ported (DISC-070)\n", 7);
-    }
-    let undo_err_json = is_json || matches!(crate::toon::env_format(), Some(crate::toon::Format::Json | crate::toon::Format::Toon));
-    let Some(target) = dbpath::enter(db_arg) else {
-        if line.words.first().map(|s| s.as_str()) == Some("latest") && !Path::new(".doctor/runs").is_dir() {
-            return crate::brerror::report(&crate::brerror::internal(b"doctor: no runs found in .doctor/runs/"), undo_err_json, false);
-        }
-        return fail("error: no .beads/ here or in a folder above\n", 7);
-    };
-    if !target.is_standard {
-        return fail(SET_UP_OTHERWISE, 7);
-    }
-    let Some(workspace) = write::workspace_locked(wait) else {
-        return fail(LOCKED, 7);
-    };
-    let _locks = write::locked_workspace_and_db(workspace, wait);
-    let Some(req_id) = line.words.first() else {
-        return fail(USAGE, 2);
-    };
-    let runs_root = Path::new(".doctor/runs");
-    let run_id = if req_id == "latest" {
-        let Ok(entries) = fs::read_dir(runs_root) else {
-            return crate::brerror::report(&crate::brerror::internal(b"doctor: no runs found in .doctor/runs/"), undo_err_json, false);
-        };
-        let mut names: Vec<String> = Vec::new();
-        for entry in entries {
-            if let Ok(e) = entry {
-                if e.path().is_dir() {
-                    if let Ok(name) = e.file_name().into_string() {
-                        names.push(name);
-                    }
-                }
-            }
-        }
-        names.sort_unstable();
-        match names.last() {
-            Some(n) => n.clone(),
-            None => return crate::brerror::report(&crate::brerror::internal(b"doctor: no runs found in .doctor/runs/"), undo_err_json, false),
-        }
-    } else {
-        if req_id.is_empty() || req_id.contains('/') || req_id.contains("..") {
-            return fail("error: invalid run-id\n", 7);
-        }
-        req_id.clone()
-    };
-    let run_dir = runs_root.join(&run_id);
-    if !run_dir.is_dir() {
-        return fail("error: run-id not found\n", 7);
-    }
-    let actions_path = run_dir.join("actions.jsonl");
-    let Ok(actions_bytes) = fs::read(&actions_path) else {
-        return fail("error: actions.jsonl missing or unreadable\n", 7);
-    };
-    let mut restored = 0u64;
-    let mut skipped = 0u64;
-    let mut failed = 0u64;
-    for raw in actions_bytes.split(|&b| b == 10) {
-        let trimmed = write::trimmed(raw);
-        if trimmed.is_empty() {
-            continue;
-        }
-        let parts = parts_of_line(trimmed);
-        if parts.is_empty() {
-            failed = failed.saturating_add(1);
-        } else {
-            skipped = skipped.saturating_add(1);
-        }
-    }
-    let _ = &mut restored;
-    let out = doctor_undo_text(run_id.as_bytes(), restored, skipped, failed);
-    write_out(&out)
-}
-
-#[unconfined]
-#[partial]
-pub fn run_doctor_migrate_heal(line: &Line, wait: u64, asked_now: Option<write::Moment>, db_arg: Option<&Path>) -> u8 {
-    let mut dry_run = false;
-    let mut is_json = false;
-    let mut discard = false;
-    for one in line.given.iter() {
-        if one.opt.key == Key::Json {
-            is_json = true;
-        } else if one.opt.name == "--dry-run" {
-            dry_run = true;
-        } else if one.opt.name == "--discard-db-only" {
-            discard = true;
-        }
-    }
-    let Some(target) = dbpath::enter(db_arg) else {
-        return fail("error: no .beads/ here or in a folder above\n", 7);
-    };
-    if !target.is_standard {
-        return fail(SET_UP_OTHERWISE, 7);
-    }
-    let Some(workspace) = write::workspace_locked(wait) else {
-        return fail(LOCKED, 7);
-    };
-    let Some(mut locks) = write::locked(workspace, wait, false, true, false, true) else {
-        return fail(LOCKED, 7);
-    };
-    let Some(ver) = store::schema_version("beads.db") else {
-        return fail("error: cannot inspect .beads/beads.db schema\n", 7);
-    };
-    if ver >= 19 {
-        let out = doctor_heal_answer(is_json, dry_run, None, 0, 0, b"");
-        return write_out(&out);
-    }
-    if ver >= 13 || is_json || discard {
-        return fail("error: doctor migrate-schema heal for schema >= 13 or --json is not ported (DISC-070)\n", 7);
-    }
-    let Ok(Some(text)) = file_there() else {
-        return fail("error: .beads/issues.jsonl required to heal schema < 13\n", 7);
-    };
-    if !write::file_locked(&mut locks, wait, &text) {
-        return fail(LOCKED, 7);
-    }
-    let Some(st) = locks.state.as_ref() else {
-        return fail(UNSURE, 7);
-    };
-    let Some(olds) = &st.olds else {
-        return fail("error: stale database contains unreadable or unowned rows\n", 7);
-    };
-    if !store::old::is_carried(olds, &text) {
-        return fail("error: stale database has db-only rows missing from issues.jsonl\n", 7);
-    }
-    let Ok(all) = beads_rattle::fast::read(&text) else {
-        return fail("error: cannot parse .beads/issues.jsonl\n", 7);
-    };
-    let db_count = olds.len() as u64;
-    let jsonl_count = all.len() as u64;
-    let rec_path = match fs::canonicalize(".beads") {
-        Ok(dir) => format!("{}/.br_recovery", dir.to_string_lossy()),
-        Err(_) => ".beads/.br_recovery".to_string(),
-    };
-    if dry_run {
-        let out = doctor_heal_answer(false, true, Some(ver as u64), db_count, jsonl_count, rec_path.as_bytes());
-        return write_out(&out);
-    }
-    let at = write::now(asked_now);
-    let Some(now_db) = write::stamp_of(at) else {
-        return fail("error: the clock doesn't give a date\n", 7);
-    };
-    let Some(mut fresh) = crate::dbmade::new_here(Some(&text), &now_db) else {
-        return fail("error: failed to rebuild .beads/beads.db\n", 7);
-    };
-    if !sqlwrite::db_save(&mut fresh, "beads.db") {
-        return fail("error: failed to write .beads/beads.db\n", 7);
-    }
-    let out = doctor_heal_answer(false, false, Some(ver as u64), db_count, jsonl_count, rec_path.as_bytes());
-    write_out(&out)
-}

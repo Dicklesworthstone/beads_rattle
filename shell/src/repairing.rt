@@ -1,0 +1,2395 @@
+//! S58.1: `br doctor --repair` and `br doctor --repair-indexes`. What each finding's repair does, in `br`'s order (`execute` of
+//! `src/cli/commands/doctor.rs`). Files change through `mutate`, so that `doctor undo` can take the changes back.
+
+use crate::brerror::{self, BrError};
+use crate::examining::{self, DoctorFlags, Look, Manner};
+use crate::mutate::{self, Change, Rows, Session};
+use crate::store::{self, Value};
+use crate::{doctordb, fail, jsonlerr, sqlwrite, write};
+use beads_rattle::examining::{CheckItem, EngineInfo, ReportInput};
+use std::collections::HashSet;
+use std::fs;
+use std::io::{self, Write as _};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+const DISC_069: &str = "error: the port cannot honestly run this br doctor check without SQLite/git/parser support (DISC-069)\n";
+const DISC_138: &str = "error: br would rebuild its database from .beads/issues.jsonl here, which the port doesn't yet (DISC-138)\n";
+
+/// The repairs that come before all others, each for one finding.
+#[derive(Clone, Copy, PartialEq)]
+enum Fix {
+    RootIgnore,
+    MergeFiles,
+    StartupCache,
+    OldRecovery,
+    FileHash,
+    BaseLink,
+    Temporary,
+    Newline,
+    Bom,
+    Crlf,
+    BaseStale,
+    FileMode,
+    ConfigMode,
+    SideModes,
+    InnerMade,
+    InnerAdded,
+    Dirty,
+    Comments,
+    Labels,
+    Links,
+    Wal,
+    Empty,
+    Bloat,
+    /// `FileHash` once more, after a repair that changed the file.
+    HashAgain,
+}
+
+/// The repairs in the order in which they are done: the finding by which `--only` and `--skip` name them, and the check that asks
+/// for them.
+const FIXES: &[(Fix, &str, &str)] = &[
+    (Fix::RootIgnore, "fm-configs-gitignore-leaking-beads", "gitignore.beads_inner"),
+    (Fix::MergeFiles, "fm-state_files-merge-artifact-stuck", "jsonl.merge_artifacts"),
+    (Fix::StartupCache, "fm-configs-startup-cache-poisoned", "startup_cache.health"),
+    (Fix::OldRecovery, "fm-state_files-recovery-artifacts-orphaned", "db.recovery_artifacts.aged"),
+    (Fix::FileHash, "fm-caches_indexes-export-hash-cache-divergence", "db.export_hash_cache"),
+    (Fix::BaseLink, "fm-state_files-base-jsonl-missing-or-stale", "base_jsonl"),
+    (Fix::Temporary, "fm-state_files-orphan-tmp-files", "tmp_files_orphan"),
+    (Fix::Newline, "fm-state_files-jsonl-missing-trailing-newline", "jsonl_eof_newline"),
+    (Fix::Bom, "fm-state_files-jsonl-utf8-bom-prefix", "jsonl_bom"),
+    (Fix::Crlf, "fm-state_files-jsonl-crlf-line-endings", "jsonl_crlf"),
+    (Fix::BaseStale, "fm-state_files-base-jsonl-missing-or-stale", "base_jsonl"),
+    (Fix::FileMode, "fm-permissions-jsonl-world-writable", "permissions.jsonl_world_writable"),
+    (Fix::ConfigMode, "fm-permissions-config-yaml-mode-leaks-secrets", "permissions.config_yaml_secrets"),
+    (Fix::SideModes, "fm-permissions-db-sidecar-mode-too-open", "permissions.db_sidecars"),
+    (Fix::InnerMade, "fm-configs-gitignore-leaking-beads", "gitignore.beads_inner_present"),
+    (Fix::Dirty, "fm-caches_indexes-dirty-bitmap-divergence", "dirty_bitmap"),
+    (Fix::Comments, "fm-caches_indexes-comments-orphans", "comments.orphans"),
+    (Fix::Labels, "fm-caches_indexes-labels-orphans", "labels.orphans"),
+    (Fix::Links, "fm-caches_indexes-dependencies-orphans", "dependencies.orphans"),
+    (Fix::Wal, "fm-state_files-wal-oversized", "wal_size"),
+    (Fix::Empty, "fm-schemas-missing-required-column", "db.null_defaults"),
+    (Fix::Bloat, "fm-caches_indexes-db-bloat-vs-jsonl", "db_bloat"),
+    (Fix::HashAgain, "fm-caches_indexes-export-hash-cache-divergence", "db.export_hash_cache"),
+];
+
+/// What the answer says of them, in the order in which it does. `SideModes` and `HashAgain` it leaves out.
+const SAID: &[(Fix, &str, &str)] = &[
+    (Fix::RootIgnore, "gitignore_repaired", "Removed offending .beads ignore pattern(s) from root .gitignore"),
+    (Fix::MergeFiles, "merge_artifacts_quarantined", "Quarantined stuck merge artifacts."),
+    (Fix::StartupCache, "startup_cache_quarantined", "Quarantined poisoned startup-cache files."),
+    (Fix::OldRecovery, "recovery_artifacts_aged_quarantined", "Quarantined aged recovery artifacts."),
+    (Fix::FileHash, "export_hash_cache_recomputed", "Recomputed metadata.jsonl_content_hash."),
+    (Fix::BaseLink, "base_jsonl_symlink_quarantined", "Quarantined symlinked merge anchor."),
+    (Fix::BaseStale, "base_jsonl_anchor_regenerated", "Regenerated stale merge anchor from current JSONL."),
+    (Fix::Temporary, "orphan_tmp_quarantined", "Quarantined orphan tmp files."),
+    (Fix::Newline, "jsonl_trailing_newline_appended", "Appended missing trailing newline to the selected JSONL export."),
+    (Fix::Bom, "jsonl_bom_stripped", "Stripped UTF-8 BOM from the selected JSONL export."),
+    (Fix::Crlf, "jsonl_crlf_converted", "Converted CRLF line endings to LF in the selected JSONL export."),
+    (Fix::FileMode, "jsonl_world_write_stripped", "Stripped world-write bit from the selected JSONL export."),
+    (
+        Fix::ConfigMode,
+        "config_yaml_secret_mode_chmod",
+        "Stripped world-read/write bits from `.beads/config.yaml` (contains secrets).",
+    ),
+    (Fix::InnerMade, "inner_gitignore_created", "Created `.beads/.gitignore` from the canonical template."),
+    (Fix::InnerAdded, "inner_gitignore_appended", "Appended canonical patterns to `.beads/.gitignore`."),
+    (Fix::Dirty, "dirty_bitmap_orphans_pruned", "Pruned orphan rows from dirty_issues table."),
+    (Fix::Comments, "comments_orphans_pruned", "Pruned orphan rows from comments table."),
+    (Fix::Labels, "labels_orphans_pruned", "Pruned orphan rows from labels table."),
+    (Fix::Links, "dependencies_orphans_pruned", "Pruned orphan rows from dependencies table."),
+    (Fix::Wal, "wal_checkpoint_truncated", "Truncated the SQLite WAL via PRAGMA wal_checkpoint."),
+    (Fix::Empty, "null_defaults_backfilled", "Backfilled schema-declared defaults into NULL NOT-NULL columns."),
+    (
+        Fix::Bloat,
+        "db_bloat_vacuumed",
+        "Compacted database via VACUUM to reclaim freelist space (--unsafe-auto-fix opt-in).",
+    ),
+];
+
+const BLOCKED_STALE: &str = "fm-caches_indexes-blocked-cache-stale";
+const INDEX_STALE: &str = "fm-caches_indexes-partial-index-stale";
+const PAGE_MALFORMED: &str = "fm-state_files-sqlite-page-malformed";
+const SIDE_ORPHAN: &str = "fm-state_files-wal-shm-sidecar-orphan";
+
+/// The check that an earlier rebuild couldn't keep all that only the database had.
+const KEPT_BEFORE: &str = "db.recovery_preservation";
+
+/// One `--repair` on its way.
+#[derive(Drop)]
+struct Work<'a> {
+    f: &'a DoctorFlags,
+    look: &'a Look,
+    manner: Manner,
+    session: Session,
+    engine: Option<EngineInfo>,
+    /// The last report.
+    seen: ReportInput,
+    done: Vec<Fix>,
+    /// What can't be known to be kept, since the database was missing from the start.
+    lost: Vec<String>,
+}
+
+/// What the repairs did that change the database in its place.
+#[derive(Drop)]
+struct Local {
+    has_blocked: bool,
+    has_indexes: bool,
+    is_vacuumed: bool,
+    /// Where the files went that don't belong beside the database.
+    moved: Vec<String>,
+}
+
+// ---- What is said
+
+/// Whether the answer is for a person, who then hears of each step.
+#[unconfined]
+#[partial]
+fn is_told(manner: Manner) -> bool {
+    !manner.is_json && !manner.is_quiet && (manner.is_rich || !matches!(crate::toon::env_format(), Some(crate::toon::Format::Toon)))
+}
+
+#[unconfined]
+#[partial]
+fn inform(manner: Manner, said: &str) {
+    if !is_told(manner) {
+        return;
+    }
+    let _ = if manner.is_rich {
+        io::stdout().write_all(&beads_rattle::panels::rich_info(crate::starting::is_rich_colored(), said.as_bytes()))
+    } else {
+        io::stdout().write_all(format!("{said}\n").as_bytes())
+    };
+}
+
+#[unconfined]
+#[partial]
+fn warn(manner: Manner, said: &str) {
+    if !is_told(manner) {
+        return;
+    }
+    let _ = if manner.is_rich {
+        io::stdout().write_all(&beads_rattle::panels::rich_warning(crate::starting::is_rich_colored(), said.as_bytes()))
+    } else {
+        io::stderr().write_all(format!("Warning: {said}\n").as_bytes())
+    };
+}
+
+/// `br`'s `ctx.error`, which also a quiet answer has.
+#[unconfined]
+#[partial]
+fn refuse(manner: Manner, said: &str) {
+    if !manner.is_json {
+        let _ = io::stderr().write_all(format!("Error: {said}\n").as_bytes());
+    }
+}
+
+#[unconfined]
+#[partial]
+fn said_by(err: &BrError) -> String {
+    String::from_utf8_lossy(&err.message).into_owned()
+}
+
+#[unconfined]
+#[partial]
+fn quoted(text: &str) -> String {
+    String::from_utf8_lossy(&brerror::jtext(text.as_bytes())).into_owned()
+}
+
+#[unconfined]
+#[partial]
+fn list_of(items: &[String]) -> String {
+    let mut all: Vec<Vec<u8>> = Vec::new();
+    for one in items {
+        all.push(one.as_bytes().to_vec());
+    }
+    String::from_utf8_lossy(&brerror::jtexts(&all)).into_owned()
+}
+
+/// The line of a JSON answer: FIELDS, each a name and a value that is JSON already.
+#[unconfined]
+#[partial]
+fn put_json(fields: &[(&str, String)]) {
+    let _ = io::stdout().write_all(format!("{}\n", object_of(fields)).as_bytes());
+}
+
+#[unconfined]
+#[partial]
+fn object_of(fields: &[(&str, String)]) -> String {
+    let mut line = String::from("{");
+    for (name, value) in fields {
+        if line.len() > 1 {
+            line.push(',');
+        }
+        line.push_str(&format!("\"{name}\":{value}"));
+    }
+    line.push('}');
+    line
+}
+
+/// A report as it stands in the answer of a repair.
+#[unconfined]
+#[partial]
+fn report_json(seen: &ReportInput) -> String {
+    report_json_by("doctor.inspect", seen)
+}
+
+/// `report_json` with what the answer names as the report's source.
+#[unconfined]
+#[partial]
+fn report_json_by(source: &str, seen: &ReportInput) -> String {
+    let bytes = beads_rattle::examining::repair_report(source.as_bytes(), seen);
+    String::from_utf8_lossy(bytes.strip_suffix(b"\n").unwrap_or(&bytes)).into_owned()
+}
+
+/// The names of the early repairs that were done.
+#[unconfined]
+#[partial]
+fn labels_of(done: &[Fix]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (fix, label, _) in SAID {
+        if done.contains(fix) {
+            out.push(label.to_string());
+        }
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn is_applied(local: &Local) -> bool {
+    local.has_blocked || local.has_indexes || local.is_vacuumed || !local.moved.is_empty()
+}
+
+/// Which early repairs count in the answer's `repaired`: those that it names.
+#[unconfined]
+#[partial]
+fn is_early(work: &Work) -> bool {
+    !labels_of(&work.done).is_empty()
+}
+
+/// `recovery_audit` of a local repair.
+#[unconfined]
+#[partial]
+fn local_audit(work: &Work, phase: &str, outcome: &str, local: &Local, reason: Option<&str>) -> String {
+    let mut actions = labels_of(&work.done);
+    for (is_done, name) in [
+        (local.has_blocked, "blocked_cache_rebuilt"),
+        (local.has_indexes, "indexes_reindexed"),
+        (local.is_vacuumed, "vacuumed"),
+        (!local.moved.is_empty(), "quarantined_artifacts"),
+    ] {
+        if is_done {
+            actions.push(name.to_string());
+        }
+    }
+    let more = if local.moved.is_empty() { String::new() } else { format!(",\"quarantined_artifacts\":{}", list_of(&local.moved)) };
+    audit(phase, "local_repair", outcome, reason, &actions, &more)
+}
+
+#[unconfined]
+#[partial]
+fn audit(phase: &str, action: &str, outcome: &str, reason: Option<&str>, actions: &[String], more: &str) -> String {
+    let mut out = format!("{{\"phase\":\"{phase}\",\"action\":\"{action}\",\"outcome\":\"{outcome}\"");
+    if let Some(reason) = reason {
+        out.push_str(&format!(",\"reason\":{}", quoted(reason)));
+    }
+    if !actions.is_empty() {
+        out.push_str(&format!(",\"applied_actions\":{}", list_of(actions)));
+    }
+    out.push_str(more);
+    out.push('}');
+    out
+}
+
+/// Says that COMMAND can't have the writers' locks because of ERR, and gives the exit code (`emit_concurrency_lost`).
+#[unconfined]
+#[partial]
+pub(crate) fn say_locked(beads_dir: &Path, command: &str, err: &BrError, is_json: bool) -> u8 {
+    let lock = shown(&beads_dir.join(".write.lock"));
+    let detail = said_by(err);
+    let held = format!("workspace write lock at {lock} is held by another process");
+    if is_json {
+        let reason = format!("{held}: {detail}");
+        put_json(&[
+            ("ok", "false".to_string()),
+            ("exit_code", "5".to_string()),
+            ("code", quoted("concurrency_lost")),
+            ("message", quoted(&format!("Refusing {command}: {held}"))),
+            ("detail", quoted(&detail)),
+            ("lock_path", quoted(&lock)),
+            (
+                "recovery_audit",
+                audit("doctor.concurrency", "acquire_workspace_write_lock", "refused", Some(&reason), &[], ""),
+            ),
+        ]);
+    } else {
+        let said = format!(
+            "Error: Refusing {command}: {held}. Wait for the other br invocation to finish or pass --lock-timeout to wait longer. \
+             Underlying error: {detail}\n"
+        );
+        let _ = io::stderr().write_all(said.as_bytes());
+    }
+    5
+}
+
+#[unconfined]
+#[partial]
+fn local_json(local: &Local) -> String {
+    let mut out = format!(
+        "{{\"blocked_cache_rebuilt\":{},\"indexes_reindexed\":{},\"vacuumed\":{}",
+        local.has_blocked, local.has_indexes, local.is_vacuumed
+    );
+    if !local.moved.is_empty() {
+        out.push_str(&format!(",\"quarantined_artifacts\":{}", list_of(&local.moved)));
+    }
+    out.push('}');
+    out
+}
+
+/// What the answer says in words. ATTEMPTED is for a repair of the indexes that came to nothing.
+#[unconfined]
+#[partial]
+fn message_of(work: &Work, local: Option<&Local>, is_attempted: bool) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (fix, _, message) in SAID {
+        if work.done.contains(fix) {
+            parts.push(message.to_string());
+        }
+    }
+    if let Some(local) = local {
+        if is_applied(local) {
+            let mut all: Vec<String> = Vec::new();
+            if local.has_blocked {
+                all.push("rebuilt the blocked cache".to_string());
+            }
+            if local.has_indexes {
+                all.push("rebuilt all indexes via REINDEX".to_string());
+            }
+            if local.is_vacuumed {
+                all.push("compacted database via VACUUM to fix page-level anomalies".to_string());
+            }
+            if !local.moved.is_empty() {
+                all.push(format!("quarantined {} anomalous database artifact(s)", local.moved.len()));
+            }
+            parts.push(format!("Repair complete: {}.", all.join("; ")));
+        } else if is_attempted {
+            parts.push("REINDEX was attempted but did not complete.".to_string());
+        }
+    }
+    if parts.is_empty() { "No errors detected; nothing to repair.".to_string() } else { parts.join(" ") }
+}
+
+// ---- What a report says
+
+#[unconfined]
+#[partial]
+fn is_named(check: &CheckItem, name: &str) -> bool {
+    check.name.as_slice() == name.as_bytes()
+}
+
+#[unconfined]
+#[partial]
+fn has_status(checks: &[CheckItem], name: &str, status: u8) -> bool {
+    checks.iter().any(|check| is_named(check, name) && check.status == status)
+}
+
+/// Whether nothing is wrong: `br` lets warnings pass here.
+#[unconfined]
+#[partial]
+fn is_fine(checks: &[CheckItem]) -> bool {
+    !beads_rattle::examining::has_error(checks)
+}
+
+#[unconfined]
+#[partial]
+fn is_all_fine(checks: &[CheckItem]) -> bool {
+    !beads_rattle::examining::has_non_ok(checks)
+}
+
+/// Whether the message of an integrity check with STATUS has one of WORDS, in any case.
+#[unconfined]
+#[partial]
+fn has_integrity(checks: &[CheckItem], status: u8, words: &[&str]) -> bool {
+    for check in checks {
+        if check.status != status || !(is_named(check, "sqlite.integrity_check") || is_named(check, "sqlite3.integrity_check")) {
+            continue;
+        }
+        let said = String::from_utf8_lossy(check.message.as_deref().unwrap_or(b"")).to_lowercase();
+        if words.iter().any(|word| said.contains(word)) {
+            return true;
+        }
+    }
+    false
+}
+
+#[unconfined]
+#[partial]
+fn has_partial_indexes(checks: &[CheckItem]) -> bool {
+    has_integrity(checks, 1, &["missing from index"])
+}
+
+#[unconfined]
+#[partial]
+fn has_odd_pages(checks: &[CheckItem]) -> bool {
+    has_integrity(checks, 1, &["never used", "free space corruption", "malformed", "disk image"])
+}
+
+#[unconfined]
+#[partial]
+fn has_broken_pages(checks: &[CheckItem]) -> bool {
+    has_integrity(checks, 2, &["free space corruption", "malformed", "disk image"])
+}
+
+/// Whether a finding about what can be computed anew has one of WORDS.
+#[unconfined]
+#[partial]
+fn has_anomaly(checks: &[CheckItem], words: &[&str]) -> bool {
+    for check in checks {
+        if !is_named(check, "db.recoverable_anomalies") {
+            continue;
+        }
+        let mut said = doctordb::detail_texts(check, "findings");
+        said.push(String::from_utf8_lossy(check.message.as_deref().unwrap_or(b"")).into_owned());
+        if said.iter().any(|one| words.iter().any(|word| one.contains(word))) {
+            return true;
+        }
+    }
+    false
+}
+
+/// That the table of blocked issues isn't what the links give.
+const BLOCKED_DIFFERS: &[&str] = &[
+    "blocked_issues_cache content differs from direct dependency graph and needs rebuild",
+    "ready projection content differs from direct dependency graph and needs rebuild",
+];
+
+#[unconfined]
+#[partial]
+fn has_stale_blocked(checks: &[CheckItem]) -> bool {
+    has_anomaly(checks, &["blocked_issues_cache is marked stale and needs rebuild"]) || has_anomaly(checks, BLOCKED_DIFFERS)
+}
+
+/// Whether an integrity check found damage by which an issue that is there may seem gone.
+#[unconfined]
+#[partial]
+fn has_lost_keys(checks: &[CheckItem]) -> bool {
+    for check in checks {
+        if !(is_named(check, "sqlite.integrity_check") || is_named(check, "sqlite3.integrity_check")) {
+            continue;
+        }
+        if check.status == 2 {
+            return true;
+        }
+        let mut said = doctordb::detail_texts(check, "messages");
+        said.push(String::from_utf8_lossy(check.message.as_deref().unwrap_or(b"")).into_owned());
+        for one in said {
+            let one = one.to_lowercase();
+            if one.contains("missing from index") && one.contains("sqlite_autoindex_issues_") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[unconfined]
+#[partial]
+fn has_kept_before(checks: &[CheckItem]) -> bool {
+    checks.iter().any(|check| is_named(check, KEPT_BEFORE) && check.status != 0)
+}
+
+/// Whether the only errors are those that an earlier rebuild left.
+#[unconfined]
+#[partial]
+fn has_only_kept_before(checks: &[CheckItem]) -> bool {
+    has_kept_before(checks) && checks.iter().all(|check| is_named(check, KEPT_BEFORE) || check.status != 2)
+}
+
+/// What the checks about an earlier rebuild list under KEY.
+#[unconfined]
+#[partial]
+fn kept_texts(checks: &[CheckItem], key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for check in checks {
+        if is_named(check, KEPT_BEFORE) {
+            out.append(&mut doctordb::detail_texts(check, key));
+        }
+    }
+    out
+}
+
+/// `jsonl_rebuild_database_verified`: a warning that is no fault of the database's may stay, and the count may differ by the issues
+/// KEPT that aren't exported yet.
+#[unconfined]
+#[partial]
+fn is_database_verified(checks: &[CheckItem], kept: &[String]) -> bool {
+    if checks.iter().any(|check| is_named(check, "db.no_db_mode")) {
+        return false;
+    }
+    checks.iter().all(|check| is_named(check, KEPT_BEFORE) || check.status == 0 || is_harmless(check, kept))
+        && (is_fine(checks) || has_kept_before(checks))
+}
+
+#[unconfined]
+#[partial]
+fn is_harmless(check: &CheckItem, kept: &[String]) -> bool {
+    if check.status != 1 {
+        return false;
+    }
+    match check.name.as_slice() {
+        b"db.recovery_artifacts" | b"rust_log" | b"br_path_dupes" => true,
+        b"sync.metadata" => {
+            doctordb::detail_truth(check, "pending_export") == Some(true)
+                && doctordb::detail_truth(check, "pending_import") == Some(false)
+        }
+        b"counts.db_vs_jsonl" => match doctordb::detail_only_in_db(check) {
+            Some(only) => !kept.is_empty() && only.iter().all(|id| kept.contains(id)),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+// ---- The run
+
+#[unconfined]
+#[partial]
+fn is_allowed(f: &DoctorFlags, finding: &str) -> bool {
+    (f.only.is_empty() || f.only.iter().any(|one| one == finding)) && !f.skip.iter().any(|one| one == finding)
+}
+
+/// The report as it is now.
+#[unconfined]
+#[partial]
+fn seen_now(f: &DoctorFlags, look: &Look, manner: Manner, engine: &Option<EngineInfo>) -> Result<ReportInput, u8> {
+    let Ok(checks) = examining::checks_of(look, false, f.git_runtime_files) else {
+        return Err(fail(DISC_069, 7));
+    };
+    let mut seen = examining::report_on(look, checks, manner, false, false);
+    seen.engine = engine.clone();
+    Ok(seen)
+}
+
+/// Says that a repair wasn't done, or not verified, because of what an earlier one lost (`emit_unverified_repair`), and gives CODE.
+#[unconfined]
+#[partial]
+fn say_unverified(seen: &ReportInput, manner: Manner, is_repaired: bool, audit: String, reason: &str, code: u8) -> u8 {
+    if !manner.is_json {
+        let _ = examining::say_report(seen, manner);
+        if code == 4 {
+            refuse(manner, reason);
+        } else {
+            warn(manner, reason);
+        }
+        return code;
+    }
+    let report = report_json(seen);
+    let marker = match kept_texts(&seen.checks, "markers").first() {
+        Some(marker) => quoted(marker),
+        None => "null".to_string(),
+    };
+    put_json(&[
+        ("ok", "false".to_string()),
+        ("exit_code", format!("{code}")),
+        ("code", quoted(if code == 4 { "refused_unsafe" } else { "fix_partial" })),
+        ("report", report.clone()),
+        ("post_repair", report),
+        ("repaired", format!("{is_repaired}")),
+        ("database_verified", format!("{}", is_database_verified(&seen.checks, &[]))),
+        ("preservation_verified", "false".to_string()),
+        ("verified", "false".to_string()),
+        ("dirty_preservation_warnings", list_of(&kept_texts(&seen.checks, "dirty_preservation_warnings"))),
+        ("history_preservation_warnings", list_of(&kept_texts(&seen.checks, "history_preservation_warnings"))),
+        ("recovery_audit", audit),
+        ("recovery_failure_marker", marker),
+        ("message", quoted(reason)),
+    ]);
+    code
+}
+
+/// Why another rebuild isn't done: one before it failed, and what it left is still there.
+#[unconfined]
+#[partial]
+fn failed_before(f: &DoctorFlags, look: &Look) -> Option<String> {
+    if f.allow_repeated_repair {
+        return None;
+    }
+    let all = examining::recovery_artifacts_for_db(&look.beads_dir, &look.places.db);
+    let left = all.iter().find(|path| examining::is_failed_rebuild(path))?;
+    Some(format!(
+        "Cannot repair: previous JSONL rebuild verification failed: prior failed recovery evidence remains at '{}' among {} \
+         preserved database-family artifact(s). Inspect and preserve the recovery evidence before rerunning with \
+         --allow-repeated-repair.",
+        left.display(),
+        all.len()
+    ))
+}
+
+const LOST_BEFORE: &str = "Database repairs cannot verify local state lost by an earlier repair; inspect the retained recovery files.";
+
+/// What an earlier rebuild lost, before anything is repaired: the exit code of the refusal.
+#[unconfined]
+#[partial]
+fn refused_for_before(f: &DoctorFlags, look: &Look, manner: Manner, seen: &ReportInput) -> Option<u8> {
+    if !has_kept_before(&seen.checks) {
+        return None;
+    }
+    let refusal = if look.places.is_no_db {
+        Some(
+            "Cannot verify previous repair preservation in --no-db (JSONL-only) mode. Database-mode verification is required after \
+             reviewing the retained recovery evidence; --allow-repeated-repair cannot waive this requirement."
+                .to_string(),
+        )
+    } else {
+        failed_before(f, look)
+    };
+    if let Some(reason) = refusal {
+        let audit = audit("doctor.jsonl_rebuild", "jsonl_rebuild", "refused", Some(&reason), &[], "");
+        return Some(say_unverified(seen, manner, false, audit, &reason, 4));
+    }
+    if !has_only_kept_before(&seen.checks) {
+        return None;
+    }
+    let reason = "Prior local-state preservation remains unverified; inspect the retained recovery files. --allow-repeated-repair \
+                  does not recover or verify the missing state. No repair writes were applied.";
+    let audit = audit("doctor.local_repair", "local_repair", "verification_failed", Some(reason), &[], "");
+    Some(say_unverified(seen, manner, false, audit, reason, 2))
+}
+
+/// `br doctor --repair`, under the writers' locks.
+#[unconfined]
+#[partial]
+pub(crate) fn run(f: &DoctorFlags, look: &Look, manner: Manner) -> u8 {
+    if let Some(code) = crate::doctor_writes::check_refuse_gates(&look.beads_dir, &look.places.db, "--repair", f.dry_run, manner.is_json) {
+        return code;
+    }
+    let engine = if manner.is_json { None } else { Some(examining::engine_of(look)) };
+    let seen = match seen_now(f, look, manner, &engine) {
+        Ok(seen) => seen,
+        Err(code) => return code,
+    };
+    if let Some(code) = refused_for_before(f, look, manner, &seen) {
+        return code;
+    }
+    let lost = if look.places.db.is_file() { Vec::new() } else { lost_with(&look.places.db) };
+    let mut session = match mutate::begin(&look.repo_root, look.now, f.dry_run) {
+        Ok(session) => session,
+        Err(err) => {
+            let said = format!(
+                "Cannot run doctor --repair without a reversible repair session: failed to create doctor run directory ({}). No \
+                 repair writes were applied. Set BR_DOCTOR_RUNS_DIR to a writable directory if the workspace is read-only.",
+                said_by(&err)
+            );
+            return brerror::report(&brerror::config(said.as_bytes()), f.err_json, false);
+        }
+    };
+    session.scopes.push(look.repo_root.join(".gitignore"));
+    let mut work = Work { f, look, manner, session, engine, seen, done: Vec::new(), lost };
+    match repaired(&mut work) {
+        Ok(code) | Err(code) => code,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn repaired(work: &mut Work) -> Result<u8, u8> {
+    repair_findings(work)?;
+    let mut local = Local { has_blocked: false, has_indexes: false, is_vacuumed: false, moved: Vec::new() };
+    if has_only_kept_before(&work.seen.checks) {
+        let audit = local_audit(work, "doctor.local_repair", "verification_failed", &local, Some(LOST_BEFORE));
+        return Ok(say_unverified(&work.seen, work.manner, is_early(work), audit, LOST_BEFORE, 2));
+    }
+    if is_fine(&work.seen.checks) {
+        if let Some(code) = warnings_repaired(work, &mut local)? {
+            return Ok(code);
+        }
+    }
+    if let Some(code) = errors_repaired(work, &mut local)? {
+        return Ok(code);
+    }
+    Ok(rebuilt(work, &local))
+}
+
+/// A report without errors: repairs what it warns of in the database, and answers. `None` if that wasn't enough.
+#[unconfined]
+#[partial]
+fn warnings_repaired(work: &mut Work, local: &mut Local) -> Result<Option<u8>, u8> {
+    let has_blocked = has_stale_blocked(&work.seen.checks) && is_allowed(work.f, BLOCKED_STALE);
+    let has_indexes = has_partial_indexes(&work.seen.checks) && is_allowed(work.f, INDEX_STALE);
+    let has_pages = has_odd_pages(&work.seen.checks) && is_allowed(work.f, PAGE_MALFORMED);
+    if !(has_blocked || has_indexes || has_pages) {
+        let labels = labels_of(&work.done);
+        let (phase, outcome) = match labels.as_slice() {
+            [] => ("doctor.noop", "nothing_to_repair"),
+            [one] => ("doctor.early_repair", one.as_str()),
+            _ => ("doctor.early_repair", "repairs_applied"),
+        };
+        let audit = audit(phase, "repair", outcome, None, &labels, "");
+        let message = message_of(work, None, false);
+        if work.manner.is_json {
+            let report = report_json(&work.seen);
+            put_json(&[
+                ("report", report.clone()),
+                ("repaired", format!("{}", is_early(work))),
+                ("recovery_audit", audit),
+                ("message", quoted(&message)),
+                ("post_repair", report),
+                ("verified", format!("{}", is_all_fine(&work.seen.checks))),
+            ]);
+        } else {
+            let _ = examining::say_report(&work.seen, work.manner);
+            inform(work.manner, &message);
+        }
+        return Ok(Some(0));
+    }
+    if has_blocked {
+        state_repaired(work, local);
+    }
+    if has_indexes {
+        local.has_indexes = is_rewritten(work, "repair_partial_indexes");
+    }
+    if has_pages {
+        local.is_vacuumed = is_rewritten(work, "repair_via_vacuum");
+    }
+    let after = seen_now(work.f, work.look, work.manner, &work.engine)?;
+    let is_verified = is_fine(&after.checks)
+        && !(has_blocked && has_stale_blocked(&after.checks))
+        && !(has_indexes && has_partial_indexes(&after.checks))
+        && !has_odd_pages(&after.checks);
+    let message = message_of(work, Some(local), has_indexes);
+    if is_verified {
+        let audit = local_audit(work, "doctor.warn_repair", "verified", local, None);
+        return Ok(Some(say_verified(work, local, audit, &message, &after)));
+    }
+    inform(work.manner, &message);
+    inform(work.manner, "Local warning repair did not clear all integrity warnings; rebuilding DB from JSONL...");
+    Ok(None)
+}
+
+/// The answer of a repair in the database after which its checks found no more.
+#[unconfined]
+#[partial]
+fn say_verified(work: &Work, local: &Local, audit: String, message: &str, after: &ReportInput) -> u8 {
+    if work.manner.is_json {
+        put_json(&[
+            ("report", report_json(&work.seen)),
+            ("repaired", format!("{}", is_early(work) || is_applied(local))),
+            ("local_repair", local_json(local)),
+            ("recovery_audit", audit),
+            ("message", quoted(message)),
+            ("post_repair", report_json(after)),
+            ("verified", "true".to_string()),
+        ]);
+    } else {
+        let _ = examining::say_report(&work.seen, work.manner);
+        inform(work.manner, message);
+        inform(work.manner, "Post-repair verification:");
+        let _ = examining::say_report(after, work.manner);
+    }
+    0
+}
+
+/// A report with errors: repairs what can be repaired in the database's place, and answers if that was enough.
+#[unconfined]
+#[partial]
+fn errors_repaired(work: &mut Work, local: &mut Local) -> Result<Option<u8>, u8> {
+    let has_blocked = has_stale_blocked(&work.seen.checks) && is_allowed(work.f, BLOCKED_STALE);
+    let has_side = has_status(&work.seen.checks, "db.sidecars", 2) && is_allowed(work.f, SIDE_ORPHAN);
+    if !is_applied(local) && (has_blocked || has_side) {
+        state_repaired(work, local);
+    }
+    if !local.has_indexes && is_allowed(work.f, INDEX_STALE) && has_partial_indexes(&work.seen.checks) {
+        local.has_indexes = is_rewritten(work, "repair_partial_indexes");
+    }
+    let may_vacuum = is_allowed(work.f, PAGE_MALFORMED);
+    if may_vacuum && has_broken_pages(&work.seen.checks) {
+        local.is_vacuumed |= is_rewritten(work, "repair_via_vacuum");
+    }
+    let mut after = None;
+    if is_applied(local) {
+        after = Some(seen_now(work.f, work.look, work.manner, &work.engine)?);
+    }
+    if !local.is_vacuumed && may_vacuum && has_odd_pages(&after.as_ref().unwrap_or(&work.seen).checks) {
+        local.is_vacuumed = is_rewritten(work, "repair_via_vacuum");
+        if local.is_vacuumed {
+            after = Some(seen_now(work.f, work.look, work.manner, &work.engine)?);
+        }
+    }
+    let after = after.as_ref().unwrap_or(&work.seen);
+    let is_repaired = is_early(work) || is_applied(local);
+    if has_only_kept_before(&after.checks) {
+        let audit = local_audit(work, "doctor.local_repair", "verification_failed", local, Some(LOST_BEFORE));
+        return Ok(Some(say_unverified(after, work.manner, is_repaired, audit, LOST_BEFORE, 2)));
+    }
+    if is_all_fine(&after.checks) && store::facts(&shown(&work.look.places.db), store::Use::Write).is_some() {
+        let message = message_of(work, Some(local), false);
+        let audit = local_audit(work, "doctor.local_repair", "verified", local, None);
+        return Ok(Some(say_verified(work, local, audit, &message, after)));
+    }
+    if !may_rebuild(work.f) {
+        let reason = "JSONL rebuild filtered out by --only/--skip (no rebuild-addressed FM allowed)";
+        if work.manner.is_json {
+            let audit = audit("doctor.jsonl_rebuild", "jsonl_rebuild", "refused", Some(reason), &labels_of(&work.done), "");
+            put_json(&[
+                ("ok", "false".to_string()),
+                ("exit_code", "4".to_string()),
+                ("code", quoted("refused_unsafe")),
+                ("report", report_json(&work.seen)),
+                ("repaired", format!("{}", is_early(work))),
+                ("recovery_audit", audit),
+                ("message", quoted("JSONL rebuild refused: filtered out by --only/--skip")),
+            ]);
+        } else {
+            let _ = examining::say_report(&work.seen, work.manner);
+            refuse(work.manner, "Refusing JSONL rebuild: filtered out by --only/--skip");
+        }
+        return Ok(Some(4));
+    }
+    if examining::looked_file(work.look).is_none() {
+        return Ok(Some(brerror::report(
+            &brerror::config(b"Cannot repair: no JSONL file found to rebuild from"),
+            work.f.err_json,
+            false,
+        )));
+    }
+    if let Some(reason) = failed_before(work.f, work.look) {
+        let audit = audit("doctor.jsonl_rebuild", "jsonl_rebuild", "refused", Some(&reason), &labels_of(&work.done), "");
+        return Ok(Some(say_unverified(after, work.manner, is_repaired, audit, &reason, 4)));
+    }
+    Ok(None)
+}
+
+/// Whether `--only` and `--skip` leave one of the findings that a rebuild is for.
+#[unconfined]
+#[partial]
+fn may_rebuild(f: &DoctorFlags) -> bool {
+    [
+        "fm-state_files-jsonl-row-count-mismatch",
+        "fm-state_files-empty-or-truncated-database",
+        PAGE_MALFORMED,
+        "fm-schemas-missing-required-table",
+        "fm-schemas-missing-required-column",
+        BLOCKED_STALE,
+    ]
+    .iter()
+    .any(|finding| is_allowed(f, finding))
+}
+
+// ---- The database made anew from the file
+
+/// What a rebuild did.
+#[derive(Drop)]
+struct Anew {
+    imported: usize,
+    /// The ephemeral issues of the file, which no database gets from it.
+    skipped: usize,
+    /// How many rows named an issue that isn't there.
+    cleaned: usize,
+    /// How many deleted issues, and which changed ones, came along from the old database because the file lacks them.
+    gone: usize,
+    waiting: Vec<String>,
+    /// For each table with a history: how many rows came along, and how many belong to no issue.
+    history: Vec<(&'static str, usize, usize)>,
+    /// What isn't known to have come along, of the changes and of the history.
+    lost: Vec<String>,
+    lost_history: Vec<String>,
+    /// Where the files of the old database are now, each in JSON.
+    copies: Vec<String>,
+}
+
+/// Why a database wasn't made anew.
+#[derive(Drop)]
+enum Failure {
+    /// It wasn't tried, for a reason that needs no more words.
+    Refused(BrError),
+    Failed(BrError),
+}
+
+/// What can't be known to be kept where the database is missing (`missing_database_preservation_warnings`).
+#[unconfined]
+#[partial]
+fn lost_with(db: &Path) -> Vec<String> {
+    match fs::symlink_metadata(db) {
+        Ok(_) => {
+            let said = "the database path is present rather than missing; preservation of its unflushed state could not be established";
+            return vec![said.to_string()];
+        }
+        Err(err) if err.kind() != io::ErrorKind::NotFound => {
+            return vec![format!(
+                "the database path could not be inspected ({err}); preservation of its unflushed state could not be established"
+            )];
+        }
+        Err(_) => {}
+    }
+    let mut out = Vec::new();
+    // A WAL of 32 bytes is its header, which says nothing
+    for (end, harmless) in [("-wal", 32u64), ("-journal", 0)] {
+        let side = doctordb::sidecar_path(db, end);
+        match fs::symlink_metadata(&side) {
+            Ok(info) if info.is_file() && info.len() <= harmless => {}
+            Ok(_) => out.push(format!(
+                "the main database is missing, but orphaned sidecar '{}' holds more than an empty header or is not a regular file; \
+                 its unflushed state cannot be read",
+                side.display()
+            )),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => out.push(format!(
+                "the main database is missing and orphaned sidecar '{}' could not be inspected ({err}); preservation of unflushed \
+                 state could not be established",
+                side.display()
+            )),
+        }
+    }
+    out
+}
+
+/// Takes the lock of the issue file, as each writer of it does.
+#[unconfined]
+#[partial]
+fn file_locked(work: &Work, file: &Path) -> Result<fs::File, BrError> {
+    if fs::symlink_metadata(file).is_ok_and(|info| !info.is_file()) {
+        let said = format!(
+            "Refusing unsafe JSONL authority leaf {}: expected a regular file, not a symlink or special file",
+            doctordb::path_descriptor(file, "jsonl-authority")
+        );
+        return Err(brerror::config(said.as_bytes()));
+    }
+    let Some(path) = crate::setting::db_authority_lock_path(b"beads-rust-jsonl-write-authority-v1\0", ".br-jsonl-write-", file) else {
+        return Err(brerror::internal(b"the lock of the issue file has no place"));
+    };
+    let role = "JSONL-family write lock";
+    if let Some(err) = doctordb::check_lock_file_err(&path, role, Some("jsonl-authority"), true) {
+        return Err(err);
+    }
+    let lock = fs::OpenOptions::new().read(true).write(true).create(true).open(&path).map_err(|err| mutate::io_err(&err))?;
+    let wait = work.f.lock_timeout.unwrap_or(30000);
+    if examining::is_locked_in(&lock, Instant::now(), wait) {
+        return Ok(lock);
+    }
+    let place = doctordb::path_descriptor(&path, "jsonl-authority");
+    Err(brerror::write_lock_timeout(role.as_bytes(), place.as_bytes(), i64::try_from(wait).unwrap_or(i64::MAX), false))
+}
+
+/// Why no database can be made of the file: `br` asks before it touches anything (`preflight_jsonl_rebuild_authority`).
+#[unconfined]
+#[partial]
+fn unsafe_file(bytes: &[u8]) -> Result<(), Failure> {
+    let markers = jsonlerr::scan_conflict_markers(bytes).map_err(Failure::Failed)?;
+    let refused = |said: String| Failure::Refused(brerror::config(format!("Cannot repair: JSONL authority is unsafe: {said}").as_bytes()));
+    if !markers.is_empty() {
+        return Err(refused(format!(
+            "found {} merge conflict marker(s): {}. Resolve JSONL conflicts before rebuilding SQLite from it.",
+            markers.len(),
+            jsonlerr::markers_said(&markers)
+        )));
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Err(Failure::Failed(brerror::io_error(b"stream did not contain valid UTF-8")));
+    };
+    let records = jsonlerr::records_in(text);
+    if records.invalid > 0 {
+        let more = if records.invalid > records.wrong.len() { " ..." } else { "" };
+        return Err(refused(format!(
+            "found {} invalid issue record(s): {}{more}. Fix JSONL before rebuilding SQLite from it.",
+            records.invalid,
+            records.said().join("; ")
+        )));
+    }
+    Ok(())
+}
+
+/// Makes the database anew from FILE (`repair_database_from_jsonl`).
+#[unconfined]
+#[partial]
+fn made_anew(work: &mut Work, file: &Path) -> Result<Anew, Failure> {
+    let _lock = file_locked(work, file).map_err(Failure::Failed)?;
+    let bytes = fs::read(file).map_err(|err| Failure::Failed(mutate::io_err(&err)))?;
+    unsafe_file(&bytes)?;
+    let family = family_of(&work.look.places.db);
+    let Some(legacy) = mutate::legacy_begun(&work.session, &family).map_err(Failure::Failed)? else {
+        let said = b"doctor --repair --dry-run skipped JSONL rebuild; no database writes were applied";
+        return Err(Failure::Refused(brerror::config(said)));
+    };
+    let result = replaced(work.look, file, &bytes);
+    mutate::legacy_done(&mut work.session, "doctor.jsonl_rebuild", &legacy, result.as_ref().err()).map_err(Failure::Failed)?;
+    result.map_err(Failure::Failed)
+}
+
+/// Puts a database made from FILE, which holds BYTES, in the old one's place, with what only that had.
+#[unconfined]
+#[partial]
+fn replaced(look: &Look, file: &Path, bytes: &[u8]) -> Result<Anew, BrError> {
+    let db = &look.places.db;
+    let unread = || jsonlerr::diagnose_jsonl(bytes, &shown(file), true).unwrap_or_else(|| brerror::internal(b"the issue file can't be taken in"));
+    if beads_rattle::importing::reconcile_seeds(bytes).is_err() {
+        return Err(unread());
+    }
+    let Some((parsed, _)) = crate::syncrest::parse_rich_jsonl_list(bytes, true, true, false) else {
+        return Err(unread());
+    };
+    let Some(now_db) = write::stamp_of(look.now) else {
+        return Err(brerror::internal(b"the clock doesn't give a date"));
+    };
+    let Some(mut fresh) = crate::dbmade::new_from(&look.beads_dir, Some(bytes), &now_db) else {
+        return Err(unread());
+    };
+    let skipped = parsed.iter().filter(|it| it.ephemeral).count();
+    let mut anew = Anew {
+        imported: parsed.len().saturating_sub(skipped),
+        skipped,
+        cleaned: 0,
+        gone: 0,
+        waiting: Vec::new(),
+        history: Vec::new(),
+        lost: Vec::new(),
+        lost_history: Vec::new(),
+        copies: Vec::new(),
+    };
+    match old_tables(db) {
+        None => anew.lost = lost_with(db),
+        Some(Err(said)) => {
+            anew.lost.push(format!(
+                "database {} could not be opened for a pre-rebuild snapshot ({said}); preservation of unflushed tombstones, dirty \
+                 issues, and their relationships could not be established",
+                db.display()
+            ));
+            let mut tables: Vec<&str> = Vec::new();
+            for (table, _) in sqlwrite::HISTORY {
+                tables.push(table);
+            }
+            let tables = tables.join(", ");
+            anew.lost_history.push(format!("could not open the pre-repair database to preserve history tables ({tables}): {said}"));
+        }
+        Some(Ok((tables, damaged))) => {
+            note_damaged(&damaged, &mut anew);
+            let old = sqlwrite::db_of_tables(&tables);
+            match crate::dbwrite::kept_of(&old, &parsed, look.now) {
+                Some(mut kept) => {
+                    // What somebody took out of the file waits for an export again
+                    kept.omitted.clear();
+                    let (gone, waiting) = (kept.gone, kept.waiting.clone());
+                    let prefix = crate::dbmade::resolve_bootstrap_prefix(&look.beads_dir, bytes);
+                    if crate::dbwrite::put_kept(&mut fresh, bytes, kept, &now_db, look.now, &prefix) {
+                        anew.gone = gone;
+                        anew.waiting = waiting.iter().map(|id| String::from_utf8_lossy(id).into_owned()).collect();
+                    } else {
+                        let why = "Internal error: the kept issues don't go with those of the file";
+                        anew.lost.push(format!("tombstone restoration could not be confirmed after the database rebuild: {why}"));
+                        let Some(again) = crate::dbmade::new_from(&look.beads_dir, Some(bytes), &now_db) else {
+                            return Err(unread());
+                        };
+                        fresh = again;
+                    }
+                }
+                None => anew.lost.push(
+                    "the tombstone issue IDs could not be read before the rebuild (Internal error: a row of the issues is none that br \
+                     writes); preservation of unflushed local state could not be established"
+                        .to_string(),
+                ),
+            }
+            anew.history = sqlwrite::carry_history(&mut fresh, &old);
+        }
+    }
+    anew.cleaned = sqlwrite::clean_references(&mut fresh, &now_db);
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let said = match put_away(look, &mut moved) {
+        Ok(said) => said,
+        Err(err) => {
+            put_back(&moved, db);
+            return Err(err);
+        }
+    };
+    if !sqlwrite::db_save_path(&mut fresh, db) {
+        put_back(&moved, db);
+        return Err(shut(db));
+    }
+    anew.copies = said;
+    Ok(anew)
+}
+
+/// `br`'s words for a database that another process has open.
+#[unconfined]
+#[partial]
+fn shut(db: &Path) -> BrError {
+    brerror::database(format!("unable to open database file: '{}'", db.display()).as_bytes())
+}
+
+/// The tables of the database at DB, and the names of those that can't be read, or why it can't be opened. `None` without one.
+#[unconfined]
+#[partial]
+fn old_tables(db: &Path) -> Option<Result<(Vec<store::Table>, Vec<String>), String>> {
+    let info = fs::metadata(db).ok()?;
+    if !info.is_file() {
+        return None;
+    }
+    if info.len() == 0 {
+        return Some(Ok((Vec::new(), Vec::new())));
+    }
+    Some(match store::tables_apart(&shown(db)) {
+        Some(found) => Ok(found),
+        None => Err(format!("Database error: {}", doctordb::engine_fault(db))),
+    })
+}
+
+/// Says what the DAMAGED tables of the old database keep from coming along.
+#[unconfined]
+#[partial]
+fn note_damaged(damaged: &[String], anew: &mut Anew) {
+    let why = "Database error: database disk image is malformed";
+    for (table, _) in sqlwrite::HISTORY {
+        if damaged.iter().any(|one| one == table) {
+            anew.lost_history.push(format!("{table}: could not snapshot rows ({why})"));
+        }
+    }
+    for (table, what) in [
+        ("issues", "tombstone issue IDs"),
+        ("dirty_issues", "dirty-issue markers"),
+        ("labels", "labels"),
+        ("dependencies", "dependencies"),
+        ("comments", "comments"),
+    ] {
+        if damaged.iter().any(|one| one == table) {
+            anew.lost.push(format!(
+                "the {what} could not be read before the rebuild ({why}); preservation of unflushed local state could not be established"
+            ));
+        }
+    }
+}
+
+/// Puts the files of the old database into `.br_recovery`, and says in JSON what is there now. The database itself stays in its place
+/// as well, until the new one takes that: `br` moves it, and a machine that stops then leaves a tracker without one. Notes in MOVED
+/// each file with its new place.
+#[unconfined]
+#[partial]
+fn put_away(look: &Look, moved: &mut Vec<(PathBuf, PathBuf)>) -> Result<Vec<String>, BrError> {
+    let db = &look.places.db;
+    let is_there = match fs::symlink_metadata(db) {
+        Ok(info) if info.file_type().is_symlink() => {
+            let said = format!(
+                "refusing to rebuild symlinked SQLite database path '{}'; replace the symlink with a regular database file or run \
+                 recovery against the resolved target explicitly",
+                db.display()
+            );
+            return Err(brerror::config(said.as_bytes()));
+        }
+        Ok(_) => true,
+        Err(_) => false,
+    };
+    if is_there && !crate::lease::alone(db, 30000) {
+        return Err(shut(db));
+    }
+    let folder = db.parent().unwrap_or(&look.beads_dir).join(".br_recovery");
+    fs::create_dir_all(&folder).map_err(|err| mutate::io_err(&err))?;
+    let Some(stamp) = crate::syncrest::format_backup_stamp(look.now) else {
+        return Err(brerror::internal(b"the clock doesn't give a date"));
+    };
+    let mut said = Vec::new();
+    for end in [
+        "",
+        "-wal",
+        "-shm",
+        "-journal",
+        "-wal-cert",
+        "-wal-cert-head",
+        "-fsqlite-ns-gate",
+        "-fsqlite-ns-use",
+        ".fsqlite-migration-state",
+    ] {
+        let from = doctordb::sidecar_path(db, end);
+        let Ok(info) = fs::symlink_metadata(&from) else {
+            continue;
+        };
+        let name = from.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let to = folder.join(format!("{name}.{stamp}.bak"));
+        if fs::symlink_metadata(&to).is_ok() {
+            return Err(brerror::config(format!("recovery backup '{}' already exists", to.display()).as_bytes()));
+        }
+        let bytes = fs::read(&from).map_err(|err| mutate::io_err(&err))?;
+        let done = if end.is_empty() {
+            fs::hard_link(&from, &to).or_else(|_| fs::copy(&from, &to).map(|_| ()))
+        } else {
+            fs::rename(&from, &to)
+        };
+        done.map_err(|err| mutate::io_err(&err))?;
+        said.push(format!(
+            "{{\"original\":{},\"backup\":{},\"kind\":\"file\",\"size_bytes\":{},\"sha256\":\"{}\"}}",
+            quoted(&shown(&from)),
+            quoted(&shown(&to)),
+            info.len(),
+            String::from_utf8_lossy(&write::sha256(&bytes))
+        ));
+        moved.push((from, to));
+    }
+    Ok(said)
+}
+
+/// Takes `put_away` back.
+#[unconfined]
+#[partial]
+fn put_back(moved: &[(PathBuf, PathBuf)], db: &Path) {
+    for (from, to) in moved.iter().rev() {
+        let _ = if from.as_path() == db { fs::remove_file(to) } else { fs::rename(to, from) };
+    }
+}
+
+/// What `br` says of a rebuild that failed with ERR (`jsonl_rebuild_failure_message`).
+#[unconfined]
+#[partial]
+fn failure_said(err: &BrError) -> String {
+    let said = said_by(err);
+    let inner = said.strip_prefix("Database error: ").unwrap_or("");
+    let is_shut = inner.starts_with("unable to open database file") || inner.starts_with("database is locked") || inner.starts_with("database is busy");
+    let more = if err.code == b"DATABASE_LOCKED" {
+        String::from_utf8_lossy(err.hint.as_deref().unwrap_or(b"")).into_owned()
+    } else if is_shut {
+        "The database could not be opened for writing — the JSONL is not implicated. Another process most likely holds this workspace: \
+         close other `br` invocations and any MCP `br serve` session, check `.beads/.write.lock`, then retry."
+            .to_string()
+    } else if [b"JSONL_PARSE_ERROR".as_slice(), b"PREFIX_MISMATCH", b"IMPORT_COLLISION"].contains(&err.code.as_slice()) {
+        "The import rejected records in the JSONL. Fix the offending records in `.beads/issues.jsonl`, then retry.".to_string()
+    } else {
+        "Preserve the recovery files and re-run `br doctor --json` to inspect the current state before retrying.".to_string()
+    };
+    format!("Repair import failed: {said}. {more}")
+}
+
+/// The report on the database that was made anew, with what isn't known to have come along
+/// (`record_jsonl_rebuild_preservation_failure`), and what the answer names as its source.
+#[unconfined]
+#[partial]
+fn seen_anew(work: &Work, anew: &mut Anew) -> (ReportInput, &'static str) {
+    let mut checks = match examining::checks_of(work.look, false, work.f.git_runtime_files) {
+        Ok(checks) => checks,
+        Err(()) => vec![CheckItem {
+            name: b"doctor.post_repair_inspection".to_vec(),
+            status: 2,
+            message: Some(b"Could not inspect the rebuilt database: Internal error: it can't be read".to_vec()),
+            details: None,
+        }],
+    };
+    if !has_kept_before(&checks) {
+        for check in &work.seen.checks {
+            if is_named(check, KEPT_BEFORE) && check.status != 0 {
+                checks.push(check.clone());
+            }
+        }
+    }
+    for one in kept_texts(&checks, "dirty_preservation_warnings") {
+        if !anew.lost.contains(&one) {
+            anew.lost.push(one);
+        }
+    }
+    for one in kept_texts(&checks, "history_preservation_warnings") {
+        if !anew.lost_history.contains(&one) {
+            anew.lost_history.push(one);
+        }
+    }
+    let mut source = "doctor.inspect";
+    if !is_kept(&checks, anew) {
+        source = "doctor.jsonl_rebuild.post_repair";
+        let mut markers = kept_texts(&checks, "markers");
+        markers.sort();
+        markers.dedup();
+        checks.retain(|check| !is_named(check, KEPT_BEFORE));
+        let details = format!(
+            "\"markers\":{},\"preservation_verified\":false,\"dirty_preservation_warnings\":{},\"history_preservation_warnings\":{}",
+            list_of(&markers),
+            list_of(&anew.lost),
+            list_of(&anew.lost_history)
+        );
+        checks.push(CheckItem {
+            name: KEPT_BEFORE.as_bytes().to_vec(),
+            status: 2,
+            message: Some(
+                b"Local-state preservation could not be verified. Inspect the retained recovery files and resolve the preservation \
+                  failures before accepting the rebuilt database."
+                    .to_vec(),
+            ),
+            details: Some(details.into_bytes()),
+        });
+    }
+    let mut seen = examining::report_on(work.look, checks, work.manner, false, false);
+    if !work.manner.is_json {
+        seen.engine = Some(examining::engine_of(work.look));
+    }
+    (seen, source)
+}
+
+/// Whether nothing is known to be lost, now or before (`jsonl_rebuild_preservation_verified`).
+#[unconfined]
+#[partial]
+fn is_kept(checks: &[CheckItem], anew: &Anew) -> bool {
+    anew.lost.is_empty() && anew.lost_history.is_empty() && !has_kept_before(checks)
+}
+
+#[unconfined]
+#[partial]
+fn history_json(anew: &Anew) -> String {
+    let mut all: Vec<String> = Vec::new();
+    for (table, carried, orphaned) in &anew.history {
+        all.push(format!("{{\"table\":\"{table}\",\"restored\":{carried},\"skipped\":{orphaned}}}"));
+    }
+    format!("[{}]", all.join(","))
+}
+
+/// Leaves a file that says what is wrong with the new database, so that no other rebuild follows unasked
+/// (`write_jsonl_rebuild_verification_failed_marker`).
+#[unconfined]
+#[partial]
+fn left_evidence(work: &mut Work, anew: &Anew, after: &ReportInput, verdict: (bool, bool)) -> Result<PathBuf, BrError> {
+    let db = work.look.places.db.clone();
+    let (Some(stamp), Some(now_db)) = (crate::syncrest::format_backup_stamp(work.look.now), write::stamp_of(work.look.now)) else {
+        return Err(brerror::internal(b"the clock doesn't give a date"));
+    };
+    let name = db.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let folder = db.parent().unwrap_or(&work.look.beads_dir).join(".br_recovery");
+    let path = folder.join(format!("{name}.{stamp}.verification-failed.json"));
+    let mut wrong: Vec<CheckItem> = Vec::new();
+    for check in &after.checks {
+        if check.status != 0 && !is_harmless(check, &anew.waiting) {
+            wrong.push(check.clone());
+        }
+    }
+    let all = beads_rattle::examining::add_check_anomalies(&after.file_anomalies, &after.checks);
+    let health = beads_rattle::examining::severity_word(beads_rattle::examining::max_severity(&all));
+    let line = object_of(&[
+        ("phase", quoted("doctor.jsonl_rebuild")),
+        ("action", quoted("jsonl_rebuild")),
+        ("outcome", quoted("verification_failed")),
+        ("repaired", "true".to_string()),
+        ("database_verified", format!("{}", verdict.0)),
+        ("preservation_verified", format!("{}", verdict.1)),
+        ("verified", "false".to_string()),
+        ("created_at", quoted(&String::from_utf8_lossy(&now_db))),
+        ("db_path", quoted(&shown(&db))),
+        ("imported", format!("{}", anew.imported)),
+        ("skipped", format!("{}", anew.skipped)),
+        ("fk_violations_cleaned", format!("{}", anew.cleaned)),
+        ("preserved_tombstones", format!("{}", anew.gone)),
+        ("preserved_dirty_issues", format!("{}", anew.waiting.len())),
+        ("preserved_dirty_issue_ids", list_of(&anew.waiting)),
+        ("preserved_history", history_json(anew)),
+        ("dirty_preservation_warnings", list_of(&anew.lost)),
+        ("history_preservation_warnings", list_of(&anew.lost_history)),
+        ("verified_backups", format!("[{}]", anew.copies.join(","))),
+        ("workspace_health", quoted(&String::from_utf8_lossy(health))),
+        ("failed_checks", format!("[{}]", String::from_utf8_lossy(&beads_rattle::examining::check_rows(&wrong)))),
+    ]);
+    work.session.fixer = "doctor.jsonl_rebuild_verification_marker".to_string();
+    mutate::mutate(&mut work.session, &path, Change::Write(&brerror::pretty(line.as_bytes()), None))?;
+    Ok(path)
+}
+
+/// Makes the database anew from the file, looks whether it is whole and whether all came along, and answers.
+#[unconfined]
+#[partial]
+fn rebuilt(work: &mut Work, local: &Local) -> u8 {
+    let Some(file) = examining::looked_file(work.look) else {
+        return fail(DISC_138, 7);
+    };
+    let manner = work.manner;
+    if !manner.is_json {
+        let _ = examining::say_report(&work.seen, manner);
+        inform(manner, "Repairing: rebuilding DB from JSONL...");
+    }
+    let mut anew = match made_anew(work, &file) {
+        Ok(anew) => anew,
+        Err(Failure::Refused(err)) => return brerror::report(&err, work.f.err_json, false),
+        Err(Failure::Failed(err)) => {
+            return brerror::report(&brerror::config(failure_said(&err).as_bytes()), work.f.err_json, false);
+        }
+    };
+    for one in &work.lost {
+        if !anew.lost.contains(one) {
+            anew.lost.push(one.clone());
+        }
+    }
+    let (after, source) = seen_anew(work, &mut anew);
+    let is_whole = is_database_verified(&after.checks, &anew.waiting);
+    let is_all_kept = is_kept(&after.checks, &anew);
+    let is_verified = is_whole && is_all_kept;
+    let (mut marker, mut marker_err) = (None, None);
+    let mut reason = None;
+    if !is_verified {
+        let evidence = match left_evidence(work, &anew, &after, (is_whole, is_all_kept)) {
+            Ok(path) => {
+                marker = Some(shown(&path));
+                format!("evidence marker written to '{}'", path.display())
+            }
+            Err(err) => {
+                let said = format!(
+                    "Verification marker persistence could not be confirmed: {}. Preserve this repair result and the recovery files; \
+                     automatic retry protection cannot be guaranteed until the evidence is retained.",
+                    said_by(&err)
+                );
+                marker_err = Some(said.clone());
+                said
+            }
+        };
+        let why = if is_all_kept {
+            "post-repair database checks did not pass"
+        } else {
+            "local-state preservation could not be verified; inspect retained recovery files before accepting the rebuilt database"
+        };
+        reason = Some(format!(
+            "Repair verification failed (database_verified={is_whole}, preservation_verified={is_all_kept}): {why}; {evidence}"
+        ));
+    }
+    let code = if is_verified { 0 } else { 2 };
+    if manner.is_json {
+        say_anew(work, local, &anew, (&after, source), (is_whole, is_all_kept), (reason, marker, marker_err));
+        return code;
+    }
+    inform(manner, &format!("Database reconstruction complete: imported {}, skipped {}", anew.imported, anew.skipped));
+    if !anew.waiting.is_empty() {
+        inform(
+            manner,
+            &format!(
+                "Preserved {} unflushed local issue(s) across the rebuild; run `br sync --flush-only` to export them",
+                anew.waiting.len()
+            ),
+        );
+    }
+    if !anew.history.is_empty() {
+        let mut all: Vec<String> = Vec::new();
+        for (table, carried, orphaned) in &anew.history {
+            all.push(if *orphaned > 0 {
+                format!("{carried} {table} (+{orphaned} orphaned skipped)")
+            } else {
+                format!("{carried} {table}")
+            });
+        }
+        inform(manner, &format!("Preserved DB-only history across the rebuild: {}", all.join(", ")));
+    }
+    for one in &anew.lost_history {
+        warn(manner, &format!("History NOT fully preserved: {one}"));
+    }
+    for one in &anew.lost {
+        warn(manner, &format!("Unflushed change NOT fully preserved: {one}"));
+    }
+    inform(manner, "Reconstructed database checks:");
+    let _ = examining::say_report(&after, manner);
+    match reason {
+        Some(reason) => warn(manner, &reason),
+        None => inform(manner, "Repair verified: database checks and local-state preservation passed."),
+    }
+    code
+}
+
+/// The answer in JSON to a rebuild. VERDICT is whether the database is whole and whether all came along, and WRONG the reason if not,
+/// with the place of the file that says so or why there is none.
+#[unconfined]
+#[partial]
+fn say_anew(
+    work: &Work,
+    local: &Local,
+    anew: &Anew,
+    (after, source): (&ReportInput, &str),
+    verdict: (bool, bool),
+    wrong: (Option<String>, Option<String>, Option<String>),
+) {
+    let is_verified = verdict.0 && verdict.1;
+    let copies = format!("[{}]", anew.copies.join(","));
+    let mut more = if anew.copies.is_empty() { String::new() } else { format!(",\"verified_backups\":{copies}") };
+    more.push_str(&format!(
+        ",\"imported\":{},\"skipped\":{},\"fk_violations_cleaned\":{}",
+        anew.imported, anew.skipped, anew.cleaned
+    ));
+    let outcome = if is_verified { "verified" } else { "verification_failed" };
+    let or_null = |text: &Option<String>| match text {
+        Some(text) => quoted(text),
+        None => "null".to_string(),
+    };
+    put_json(&[
+        ("ok", format!("{is_verified}")),
+        ("exit_code", if is_verified { "0" } else { "2" }.to_string()),
+        ("code", quoted(if is_verified { "healthy" } else { "fix_partial" })),
+        ("report", report_json(&work.seen)),
+        ("repaired", "true".to_string()),
+        ("local_repair", local_json(local)),
+        ("recovery_audit", audit("doctor.jsonl_rebuild", "jsonl_rebuild", outcome, wrong.0.as_deref(), &labels_of(&work.done), &more)),
+        ("imported", format!("{}", anew.imported)),
+        ("skipped", format!("{}", anew.skipped)),
+        ("fk_violations_cleaned", format!("{}", anew.cleaned)),
+        ("preserved_tombstones", format!("{}", anew.gone)),
+        ("preserved_dirty_issues", format!("{}", anew.waiting.len())),
+        ("preserved_dirty_issue_ids", list_of(&anew.waiting)),
+        ("preserved_history", history_json(anew)),
+        ("history_preservation_warnings", list_of(&anew.lost_history)),
+        ("dirty_preservation_warnings", list_of(&anew.lost)),
+        ("verified_backups", copies),
+        ("post_repair", report_json_by(source, after)),
+        ("database_verified", format!("{}", verdict.0)),
+        ("preservation_verified", format!("{}", verdict.1)),
+        ("verified", format!("{is_verified}")),
+        ("recovery_failure_marker", or_null(&wrong.1)),
+        ("recovery_failure_marker_error", or_null(&wrong.2)),
+    ]);
+}
+
+// ---- The early repairs
+
+/// Does those that the report asks for and the options allow, and looks at the tracker again after each.
+#[unconfined]
+#[partial]
+fn repair_findings(work: &mut Work) -> Result<(), u8> {
+    for (fix, finding, check) in FIXES {
+        let is_wanted = match fix {
+            Fix::Bloat => work.f.unsafe_auto_fix,
+            Fix::HashAgain => {
+                work.done.iter().any(|done| matches!(done, Fix::Newline | Fix::Bom | Fix::Crlf | Fix::FileMode))
+            }
+            _ => true,
+        };
+        if !is_wanted || !is_allowed(work.f, finding) || !has_status(&work.seen.checks, check, 1) {
+            continue;
+        }
+        if let Some(done) = fixed(work, *fix) {
+            work.done.push(done);
+            work.seen = seen_now(work.f, work.look, work.manner, &work.engine)?;
+        }
+    }
+    Ok(())
+}
+
+/// Does one of them, and gives what was done.
+#[unconfined]
+#[partial]
+fn fixed(work: &mut Work, fix: Fix) -> Option<Fix> {
+    let look = work.look;
+    let is_done = match fix {
+        Fix::RootIgnore => is_root_ignore_fixed(work),
+        Fix::MergeFiles => {
+            let found = merge_files_in(&look.beads_dir);
+            is_moved(work, "doctor.merge_artifact_quarantine", &found, ".beads", "stuck merge artifact(s)")
+        }
+        Fix::StartupCache => {
+            let (folder, path) = examining::startup_cache_place(&look.beads_dir, look.places.named_db.as_deref());
+            work.session.scopes.push(folder);
+            is_moved(work, "doctor.startup_cache_quarantine", &[path], "startup-cache", "poisoned startup-cache file(s)")
+        }
+        Fix::OldRecovery => {
+            let all = examining::recovery_artifacts_for_db(&look.beads_dir, &look.places.db);
+            let found = if all.iter().any(|path| examining::is_failed_rebuild(path)) {
+                Vec::new()
+            } else {
+                examining::aged_artifacts(&all, look.now)
+            };
+            let fixer = "doctor.recovery_artifacts_aged_quarantine";
+            is_moved(work, fixer, &found, ".beads/.br_recovery", "aged recovery artifact(s)")
+        }
+        Fix::FileHash | Fix::HashAgain => is_hash_noted(work),
+        Fix::BaseLink => is_base_link_moved(work),
+        Fix::Temporary => {
+            let mut found: Vec<PathBuf> = Vec::new();
+            for name in examining::orphan_tmp_names(&look.beads_dir, look.now) {
+                found.push(look.beads_dir.join(name));
+            }
+            is_moved(work, "doctor.orphan_tmp_quarantine", &found, ".beads", "orphan tmp file(s)")
+        }
+        Fix::Newline | Fix::Bom | Fix::Crlf => is_file_mended(work, fix),
+        Fix::BaseStale => is_base_made(work),
+        Fix::FileMode => is_file_closed(work),
+        Fix::ConfigMode => {
+            let path = look.beads_dir.join("config.yaml");
+            is_mode_cut(work, &path, 0o006, "doctor.config_yaml_secret_chmod", "read/write bits", "config.yaml secret mode ")
+        }
+        Fix::SideModes => is_side_closed(work),
+        Fix::InnerMade | Fix::InnerAdded => return inner_ignore_fixed(work),
+        Fix::Dirty | Fix::Comments | Fix::Labels | Fix::Links => is_pruned(work, fix),
+        Fix::Wal => {
+            let is_done = is_rewritten_with(work, "doctor.wal_checkpoint_truncate", &["-wal", "-shm"], "Failed to checkpoint WAL");
+            if is_done {
+                inform(work.manner, "Checkpointed and truncated SQLite WAL");
+            }
+            is_done
+        }
+        Fix::Empty => is_filled(work),
+        Fix::Bloat => {
+            let is_done = is_rewritten_with(work, "doctor.db_bloat_vacuum", &["-wal", "-shm"], "Failed to VACUUM database");
+            if is_done {
+                inform(work.manner, "Compacted database via VACUUM (--unsafe-auto-fix opt-in, bloat-triggered)");
+            }
+            is_done
+        }
+    };
+    if is_done { Some(fix) } else { None }
+}
+
+/// Changes the file at PATH for FIXER. Says DONE, or FAILED and why.
+#[unconfined]
+#[partial]
+fn is_changed(work: &mut Work, fixer: &str, path: &Path, change: Change, done: &str, failed: &str) -> bool {
+    work.session.fixer = fixer.to_string();
+    match mutate::mutate(&mut work.session, path, change) {
+        Ok(()) => {
+            if !done.is_empty() {
+                inform(work.manner, done);
+            }
+            true
+        }
+        Err(err) => {
+            warn(work.manner, &format!("{failed}: {}", said_by(&err)));
+            false
+        }
+    }
+}
+
+/// Moves FOUND to FOLDER in the run's `quarantine/`. Whether one of them went.
+#[unconfined]
+#[partial]
+fn is_moved(work: &mut Work, fixer: &str, found: &[PathBuf], folder: &str, what: &str) -> bool {
+    let place = work.session.run_dir.join("quarantine").join(folder);
+    let mut count = 0usize;
+    for path in found {
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let to = place.join(name);
+        if is_changed(work, fixer, path, Change::Rename(&to), "", &format!("Failed to quarantine {}", path.display())) {
+            count = count.saturating_add(1);
+        }
+    }
+    if count > 0 {
+        inform(work.manner, &format!("Quarantined {count} {what} under {}", place.display()));
+    }
+    count > 0
+}
+
+/// What a merge tool left in the tracker's folder.
+#[unconfined]
+#[partial]
+fn merge_files_in(beads_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(beads_dir) else {
+        return out;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let is_one = name.contains(".base.jsonl") || name.contains(".left.jsonl") || name.contains(".right.jsonl");
+        if is_one && name != "beads.base.jsonl" {
+            out.push(entry.path());
+        }
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn is_root_ignore_fixed(work: &mut Work) -> bool {
+    if has_status(&work.seen.checks, "permissions.root_gitignore", 1) {
+        warn(work.manner, "Skipping .gitignore repair: root .gitignore is not owner-writable");
+        return false;
+    }
+    let path = work.look.repo_root.join(".gitignore");
+    let text = match examining::root_ignore_text(&path) {
+        Ok(Some(text)) => text,
+        Ok(None) => return false,
+        Err(err) => {
+            warn(work.manner, &format!("Skipping .gitignore repair: {}", said_by(&err)));
+            return false;
+        }
+    };
+    let mut left: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        if beads_rattle::examining::root_gitignore_offending(line.as_bytes()).is_empty() {
+            left.push(line);
+        }
+    }
+    let mut whole = left.join("\n");
+    if text.ends_with('\n') {
+        whole.push('\n');
+    }
+    let done = "Removed offending .beads ignore pattern(s) from root .gitignore";
+    is_changed(work, "doctor.gitignore_repair", &path, Change::Write(whole.as_bytes(), None), done, "Failed to fix .gitignore")
+}
+
+#[unconfined]
+#[partial]
+fn inner_ignore_fixed(work: &mut Work) -> Option<Fix> {
+    let path = work.look.beads_dir.join(".gitignore");
+    let there = match fs::symlink_metadata(&path) {
+        Ok(info) if info.file_type().is_symlink() => return None,
+        Ok(_) => fs::read_to_string(&path).unwrap_or_default(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let text = beads_rattle::starting::gitignore();
+            let done = format!("Created {} from the canonical template", path.display());
+            let failed = format!("Failed to create {}", path.display());
+            let change = Change::Write(&text, None);
+            return if is_changed(work, "doctor.inner_gitignore_create", &path, change, &done, &failed) {
+                Some(Fix::InnerMade)
+            } else {
+                None
+            };
+        }
+        Err(_) => return None,
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut more = String::new();
+    if !there.is_empty() && !there.ends_with('\n') {
+        more.push('\n');
+    }
+    for pattern in beads_rattle::examining::inner_gitignore_missing(there.as_bytes()) {
+        let pattern = String::from_utf8_lossy(&pattern).into_owned();
+        more.push_str(&pattern);
+        more.push('\n');
+        names.push(pattern);
+    }
+    if names.is_empty() {
+        return None;
+    }
+    let done = format!("Appended missing pattern(s) to {}: {}", path.display(), names.join(", "));
+    let failed = format!("Failed to append patterns to {}", path.display());
+    let change = Change::Append(more.as_bytes());
+    if is_changed(work, "doctor.inner_gitignore_append", &path, change, &done, &failed) { Some(Fix::InnerAdded) } else { None }
+}
+
+/// Whether the check of the merge's base says KIND.
+#[unconfined]
+#[partial]
+fn is_base(work: &Work, kind: &str) -> bool {
+    work.seen.checks.iter().any(|check| {
+        is_named(check, "base_jsonl") && check.status == 1 && doctordb::detail_texts(check, "kind").iter().any(|one| one == kind)
+    })
+}
+
+#[unconfined]
+#[partial]
+fn is_base_link_moved(work: &mut Work) -> bool {
+    let path = work.look.beads_dir.join("beads.base.jsonl");
+    if !is_base(work, "symlink") || !fs::symlink_metadata(&path).is_ok_and(|info| info.file_type().is_symlink()) {
+        return false;
+    }
+    let to = work.session.run_dir.join("quarantine").join(".beads").join("beads.base.jsonl");
+    let done = format!("Quarantined symlinked merge anchor to {}", to.display());
+    let failed = "Failed to quarantine base.jsonl symlink";
+    is_changed(work, "doctor.base_jsonl_symlink_quarantine", &path, Change::Rename(&to), &done, failed)
+}
+
+#[unconfined]
+#[partial]
+fn is_base_made(work: &mut Work) -> bool {
+    if !is_base(work, "stale") {
+        return false;
+    }
+    let file = work.look.beads_dir.join("issues.jsonl");
+    let path = work.look.beads_dir.join("beads.base.jsonl");
+    let bytes = match fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            warn(work.manner, &format!("Skipping base-jsonl regeneration: cannot read {}: {err}", file.display()));
+            return false;
+        }
+    };
+    if bytes.is_empty() || fs::read(&path).is_ok_and(|there| there == bytes) {
+        return false;
+    }
+    let done = format!("Regenerated merge anchor {} from current JSONL", path.display());
+    let change = Change::Write(&bytes, None);
+    is_changed(work, "doctor.base_jsonl_regen", &path, change, &done, "Failed to regenerate base.jsonl anchor")
+}
+
+/// The issue file, if it is in the project: `br` changes no other. SKIPPED is what it says of one that isn't.
+#[unconfined]
+#[partial]
+fn own_file(work: &mut Work, skipped: &str) -> Option<PathBuf> {
+    let path = examining::looked_file(work.look)?;
+    let is_own = match (fs::canonicalize(&path), fs::canonicalize(&work.look.repo_root)) {
+        (Ok(place), Ok(root)) => place.starts_with(root),
+        _ => false,
+    };
+    if !is_own {
+        warn(work.manner, &format!("Skipping {skipped} for external JSONL outside workspace: {}", path.display()));
+        return None;
+    }
+    Some(path)
+}
+
+/// Gives the issue file its last line's end, or takes its mark or its carriage returns away.
+#[unconfined]
+#[partial]
+fn is_file_mended(work: &mut Work, fix: Fix) -> bool {
+    let Some(bytes) = examining::looked_file(work.look).and_then(|path| fs::read(path).ok()) else {
+        return false;
+    };
+    let (fixer, whole, skipped) = match fix {
+        Fix::Newline => {
+            if bytes.last().is_none_or(|last| *last == b'\n') {
+                return false;
+            }
+            ("doctor.jsonl_trailing_newline_append", None, "jsonl-trailing-newline fix")
+        }
+        Fix::Bom => {
+            let Some(rest) = bytes.strip_prefix(b"\xEF\xBB\xBF") else {
+                return false;
+            };
+            ("doctor.jsonl_bom_strip", Some(rest.to_vec()), "BOM strip")
+        }
+        _ => {
+            let mut rest: Vec<u8> = Vec::new();
+            for byte in &bytes {
+                if *byte == b'\n' && rest.last() == Some(&b'\r') {
+                    rest.pop();
+                }
+                rest.push(*byte);
+            }
+            if rest.len() == bytes.len() {
+                return false;
+            }
+            ("doctor.jsonl_crlf_to_lf", Some(rest), "CRLF→LF conversion")
+        }
+    };
+    let Some(path) = own_file(work, skipped) else {
+        return false;
+    };
+    let at = path.display().to_string();
+    let (done, failed) = match fix {
+        Fix::Newline => (format!("Appended trailing newline to {at}"), format!("Failed to append trailing newline to {at}")),
+        Fix::Bom => (format!("Stripped UTF-8 BOM from {at}"), format!("Failed to strip BOM from {at}")),
+        _ => (format!("Converted CRLF→LF in {at}"), format!("Failed to convert CRLF→LF in {at}")),
+    };
+    work.session.scopes.push(path.clone());
+    let change = match &whole {
+        Some(whole) => Change::Write(whole, None),
+        None => Change::Append(b"\n"),
+    };
+    is_changed(work, fixer, &path, change, &done, &failed)
+}
+
+/// Takes BITS from the mode of the file at PATH.
+#[unconfined]
+#[partial]
+fn is_mode_cut(work: &mut Work, path: &Path, bits: u32, fixer: &str, what: &str, failed: &str) -> bool {
+    let Ok(info) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let mode = info.permissions().mode();
+    if !info.file_type().is_file() || mode & bits == 0 {
+        return false;
+    }
+    let cut = mode & !bits;
+    let done = format!("Stripped world-{what} from {} (mode {:o}→{:o})", path.display(), mode & 0o777, cut & 0o777);
+    is_changed(work, fixer, path, Change::Mode(cut), &done, &format!("Failed to chmod {failed}{}", path.display()))
+}
+
+#[unconfined]
+#[partial]
+fn is_file_closed(work: &mut Work) -> bool {
+    let Some(path) = examining::looked_file(work.look) else {
+        return false;
+    };
+    if !fs::symlink_metadata(&path).is_ok_and(|info| info.file_type().is_file() && info.mode() & 0o002 != 0) {
+        return false;
+    }
+    let Some(path) = own_file(work, "world-writable chmod") else {
+        return false;
+    };
+    work.session.scopes.push(path.clone());
+    is_mode_cut(work, &path, 0o002, "doctor.jsonl_world_writable_chmod", "write bit", "world-write bit off ")
+}
+
+/// Takes the others' rights from the files by which the engine knows who has the database open.
+#[unconfined]
+#[partial]
+fn is_side_closed(work: &mut Work) -> bool {
+    let mut is_any = false;
+    for (path, mode) in doctordb::open_sidecars(&work.look.places.db) {
+        if mode.trailing_zeros() >= 6 {
+            continue;
+        }
+        let cut = mode & !0o077;
+        let failed = format!("Failed to chmod database sidecar {}", path.display());
+        if !is_changed(work, "doctor.db_sidecar_mode_chmod", &path, Change::Mode(cut), "", &failed) {
+            continue;
+        }
+        let now = fs::symlink_metadata(&path).map_or(cut, |info| info.mode());
+        if now & 0o077 != 0 {
+            warn(
+                work.manner,
+                &format!(
+                    "chmod on database sidecar {} returned success but the mode is still {:04o}: this filesystem does not persist \
+                     POSIX permission bits (a Windows drive under WSL mounted without `metadata`, FAT/exFAT). Mount it with \
+                     `metadata` or keep the .beads database on the Linux filesystem",
+                    path.display(),
+                    now & 0o7777
+                ),
+            );
+            continue;
+        }
+        is_any = true;
+        inform(
+            work.manner,
+            &format!("Restored owner-only mode on {} ({:o}→{:o})", path.display(), mode & 0o777, cut & 0o777),
+        );
+    }
+    is_any
+}
+
+// ---- The repairs in the database
+
+#[unconfined]
+#[partial]
+fn shown(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// The database as a write starts from it.
+#[unconfined]
+#[partial]
+fn opened(work: &Work) -> Result<sqlwrite::Database, BrError> {
+    match store::facts(&shown(&work.look.places.db), store::Use::Write) {
+        Some(state) => Ok(sqlwrite::db_from_state(&state)),
+        None => Err(brerror::database(b"the database can't be read as a whole")),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn saved(work: &Work, db: &mut sqlwrite::Database) -> Result<(), BrError> {
+    if sqlwrite::db_save_path(db, &work.look.places.db) {
+        Ok(())
+    } else {
+        Err(brerror::database(b"the database can't be written, or another process has it open"))
+    }
+}
+
+/// What a repair does with the rows that it is for.
+#[derive(Drop)]
+enum ForRows {
+    Take,
+    /// Puts the value at this place.
+    Set(usize, Value),
+}
+
+/// Changes the rows of TABLE whose numbers are in CHOSEN, which PREDICATE says in SQL, after a copy of them is in the run's folder.
+#[unconfined]
+#[partial]
+fn change_rows(
+    work: &mut Work,
+    fixer: &str,
+    mut db: sqlwrite::Database,
+    table: &str,
+    predicate: &str,
+    chosen: &HashSet<u64>,
+    how: &ForRows,
+) -> Result<(), BrError> {
+    work.session.fixer = fixer.to_string();
+    let (columns, own) = sqlwrite::column_names(table);
+    let mut copied: Vec<Vec<Value>> = Vec::new();
+    let mut left: Vec<store::Row> = Vec::new();
+    for row in sqlwrite::db_rows(&db, table) {
+        if !chosen.contains(&row.number) {
+            left.push(row.clone());
+            continue;
+        }
+        let mut values = row.values.clone();
+        // The number of the row is the value of this column, and the record has none there
+        if let Some(slot) = own.and_then(|at| values.get_mut(at)) {
+            *slot = Value::Number(row.number);
+        }
+        values.resize(columns.len(), Value::Null);
+        copied.push(values);
+        if let ForRows::Set(at, value) = how {
+            let mut row = row.clone();
+            if let Some(slot) = row.values.get_mut(*at) {
+                *slot = value.clone();
+            }
+            left.push(row);
+        }
+    }
+    let path = work.look.places.db.clone();
+    let rows = [Rows { table, predicate: Some(predicate), columns, rows: copied }];
+    let Some(change) = mutate::db_begun(&work.session, &path, &rows)? else {
+        return Ok(());
+    };
+    sqlwrite::db_set_rows(&mut db, table, left);
+    let result = saved(work, &mut db);
+    mutate::db_done(&mut work.session, &path, &change, result.is_ok())?;
+    result
+}
+
+/// Notes the hash that the issue file has now.
+#[unconfined]
+#[partial]
+fn is_hash_noted(work: &mut Work) -> bool {
+    let Some(hash) = doctordb::jsonl_computed_hash(examining::looked_file(work.look).as_deref()) else {
+        return false;
+    };
+    let changed = opened(work).and_then(|db| {
+        let mut chosen = HashSet::new();
+        for row in sqlwrite::db_rows(&db, "metadata") {
+            if store::text_of(&row.values, 0) == Some(b"jsonl_content_hash".as_slice()) {
+                chosen.insert(row.number);
+            }
+        }
+        let how = ForRows::Set(1, Value::Text(hash.as_bytes().to_vec()));
+        change_rows(work, "doctor.export_hash_cache_repair", db, "metadata", "key = 'jsonl_content_hash'", &chosen, &how)
+    });
+    match changed {
+        Ok(()) => {
+            inform(work.manner, &format!("Recomputed metadata.jsonl_content_hash = {}", hash.get(..16).unwrap_or(&hash)));
+            true
+        }
+        Err(err) => {
+            warn(work.manner, &format!("Failed to repair export-hash cache: {}", said_by(&err)));
+            false
+        }
+    }
+}
+
+/// Takes the rows of a table whose issue is gone.
+#[unconfined]
+#[partial]
+fn is_pruned(work: &mut Work, fix: Fix) -> bool {
+    let (table, fixer, predicate) = match fix {
+        Fix::Dirty => (
+            "dirty_issues",
+            "doctor.dirty_bitmap_orphan_prune",
+            "NOT EXISTS (SELECT 1 FROM issues WHERE issues.id = dirty_issues.issue_id)",
+        ),
+        Fix::Comments => (
+            "comments",
+            "doctor.comments_orphan_prune",
+            "NOT EXISTS (SELECT 1 FROM issues WHERE issues.id = comments.issue_id)",
+        ),
+        Fix::Labels => (
+            "labels",
+            "doctor.labels_orphan_prune",
+            "NOT EXISTS (SELECT 1 FROM issues WHERE issues.id = labels.issue_id)",
+        ),
+        _ => (
+            "dependencies",
+            "doctor.dependencies_orphan_prune",
+            "issue_id NOT IN (SELECT id FROM issues) OR (depends_on_id NOT LIKE 'external:%' AND depends_on_id NOT IN (SELECT id \
+             FROM issues))",
+        ),
+    };
+    if has_lost_keys(&work.seen.checks) {
+        warn(
+            work.manner,
+            &format!(
+                "Skipping {table} orphan prune: the integrity check found damage that can make a live issue look missing; the JSONL \
+                 rebuild repairs this damage instead"
+            ),
+        );
+        return false;
+    }
+    let changed = opened(work).and_then(|db| {
+        let mut ids: HashSet<Vec<u8>> = HashSet::new();
+        for row in sqlwrite::db_rows(&db, "issues") {
+            if let Some(id) = store::text_of(&row.values, store::ISSUE_ID) {
+                ids.insert(id.to_vec());
+            }
+        }
+        let is_there = |row: &store::Row, at: usize| store::text_of(&row.values, at).is_some_and(|id| ids.contains(id));
+        let mut chosen = HashSet::new();
+        for row in sqlwrite::db_rows(&db, table) {
+            let is_kept = match fix {
+                Fix::Comments => is_there(row, 1),
+                Fix::Links => {
+                    let target = store::text_of(&row.values, 1).unwrap_or(b"");
+                    let is_outside = target.get(..9).is_some_and(|start| start.eq_ignore_ascii_case(b"external:"));
+                    is_there(row, 0) && (is_outside || is_there(row, 1))
+                }
+                _ => is_there(row, 0),
+            };
+            if !is_kept {
+                chosen.insert(row.number);
+            }
+        }
+        change_rows(work, fixer, db, table, predicate, &chosen, &ForRows::Take)
+    });
+    match changed {
+        Ok(()) => {
+            inform(work.manner, &format!("Pruned orphan rows from {table}"));
+            true
+        }
+        Err(err) => {
+            warn(work.manner, &format!("Failed to prune orphan {table} rows: {}", said_by(&err)));
+            false
+        }
+    }
+}
+
+/// Gives each empty column its value from the schema.
+#[unconfined]
+#[partial]
+fn is_filled(work: &mut Work) -> bool {
+    let now_db = write::stamp_of(work.look.now).unwrap_or_default();
+    let mut is_any = false;
+    for (table, column, at, _) in doctordb::NULL_DEFAULTS {
+        let value = match *column {
+            "status" => Value::Text(b"open".to_vec()),
+            "priority" => Value::Number(2),
+            "issue_type" => Value::Text(b"task".to_vec()),
+            "source_repo" => Value::Text(b".".to_vec()),
+            "ephemeral" | "pinned" | "is_template" => Value::Number(0),
+            "type" => Value::Text(b"blocks".to_vec()),
+            "created_at" => Value::Text(sqlwrite::db_current_timestamp(&now_db)),
+            _ => Value::Text(Vec::new()),
+        };
+        let changed = opened(work).and_then(|db| {
+            let mut chosen = HashSet::new();
+            for row in sqlwrite::db_rows(&db, table) {
+                if matches!(row.values.get(*at), Some(Value::Null)) {
+                    chosen.insert(row.number);
+                }
+            }
+            if chosen.is_empty() {
+                return Ok(false);
+            }
+            let predicate = format!("typeof({column}) = 'null'");
+            let how = ForRows::Set(*at, value);
+            change_rows(work, "doctor.null_defaults_backfill", db, table, &predicate, &chosen, &how).map(|()| true)
+        });
+        match changed {
+            Ok(is_done) => is_any |= is_done,
+            Err(err) => warn(work.manner, &format!("Failed to backfill {table}.{column} default: {}", said_by(&err))),
+        }
+    }
+    if is_any {
+        inform(work.manner, "Backfilled schema defaults into NULL columns");
+    }
+    is_any
+}
+
+/// The files of the database that are there, in the order in which `br` copies them (`existing_sqlite_family_paths_for_legacy_op`).
+#[unconfined]
+#[partial]
+fn family_of(db: &Path) -> Vec<PathBuf> {
+    let mut out = vec![db.to_path_buf()];
+    for end in [
+        "-wal",
+        "-shm",
+        "-journal",
+        ".fsqlite-migration-state",
+        "-fsqlite-ns-gate",
+        "-fsqlite-ns-use",
+        "-wal-cert",
+        "-wal-cert-head",
+    ] {
+        let side = doctordb::sidecar_path(db, end);
+        if fs::symlink_metadata(&side).is_ok_and(|info| info.file_type().is_file()) {
+            out.push(side);
+        }
+    }
+    out
+}
+
+/// Writes the database anew, whole and without gaps: what a checkpoint, `REINDEX` and `VACUUM` are for. PATHS are the files that
+/// change with it.
+#[unconfined]
+#[partial]
+fn rewritten(work: &mut Work, fixer: &str, paths: &[PathBuf]) -> Result<bool, BrError> {
+    let Some(legacy) = mutate::legacy_begun(&work.session, paths)? else {
+        return Ok(false);
+    };
+    let result = opened(work).and_then(|mut db| saved(work, &mut db));
+    mutate::legacy_done(&mut work.session, fixer, &legacy, result.as_ref().err())?;
+    result.map(|()| true)
+}
+
+/// `rewritten` for the local repairs, which say nothing of a failure.
+#[unconfined]
+#[partial]
+fn is_rewritten(work: &mut Work, fixer: &str) -> bool {
+    let db = work.look.places.db.clone();
+    db.is_file() && rewritten(work, fixer, &family_of(&db)).unwrap_or(false)
+}
+
+/// `rewritten` for the early repairs. A dry run counts as done there, as in `br`.
+#[unconfined]
+#[partial]
+fn is_rewritten_with(work: &mut Work, fixer: &str, ends: &[&str], failed: &str) -> bool {
+    let db = work.look.places.db.clone();
+    let mut paths = vec![db.clone()];
+    for end in ends {
+        paths.push(doctordb::sidecar_path(&db, end));
+    }
+    match rewritten(work, fixer, &paths) {
+        Ok(_) => true,
+        Err(err) => {
+            warn(work.manner, &format!("{failed}: {}", said_by(&err)));
+            false
+        }
+    }
+}
+
+/// Moves files away that don't belong beside the database, and computes the table of blocked issues anew
+/// (`repair_recoverable_db_state`).
+#[unconfined]
+#[partial]
+fn state_repaired(work: &mut Work, local: &mut Local) {
+    if has_status(&work.seen.checks, "db.sidecars", 2) && is_allowed(work.f, SIDE_ORPHAN) {
+        let mut found: Vec<String> = Vec::new();
+        for check in &work.seen.checks {
+            if is_named(check, "db.sidecars") {
+                found = doctordb::detail_texts(check, "quarantine_candidates");
+            }
+        }
+        work.session.fixer = "doctor.database_sidecar_quarantine".to_string();
+        for one in found {
+            let path = PathBuf::from(one);
+            let Some(name) = path.file_name() else {
+                continue;
+            };
+            let to = work.session.run_dir.join("quarantine").join(".beads").join(name);
+            if mutate::mutate(&mut work.session, &path, Change::Rename(&to)).is_ok() {
+                local.moved.push(shown(&to));
+            }
+        }
+    }
+    let db = work.look.places.db.clone();
+    if !db.is_file() {
+        return;
+    }
+    if let Ok(Some(legacy)) = mutate::legacy_begun(&work.session, &family_of(&db)) {
+        local.has_blocked = is_blocked_rebuilt(work);
+        let _ = mutate::legacy_done(&mut work.session, "repair_recoverable_db_state", &legacy, None);
+    }
+}
+
+/// Computes the table of blocked issues anew, if it is known to be out of date or found to be wrong.
+#[unconfined]
+#[partial]
+fn is_blocked_rebuilt(work: &Work) -> bool {
+    let Ok(mut db) = opened(work) else {
+        return false;
+    };
+    let is_stale = sqlwrite::db_get_metadata(&db, b"blocked_cache_state").as_deref() == Some(b"stale".as_slice());
+    if !is_stale && !has_anomaly(&work.seen.checks, BLOCKED_DIFFERS) {
+        return false;
+    }
+    let Some(now_db) = write::stamp_of(work.look.now) else {
+        return false;
+    };
+    sqlwrite::rebuild_blocked(&mut db, &now_db);
+    sqlwrite::db_set_metadata(&mut db, b"blocked_cache_state", b"");
+    saved(work, &mut db).is_ok()
+}
+
+// ---- `--repair-indexes`
+
+/// The file in which `--repair-indexes` leaves the database as it was, or why it can't.
+#[unconfined]
+#[partial]
+fn copy_before(db: &Path, copy: &Path) -> Result<(), BrError> {
+    for end in ["-wal", "-shm"] {
+        let side = doctordb::sidecar_path(copy, end);
+        if let Err(err) = fs::remove_file(&side) {
+            if err.kind() != io::ErrorKind::NotFound {
+                let said = format!(
+                    "doctor --repair-indexes: failed to remove stale sidecar snapshot {}; refusing to continue because restore could \
+                     incorrectly use it as pre-state: {err}",
+                    side.display()
+                );
+                return Err(brerror::internal(said.as_bytes()));
+            }
+        }
+    }
+    if let Ok(info) = fs::symlink_metadata(copy) {
+        let fault = if info.file_type().is_symlink() {
+            "refusing to write pre-snapshot backup through symlink"
+        } else if !info.file_type().is_file() {
+            "refusing to overwrite non-file pre-snapshot target"
+        } else {
+            ""
+        };
+        if !fault.is_empty() {
+            return Err(brerror::internal(format!("doctor --repair-indexes: {fault} {}", copy.display()).as_bytes()));
+        }
+    }
+    let written = match store::merged(db) {
+        Some(whole) => fs::write(copy, whole).and_then(|()| fs::set_permissions(copy, fs::metadata(db)?.permissions())),
+        None => fs::copy(db, copy).map(|_| ()),
+    };
+    written.map_err(|err| {
+        let said = format!("doctor --repair-indexes: pre-snapshot backup failed ({}): {err}", copy.display());
+        brerror::internal(said.as_bytes())
+    })
+}
+
+/// How many indexes the database has beside those that belong to its tables' keys.
+#[unconfined]
+#[partial]
+fn count_indexes(db: &Path) -> usize {
+    let Some(looked) = store::looked_at(&shown(db), false) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for row in &looked.catalog {
+        let is_own = store::text_of(&row.values, 1).is_some_and(|name| name.starts_with(b"sqlite_autoindex_"));
+        if store::text_of(&row.values, 0) == Some(b"index".as_slice()) && !is_own && store::text_of(&row.values, 4).is_some() {
+            count = count.saturating_add(1);
+        }
+    }
+    count
+}
+
+/// `br doctor --repair-indexes`, under the writers' locks.
+#[unconfined]
+#[partial]
+pub(crate) fn indexes(f: &DoctorFlags, look: &Look, manner: Manner) -> u8 {
+    let db = &look.places.db;
+    if let Some(code) = crate::doctor_writes::check_refuse_gates(&look.beads_dir, db, "--repair-indexes", f.dry_run, manner.is_json) {
+        return code;
+    }
+    let copy = db.with_extension("db.pre-repair-indexes");
+    if f.dry_run {
+        let said = format!(
+            "[dry-run] Would snapshot {} -> {} and REINDEX every user index on the issues family",
+            db.display(),
+            copy.display()
+        );
+        inform(manner, &said);
+        return 0;
+    }
+    match reindexed(look, &copy) {
+        Ok(0) => inform(manner, "doctor --repair-indexes: no user indexes found; nothing to do"),
+        Ok(count) => {
+            let said = format!(
+                "doctor --repair-indexes: REINDEX completed on {count} user indexes (pre-snapshot retained at {})",
+                copy.display()
+            );
+            if manner.is_rich {
+                let _ = io::stdout().write_all(&beads_rattle::panels::rich_success(crate::starting::is_rich_colored(), said.as_bytes()));
+            } else {
+                inform(manner, &format!("✓ {said}"));
+            }
+        }
+        Err(err) => return brerror::report(&err, f.err_json, false),
+    }
+    0
+}
+
+/// Writes the database anew with all its indexes, after a copy of it is at COPY, and counts them.
+#[unconfined]
+#[partial]
+fn reindexed(look: &Look, copy: &Path) -> Result<usize, BrError> {
+    let db = &look.places.db;
+    if !crate::lease::alone(db, 0) {
+        return Err(brerror::sync_conflict(b"index repair requires a verified sole opener; close peer br processes and retry"));
+    }
+    copy_before(db, copy)?;
+    let count = count_indexes(db);
+    if count == 0 {
+        return Ok(0);
+    }
+    let Some(state) = store::facts(&shown(db), store::Use::Write) else {
+        return Err(brerror::database(b"the database can't be read as a whole"));
+    };
+    let mut whole = sqlwrite::db_from_state(&state);
+    if !sqlwrite::db_save_path(&mut whole, db) {
+        return Err(brerror::database(b"the database can't be written, or another process has it open"));
+    }
+    Ok(count)
+}

@@ -1,0 +1,665 @@
+//! S58.5: how `doctor --repair` and a live `doctor undo` change files (`doctor_subsystems/{run_dir,mutate}.rs`). Each run has a
+//! folder in `.doctor/runs`. A file is copied there before its first change, and each change gets a line in the run's
+//! `actions.jsonl`, by which `doctor undo` takes it back.
+
+use crate::brerror::{self, BrError};
+use crate::store::Value;
+use crate::write;
+use beads_rattle::answer::push_quoted;
+use std::env;
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{self, Write as _};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The folder of one run, and what its changes are written down with.
+#[derive(Drop)]
+pub(crate) struct Session {
+    pub(crate) run_id: String,
+    /// `.doctor/runs/RUN_ID`.
+    pub(crate) run_dir: PathBuf,
+    pub(crate) repo_root: PathBuf,
+    /// Then changes are only named, on stderr. The run has its folder all the same.
+    pub(crate) dry_run: bool,
+    /// Where the run may write.
+    pub(crate) scopes: Vec<PathBuf>,
+    /// `actions.jsonl`.
+    actions: File,
+    /// Which repair the next change is for.
+    pub(crate) fixer: String,
+    /// The times in the lines count from here.
+    begun: u128,
+}
+
+/// A change of one file.
+#[derive(Clone, Copy)]
+pub(crate) enum Change<'a> {
+    /// The whole content, and the mode if it isn't 0644.
+    Write(&'a [u8], Option<u32>),
+    Append(&'a [u8]),
+    Rename(&'a Path),
+    Mode(u32),
+}
+
+/// A file before a repair that changes it in its own way.
+#[derive(Drop)]
+struct Before {
+    path: PathBuf,
+    /// Where its copy is, if it isn't at the usual place in `backups/`.
+    copied_to: Option<String>,
+    hash: String,
+    was_there: bool,
+}
+
+/// The files of such a repair, between `legacy_begun` and `legacy_done`.
+#[derive(Drop)]
+pub(crate) struct Legacy {
+    files: Vec<Before>,
+    started: u128,
+}
+
+/// Rows of the database as they were before a repair.
+#[derive(Drop)]
+pub(crate) struct Rows<'a> {
+    pub(crate) table: &'a str,
+    /// The condition by which they were chosen, as SQL. All rows of the table without one.
+    pub(crate) predicate: Option<&'a str>,
+    pub(crate) columns: Vec<String>,
+    pub(crate) rows: Vec<Vec<Value>>,
+}
+
+#[unconfined]
+#[partial]
+fn nanos_now() -> u128 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(since) => since.as_nanos(),
+        Err(_) => 0,
+    }
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn io_err(err: &io::Error) -> BrError {
+    brerror::io_error(err.to_string().as_bytes())
+}
+
+#[unconfined]
+#[partial]
+fn shown(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+#[unconfined]
+#[partial]
+fn quoted(text: &str) -> String {
+    let mut out = Vec::new();
+    push_quoted(&mut out, text.as_bytes());
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn hash_of(bytes: &[u8]) -> String {
+    format!("sha256:{}", String::from_utf8_lossy(&write::sha256(bytes)))
+}
+
+/// Has the names of FOLDER on the disk. Some file systems can't, and lose none.
+#[unconfined]
+#[partial]
+fn settle(folder: &Path) {
+    if let Ok(folder) = File::open(folder) {
+        let _ = folder.sync_all();
+    }
+}
+
+#[unconfined]
+#[partial]
+fn folder_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+/// Puts a file with BYTES at PATH in one step: what is there is the old one or the new one, whole. A new file gets MODE, or 0600
+/// without one, as Rust's `tempfile` makes it.
+#[unconfined]
+#[partial]
+fn put(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
+    let folder = folder_of(path);
+    let seed = format!("{}-{}", nanos_now(), std::process::id());
+    let letters = write::sha256(seed.as_bytes());
+    let name = format!(".tmp{}", String::from_utf8_lossy(letters.get(..6).unwrap_or(b"000000")));
+    let temporary = folder.join(name);
+    let mut file = match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary) {
+        Ok(file) => file,
+        Err(err) => {
+            let place = brerror::debug_quote(temporary.as_os_str().as_bytes());
+            return Err(io::Error::new(err.kind(), format!("{err} at path {}", String::from_utf8_lossy(&place))));
+        }
+    };
+    let mut done = file.write_all(bytes).and_then(|()| file.sync_data());
+    if let Some(mode) = mode {
+        done = done.and_then(|()| file.set_permissions(Permissions::from_mode(mode)));
+    }
+    drop(file);
+    let done = done.and_then(|()| fs::rename(&temporary, path));
+    if done.is_err() {
+        let _ = fs::remove_file(&temporary);
+    } else {
+        settle(folder);
+    }
+    done
+}
+
+/// PATH without links, also where it isn't there: then its nearest folder that is, and the rest as given.
+#[unconfined]
+#[partial]
+pub(crate) fn canonical(path: &Path) -> io::Result<PathBuf> {
+    if path.exists() {
+        return fs::canonicalize(path);
+    }
+    let mut above = path.parent();
+    while let Some(folder) = above {
+        if folder.as_os_str().is_empty() {
+            break;
+        }
+        if folder.exists() {
+            let rest = path.strip_prefix(folder).unwrap_or(path);
+            return Ok(fs::canonicalize(folder)?.join(rest));
+        }
+        above = folder.parent();
+    }
+    Ok(fs::canonicalize(".")?.join(path))
+}
+
+/// `BR_DOCTOR_RUNS_DIR/runs`, or `.doctor/runs` in the project.
+#[unconfined]
+#[partial]
+pub(crate) fn runs_root(repo_root: &Path) -> PathBuf {
+    match env::var_os("BR_DOCTOR_RUNS_DIR") {
+        Some(dir) => PathBuf::from(dir).join("runs"),
+        None => repo_root.join(".doctor").join("runs"),
+    }
+}
+
+/// Has the project's `.gitignore` name `.doctor/`, unless its owner may not write it.
+#[unconfined]
+#[partial]
+fn ignore_runs(repo_root: &Path) -> io::Result<()> {
+    let path = repo_root.join(".gitignore");
+    let mut text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err),
+    };
+    for line in text.lines() {
+        if matches!(line.trim(), ".doctor/" | ".doctor" | "/.doctor/") {
+            return Ok(());
+        }
+    }
+    if let Ok(info) = fs::symlink_metadata(&path) {
+        if info.file_type().is_file() && info.mode() & 0o200 == 0 {
+            return Ok(());
+        }
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str("# br doctor per-run artifacts\n.doctor/\n");
+    put(&path, text.as_bytes(), None)
+}
+
+/// `20261227T010203Z__1a2b3c`: when the run began, and something that no other run has.
+#[unconfined]
+#[partial]
+fn new_run_id(repo_root: &Path, at: write::Moment) -> String {
+    let mut when = String::new();
+    if let Some(clock) = write::clock_of(at) {
+        for one in clock.shown.iter().take(19) {
+            if !matches!(one, b'-' | b':') {
+                when.push(char::from(*one));
+            }
+        }
+        when.push('Z');
+    }
+    let nanos = (at.seconds as i64).wrapping_mul(1_000_000_000).wrapping_add(i64::from(at.nanos));
+    let mut seed = repo_root.as_os_str().as_bytes().to_vec();
+    seed.extend_from_slice(when.as_bytes());
+    seed.extend_from_slice(&nanos.to_le_bytes());
+    seed.extend_from_slice(&std::process::id().to_le_bytes());
+    seed.extend_from_slice(&0u64.to_le_bytes());
+    let letters = write::sha256(&seed);
+    format!("{when}__{}", String::from_utf8_lossy(letters.get(..6).unwrap_or(b"000000")))
+}
+
+/// Points `.doctor/latest` to the run, by a link relative to its folder.
+#[unconfined]
+#[partial]
+fn point_latest(runs: &Path, run_dir: &Path) -> io::Result<()> {
+    let above = runs.parent().unwrap_or(runs);
+    let latest = above.join("latest");
+    let temporary = above.join(format!(".latest.doctor-tmp.{}.{}", std::process::id(), nanos_now()));
+    symlink(run_dir.strip_prefix(above).unwrap_or(run_dir), &temporary)?;
+    fs::rename(&temporary, &latest)?;
+    settle(above);
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn appended(path: &Path) -> io::Result<File> {
+    OpenOptions::new().create(true).append(true).open(path)
+}
+
+/// The folder of a new run and its `actions.jsonl`, opened.
+#[unconfined]
+#[partial]
+fn new_run(repo_root: &Path, at: write::Moment) -> io::Result<(String, PathBuf, File)> {
+    if env::var_os("BR_DOCTOR_RUNS_DIR").is_none() {
+        ignore_runs(repo_root)?;
+    }
+    let runs = runs_root(repo_root);
+    fs::create_dir_all(&runs)?;
+    let run_id = new_run_id(repo_root, at);
+    let run_dir = runs.join(&run_id);
+    fs::create_dir_all(run_dir.join("backups"))?;
+    let actions = appended(&run_dir.join("actions.jsonl"))?;
+    appended(&run_dir.join("report.json"))?;
+    point_latest(&runs, &run_dir)?;
+    Ok((run_id, run_dir, actions))
+}
+
+/// Begins a run that may write in the tracker's folder and in `.doctor`. The caller adds to `scopes` what else it may change.
+#[unconfined]
+#[partial]
+pub(crate) fn begin(repo_root: &Path, at: write::Moment, dry_run: bool) -> Result<Session, BrError> {
+    let (run_id, run_dir, actions) = new_run(repo_root, at).map_err(|err| io_err(&err))?;
+    Ok(Session {
+        run_id,
+        run_dir,
+        repo_root: repo_root.to_path_buf(),
+        dry_run,
+        scopes: vec![repo_root.join(".beads"), repo_root.join(".doctor")],
+        actions,
+        fixer: "doctor".to_string(),
+        begun: nanos_now(),
+    })
+}
+
+#[unconfined]
+#[partial]
+fn check_scope(session: &Session, path: &Path) -> Result<(), BrError> {
+    let place = canonical(path).map_err(|err| io_err(&err))?;
+    for scope in &session.scopes {
+        if place.starts_with(canonical(scope).unwrap_or_else(|_| scope.clone())) {
+            return Ok(());
+        }
+    }
+    let said = format!("doctor: path {} is outside write_scopes (refused for safety)", path.display());
+    Err(brerror::internal(said.as_bytes()))
+}
+
+#[unconfined]
+#[partial]
+fn read_if_there(path: &Path) -> Result<Option<Vec<u8>>, BrError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(io_err(&err)),
+    }
+}
+
+/// PATH as the lines name it: from the project's folder on, where it is in it.
+#[unconfined]
+#[partial]
+fn named<'a>(session: &Session, path: &'a Path) -> &'a Path {
+    path.strip_prefix(&session.repo_root).unwrap_or(path)
+}
+
+/// Where the copy of PATH goes: its usual place in `backups/`, or, if an earlier change has that, one of its own, and its name.
+#[unconfined]
+#[partial]
+fn copy_place(session: &Session, path: &Path) -> (PathBuf, Option<String>) {
+    let name = named(session, path);
+    let backups = session.run_dir.join("backups");
+    let usual = backups.join(name);
+    if !usual.exists() {
+        return (usual, None);
+    }
+    let stamp = nanos_now();
+    let mut number = 0u32;
+    loop {
+        let own = Path::new(".versions").join(format!("{stamp}-{number}")).join(name);
+        let place = backups.join(&own);
+        if !place.exists() {
+            return (place, Some(shown(&own)));
+        }
+        number = number.saturating_add(1);
+    }
+}
+
+/// Copies BYTES, which PATH has, to PLACE with the mode of PATH, and sees that PATH still has them.
+#[unconfined]
+#[partial]
+fn copy_to(path: &Path, place: &Path, bytes: &[u8]) -> io::Result<()> {
+    fs::create_dir_all(folder_of(place))?;
+    fs::write(place, bytes)?;
+    fs::set_permissions(place, Permissions::from_mode(fs::metadata(path)?.permissions().mode()))?;
+    if fs::read(path)? != bytes || fs::read(place)? != bytes {
+        return Err(io::Error::other("doctor: backup verify failed (cmp-strict)"));
+    }
+    Ok(())
+}
+
+/// Adds a line to `actions.jsonl`. REST is what comes after the repair's name.
+#[unconfined]
+#[partial]
+fn note(session: &mut Session, path: &Path, op: &str, hashes: (&str, &str), times: (u128, u128), rest: &str) -> Result<(), BrError> {
+    let line = format!(
+        "{{\"path\":{},\"op\":\"{op}\",\"before_hash\":\"{}\",\"after_hash\":\"{}\",\"started_at_ns\":{},\"finished_at_ns\":{},\
+         \"run_id\":{},\"fixer_id\":{}{rest}}}\n",
+        quoted(&shown(named(session, path))),
+        hashes.0,
+        hashes.1,
+        times.0,
+        times.1,
+        quoted(&session.run_id),
+        quoted(&session.fixer),
+    );
+    session.actions.write_all(line.as_bytes()).and_then(|()| session.actions.sync_data()).map_err(|err| io_err(&err))
+}
+
+#[unconfined]
+#[partial]
+fn since(session: &Session) -> u128 {
+    nanos_now().saturating_sub(session.begun)
+}
+
+#[unconfined]
+#[partial]
+fn say_planned(path: &Path, op: &str) {
+    let _ = io::stderr().write_all(format!("[dry-run] would mutate {}: {op}\n", path.display()).as_bytes());
+}
+
+#[unconfined]
+#[partial]
+fn hash_now(path: &Path) -> Result<String, BrError> {
+    Ok(hash_of(&read_if_there(path)?.unwrap_or_default()))
+}
+
+/// Changes the file at PATH, after its copy is in the run's folder. In a dry run only says so.
+#[unconfined]
+#[partial]
+pub(crate) fn mutate(session: &mut Session, path: &Path, change: Change) -> Result<(), BrError> {
+    let bytes = read_if_there(path)?;
+    let before = hash_of(bytes.as_deref().unwrap_or(b""));
+    check_scope(session, path)?;
+    let op = match change {
+        Change::Write(..) => "write_file",
+        Change::Append(_) => "append_file",
+        Change::Rename(to) => {
+            check_scope(session, to)?;
+            "rename"
+        }
+        Change::Mode(_) => "chmod",
+    };
+    if session.dry_run {
+        say_planned(path, op);
+        return Ok(());
+    }
+    let (place, copied_to) = copy_place(session, path);
+    let mut mode = None;
+    if let Some(bytes) = &bytes {
+        mode = fs::metadata(path).ok().map(|info| info.permissions().mode());
+        copy_to(path, &place, bytes).map_err(|err| io_err(&err))?;
+    }
+    let started = since(session);
+    changed(path, change, bytes.as_deref().unwrap_or(b""), mode).map_err(|err| io_err(&err))?;
+    let after = hash_now(path)?;
+    let mut rest = String::new();
+    if let Some(copied_to) = &copied_to {
+        rest.push_str(&format!(",\"backup_path\":{}", quoted(copied_to)));
+    }
+    rest.push_str(",\"ok\":true");
+    if let Change::Rename(to) = change {
+        rest.push_str(&format!(",\"rename_to\":{}", quoted(&shown(to))));
+    }
+    let finished = since(session);
+    note(session, path, op, (&before, &after), (started, finished), &rest)
+}
+
+/// Does CHANGE to PATH, which had BYTES and MODE.
+#[unconfined]
+#[partial]
+fn changed(path: &Path, change: Change, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
+    let folder = folder_of(path);
+    fs::create_dir_all(folder)?;
+    match change {
+        Change::Write(content, wanted) => put(path, content, Some(wanted.unwrap_or(0o644))),
+        Change::Append(content) => {
+            let mut whole = bytes.to_vec();
+            whole.extend_from_slice(content);
+            put(path, &whole, Some(mode.unwrap_or(0o644)))
+        }
+        Change::Rename(to) => {
+            fs::create_dir_all(folder_of(to))?;
+            fs::rename(path, to)?;
+            settle(folder);
+            settle(folder_of(to));
+            Ok(())
+        }
+        Change::Mode(wanted) => fs::set_permissions(path, Permissions::from_mode(wanted)),
+    }
+}
+
+/// Copies the files at PATHS before a repair that changes them in its own way (`record_legacy_op`). `None` in a dry run, where the
+/// repair isn't to be done: then this has named them.
+#[unconfined]
+#[partial]
+pub(crate) fn legacy_begun(session: &Session, paths: &[PathBuf]) -> Result<Option<Legacy>, BrError> {
+    let mut files: Vec<Before> = Vec::new();
+    let mut copies: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    for path in paths {
+        check_scope(session, path)?;
+        let bytes = read_if_there(path)?;
+        let (place, copied_to) = copy_place(session, path);
+        files.push(Before {
+            path: path.clone(),
+            copied_to,
+            hash: hash_of(bytes.as_deref().unwrap_or(b"")),
+            was_there: bytes.is_some(),
+        });
+        copies.push((place, bytes.unwrap_or_default()));
+    }
+    let started = since(session);
+    if session.dry_run {
+        for file in &files {
+            say_planned(&file.path, "legacy_op");
+        }
+        return Ok(None);
+    }
+    for (file, (place, bytes)) in files.iter().zip(copies.iter()) {
+        if file.was_there {
+            copy_to(&file.path, place, bytes).map_err(|err| io_err(&err))?;
+        }
+    }
+    Ok(Some(Legacy { files, started }))
+}
+
+/// Writes down what a repair by FIXER did to the files of LEGACY, also if it failed with ERR.
+#[unconfined]
+#[partial]
+pub(crate) fn legacy_done(session: &mut Session, fixer: &str, legacy: &Legacy, err: Option<&BrError>) -> Result<(), BrError> {
+    let finished = since(session);
+    let before = session.fixer.clone();
+    session.fixer = fixer.to_string();
+    for file in &legacy.files {
+        let after = hash_now(&file.path)?;
+        let mut rest = String::new();
+        if let Some(copied_to) = &file.copied_to {
+            rest.push_str(&format!(",\"backup_path\":{}", quoted(copied_to)));
+        }
+        match err {
+            None => rest.push_str(",\"ok\":true"),
+            Some(err) => rest.push_str(&format!(",\"ok\":false,\"error\":{}", quoted(&String::from_utf8_lossy(&err.message)))),
+        }
+        if !file.was_there {
+            rest.push_str(",\"existed_before\":false");
+        }
+        note(session, &file.path, "legacy_op", (&file.hash, &after), (legacy.started, finished), &rest)?;
+    }
+    session.fixer = before;
+    Ok(())
+}
+
+/// A repair of rows in the database, between `db_begun` and `db_done`.
+#[derive(Drop)]
+pub(crate) struct DbChange {
+    before: String,
+    started: u128,
+    tables: String,
+    predicate: Option<String>,
+    copies: Vec<PathBuf>,
+    hashes: Vec<String>,
+}
+
+#[unconfined]
+#[partial]
+fn json_of(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Number(number) => format!("{number}"),
+        Value::Below(number) => format!("-{number}"),
+        Value::Text(text) => quoted(&String::from_utf8_lossy(text)),
+        Value::Other(7, bytes) => {
+            let mut bits = 0u64;
+            for one in bytes {
+                bits = (bits << 8) | u64::from(*one);
+            }
+            let real = f64::from_bits(bits);
+            if real.is_finite() { format!("{real:?}") } else { "null".to_string() }
+        }
+        Value::Other(_, bytes) => {
+            let mut hex = String::new();
+            for one in bytes {
+                hex.push_str(&format!("{one:02x}"));
+            }
+            format!("{{\"$blob_hex\":\"{hex}\"}}")
+        }
+    }
+}
+
+/// The copy of ROWS as `br` writes it (`br.doctor.db_snapshot.v1`).
+#[unconfined]
+#[partial]
+fn copy_of(rows: &Rows) -> Vec<u8> {
+    let mut columns = String::new();
+    for name in &rows.columns {
+        if !columns.is_empty() {
+            columns.push(',');
+        }
+        columns.push_str(&quoted(name));
+    }
+    let mut all = String::new();
+    for row in &rows.rows {
+        if !all.is_empty() {
+            all.push(',');
+        }
+        let mut one = String::new();
+        for (name, value) in rows.columns.iter().zip(row.iter()) {
+            if !one.is_empty() {
+                one.push(',');
+            }
+            one.push_str(&format!("{}:{}", quoted(name), json_of(value)));
+        }
+        all.push_str(&format!("{{{one}}}"));
+    }
+    let predicate = match rows.predicate {
+        Some(predicate) => quoted(predicate),
+        None => "null".to_string(),
+    };
+    let text = format!(
+        "{{\"schema_version\":\"br.doctor.db_snapshot.v1\",\"table\":{},\"predicate\":{predicate},\"columns\":[{columns}],\"rows\":[{all}]}}",
+        quoted(rows.table)
+    );
+    brerror::pretty(text.as_bytes())
+}
+
+/// Copies ROWS before a repair changes them in the database at PATH. `None` in a dry run.
+#[unconfined]
+#[partial]
+pub(crate) fn db_begun(session: &Session, path: &Path, rows: &[Rows]) -> Result<Option<DbChange>, BrError> {
+    let before = hash_now(path)?;
+    check_scope(session, path)?;
+    let started = since(session);
+    if session.dry_run {
+        say_planned(path, "db_exec");
+        return Ok(None);
+    }
+    let folder = session.run_dir.join("backups").join("db");
+    fs::create_dir_all(&folder).map_err(|err| io_err(&err))?;
+    let mut change = DbChange { before, started, tables: String::new(), predicate: None, copies: Vec::new(), hashes: Vec::new() };
+    for one in rows {
+        let letters = write::sha256(one.predicate.unwrap_or("").trim().as_bytes());
+        let name = format!("{}__{}__{:020}", one.table, String::from_utf8_lossy(letters.get(..8).unwrap_or(b"")), nanos_now());
+        let body = copy_of(one);
+        let mut number = 0u32;
+        loop {
+            let place = folder.join(if number == 0 { format!("{name}.json") } else { format!("{name}__{number:03}.json") });
+            match OpenOptions::new().write(true).create_new(true).open(&place) {
+                Ok(mut file) => {
+                    file.write_all(&body).and_then(|()| file.sync_data()).map_err(|err| io_err(&err))?;
+                    change.copies.push(place);
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists && number < 999 => number = number.saturating_add(1),
+                Err(err) => return Err(io_err(&err)),
+            }
+        }
+        change.hashes.push(hash_of(&body));
+        if !change.tables.is_empty() {
+            change.tables.push(',');
+        }
+        change.tables.push_str(one.table);
+        change.predicate = one.predicate.map(str::to_string);
+    }
+    Ok(Some(change))
+}
+
+/// Writes down that the repair was done, or, if it wasn't, takes the copies away, which no line names.
+#[unconfined]
+#[partial]
+pub(crate) fn db_done(session: &mut Session, path: &Path, change: &DbChange, is_done: bool) -> Result<(), BrError> {
+    if !is_done {
+        for copy in &change.copies {
+            let _ = fs::remove_file(copy);
+        }
+        return Ok(());
+    }
+    let after = hash_now(path)?;
+    let mut rest = String::from(",\"ok\":true");
+    if !change.tables.is_empty() {
+        rest.push_str(&format!(",\"affected_tables\":{}", quoted(&change.tables)));
+    }
+    if let Some(predicate) = &change.predicate {
+        rest.push_str(&format!(",\"affected_predicate\":{}", quoted(predicate)));
+    }
+    let mut copies = String::new();
+    let mut hashes = String::new();
+    for (copy, hash) in change.copies.iter().zip(change.hashes.iter()) {
+        if !copies.is_empty() {
+            copies.push(',');
+            hashes.push(',');
+        }
+        copies.push_str(&quoted(&shown(named(session, copy))));
+        hashes.push_str(&quoted(hash));
+    }
+    if !copies.is_empty() {
+        rest.push_str(&format!(",\"db_snapshots\":[{copies}],\"db_snapshot_sha256\":[{hashes}]"));
+    }
+    let finished = since(session);
+    note(session, path, "db_exec", (&change.before, &after), (change.started, finished), &rest)
+}

@@ -183,6 +183,159 @@ const RECORD: &[u8] = b"FSQLNS01\x01\x01";
 
 const RECORD_SIZE: usize = 40;
 
+/// The size of an entry in the history of transitions that may follow the record, and where its checksum stands.
+const ENTRY_SIZE: usize = 88;
+const SUM_AT: usize = 80;
+
+/// The checksum of an entry (`transition_checksum`): FNV-1a.
+#[unconfined]
+#[partial]
+fn sum_of(bytes: &[u8]) -> u64 {
+    let mut sum = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        sum = (sum ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    sum
+}
+
+#[unconfined]
+#[partial]
+fn is_blank(bytes: Option<&[u8]>) -> bool {
+    bytes.is_some_and(|bytes| bytes.iter().all(|byte| *byte == 0))
+}
+
+/// The file's identity at the start of BYTES: its kind, a device and an inode, and eight zeros (`from_namespace_bytes`).
+#[unconfined]
+#[partial]
+fn identity_at(bytes: Option<&[u8]>) -> Option<&[u8]> {
+    let found = bytes?.get(..25)?;
+    let is_known = matches!(found.first(), Some(1 | 4)) && is_blank(found.get(17..));
+    if is_known { Some(found) } else { None }
+}
+
+/// The identity that the engine's record at the start of `-fsqlite-ns-use` ends with (`read_namespace_record_state`): the first
+/// one, or that of the last transition. `None` where the engine takes the file for damaged, or a transition isn't finished.
+#[unconfined]
+#[partial]
+fn identity_in(record: &[u8]) -> Option<&[u8]> {
+    if !record.starts_with(b"FSQLNS01\x01") || !is_blank(record.get(34..RECORD_SIZE)) {
+        return None;
+    }
+    let mut now = identity_at(record.get(9..))?;
+    let mut last = 0u64;
+    let mut begun: Option<u64> = None;
+    for entry in record.get(RECORD_SIZE..)?.chunks(ENTRY_SIZE) {
+        let sum = entry.get(SUM_AT..ENTRY_SIZE)?;
+        if sum != sum_of(entry.get(..SUM_AT)?).to_be_bytes().as_slice() || !is_blank(entry.get(9..16)) {
+            return None;
+        }
+        let mut number = 0u64;
+        for byte in entry.get(16..24)? {
+            number = (number << 8) | u64::from(*byte);
+        }
+        let named = identity_at(entry.get(24..))?;
+        if named != now {
+            return None;
+        }
+        if entry.starts_with(b"FSQLNT01\x01") {
+            let next = identity_at(entry.get(49..))?;
+            if begun != Some(number) || next == now || !is_blank(entry.get(74..SUM_AT)) {
+                return None;
+            }
+            (now, last, begun) = (next, number, None);
+        } else if !is_blank(entry.get(49..SUM_AT)) {
+            return None;
+        } else if entry.starts_with(b"FSQLNP01\x01") {
+            if begun.is_some() || last.checked_add(1) != Some(number) {
+                return None;
+            }
+            begun = Some(number);
+        } else if entry.starts_with(b"FSQLNF01\x01") && begun == Some(number) {
+            (last, begun) = (number, None);
+        } else {
+            return None;
+        }
+    }
+    if begun.is_none() { Some(now) } else { None }
+}
+
+/// Whether the engine's record beside DB names the file that is there. `Ok(None)` without the two files, and an error in `br`'s
+/// words where that can't be told (`inspect_namespace_identity`). It changes nothing.
+#[unconfined]
+#[partial]
+pub(crate) fn is_named(db: &Path) -> Result<Option<bool>, String> {
+    let ends = ["-fsqlite-ns-gate", "-fsqlite-ns-use"];
+    let shut = |path: &Path| format!("Database error: unable to open database file: '{}'", path.display());
+    let unread = |error: io::Error| format!("I/O error: {error}");
+    let mut found = 0usize;
+    for end in ends {
+        match fs::symlink_metadata(sidecar_path(db, end)) {
+            Ok(_) => found = found.saturating_add(1),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(unread(error)),
+        }
+    }
+    if found == 0 {
+        return Ok(None);
+    }
+    if found != ends.len() {
+        return Err("Configuration error: Namespace sidecar pair is incomplete; identity cannot be established".to_string());
+    }
+    if ends.iter().any(|end| fs::metadata(sidecar_path(db, end)).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)) {
+        return Err("Configuration error: Namespace record has no established identity".to_string());
+    }
+    let mut record = Vec::new();
+    for end in ends {
+        let path = sidecar_path(db, end);
+        if !crate::store::is_guard_safe(&path, db) {
+            return Err(shut(&path));
+        }
+        record = fs::read(&path).map_err(|_| shut(&path))?;
+    }
+    let named = identity_in(&record).ok_or_else(|| shut(db))?;
+    let meta = fs::symlink_metadata(db).map_err(unread)?;
+    if !meta.is_file() {
+        return Err("Configuration error: Database pathname is not a regular, non-symlink file".to_string());
+    }
+    File::open(db).map_err(unread)?;
+    Ok(Some(named == own_record(&meta).get(9..34).unwrap_or(&[])))
+}
+
+/// The file that the engine names where it can't open the database at DB for one of the two files that guard it: a guard that isn't
+/// this user's own, or the database if the record has a damaged history (`begin_attempt`).
+#[unconfined]
+#[partial]
+pub(crate) fn guard_fault(db: &Path) -> Option<PathBuf> {
+    for end in ["-fsqlite-ns-gate", "-fsqlite-ns-use"] {
+        let path = sidecar_path(db, end);
+        if fs::symlink_metadata(&path).is_ok() && !crate::store::is_guard_safe(&path, db) {
+            return Some(path);
+        }
+    }
+    let record = fs::read(sidecar_path(db, "-fsqlite-ns-use")).ok()?;
+    if RECORD_SIZE < record.len() && identity_in(&record).is_none() { Some(db.to_path_buf()) } else { None }
+}
+
+/// The engine's record of the file that META is about.
+#[unconfined]
+#[partial]
+fn own_record(meta: &fs::Metadata) -> Vec<u8> {
+    let mut record = RECORD.to_vec();
+    record.extend_from_slice(&meta.dev().to_be_bytes());
+    record.extend_from_slice(&meta.ino().to_be_bytes());
+    record.resize(RECORD_SIZE, 0);
+    record
+}
+
+/// Has the record beside DB name the file that is there, as the engine does when a repair opens the database. It waits for nobody.
+#[unconfined]
+#[partial]
+pub(crate) fn name_again(db: &Path) {
+    if let Some(held) = namespace(db, 0) {
+        name_file(db, &held);
+    }
+}
+
 /// Takes both locks alone, as the engine does before it writes who the database is (`begin_attempt`, `fsqlite-vfs/src/namespace.rs`).
 /// `None` where somebody has had the database open for WAIT milliseconds. A file that isn't there nobody has.
 #[unconfined]
@@ -208,8 +361,8 @@ pub(crate) fn namespace(db: &Path, wait: u64) -> Option<Namespace> {
 
 /// Writes the device and the inode of the file that is now at DB into the engine's record, as the engine does where it finds another
 /// one there (`replace_quiescent_identity_record`). Without it `br doctor` takes the database for a foreign one until `br` opens it
-/// for a write. The record changes in one write, so no other process and no kill finds half of it. One that has grown a history of
-/// transitions stays: the engine sees to it when it opens the database.
+/// for a write. The record changes in one write, so no other process and no kill finds half of it. A damaged one is replaced too,
+/// but not one that has grown a history of transitions: the engine sees to that when it opens the database.
 #[unconfined]
 #[partial]
 pub(crate) fn name_file(db: &Path, _held: &Namespace) {
@@ -217,13 +370,10 @@ pub(crate) fn name_file(db: &Path, _held: &Namespace) {
     let (Ok(was), Ok(meta)) = (fs::read(&path), fs::symlink_metadata(db)) else {
         return;
     };
-    if was.len() != RECORD_SIZE || !was.starts_with(RECORD) || crate::store::is_no_file_path(&path) {
+    if RECORD_SIZE < was.len() || crate::store::is_no_file_path(&path) {
         return;
     }
-    let mut record = RECORD.to_vec();
-    record.extend_from_slice(&meta.dev().to_be_bytes());
-    record.extend_from_slice(&meta.ino().to_be_bytes());
-    record.resize(RECORD_SIZE, 0);
+    let record = own_record(&meta);
     if is_same(&was, &record) {
         return;
     }

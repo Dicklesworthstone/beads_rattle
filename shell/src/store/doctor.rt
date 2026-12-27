@@ -1,10 +1,11 @@
 //! Read-only SQLite + WAL inspection for `br doctor` and `br doctor migrate-schema plan` (S43).
 
+use super::integrity::{columns_of, entries_of, faults};
 use super::{
-    INDEXES, OWN, OWN_ROWS, Pages, Row, Table, Value, byte, four, frames, free_list, has_column,
-    header_of, is_index_of, is_known_row, less, page, page_size, pages, push_eight,
-    push_sized, rows_of, two, varint,
+    OWN, OWN_ROWS, Pages, Value, byte, four, frames, frames_alone, free_list, has_column, header_of, is_known_row, journal_fault, page, page_size,
+    pages, push_eight, push_sized, record, tree_fault, varint,
 };
+use crate::damaged_rest::reload_schema_diag;
 use beads_rattle::doctordb::{TableWitness, ddl_token_fingerprint};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -39,6 +40,8 @@ pub struct SchemaEntry {
 pub struct FullTable {
     pub name: Vec<u8>,
     pub rows: Vec<FullRow>,
+    /// What the engine says to a query that reads the table, if its pages are damaged. It has no rows here then.
+    pub fault: Option<String>,
 }
 
 #[derive(Drop)]
@@ -46,10 +49,56 @@ pub struct DoctorDb {
     pub header_user_version: u32,
     pub effective_user_version: u32,
     pub schema_cookie: u32,
+    /// That it is of schema 19 with all that `br` makes there, and nothing of somebody else's that `br` takes for a fault: no trigger, and
+    /// no other index of its own tables (`runtime_schema_compatible`).
     pub is_canonical_v19: bool,
-    pub integrity_clean: bool,
     pub schema_rows: Vec<SchemaEntry>,
     pub tables: Vec<FullTable>,
+    /// Why the engine doesn't open it.
+    pub fault: Option<String>,
+    /// Its pages, but for a file of 0 bytes, and how many bytes the file has.
+    pages: Option<Pages>,
+    bytes: usize,
+}
+
+impl DoctorDb {
+    /// Whether `br` takes its schema for the current one, by nothing but its number (`open_current_read_only`).
+    pub fn is_current(&self) -> bool {
+        self.effective_user_version == 19
+    }
+
+    /// What `PRAGMA integrity_check` says of it: nothing if all is well.
+    #[unconfined]
+    #[partial]
+    pub fn faults(&self) -> Vec<String> {
+        match &self.pages {
+            Some(pages) => faults(pages, self.bytes),
+            None => Vec::new(),
+        }
+    }
+
+    /// The root of the table NAME and those of its indexes, in the engine's order.
+    #[unconfined]
+    #[partial]
+    pub fn roots_of(&self, name: &str) -> Vec<usize> {
+        let mut roots: Vec<usize> = Vec::new();
+        if let Some(Ok(tables)) = self.pages.as_ref().and_then(reload_schema_diag) {
+            for table in tables.iter().filter(|table| table.name == name) {
+                roots.push(usize::try_from(table.root_page).unwrap_or(0));
+                for (_, root) in table.indexes.iter() {
+                    roots.push(usize::try_from(*root).unwrap_or(0));
+                }
+            }
+        }
+        roots
+    }
+
+    /// Whether the engine can open the tree at this page: it can't where the page is missing or begins with a 0.
+    #[unconfined]
+    #[partial]
+    pub fn can_open(&self, root: usize) -> bool {
+        self.pages.as_ref().and_then(|pages| page(pages, root)).is_some_and(|place| byte(place, 0) != 0)
+    }
 }
 
 #[derive(Drop)]
@@ -59,63 +108,6 @@ pub struct LogicalWitnessData {
     pub schema_sha256: Vec<u8>,
     pub contents_sha256: Vec<u8>,
     pub tables: Vec<TableWitness>,
-}
-
-#[unconfined]
-#[partial]
-fn payload_marking(
-    pages: &Pages,
-    place: &[u8],
-    at: usize,
-    total: usize,
-    is_index: bool,
-    used: &mut Vec<bool>,
-) -> Option<Vec<u8>> {
-    let usable = pages.usable;
-    let most = if is_index {
-        less(less(usable, 12)?.saturating_mul(64) / 255, 23)?
-    } else {
-        less(usable, 35)?
-    };
-    let room = less(usable, 4)?;
-    if room == 0 {
-        return None;
-    }
-    let local = if total <= most {
-        total
-    } else {
-        let least = less(less(usable, 12)?.saturating_mul(32) / 255, 23)?;
-        let more = least.saturating_add(less(total, least)? % room);
-        if more <= most { more } else { least }
-    };
-    let end = at.saturating_add(local);
-    if end > usable {
-        return None;
-    }
-    let mut out = place.get(at..end)?.to_vec();
-    if local < total {
-        let mut next = four(place, end)? as usize;
-        let mut seen = 0usize;
-        while out.len() < total {
-            seen = seen.saturating_add(1);
-            if next == 0 || seen > pages.count {
-                return None;
-            }
-            let slot = used.get_mut(next)?;
-            if *slot {
-                return None;
-            }
-            *slot = true;
-            let over = page(pages, next)?;
-            next = four(over, 0)? as usize;
-            let take = usable.min(less(total, out.len())?.saturating_add(4));
-            out.extend_from_slice(over.get(4..take)?);
-        }
-        if next != 0 {
-            return None;
-        }
-    }
-    Some(out)
 }
 
 #[unconfined]
@@ -181,123 +173,15 @@ fn record_full(data: &[u8]) -> Option<Vec<RawVal>> {
     if at != data.len() { None } else { Some(values) }
 }
 
+/// The rows of the tree at the page ROOT, with their numbers. `None` if one of them or a page is damaged.
 #[unconfined]
 #[partial]
-fn read_tree_full(pages: &Pages, root: usize, is_index: bool, used: &mut Vec<bool>) -> Option<Vec<FullRow>> {
-    let (leaf, inner): (u8, u8) = if is_index { (0x0a, 0x02) } else { (0x0d, 0x05) };
-    let mut out: Vec<FullRow> = Vec::new();
-    let mut least = 0u64;
-    let mut stack: Vec<(usize, usize)> = Vec::new();
-    stack.push((root, 0));
-    loop {
-        let Some((number, child)) = stack.pop() else {
-            break;
-        };
-        let place = page(pages, number)?;
-        let head: usize = if number == 1 { 100 } else { 0 };
-        let kind = byte(place, head);
-        let start = if kind == leaf {
-            head.saturating_add(8)
-        } else if kind == inner {
-            head.saturating_add(12)
-        } else {
-            return None;
-        };
-        let cells = two(place, head.saturating_add(3))?;
-        if child == 0 {
-            let slot = used.get_mut(number)?;
-            if *slot {
-                return None;
-            }
-            *slot = true;
-            let begin = match two(place, head.saturating_add(5))? {
-                0 => 65536,
-                b => b,
-            };
-            if begin < start.saturating_add(cells.saturating_mul(2)) || begin > pages.usable {
-                return None;
-            }
-            let mut i = 0usize;
-            while i < cells {
-                if two(place, start.saturating_add(i.saturating_mul(2)))? < begin {
-                    return None;
-                }
-                i = i.saturating_add(1);
-            }
-        }
-        let (mut i, end) = if kind == leaf {
-            (0, cells)
-        } else {
-            (child.saturating_sub(1), child)
-        };
-        while i < end {
-            let mut at = two(place, start.saturating_add(i.saturating_mul(2)))?;
-            if kind == inner {
-                at = at.saturating_add(4);
-            }
-            let (first, next) = varint(place, at)?;
-            if is_index {
-                let bytes = payload_marking(pages, place, next, first as usize, true, used)?;
-                out.push(FullRow { rowid: 0, values: record_full(&bytes)? });
-            } else if kind == leaf {
-                let (number, next) = varint(place, next)?;
-                if number < least {
-                    return None;
-                }
-                least = number.saturating_add(1);
-                let bytes = payload_marking(pages, place, next, first as usize, false, used)?;
-                out.push(FullRow { rowid: number, values: record_full(&bytes)? });
-            } else {
-                if first.saturating_add(1) < least {
-                    return None;
-                }
-                least = first.saturating_add(1);
-            }
-            i = i.saturating_add(1);
-        }
-        if kind == inner {
-            if child < cells {
-                stack.push((number, child.saturating_add(1)));
-                let at = two(place, start.saturating_add(child.saturating_mul(2)))?;
-                stack.push((four(place, at)? as usize, 0));
-            } else {
-                stack.push((four(place, head.saturating_add(8))? as usize, 0));
-            }
-        }
+fn rows_at(pages: &Pages, root: usize) -> Option<Vec<FullRow>> {
+    let mut rows: Vec<FullRow> = Vec::new();
+    for (rowid, bytes) in entries_of(pages, root, false)?.iter() {
+        rows.push(FullRow { rowid: *rowid, values: record_full(bytes)? });
     }
-    Some(out)
-}
-
-#[unconfined]
-#[partial]
-fn raw_to_store_val(v: &RawVal) -> Value {
-    match v {
-        RawVal::Null => Value::Null,
-        RawVal::Int(bits) => {
-            if *bits >= 0x8000000000000000u64 {
-                Value::Below(0u64.wrapping_sub(*bits))
-            } else {
-                Value::Number(*bits)
-            }
-        }
-        RawVal::Text(b) => Value::Text(b.clone()),
-        RawVal::Float(bits) => Value::Other(7, bits.to_be_bytes().to_vec()),
-        RawVal::Blob(b) => Value::Other(12u64.saturating_add((b.len() as u64).saturating_mul(2)), b.clone()),
-    }
-}
-
-#[unconfined]
-#[partial]
-fn full_rows_to_store(rows: &[FullRow]) -> Vec<Row> {
-    let mut out = Vec::new();
-    for r in rows {
-        let mut vals = Vec::new();
-        for v in &r.values {
-            vals.push(raw_to_store_val(v));
-        }
-        out.push(Row { number: r.rowid, values: vals });
-    }
-    out
+    Some(rows)
 }
 
 #[unconfined]
@@ -335,17 +219,36 @@ fn sidecar_path_of(db_path: &Path, suf: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(s)
 }
 
+/// The database at DB_PATH if the engine opens it, or why it doesn't, in its words. A file of 0 bytes is a database without tables.
 #[unconfined]
 #[partial]
-fn find_index_spec(name: &[u8]) -> Option<(&'static str, &'static str, &'static [usize], super::Takes)> {
-    for &(n, tbl, cols, takes) in INDEXES.iter() {
-        if n.as_bytes() == name {
-            return Some((n, tbl, cols, takes));
-        }
+pub fn opened(db_path: &Path) -> Result<DoctorDb, String> {
+    if let Some(path) = crate::lease::guard_fault(db_path) {
+        return Err(format!("unable to open database file: '{}'", path.display()));
     }
-    None
+    if matches!(fs::metadata(db_path), Ok(meta) if meta.is_file() && meta.len() == 0) {
+        return Ok(DoctorDb {
+            header_user_version: 0,
+            effective_user_version: 0,
+            schema_cookie: 0,
+            is_canonical_v19: false,
+            schema_rows: Vec::new(),
+            tables: Vec::new(),
+            fault: None,
+            pages: None,
+            bytes: 0,
+        });
+    }
+    let Some(db) = read_doctor_db(db_path) else {
+        return Err(crate::doctordb::engine_fault(db_path));
+    };
+    match &db.fault {
+        Some(said) => Err(said.clone()),
+        None => Ok(db),
+    }
 }
 
+/// The database at DB_PATH with all of its tables, as far as they can be read. `None` where its header or its schema can't.
 #[unconfined]
 #[partial]
 pub fn read_doctor_db(db_path: &Path) -> Option<DoctorDb> {
@@ -355,11 +258,11 @@ pub fn read_doctor_db(db_path: &Path) -> Option<DoctorDb> {
     }
     let shm_p = sidecar_path_of(db_path, "-shm");
     let wal_p = sidecar_path_of(db_path, "-wal");
-    let _shared = crate::lease::reading(db_path)?;
-    let index1 = read_sidecar_bytes(&shm_p)?;
-    let wal = read_sidecar_bytes(&wal_p)?;
-    let main = read_sidecar_bytes(db_path)??;
-    let index2 = read_sidecar_bytes(&shm_p)?;
+    let name = db_path.to_str()?;
+    let (index1, wal, main, index2) = {
+        let _shared = crate::lease::reading(db_path)?;
+        (read_sidecar_bytes(&shm_p)?, read_sidecar_bytes(&wal_p)?, read_sidecar_bytes(db_path)??, read_sidecar_bytes(&shm_p)?)
+    };
     if header_of(index1.as_deref()) != header_of(index2.as_deref()) {
         return None;
     }
@@ -368,7 +271,7 @@ pub fn read_doctor_db(db_path: &Path) -> Option<DoctorDb> {
         None => Vec::new(),
     };
     let header_user_version = four(&main, 60)?;
-    let fr = frames(index1.as_deref(), &wal_bytes, false)?;
+    let fr = frames(index1.as_deref(), &wal_bytes, false).or_else(|| frames_alone(&wal_bytes))?;
     let pg = pages(&main, &wal_bytes, &fr)?;
     let first = page(&pg, 1)?;
     if page_size(first)? != pg.size {
@@ -376,133 +279,62 @@ pub fn read_doctor_db(db_path: &Path) -> Option<DoctorDb> {
     }
     let effective_user_version = four(first, 60)?;
     let schema_cookie = four(first, 40)?;
-    let free = free_list(&pg)?;
-
-    let mut used: Vec<bool> = Vec::new();
-    while used.len() <= pg.count {
-        used.push(false);
-    }
-    let mut integrity_clean = true;
-    for &fp in &free {
-        if fp == 0 || fp > pg.count {
-            integrity_clean = false;
-        } else if let Some(slot) = used.get_mut(fp) {
-            if *slot {
-                integrity_clean = false;
-            }
-            *slot = true;
-        }
-    }
-
-    let raw_schema = read_tree_full(&pg, 1, false, &mut used)?;
-    let store_schema = full_rows_to_store(&raw_schema);
+    let _ = free_list(&pg)?;
 
     let mut schema_rows: Vec<SchemaEntry> = Vec::new();
-    let mut names: Vec<Vec<u8>> = Vec::new();
-    let mut roots: Vec<usize> = Vec::new();
-    let mut all_known_v19 = true;
     let mut tables: Vec<FullTable> = Vec::new();
-    let mut store_tables: Vec<Table> = Vec::new();
-    let mut index_entries: Vec<(Vec<u8>, Vec<Row>)> = Vec::new();
-
-    let mut idx = 0usize;
-    while idx < raw_schema.len() {
-        let row = raw_schema.get(idx)?;
-        let srow = store_schema.get(idx)?;
-        idx = idx.saturating_add(1);
-
-        let obj_type = raw_text(&row.values, 0)?.to_vec();
-        let name = raw_text(&row.values, 1)?.to_vec();
-        let tbl_name = raw_text(&row.values, 2)?.to_vec();
-        let root = raw_usize(&row.values, 3)?;
-        let sql = match row.values.get(4) {
+    // `br`'s own tables and indexes that are as it makes them, the names of its tables, and the tables of the other indexes
+    let mut own: HashSet<Vec<u8>> = HashSet::new();
+    let mut own_tables: HashSet<Vec<u8>> = HashSet::new();
+    let mut others: Vec<Vec<u8>> = Vec::new();
+    let mut has_trigger = false;
+    for (_, bytes) in entries_of(&pg, 1, false)?.iter() {
+        let row = record_full(bytes)?;
+        let obj_type = raw_text(&row, 0)?.to_vec();
+        let object = raw_text(&row, 1)?.to_vec();
+        let tbl_name = raw_text(&row, 2)?.to_vec();
+        let root = raw_usize(&row, 3).unwrap_or(0);
+        let sql = match row.get(4) {
             Some(RawVal::Text(b)) => Some(b.clone()),
             Some(RawVal::Null) | None => None,
             _ => return None,
         };
-        if !is_known_row(&srow.values, &OWN_ROWS) {
-            all_known_v19 = false;
-        }
-        names.push(name.clone());
-        if root != 0 {
-            roots.push(root);
-        }
-        if obj_type.as_slice() == b"table" {
-            let rows = read_tree_full(&pg, root, false, &mut used)?;
-            store_tables.push(Table {
-                name: name.clone(),
-                rows: full_rows_to_store(&rows),
-            });
-            tables.push(FullTable {
-                name: name.clone(),
-                rows,
-            });
+        has_trigger = has_trigger || obj_type.as_slice() == b"trigger";
+        if record(bytes).is_some_and(|values| is_known_row(&values, &OWN_ROWS)) {
+            if obj_type.as_slice() == b"table" {
+                own_tables.insert(object.clone());
+            }
+            own.insert(object.clone());
         } else if obj_type.as_slice() == b"index" {
-            let entries = read_tree_full(&pg, root, true, &mut used)?;
-            index_entries.push((name.clone(), full_rows_to_store(&entries)));
+            others.push(tbl_name.clone());
         }
-        schema_rows.push(SchemaEntry {
-            obj_type,
-            name,
-            tbl_name,
-            root,
-            sql,
-        });
-    }
-
-    // Check every page 1..=pg.count was visited (no unreferenced "never used" pages).
-    let mut pno = 1usize;
-    while pno <= pg.count {
-        if used.get(pno) != Some(&true) {
-            integrity_clean = false;
+        if obj_type.as_slice() == b"table" && root != 0 {
+            let read = rows_at(&pg, root);
+            let fault = match &read {
+                Some(_) => None,
+                None => Some(tree_fault(name, root).unwrap_or_else(|| "database disk image is malformed".to_string())),
+            };
+            tables.push(FullTable { name: object.clone(), rows: read.unwrap_or_default(), fault });
         }
-        pno = pno.saturating_add(1);
+        schema_rows.push(SchemaEntry { obj_type, name: object, tbl_name, root, sql });
     }
-
-    // Check canonical v19 shape.
-    let mut uniq_names = names.clone();
-    uniq_names.sort_unstable();
-    uniq_names.dedup();
-    let mut uniq_roots = roots.clone();
-    uniq_roots.sort_unstable();
-    uniq_roots.dedup();
-    let mut roots_in_bounds = true;
-    for &r in &roots {
-        if r < 2 || r > pg.count {
-            roots_in_bounds = false;
-        }
-    }
-    let is_canonical_v19 = effective_user_version == 19
-        && all_known_v19
-        && names.len() == OWN
-        && uniq_names.len() == OWN
-        && uniq_roots.len() == OWN
-        && roots.len() == OWN
-        && roots_in_bounds;
-
-    // Verify every index in sqlite_master against INDEXES and its table rows.
-    for (iname, entries) in &index_entries {
-        match find_index_spec(iname) {
-            Some((_, tbl_name, cols, takes)) => match rows_of(tbl_name.as_bytes(), &store_tables) {
-                Some(trows) => {
-                    if !is_index_of(entries, trows, cols, takes) {
-                        integrity_clean = false;
-                    }
-                }
-                None => integrity_clean = false,
-            },
-            None => integrity_clean = false,
-        }
-    }
+    let is_canonical_v19 =
+        effective_user_version == 19 && !has_trigger && own.len() == OWN && !others.iter().any(|table| own_tables.contains(table));
+    let fault = journal_fault(name).or_else(|| match reload_schema_diag(&pg) {
+        Some(Err(said)) => Some(format!("database disk image is malformed: {said}")),
+        _ => None,
+    });
 
     Some(DoctorDb {
         header_user_version,
         effective_user_version,
         schema_cookie,
         is_canonical_v19,
-        integrity_clean,
         schema_rows,
         tables,
+        fault,
+        pages: Some(pg),
+        bytes: main.len(),
     })
 }
 
@@ -524,10 +356,20 @@ pub fn table_has_column(db: &DoctorDb, table_name: &str, col_name: &str) -> bool
 pub fn find_table<'a>(db: &'a DoctorDb, name: &str) -> Option<&'a [FullRow]> {
     for t in &db.tables {
         if t.name.as_slice() == name.as_bytes() {
-            return Some(t.rows.as_slice());
+            return if t.fault.is_none() { Some(t.rows.as_slice()) } else { None };
         }
     }
     None
+}
+
+/// What the engine says to a query of the table NAME that `find_table` doesn't have.
+#[unconfined]
+#[partial]
+pub fn table_fault(db: &DoctorDb, name: &str) -> Option<String> {
+    match db.tables.iter().find(|table| table.name.as_slice() == name.as_bytes()) {
+        Some(table) => table.fault.clone(),
+        None => Some(format!("no such table: {name}")),
+    }
 }
 
 #[unconfined]
@@ -629,30 +471,30 @@ fn encode_raw_val(out: &mut Vec<u8>, v: &RawVal) {
     }
 }
 
+/// For each column of each table, whether it is the row's own number, and what a row has there that is from before the column.
 #[unconfined]
 #[partial]
-fn canonical_table_info(name: &[u8]) -> Option<(usize, bool)> {
-    match name {
-        b"blocked_issues_cache" => Some((3, false)),
-        b"capacity_exemption_history" => Some((10, true)),
-        b"capacity_exemptions" => Some((11, false)),
-        b"capacity_occupancy" => Some((6, false)),
-        b"child_counters" => Some((2, false)),
-        b"close_metadata" => Some((8, false)),
-        b"comments" => Some((5, true)),
-        b"config" => Some((2, false)),
-        b"dependencies" => Some((7, false)),
-        b"dirty_issues" => Some((2, false)),
-        b"events" => Some((11, true)),
-        b"export_hashes" => Some((3, false)),
-        b"gate_result_history" => Some((11, true)),
-        b"gate_results" => Some((7, false)),
-        b"issues" => Some((39, false)),
-        b"labels" => Some((2, false)),
-        b"metadata" => Some((2, false)),
-        b"sqlite_sequence" => Some((2, false)),
-        _ => None,
+fn columns_by_table(db: &DoctorDb) -> Option<HashMap<Vec<u8>, Vec<(bool, RawVal)>>> {
+    let mut out: HashMap<Vec<u8>, Vec<(bool, RawVal)>> = HashMap::new();
+    let Some(Ok(tables)) = db.pages.as_ref().and_then(reload_schema_diag) else {
+        return None;
+    };
+    for table in tables.iter() {
+        let name = table.name.as_bytes();
+        let entry = db.schema_rows.iter().find(|one| one.obj_type.as_slice() == b"table" && one.name.as_slice() == name);
+        let text = entry.and_then(|one| one.sql.as_deref()).unwrap_or(b"");
+        let mut columns: Vec<(bool, RawVal)> = Vec::new();
+        for column in columns_of(table, text).iter() {
+            let missing = match &column.missing {
+                Value::Number(number) => RawVal::Int(*number),
+                Value::Text(text) => RawVal::Text(text.clone()),
+                _ => RawVal::Null,
+            };
+            columns.push((column.is_own, missing));
+        }
+        out.insert(name.to_vec(), columns);
     }
+    Some(out)
 }
 
 #[unconfined]
@@ -702,10 +544,6 @@ fn sort_bytes_vecs(items: &mut Vec<Vec<u8>>) {
 #[unconfined]
 #[partial]
 pub fn compute_logical_witness(db: &DoctorDb) -> Option<LogicalWitnessData> {
-    if !db.is_canonical_v19 || !db.integrity_clean {
-        return None;
-    }
-
     // 1. schema_sha256: SELECT type, name, tbl_name, COALESCE(sql, '') FROM sqlite_master ORDER BY 1,2,3,4
     let mut srows: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
     for entry in &db.schema_rows {
@@ -745,26 +583,19 @@ pub fn compute_logical_witness(db: &DoctorDb) -> Option<LogicalWitnessData> {
     let mut contents_buf: Vec<u8> = Vec::new();
     let mut table_witnesses: Vec<TableWitness> = Vec::new();
 
+    let by_table = columns_by_table(db)?;
     for tname in &tnames {
-        let (col_count, int_pk_col0) = canonical_table_info(tname)?;
+        let columns = by_table.get(tname)?;
         let rows = find_table(db, std::str::from_utf8(tname).ok()?)?;
         let mut encoded_rows: Vec<Vec<u8>> = Vec::new();
         for row in rows {
             let mut enc = Vec::new();
-            let mut ci = 0usize;
-            while ci < col_count {
-                if ci == 0 && int_pk_col0 && matches!(row.values.get(0), Some(RawVal::Null) | None) {
+            for (at, (is_own, missing)) in columns.iter().enumerate() {
+                if *is_own {
                     encode_raw_val(&mut enc, &RawVal::Int(row.rowid));
-                } else if tname.as_slice() == b"issues" && ci == 38 && row.values.get(38).is_none() {
-                    // `prerequisites TEXT NOT NULL DEFAULT ''` added via ALTER TABLE
-                    encode_raw_val(&mut enc, &RawVal::Text(Vec::new()));
                 } else {
-                    match row.values.get(ci) {
-                        Some(v) => encode_raw_val(&mut enc, v),
-                        None => encode_raw_val(&mut enc, &RawVal::Null),
-                    }
+                    encode_raw_val(&mut enc, row.values.get(at).unwrap_or(missing));
                 }
-                ci = ci.saturating_add(1);
             }
             encoded_rows.push(enc);
         }

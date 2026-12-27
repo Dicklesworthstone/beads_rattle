@@ -7,7 +7,7 @@
 
 use crate::store::doctor::{blocked_map, Standing};
 use crate::store::{
-    self, date_shown, date_written, is_taken, link_shown, push_key, text_of, Row, State, Value, INDEXES, ISSUE_ASSIGNEE, ISSUE_ID,
+    self, date_shown, date_written, is_taken, link_shown, push_key, text_of, Guest, Row, State, Value, INDEXES, ISSUE_ASSIGNEE, ISSUE_ID,
     ISSUE_KIND, ISSUE_STATUS, ISSUE_TEMPLATE, LINK_TYPE, NUMBER, SCHEMA, WITNESS,
 };
 use crate::dbread::{Basis, Marks};
@@ -352,7 +352,7 @@ fn push_int(body: &mut Vec<u8>, types: &mut Vec<u8>, is_neg: bool, mag: u64) {
 }
 
 #[partial]
-fn encode_record(values: &[Value]) -> Vec<u8> {
+pub(crate) fn encode_record(values: &[Value]) -> Vec<u8> {
     let mut types = Vec::new();
     let mut body = Vec::new();
     for v in values.iter() {
@@ -785,6 +785,18 @@ pub struct Database {
     /// The indexes of others. A write into a database keeps them, as `br`'s does, so `db_from_state` has them. A database that `br`
     /// makes anew from the file has none (`sync --import-only --force` and `--rebuild`, an older schema), nor has `db_empty`.
     added: Vec<AddedIndex>,
+    /// The tables of others with their indexes, and their views: kept and left out as those are.
+    guests: Vec<Guest>,
+}
+
+/// Whether `br` has a table of this name.
+pub(crate) fn is_own_table(name: &[u8]) -> bool {
+    MASTER_19.iter().any(|one| one.kind == "table" && one.name.as_bytes() == name)
+}
+
+/// The names of `br`'s objects, each with that of its table.
+pub(crate) fn own_objects() -> Vec<(&'static str, &'static str)> {
+    MASTER_19.iter().map(|one| (one.name, one.tbl)).collect()
 }
 
 /// An index that somebody else made on a table of `br`'s, in the plain form that `store::is_added_index` takes.
@@ -837,17 +849,32 @@ pub(crate) fn added_index(values: &[Value]) -> Option<AddedIndex> {
 }
 
 /// What stands between the commas of a table's text, without its comments: the columns, then what holds for more than one of them.
-fn columns_in(table: &[u8]) -> Vec<Vec<u8>> {
+/// A comma or a bracket in quotes parts nothing.
+pub(crate) fn columns_in(table: &[u8]) -> Vec<Vec<u8>> {
     let mut columns: Vec<Vec<u8>> = Vec::new();
     let mut piece: Vec<u8> = Vec::new();
     let mut depth = 0usize;
     let mut is_comment = false;
+    let mut quote = 0u8;
     let mut at = 0usize;
     for byte in table.iter() {
-        let begins = table.get(at..).is_some_and(|rest| rest.starts_with(b"--"));
+        let begins = quote == 0 && table.get(at..).is_some_and(|rest| rest.starts_with(b"--"));
         at = at.wrapping_add(1);
         is_comment = if is_comment { *byte != b'\n' } else { begins };
         if is_comment {
+            continue;
+        }
+        if quote != 0 || matches!(*byte, b'"' | b'\'' | b'`') {
+            quote = if quote == 0 {
+                *byte
+            } else if quote == *byte {
+                0
+            } else {
+                quote
+            };
+            if depth != 0 {
+                piece.push(*byte);
+            }
             continue;
         }
         if *byte == b')' {
@@ -868,13 +895,32 @@ fn columns_in(table: &[u8]) -> Vec<Vec<u8>> {
     columns
 }
 
-fn first_word(text: &[u8]) -> &[u8] {
+pub(crate) fn first_word(text: &[u8]) -> &[u8] {
     text.split(|byte| byte.is_ascii_whitespace()).next().unwrap_or(b"")
+}
+
+/// The names of the columns of `br`'s table NAME, and the place of the one that is the row's own number.
+pub(crate) fn column_names(name: &str) -> (Vec<String>, Option<usize>) {
+    let text = MASTER_19.iter().find(|one| one.kind == "table" && one.name == name).and_then(|one| one.sql).unwrap_or("");
+    let mut names: Vec<String> = Vec::new();
+    let mut own = None;
+    for column in columns_in(text.as_bytes()) {
+        let word = first_word(&column);
+        // What holds for the whole table begins with a word in capitals
+        if word.iter().all(|byte| byte.is_ascii_uppercase()) {
+            continue;
+        }
+        if contains(b"INTEGER PRIMARY KEY", &column) {
+            own = Some(names.len());
+        }
+        names.push(String::from_utf8_lossy(word).into_owned());
+    }
+    (names, own)
 }
 
 /// What a column's text gives a row that has no value for it. `br`'s tables have texts and numbers there, and the current time, which
 /// none of the columns has that came later.
-fn default_in(column: &[u8]) -> Value {
+pub(crate) fn default_in(column: &[u8]) -> Value {
     let mark = b"DEFAULT ".as_slice();
     let Some(at) = column.windows(mark.len()).position(|part| part == mark) else {
         return Value::Null;
@@ -887,6 +933,155 @@ fn default_in(column: &[u8]) -> Value {
         Some(number) => Value::Number(number),
         None => Value::Null,
     }
+}
+
+/// What the witness in `metadata` has to say of the schema for `br` to take a table as it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Need {
+    Nothing,
+    /// That it is known: then `br` looks at no text.
+    Witness,
+    /// That it isn't: then `br` puts the table right.
+    NoWitness,
+}
+
+/// One of `br`'s columns in a table whose text somebody changed: its place in a row there, if it has one, what a row without it
+/// has, and whether that may not be NULL.
+#[derive(Clone, Drop)]
+struct Place {
+    at: Option<usize>,
+    lacking: Value,
+    is_needed: bool,
+}
+
+/// How the rows of a table of `br`'s get its columns where the text isn't one that `br` wrote (`run_pre_schema_migrations`,
+/// src/storage/schema.rs).
+#[derive(Clone, Drop)]
+pub(crate) struct Layout {
+    places: Vec<Place>,
+    pub(crate) need: Need,
+}
+
+/// The name of a column without its quotes, and what is said of it, with one space between two words.
+fn column_said(column: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut words = column.split(|byte| byte.is_ascii_whitespace()).filter(|word| !word.is_empty());
+    let name = words.next().unwrap_or(b"");
+    let bare = match (name.first(), name.last()) {
+        (Some(b'"'), Some(b'"')) | (Some(b'`'), Some(b'`')) if name.len() > 2 => name.get(1..name.len().saturating_sub(1)).unwrap_or(name),
+        _ => name,
+    };
+    let mut said: Vec<u8> = Vec::new();
+    for word in words {
+        if !said.is_empty() {
+            said.push(32);
+        }
+        said.extend_from_slice(word);
+    }
+    (bare.to_vec(), said)
+}
+
+/// The columns of a table's text, each with what is said of it, and what holds for more than one of them, in order.
+fn table_said(table: &[u8]) -> (Vec<(Vec<u8>, Vec<u8>)>, Vec<Vec<u8>>) {
+    let (mut columns, mut rules): (Vec<(Vec<u8>, Vec<u8>)>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
+    for piece in columns_in(table) {
+        let word = piece.split(|byte| !byte.is_ascii_alphabetic()).next().unwrap_or(b"");
+        if ["PRIMARY", "UNIQUE", "FOREIGN", "CHECK", "CONSTRAINT"].iter().any(|one| one.as_bytes().eq_ignore_ascii_case(word)) {
+            let bare: Vec<u8> = piece.iter().filter(|byte| !byte.is_ascii_whitespace()).map(|byte| byte.to_ascii_lowercase()).collect();
+            rules.push(bare);
+        } else {
+            columns.push(column_said(&piece));
+        }
+    }
+    rules.sort_unstable();
+    (columns, rules)
+}
+
+/// Whether `br` takes a text without a value for this column, and with the empty one where the table is older.
+fn is_blank_by_default(table: &str, column: &[u8]) -> bool {
+    table == "comments" && (column == b"author" || column == b"text") || table == "events" && column == b"event_type"
+}
+
+/// The layout of `br`'s table NAME with the text TEXT. `br` makes `issues` anew if it has other columns or another order of them, and
+/// what a column of somebody else's held is gone. It adds a column that another table lacks, if that has something to begin with. `None`
+/// where `br` refuses the table, or the text has a form that isn't read here.
+pub(crate) fn layout_of(name: &[u8], text: &[u8]) -> Option<Layout> {
+    let own = MASTER_19.iter().find(|one| one.kind == "table" && one.name != "sqlite_sequence" && one.name.as_bytes() == name)?;
+    if !text.trim_ascii().ends_with(b")") || contains(b"/*", text) || contains(b"[", text) {
+        return None;
+    }
+    let (theirs, their_rules) = table_said(text);
+    let (ours, our_rules) = table_said(own.sql?.as_bytes());
+    let has_theirs_only = theirs.iter().any(|(name, _)| !ours.iter().any(|(one, _)| one == name));
+    let is_ordered = theirs.len() == ours.len() && theirs.iter().zip(ours.iter()).all(|((one, _), (other, _))| one == other);
+    let mut is_said_so = their_rules == our_rules;
+    let mut is_whole = true;
+    let mut places: Vec<Place> = Vec::new();
+    for (column, said) in ours.iter() {
+        let is_blank = is_blank_by_default(own.name, column);
+        let at = theirs.iter().position(|(one, _)| one == column);
+        let their_words = at.and_then(|at| theirs.get(at)).map(|(_, words)| words.as_slice());
+        let lacking = match their_words {
+            Some(words) => {
+                let bare = if is_blank { words.strip_suffix(b" DEFAULT ''".as_slice()).unwrap_or(words) } else { words };
+                is_said_so = is_said_so && bare.eq_ignore_ascii_case(said);
+                default_in(words)
+            }
+            None => {
+                is_whole = false;
+                if contains(b"PRIMARY KEY", said) {
+                    return None;
+                }
+                if is_blank { Value::Text(Vec::new()) } else { default_in(said) }
+            }
+        };
+        let is_needed = contains(b"NOT NULL", said);
+        if their_words.is_none() && is_needed && matches!(lacking, Value::Null) {
+            return None;
+        }
+        places.push(Place { at, lacking, is_needed });
+    }
+    let need = if is_whole && !has_theirs_only && is_said_so && (is_ordered || own.name != "issues") {
+        Need::Nothing
+    } else if is_ordered {
+        Need::Witness
+    } else if own.name == "issues" || !has_theirs_only && is_said_so && can_lack(own.name) {
+        Need::NoWitness
+    } else {
+        return None;
+    };
+    Some(Layout { places, need })
+}
+
+/// Whether `br` adds the columns that this table lacks (`ensure_columns`).
+fn can_lack(table: &str) -> bool {
+    matches!(
+        table,
+        "dependencies"
+            | "comments"
+            | "events"
+            | "close_metadata"
+            | "gate_results"
+            | "capacity_exemptions"
+            | "capacity_exemption_history"
+            | "capacity_occupancy"
+    )
+}
+
+/// The rows of a table with `br`'s columns. `None` if one has nothing where `br` wants something.
+pub(crate) fn laid(layout: &Layout, rows: Vec<Row>) -> Option<Vec<Row>> {
+    let mut out: Vec<Row> = Vec::new();
+    for row in rows.iter() {
+        let mut values: Vec<Value> = Vec::new();
+        for place in layout.places.iter() {
+            let value = place.at.and_then(|at| row.values.get(at)).unwrap_or(&place.lacking);
+            if place.is_needed && matches!(value, Value::Null) {
+                return None;
+            }
+            values.push(value.clone());
+        }
+        out.push(Row { number: row.number, values });
+    }
+    Some(out)
 }
 
 /// A text or a BLOB behind a key, such that a shorter one comes before what begins with it.
@@ -925,7 +1120,7 @@ fn push_ordered_number(key: &mut Vec<u8>, is_below: bool, size: u64, power: u64)
 /// A value of any column behind a key whose bytes have the order of SQLite: NULL, numbers, texts, BLOBs. (`store::push_key` takes only
 /// what `br`'s own indexes have.)
 #[partial]
-fn push_order(key: &mut Vec<u8>, value: &Value) {
+pub(crate) fn push_order(key: &mut Vec<u8>, value: &Value) {
     match value {
         Value::Null => key.push(0),
         Value::Below(size) => push_ordered_number(key, true, *size, 1100),
@@ -989,7 +1184,7 @@ pub(crate) fn sort_as_sql(rows: &mut Vec<Vec<Value>>) {
 
 /// The entries of an index of somebody else's, in their order.
 #[partial]
-fn added_entries(index: &AddedIndex, rows: &[Row]) -> Vec<Vec<Value>> {
+pub(crate) fn added_entries(index: &AddedIndex, rows: &[Row]) -> Vec<Vec<Value>> {
     let mut order: Vec<(Vec<u8>, usize)> = Vec::new();
     let mut entries: Vec<Vec<Value>> = Vec::new();
     for row in rows.iter() {
@@ -1020,7 +1215,7 @@ pub fn db_empty() -> Database {
             tables.insert(m.name.to_string(), Vec::new());
         }
     }
-    let mut db = Database { tables, added: Vec::new() };
+    let mut db = Database { tables, added: Vec::new(), guests: Vec::new() };
     db_stamp_witness(&mut db);
     db
 }
@@ -1032,15 +1227,22 @@ fn has_config_table(state: &State) -> bool {
     store::tables_of(state).iter().any(|t| t.name.as_slice() == b"config")
 }
 
-pub fn db_from_state(state: &State) -> Database {
+/// A database with the rows of `tables`.
+pub(crate) fn db_of_tables(tables: &[store::Table]) -> Database {
     let mut db = db_empty();
-    for t in store::tables_of(state).iter() {
+    for t in tables.iter() {
         if let Ok(name) = std::str::from_utf8(&t.name) {
             db.tables.insert(name.to_string(), t.rows.clone());
         }
     }
-    db.added = store::added_of(state).to_vec();
     db_stamp_witness(&mut db);
+    db
+}
+
+pub fn db_from_state(state: &State) -> Database {
+    let mut db = db_of_tables(store::tables_of(state));
+    db.added = store::added_of(state).to_vec();
+    db.guests = store::guests_of(state).to_vec();
     db
 }
 
@@ -1330,6 +1532,22 @@ pub fn db_to_bytes(db: &mut Database) -> Vec<u8> {
         });
         rowid = rowid.saturating_add(1);
     }
+    for guest in db.guests.iter() {
+        let root = match &guest.tree {
+            None => 0,
+            Some((false, rows)) => write_table_btree(&mut pager, rows, false),
+            Some((true, rows)) => {
+                let entries: Vec<Vec<Value>> = rows.iter().map(|row| row.values.clone()).collect();
+                write_index_btree(&mut pager, &entries)
+            }
+        };
+        let mut values = guest.values.clone();
+        if let Some(place) = values.get_mut(3) {
+            *place = Value::Number(root as u64);
+        }
+        master_rows.push(Row { number: rowid, values });
+        rowid = rowid.saturating_add(1);
+    }
     let _ = write_table_btree(&mut pager, &master_rows, true);
     pager_finish(pager)
 }
@@ -1361,6 +1579,10 @@ pub fn kept_mode(target: &Path) -> u32 {
 #[unconfined]
 #[partial]
 pub fn db_save_path(db: &mut Database, target: &Path) -> bool {
+    // A read takes a database beside a damaged table of somebody else's, and a write would lose that
+    if db.guests.iter().any(|guest| guest.is_lost) {
+        return false;
+    }
     crate::events::put_into(db);
     let bytes = db_to_bytes(db);
     put_in_place(&bytes, target)
@@ -2811,6 +3033,35 @@ pub(crate) fn hanging_in(db: &Database) -> HashSet<(Vec<u8>, Vec<u8>)> {
     found
 }
 
+/// The labels, links and comments of `db` whose issue it hasn't. As with links to such an issue, only an import takes them away.
+#[partial]
+fn lost_in(db: &Database) -> Vec<(&'static str, Vec<Row>)> {
+    let ids = ids_in(db);
+    let mut out: Vec<(&'static str, Vec<Row>)> = Vec::new();
+    for (table, column) in [("labels", 0usize), ("dependencies", 0), ("comments", 1)] {
+        let mut rows = db_rows(db, table).to_vec();
+        rows.retain(|row| text_of(&row.values, column).is_some_and(|id| !ids.contains(id)));
+        out.push((table, rows));
+    }
+    out
+}
+
+/// Puts them back, but for a label or a link that the write itself stored.
+#[unconfined]
+#[partial]
+fn put_lost_back(db: &mut Database, lost: Vec<(&'static str, Vec<Row>)>) {
+    let mut lost = lost;
+    for (table, rows) in lost.iter_mut() {
+        if rows.is_empty() || *table == "comments" {
+            continue;
+        }
+        let width = if *table == "labels" { 2 } else { 3 };
+        let there: HashSet<Vec<u8>> = db_rows(db, table).iter().map(|row| key_of(&row.values, width)).collect();
+        rows.retain(|row| !there.contains(&key_of(&row.values, width)));
+    }
+    put_back_rows(db, lost);
+}
+
 /// The highest number of a child of each issue, where both are among `ids`.
 pub(crate) fn children_in(ids: &HashSet<Vec<u8>>) -> HashMap<Vec<u8>, u64> {
     let mut counted: HashMap<Vec<u8>, u64> = HashMap::new();
@@ -3019,8 +3270,10 @@ pub fn apply_deferred_mutation_full_ex(
     }
     let mut changed = crate::events::changed();
     changed.staying.extend(kept_beside.iter().cloned());
+    let mut lost = Vec::new();
     if !was_imported {
         changed.hanging = hanging_in(&db);
+        lost = lost_in(&db);
     }
     changed.numbered = numbered_in(&db, &basis.stood);
     changed.imported.extend(basis.rewritten.iter().cloned());
@@ -3051,6 +3304,7 @@ pub fn apply_deferred_mutation_full_ex(
         db_set_rows(&mut db, "config", old_cfg);
     }
     put_back_rows(&mut db, old_beside);
+    put_lost_back(&mut db, lost);
     reblock(&mut db, &wisps, now_db);
     db_set_metadata(&mut db, b"jsonl_content_hash", &old_hash);
     // The base's `old_row_hashes` (fresh from the file on disk when the database had no hash) with slice 69's `else`: a stored hash
@@ -3396,6 +3650,122 @@ pub(crate) fn put_beside(db: &mut Database, beside: Beside, now_db: &[u8]) {
     reblock(db, &beside.ids, now_db);
 }
 
+/// The tables with what no export has (`AUXILIARY_HISTORY_TABLES`), each with the columns that no two of its rows share. Where there
+/// are none, the row's number is the column `id`.
+pub(crate) const HISTORY: [(&str, &[usize]); 7] = [
+    ("events", &[]),
+    ("gate_results", &[0, 1, 2]),
+    ("gate_result_history", &[]),
+    ("close_metadata", &[0]),
+    ("capacity_occupancy", &[0]),
+    ("capacity_exemptions", &[0, 1, 2]),
+    ("capacity_exemption_history", &[]),
+];
+
+/// Carries the rows of those tables over from `old` into `db`, which was made anew from the file (`restore_auxiliary_history_tables`).
+/// For each table that had any: how many came along, and how many belong to no issue.
+pub(crate) fn carry_history(db: &mut Database, old: &Database) -> Vec<(&'static str, usize, usize)> {
+    let mut living: HashSet<Vec<u8>> = HashSet::new();
+    for row in db_rows(db, "issues").iter() {
+        if let Some(id) = text_of(&row.values, store::ISSUE_ID) {
+            living.insert(id.to_vec());
+        }
+    }
+    let mut out: Vec<(&'static str, usize, usize)> = Vec::new();
+    for (table, keys) in HISTORY {
+        let from = db_rows(old, table);
+        if from.is_empty() {
+            continue;
+        }
+        let owner = if keys.is_empty() { 1usize } else { 0 };
+        let key_of = |row: &Row| -> Vec<Option<Vec<u8>>> { keys.iter().map(|at| text_of(&row.values, *at).map(<[u8]>::to_vec)).collect() };
+        let mut all = db_rows(db, table).to_vec();
+        let mut taken: HashSet<Vec<Option<Vec<u8>>>> = HashSet::new();
+        for row in all.iter() {
+            taken.insert(key_of(row));
+        }
+        let is_numbered = keys.is_empty() && all.is_empty();
+        let mut top = all.iter().map(|row| row.number).max().unwrap_or(0);
+        let (mut carried, mut orphaned) = (0usize, 0usize);
+        for row in from.iter() {
+            if !text_of(&row.values, owner).is_some_and(|id| living.contains(id)) {
+                orphaned = orphaned.saturating_add(1);
+                continue;
+            }
+            if !keys.is_empty() && !taken.insert(key_of(row)) {
+                continue;
+            }
+            let mut row = row.clone();
+            if !is_numbered {
+                top = top.saturating_add(1);
+                row.number = top;
+            }
+            all.push(row);
+            carried = carried.saturating_add(1);
+        }
+        if let (true, Some(last)) = (keys.is_empty(), all.iter().map(|row| row.number).max()) {
+            db_set_sequence(db, table.as_bytes(), last);
+        }
+        db_set_rows(db, table, all);
+        out.push((table, carried, orphaned));
+    }
+    out
+}
+
+/// The columns that name an issue, in the order in which `cleanup_repair_missing_issue_references` looks at them.
+const NAMING: [(&str, usize); 15] = [
+    ("dependencies", 0),
+    ("dependencies", 1),
+    ("labels", 0),
+    ("comments", 1),
+    ("events", 1),
+    ("dirty_issues", 0),
+    ("export_hashes", 0),
+    ("blocked_issues_cache", 0),
+    ("child_counters", 0),
+    ("close_metadata", 0),
+    ("gate_result_history", 1),
+    ("gate_results", 0),
+    ("capacity_exemption_history", 1),
+    ("capacity_exemptions", 0),
+    ("capacity_occupancy", 0),
+];
+
+/// Takes the rows out that name an issue that isn't there, but for links to and from other trackers, and counts them.
+pub(crate) fn clean_references(db: &mut Database, now_db: &[u8]) -> usize {
+    let mut living: HashSet<Vec<u8>> = HashSet::new();
+    for row in db_rows(db, "issues").iter() {
+        if let Some(id) = text_of(&row.values, store::ISSUE_ID) {
+            living.insert(id.to_vec());
+        }
+    }
+    let (mut count, mut links) = (0usize, 0usize);
+    for (table, column) in NAMING {
+        let rows = db_rows(db, table);
+        let left: Vec<Row> = rows
+            .iter()
+            .filter(|row| match text_of(&row.values, column) {
+                Some(id) => living.contains(id) || (table == "dependencies" && lowered(id).starts_with(b"external:")),
+                None => false,
+            })
+            .cloned()
+            .collect();
+        let gone = rows.len().saturating_sub(left.len());
+        if gone == 0 {
+            continue;
+        }
+        count = count.saturating_add(gone);
+        if table == "dependencies" {
+            links = links.saturating_add(gone);
+        }
+        db_set_rows(db, table, left);
+    }
+    if links > 0 {
+        rebuild_blocked(db, now_db);
+    }
+    count
+}
+
 /// `populate_from_jsonl` for a database that is there already: its ephemeral issues stay.
 #[unconfined]
 #[partial]
@@ -3531,8 +3901,10 @@ pub fn apply_flushed_source_paths_ordered_ex(
         (None, Some(text)) => db_get_metadata(&db, b"jsonl_content_hash") != Some(store::file_hash(text)),
         (None, None) => true,
     };
+    let mut lost = Vec::new();
     if !was_apart {
         changed.hanging = hanging_in(&db);
+        lost = lost_in(&db);
     }
     changed.numbered = numbered_in(&db, &basis.stood);
     changed.imported.extend(basis.rewritten.iter().cloned());
@@ -3568,6 +3940,7 @@ pub fn apply_flushed_source_paths_ordered_ex(
         db_set_rows(&mut db, "config", old_cfg);
     }
     put_back_rows(&mut db, old_carried);
+    put_lost_back(&mut db, lost);
     reblock(&mut db, &wisps, now_db);
     if !is_same(db_jsonl, disk_jsonl) {
         sync_jsonl_receipt(&mut db, disk_jsonl);

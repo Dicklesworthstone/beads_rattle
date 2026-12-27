@@ -1,0 +1,859 @@
+//! The check of a whole database that `br`'s engine makes for `PRAGMA integrity_check`, with its words (`S43.6`; `fsqlite-core` 0.4.10,
+//! `validate_database_integrity` and `integrity_check_row_constraints`): each page has one owner, each page and each cell is sound, each
+//! index has what its table has, and each row keeps the NOT NULL and the CHECK of its table. The engine ends at the first thing that is
+//! damaged, and lists the rows only where nothing is.
+//!
+//! What it doesn't look at, as none of `br`'s tables has it: the entries of somebody else's index that has a condition, a direction, a
+//! collation or an expression, and the CHECK of somebody else's table.
+
+use super::{
+    INDEXES, NUMBER, OLD_ROWS, OWN_ROWS, Pages, Row, Takes, Value, btree_local_payload_size, byte, four, is_known_row, is_taken, page,
+    payload, record, text_of, two, varint,
+};
+use crate::damaged_rest::{ReloadedTable, hex_byte_0x, lock_byte_page, reload_schema_diag};
+use crate::sqlwrite::{added_entries, added_index, columns_in, default_in, encode_record, first_word, push_order};
+use beads_rattle::text::{contains, lowered};
+use std::collections::{HashMap, HashSet};
+
+/// The most that `PRAGMA integrity_check` lists.
+const MOST: usize = 100;
+
+/// How many pages the database has by its header, how many bytes its file, and which page belongs to nobody, as locks lie on it.
+#[derive(Clone, Copy)]
+struct Extent {
+    total: usize,
+    bytes: usize,
+    reserved: usize,
+}
+
+/// The header of a page of a tree: where it begins, its kind, its first free block, how many cells it has, where they begin, and the
+/// child behind all of them (0 on a leaf).
+#[derive(Clone, Copy)]
+struct Head {
+    at: usize,
+    kind: u8,
+    free: usize,
+    cells: usize,
+    begin: usize,
+    right: usize,
+}
+
+impl Head {
+    fn is_inner(&self) -> bool {
+        self.kind == 0x02 || self.kind == 0x05
+    }
+
+    fn is_table(&self) -> bool {
+        self.kind == 0x05 || self.kind == 0x0d
+    }
+
+    /// Where the list of the cells begins.
+    fn list(&self) -> usize {
+        self.at.saturating_add(if self.is_inner() { 12 } else { 8 })
+    }
+}
+
+/// `BTreePageHeader::parse`.
+#[unconfined]
+#[partial]
+fn head_of(place: &[u8], usable: usize, is_first: bool) -> Result<Head, String> {
+    let at: usize = if is_first { 100 } else { 0 };
+    let kind = byte(place, at);
+    if !matches!(kind, 0x02 | 0x05 | 0x0a | 0x0d) {
+        return Err(format!("invalid B-tree page type: {}", hex_byte_0x(kind)));
+    }
+    let raw = two(place, at.saturating_add(5)).unwrap_or(0);
+    let begin = if raw == 0 { 65536 } else { raw };
+    if begin > usable {
+        return Err(format!("invalid cell content area start: raw={raw} decoded={begin} usable_size={usable}"));
+    }
+    let loose = byte(place, at.saturating_add(7));
+    if loose > 60 {
+        return Err(format!("invalid fragmented free bytes: {loose} (max 60)"));
+    }
+    let mut head = Head {
+        at,
+        kind,
+        free: two(place, at.saturating_add(1)).unwrap_or(0),
+        cells: two(place, at.saturating_add(3)).unwrap_or(0),
+        begin,
+        right: 0,
+    };
+    if head.is_inner() {
+        head.right = four(place, at.saturating_add(8)).unwrap_or(0) as usize;
+        if head.right == 0 {
+            return Err("invalid right-most child pointer: 0".to_string());
+        }
+    }
+    let (start, len) = (head.list(), head.cells.saturating_mul(2));
+    let end = start.saturating_add(len);
+    if end > usable {
+        return Err(format!("cell pointer array out of bounds: start={start} len={len} usable_size={usable}"));
+    }
+    if begin < end {
+        return Err(format!(
+            "cell content area overlaps cell pointer array: cell_content_start={begin} cell_pointer_array_end={end}"
+        ));
+    }
+    Ok(head)
+}
+
+/// Where the cells of a page begin (`parse_cell_pointers`).
+#[unconfined]
+#[partial]
+fn cells_of(place: &[u8], usable: usize, head: &Head) -> Result<Vec<usize>, String> {
+    let start = head.list();
+    let end = start.saturating_add(head.cells.saturating_mul(2));
+    let mut cells: Vec<usize> = Vec::new();
+    while cells.len() < head.cells {
+        let index = cells.len();
+        let offset = two(place, start.saturating_add(index.saturating_mul(2))).unwrap_or(0);
+        if offset < end || offset < head.begin || offset >= usable {
+            return Err(format!("invalid cell pointer: index={index} offset={offset} usable_size={usable}"));
+        }
+        cells.push(offset);
+    }
+    Ok(cells)
+}
+
+/// The free blocks of a page (`parse_freeblocks`).
+#[unconfined]
+#[partial]
+fn check_free(place: &[u8], usable: usize, head: &Head) -> Result<(), String> {
+    let mut seen: HashSet<usize> = HashSet::new();
+    let mut offset = head.free;
+    while offset != 0 {
+        if !seen.insert(offset) {
+            return Err(format!("freeblock loop at offset {offset}"));
+        }
+        if offset < head.begin || offset.saturating_add(4) > usable {
+            return Err(format!("invalid freeblock: offset={offset} size=0 usable_size={usable}"));
+        }
+        let size = two(place, offset.saturating_add(2)).unwrap_or(0);
+        if size < 4 || offset.saturating_add(size) > usable {
+            return Err(format!("invalid freeblock: offset={offset} size={size} usable_size={usable}"));
+        }
+        offset = two(place, offset).unwrap_or(0);
+    }
+    Ok(())
+}
+
+/// A cell: its left child (0 on a leaf), the first page that its payload goes on in (0 if none does) with how many bytes lie there, its
+/// row's number, and where its payload begins and how long it is.
+#[derive(Clone, Copy)]
+struct Cell {
+    left: usize,
+    over: usize,
+    rest: usize,
+    number: u64,
+    at: usize,
+    size: usize,
+}
+
+/// `CellRef::parse`.
+#[unconfined]
+#[partial]
+fn cell_at(place: &[u8], usable: usize, head: &Head, offset: usize) -> Result<Cell, String> {
+    let place = place.get(..usable).unwrap_or(place);
+    let mut cell = Cell { left: 0, over: 0, rest: 0, number: 0, at: offset, size: 0 };
+    if head.is_inner() {
+        let Some(left) = four(place, offset) else {
+            return Err("cell extends past page (left child)".to_string());
+        };
+        if left == 0 {
+            return Err("cell has zero left-child pointer".to_string());
+        }
+        cell.left = left as usize;
+        cell.at = offset.saturating_add(4);
+        if head.is_table() {
+            let Some((number, _)) = varint(place, cell.at) else {
+                return Err("truncated varint in interior table cell (rowid)".to_string());
+            };
+            cell.number = number;
+            return Ok(cell);
+        }
+    }
+    let Some((size, next)) = varint(place, cell.at) else {
+        return Err("truncated varint in cell (payload size)".to_string());
+    };
+    if size > 0xffff_ffff {
+        return Err("cell payload size exceeds 32-bit range".to_string());
+    }
+    cell.size = size as usize;
+    cell.at = next;
+    if head.is_table() {
+        let Some((number, next)) = varint(place, next) else {
+            return Err("truncated varint in table cell (rowid)".to_string());
+        };
+        cell.number = number;
+        cell.at = next;
+    }
+    let local = btree_local_payload_size(size, usable, head.is_table());
+    let end = cell.at.saturating_add(local);
+    if end > usable {
+        return Err("cell extends past usable page size (payload bytes)".to_string());
+    }
+    if local < cell.size {
+        let Some(over) = four(place, end) else {
+            return Err("cell extends past usable page size (overflow pointer)".to_string());
+        };
+        if over == 0 {
+            return Err("cell has zero overflow page pointer".to_string());
+        }
+        cell.over = over as usize;
+        cell.rest = cell.size.saturating_sub(local);
+    }
+    Ok(cell)
+}
+
+/// The page `number`, or what the engine's pager says of one that the file doesn't have whole.
+#[unconfined]
+#[partial]
+fn fetched<'a>(pages: &'a Pages, extent: &Extent, number: usize) -> Result<&'a [u8], String> {
+    page(pages, number).ok_or_else(|| {
+        let got = extent.bytes.saturating_sub(number.saturating_sub(1).saturating_mul(pages.size));
+        format!("short read fetching page {number}: got {got} of {}", pages.size)
+    })
+}
+
+/// Notes who has the page `number` (`record_integrity_page_owner`).
+#[unconfined]
+#[partial]
+fn claim(owners: &mut HashMap<usize, String>, extent: &Extent, number: usize, owner: &str) -> Result<(), String> {
+    if number > extent.total {
+        return Err(format!(
+            "page {number} referenced by {owner} lies past the end of the database (page_count={})",
+            extent.total
+        ));
+    }
+    if number == extent.reserved {
+        return Err(format!("page {number} referenced by {owner} is the reserved lock-byte page"));
+    }
+    if let Some(other) = owners.get(&number) {
+        return Err(format!("page {number} is referenced multiple times ({other}; {owner})"));
+    }
+    owners.insert(number, owner.to_string());
+    Ok(())
+}
+
+/// What is still to be looked at: a page of a tree, with its owner and whether it is the root; or the pages that a payload goes on in, with
+/// how many bytes they hold.
+#[derive(Drop)]
+enum Task {
+    Tree(usize, String, bool),
+    Rest(usize, usize, String),
+}
+
+/// The pages behind a cell (`walk_integrity_overflow_chain`).
+#[unconfined]
+#[partial]
+fn walk_rest(
+    pages: &Pages,
+    extent: &Extent,
+    owners: &mut HashMap<usize, String>,
+    first: usize,
+    size: usize,
+    owner: &str,
+) -> Result<(), String> {
+    let room = pages.usable.saturating_sub(4);
+    let (mut next, mut left, mut index) = (first, size, 0usize);
+    while left > 0 {
+        claim(owners, extent, next, &format!("{owner} overflow[{index}]"))?;
+        next = four(fetched(pages, extent, next)?, 0).unwrap_or(0) as usize;
+        left = left.saturating_sub(room);
+        if left == 0 && next != 0 {
+            return Err(format!("{owner} overflow chain has trailing pages beyond the declared payload size"));
+        }
+        if left > 0 && next == 0 {
+            return Err(format!("{owner} overflow chain ended before the payload was fully covered"));
+        }
+        index = index.saturating_add(1);
+    }
+    Ok(())
+}
+
+/// Each page of the tree at `root` (`walk_integrity_btree_pages`), in the engine's order.
+#[unconfined]
+#[partial]
+fn walk_tree(
+    pages: &Pages,
+    extent: &Extent,
+    owners: &mut HashMap<usize, String>,
+    root: usize,
+    owner: &str,
+) -> Result<(), String> {
+    let mut stack: Vec<Task> = vec![Task::Tree(root, owner.to_string(), true)];
+    while let Some(task) = stack.pop() {
+        let (number, owner, is_root) = match task {
+            Task::Tree(number, owner, is_root) => (number, owner, is_root),
+            Task::Rest(first, size, owner) => {
+                walk_rest(pages, extent, owners, first, size, &owner)?;
+                continue;
+            }
+        };
+        claim(owners, extent, number, &owner)?;
+        let place = fetched(pages, extent, number)?;
+        let head = head_of(place, pages.usable, number == 1)
+            .map_err(|err| format!("{owner}: page {number} header invalid: {err}"))?;
+        if !is_root && head.cells == 0 {
+            return Err(format!("{owner}: page {number} is an empty non-root B-tree page"));
+        }
+        let cells = cells_of(place, pages.usable, &head)
+            .map_err(|err| format!("{owner}: page {number} cell pointers invalid: {err}"))?;
+        check_free(place, pages.usable, &head)
+            .map_err(|err| format!("{owner}: page {number} freeblocks invalid: {err}"))?;
+        let mut tasks: Vec<Task> = Vec::new();
+        for (index, offset) in cells.iter().enumerate() {
+            let cell = cell_at(place, pages.usable, &head, *offset)
+                .map_err(|err| format!("{owner}: page {number} cell {index} invalid: {MALFORMED}{err}"))?;
+            if cell.left != 0 {
+                tasks.push(Task::Tree(cell.left, format!("{owner} -> child[{index}]"), false));
+            }
+            if cell.over != 0 {
+                tasks.push(Task::Rest(cell.over, cell.rest, format!("{owner} -> cell[{index}]")));
+            }
+        }
+        if head.right != 0 {
+            tasks.push(Task::Tree(head.right, format!("{owner} -> right_child"), false));
+        }
+        while let Some(task) = tasks.pop() {
+            stack.push(task);
+        }
+    }
+    Ok(())
+}
+
+/// The words before each of the engine's about a damaged database.
+const MALFORMED: &str = "database disk image is malformed: ";
+
+/// The list of free pages, which begins at the page `first` and has `count` of them by the header.
+#[unconfined]
+#[partial]
+fn walk_free(
+    pages: &Pages,
+    extent: &Extent,
+    owners: &mut HashMap<usize, String>,
+    first: usize,
+    count: usize,
+) -> Result<(), String> {
+    let most = (pages.usable / 4).saturating_sub(2);
+    let (mut next, mut trunk, mut found) = (first, 0usize, 0usize);
+    while next != 0 {
+        let number = next;
+        claim(owners, extent, number, &format!("freelist trunk[{trunk}]"))?;
+        let place = fetched(pages, extent, number)?;
+        let begin = format!("freelist trunk page {number} is malformed: {MALFORMED}");
+        next = four(place, 0).unwrap_or(0) as usize;
+        if next == 1 {
+            return Err(format!("{begin}invalid freelist next-trunk page number 1"));
+        }
+        let leaves = four(place, 4).unwrap_or(0) as usize;
+        if leaves > most {
+            return Err(format!("{begin}freelist trunk claims {leaves} leaf pages but page can hold at most {most}"));
+        }
+        let mut list: Vec<usize> = Vec::new();
+        while list.len() < leaves {
+            let index = list.len();
+            let leaf = four(place, index.saturating_mul(4).saturating_add(8)).unwrap_or(0) as usize;
+            if leaf < 2 {
+                return Err(format!("{begin}invalid freelist leaf page number {leaf} at entry {index}"));
+            }
+            list.push(leaf);
+        }
+        found = found.saturating_add(1);
+        for (index, leaf) in list.iter().enumerate() {
+            claim(owners, extent, *leaf, &format!("freelist trunk[{trunk}] leaf[{index}]"))?;
+            found = found.saturating_add(1);
+        }
+        trunk = trunk.saturating_add(1);
+    }
+    if found != count {
+        return Err(format!("freelist header claims {count} pages but the freelist walk found {found}"));
+    }
+    Ok(())
+}
+
+/// The root of a table or of an index, by the number that its row of the schema has.
+#[unconfined]
+#[partial]
+fn root_of(number: i32, name: &str, kind: &str) -> Result<usize, String> {
+    match usize::try_from(number) {
+        Ok(root) if root > 0 => Ok(root),
+        _ => Err(format!("{kind} `{name}` has invalid root page number {number}")),
+    }
+}
+
+/// That each page has one owner (`validate_page_ownership_in_txn`).
+#[unconfined]
+#[partial]
+fn check_pages(pages: &Pages, extent: &Extent, first: &[u8], tables: &[ReloadedTable]) -> Result<(), String> {
+    let mut owners: HashMap<usize, String> = HashMap::new();
+    walk_tree(pages, extent, &mut owners, 1, "sqlite_master root")?;
+    let (free, count) = (four(first, 32).unwrap_or(0) as usize, four(first, 36).unwrap_or(0) as usize);
+    walk_free(pages, extent, &mut owners, free, count)?;
+    for table in tables.iter() {
+        if table.root_page <= 0 {
+            continue;
+        }
+        let root = root_of(table.root_page, &table.name, "table")?;
+        if root != 1 {
+            walk_tree(pages, extent, &mut owners, root, &format!("table `{}` root", table.name))?;
+        }
+        for (name, root) in table.indexes.iter() {
+            let root = root_of(*root, name, "index")?;
+            walk_tree(pages, extent, &mut owners, root, &format!("index `{name}` root"))?;
+        }
+    }
+    // A database that gives pages back by itself has pages that no tree knows of
+    if four(first, 52) == Some(0) {
+        let mut number = 1usize;
+        while number <= extent.total {
+            if number != extent.reserved && !owners.contains_key(&number) {
+                return Err(format!("page {number} is never used"));
+            }
+            number = number.saturating_add(1);
+        }
+    }
+    Ok(())
+}
+
+/// The numbers and payloads of a table's rows or an index's entries (0 there), in the order of their tree. `None` if a page is of the
+/// other kind.
+#[unconfined]
+#[partial]
+pub(super) fn entries_of(pages: &Pages, root: usize, is_index: bool) -> Option<Vec<(u64, Vec<u8>)>> {
+    let mut out: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
+    while let Some((number, child)) = stack.pop() {
+        let place = page(pages, number)?;
+        let head = head_of(place, pages.usable, number == 1).ok()?;
+        if head.is_table() == is_index {
+            return None;
+        }
+        let cells = cells_of(place, pages.usable, &head).ok()?;
+        let (from, to) = if !head.is_inner() {
+            (0, cells.len())
+        } else if is_index {
+            (child.saturating_sub(1), child)
+        } else {
+            (0, 0)
+        };
+        for offset in cells.get(from..to)?.iter() {
+            let cell = cell_at(place, pages.usable, &head, *offset).ok()?;
+            out.push((cell.number, payload(pages, place, cell.at, cell.size, is_index)?));
+        }
+        if head.is_inner() {
+            match cells.get(child) {
+                Some(offset) => {
+                    stack.push((number, child.saturating_add(1)));
+                    stack.push((four(place, *offset)? as usize, 0));
+                }
+                None => stack.push((head.right, 0)),
+            }
+        }
+    }
+    Some(out)
+}
+
+fn signed(bits: u64) -> i64 {
+    i64::from_be_bytes(bits.to_be_bytes())
+}
+
+/// A row's number as a value.
+fn number_value(bits: u64) -> Value {
+    if bits > 0x7fff_ffff_ffff_ffff { Value::Below(0u64.wrapping_sub(bits)) } else { Value::Number(bits) }
+}
+
+/// The number that a value is, as the bits of a row's.
+fn bits_of(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(number) => Some(*number),
+        Value::Below(size) => Some(0u64.wrapping_sub(*size)),
+        _ => None,
+    }
+}
+
+/// A column: its name, whether it is the row's own number, whether it must have a value, and what a row from before it has there.
+#[derive(Drop)]
+pub(super) struct Column {
+    name: String,
+    pub(super) is_own: bool,
+    is_needed: bool,
+    pub(super) missing: Value,
+}
+
+/// The columns of a table, by its text. Those of a text that this can't read have only their names.
+#[unconfined]
+#[partial]
+pub(super) fn columns_of(table: &ReloadedTable, text: &[u8]) -> Vec<Column> {
+    // Somebody else may write the words small
+    let mut pieces = columns_in(text);
+    pieces.retain(|piece| {
+        !matches!(lowered(first_word(piece)).as_slice(), b"primary" | b"foreign" | b"unique" | b"check" | b"constraint")
+    });
+    let mut out: Vec<Column> = Vec::new();
+    for (at, name) in table.columns.iter().enumerate() {
+        let piece = if pieces.len() == table.columns.len() { pieces.get(at) } else { None };
+        out.push(match piece {
+            Some(piece) => Column {
+                name: name.clone(),
+                is_own: contains(b"integer primary key", &lowered(piece)),
+                is_needed: contains(b"not null", &lowered(piece)),
+                missing: default_in(piece),
+            },
+            None => Column { name: name.clone(), is_own: false, is_needed: false, missing: Value::Null },
+        });
+    }
+    out
+}
+
+/// The values of a row in all columns, if the record has a place for the row's own number or has none
+/// (`inflate_table_row_values_with_alias_alignment`).
+#[unconfined]
+#[partial]
+fn laid_out(table: &str, columns: &[Column], number: u64, values: &[Value], has_place: bool) -> Result<Vec<Value>, String> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut given = values.iter();
+    for column in columns.iter() {
+        if column.is_own && !has_place {
+            out.push(number_value(number));
+            continue;
+        }
+        let value = given.next().unwrap_or(&column.missing);
+        if column.is_own {
+            match value {
+                Value::Number(_) | Value::Below(_) => {
+                    let said = bits_of(value).unwrap_or(0);
+                    if said != number {
+                        return Err(format!(
+                            "table `{table}` rowid {} stores inconsistent INTEGER PRIMARY KEY alias value {}",
+                            signed(number),
+                            signed(said)
+                        ));
+                    }
+                }
+                Value::Text(text) => {
+                    return Err(format!(
+                        "table `{table}` rowid {} stores non-integer INTEGER PRIMARY KEY alias value Text({:?})",
+                        signed(number),
+                        String::from_utf8_lossy(text)
+                    ));
+                }
+                Value::Null | Value::Other(_, _) => {}
+            }
+            out.push(number_value(number));
+        } else {
+            out.push(value.clone());
+        }
+    }
+    let left = given.count();
+    if left > 0 {
+        return Err(format!(
+            "table `{table}` rowid {} left {left} payload columns unconsumed after rowid-alias inflation",
+            signed(number)
+        ));
+    }
+    Ok(out)
+}
+
+#[unconfined]
+#[partial]
+fn has_all_needed(columns: &[Column], values: &[Value]) -> bool {
+    columns.iter().zip(values.iter()).all(|(column, value)| !column.is_needed || column.is_own || !matches!(value, Value::Null))
+}
+
+/// The values of a row in all columns of its table (`inflate_physical_row_values_from_payload_values`).
+#[unconfined]
+#[partial]
+fn filled(table: &str, columns: &[Column], number: u64, values: &[Value]) -> Result<Vec<Value>, String> {
+    if values.len() > columns.len() {
+        return Err(format!(
+            "table `{table}` rowid {} stores {} payload columns but schema allows at most {}",
+            signed(number),
+            values.len(),
+            columns.len()
+        ));
+    }
+    let Some(own) = columns.iter().position(|column| column.is_own) else {
+        return laid_out(table, columns, number, values, false);
+    };
+    if values.len() == columns.len() {
+        return laid_out(table, columns, number, values, true);
+    }
+    let can_have_place = match values.get(own) {
+        Some(Value::Null) => true,
+        Some(value) => bits_of(value) == Some(number),
+        None => false,
+    };
+    if !can_have_place {
+        return laid_out(table, columns, number, values, false);
+    }
+    let with = laid_out(table, columns, number, values, true)?;
+    let without = laid_out(table, columns, number, values, false)?;
+    if has_all_needed(columns, &with) {
+        Ok(with)
+    } else if has_all_needed(columns, &without) {
+        Ok(without)
+    } else {
+        Err(format!(
+            "table `{table}` rowid {} short payload violates NOT NULL constraints under both rowid-alias alignments",
+            signed(number)
+        ))
+    }
+}
+
+/// What an index has of its table's rows, by their numbers. `None` for one that this doesn't know how to make (see above).
+#[unconfined]
+#[partial]
+fn wanted_of(name: &str, master: Option<&Vec<Value>>, rows: &[Row]) -> Option<HashMap<u64, Vec<u8>>> {
+    let master = master?;
+    let is_made_by_table = matches!(master.get(4), Some(Value::Null) | None);
+    let mut out: HashMap<u64, Vec<u8>> = HashMap::new();
+    let own = INDEXES.iter().find(|one| one.0 == name && text_of(master, 2) == Some(one.1.as_bytes()));
+    let Some((_, _, places, takes)) = own.filter(|_| is_made_by_table || is_known_row(master, &OWN_ROWS) || is_known_row(master, &OLD_ROWS))
+    else {
+        let index = added_index(master)?;
+        for entry in added_entries(&index, rows) {
+            let number = entry.last().and_then(bits_of)?;
+            out.insert(number, encode_record(&entry));
+        }
+        return Some(out);
+    };
+    let takes: Takes = *takes;
+    for row in rows.iter() {
+        if !is_taken(takes, &row.values, places.first().copied().unwrap_or(0)) {
+            continue;
+        }
+        let mut entry: Vec<Value> = Vec::new();
+        for place in places.iter() {
+            entry.push(if *place == NUMBER { number_value(row.number) } else { row.values.get(*place).cloned().unwrap_or(Value::Null) });
+        }
+        entry.push(number_value(row.number));
+        out.insert(row.number, encode_record(&entry));
+    }
+    Some(out)
+}
+
+/// That the index `name` of the table `table` has an entry for each row that it takes, in order, and no other.
+#[unconfined]
+#[partial]
+fn check_index(
+    pages: &Pages,
+    table: &str,
+    name: &str,
+    root: usize,
+    master: Option<&Vec<Value>>,
+    rows: &[Row],
+) -> Result<(), String> {
+    let Some(entries) = entries_of(pages, root, true) else {
+        return Err(format!("index `{name}` root page {root} is not an index b-tree page"));
+    };
+    let wanted = wanted_of(name, master, rows);
+    let mut numbers: HashSet<u64> = HashSet::new();
+    let mut before: Option<Vec<u8>> = None;
+    for (_, bytes) in entries.iter() {
+        let Some(values) = record(bytes) else {
+            return Err(format!("index `{name}` contains an invalid key record payload"));
+        };
+        let Some(wanted) = &wanted else {
+            continue;
+        };
+        let mut key: Vec<u8> = Vec::new();
+        for value in values.iter() {
+            push_order(&mut key, value);
+        }
+        if before.as_ref().is_some_and(|before| *before >= key) {
+            return Err(format!("index `{name}` entries are out of order for their declared key directions"));
+        }
+        before = Some(key);
+        let number = values.last().and_then(bits_of).unwrap_or(0);
+        let Some(entry) = wanted.get(&number) else {
+            return Err(if rows.iter().any(|row| row.number == number) {
+                format!(
+                    "index `{name}` contains rowid {} for a table row that does not satisfy the partial index predicate",
+                    signed(number)
+                )
+            } else {
+                format!("index `{name}` contains stale rowid {} with no matching table row", signed(number))
+            });
+        };
+        if entry != bytes {
+            return Err(format!("index `{name}` entry for rowid {} does not match the table row payload", signed(number)));
+        }
+        if !numbers.insert(number) {
+            return Err(format!("index `{name}` contains duplicate entries for rowid {}", signed(number)));
+        }
+    }
+    // The engine names any one of them
+    let lost = wanted.and_then(|wanted| wanted.keys().filter(|number| !numbers.contains(*number)).map(|number| signed(*number)).min());
+    match lost {
+        Some(number) => Err(format!("table `{table}` rowid {number} is missing from index `{name}`")),
+        None => Ok(()),
+    }
+}
+
+/// The rows of a table, each with all of its columns, if its indexes have the same.
+#[unconfined]
+#[partial]
+fn check_table(
+    pages: &Pages,
+    table: &ReloadedTable,
+    columns: &[Column],
+    masters: &HashMap<String, Vec<Value>>,
+) -> Result<Vec<Row>, String> {
+    let name = table.name.as_str();
+    let root = root_of(table.root_page, name, "table")?;
+    let mut rows: Vec<Row> = Vec::new();
+    let Some(entries) = entries_of(pages, root, false) else {
+        return Err(format!("table `{name}` root page {root} is not a table b-tree page"));
+    };
+    for (number, bytes) in entries.iter() {
+        let Some(values) = record(bytes) else {
+            return Err(format!("table `{name}` rowid {} payload is not a valid SQLite record", signed(*number)));
+        };
+        rows.push(Row { number: *number, values: filled(name, columns, *number, &values)? });
+    }
+    for (index, root) in table.indexes.iter() {
+        check_index(pages, name, index, root_of(*root, index, "index")?, masters.get(index), &rows)?;
+    }
+    Ok(rows)
+}
+
+/// A table without numbers of its rows, which is a tree of the other kind. `br` has none.
+#[unconfined]
+#[partial]
+fn check_table_of_keys(pages: &Pages, table: &ReloadedTable) -> Result<(), String> {
+    let name = table.name.as_str();
+    let root = root_of(table.root_page, name, "table")?;
+    let Some(entries) = entries_of(pages, root, true) else {
+        return Err(format!("WITHOUT ROWID table `{name}` root page {root} is not an index b-tree page"));
+    };
+    for (_, bytes) in entries.iter() {
+        let Some(values) = record(bytes) else {
+            return Err(format!("WITHOUT ROWID table `{name}` contains an invalid key record payload"));
+        };
+        if values.len() > table.columns.len() {
+            return Err(format!(
+                "WITHOUT ROWID table `{name}` stores {} payload columns but schema allows at most {}",
+                values.len(),
+                table.columns.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether an issue breaks one of the conditions that the text of its table has. One that comes to NULL holds.
+#[unconfined]
+#[partial]
+fn is_issue_refused(text: &[u8], columns: &[Column], values: &[Value]) -> bool {
+    let value_of = |name: &str| columns.iter().position(|column| column.name == name).and_then(|at| values.get(at));
+    let is_title_long = match value_of("title") {
+        Some(Value::Text(title)) => title.iter().filter(|byte| **byte & 0xc0 != 0x80).count() > 500,
+        Some(Value::Other(_, bytes)) => bytes.len() > 500,
+        _ => false,
+    };
+    if is_title_long && contains(b"CHECK(length(title) <= 500)", text) {
+        return true;
+    }
+    let is_priority_out = match value_of("priority") {
+        Some(Value::Number(number)) => *number > 4,
+        // The bytes of a REAL without a sign grow with it, and 4.0 has these
+        Some(Value::Other(7, bytes)) => bytes.as_slice() > [0x40u8, 0x10, 0, 0, 0, 0, 0, 0].as_slice(),
+        Some(Value::Below(_) | Value::Text(_) | Value::Other(_, _)) => true,
+        Some(Value::Null) | None => false,
+    };
+    if is_priority_out && contains(b"CHECK(priority >= 0 AND priority <= 4)", text) {
+        return true;
+    }
+    let is_closed = !matches!(value_of("closed_at"), Some(Value::Null) | None);
+    let is_unlike = match value_of("status") {
+        Some(Value::Null) | None => false,
+        Some(Value::Text(status)) if status.as_slice() == b"tombstone" => false,
+        Some(Value::Text(status)) if status.as_slice() == b"closed" => !is_closed,
+        Some(_) => is_closed,
+    };
+    is_unlike && contains(b"(status = 'closed' AND closed_at IS NOT NULL) OR", text)
+}
+
+/// The rows that don't keep the NOT NULL and the CHECK of their table (`integrity_check_row_constraints`).
+#[unconfined]
+#[partial]
+fn list_refused(table: &str, text: &[u8], columns: &[Column], rows: &[Row], out: &mut Vec<String>) {
+    for row in rows.iter() {
+        for (column, value) in columns.iter().zip(row.values.iter()) {
+            if column.is_needed && !column.is_own && matches!(value, Value::Null) {
+                out.push(format!("NULL value in {table}.{}", column.name));
+            }
+        }
+        if table == "issues" && is_issue_refused(text, columns, &row.values) {
+            out.push(format!("CHECK constraint failed in {table}"));
+        }
+        if out.len() >= MOST {
+            out.truncate(MOST);
+            return;
+        }
+    }
+}
+
+/// The first thing that is damaged, or else the rows that their tables refuse.
+#[unconfined]
+#[partial]
+fn checked(pages: &Pages, bytes: usize) -> Result<Vec<String>, String> {
+    let Some(first) = page(pages, 1) else {
+        return Ok(Vec::new());
+    };
+    let head = head_of(first, pages.usable, true).map_err(|err| format!("page 1 b-tree header invalid: {err}"))?;
+    let _ = cells_of(first, pages.usable, &head).map_err(|err| format!("page 1 cell pointer array invalid: {err}"))?;
+    check_free(first, pages.usable, &head).map_err(|err| format!("page 1 freeblock chain invalid: {err}"))?;
+    let said = four(first, 28).unwrap_or(0) as usize;
+    let is_stale = four(first, 24) != four(first, 92);
+    let extent = Extent {
+        total: if said > 0 && !is_stale { said } else { said.max(pages.count) },
+        bytes,
+        reserved: u32::try_from(pages.size).map_or(0, |size| lock_byte_page(size) as usize),
+    };
+    let tables = match reload_schema_diag(pages) {
+        Some(Ok(tables)) => tables,
+        Some(Err(err)) => return Err(err),
+        // The tree of the schema itself is damaged, and the walk says where
+        None => Vec::new(),
+    };
+    check_pages(pages, &extent, first, &tables)?;
+
+    let mut masters: HashMap<String, Vec<Value>> = HashMap::new();
+    for (_, bytes) in entries_of(pages, 1, false).unwrap_or_default().iter() {
+        if let Some(values) = record(bytes) {
+            if let Some(name) = text_of(&values, 1) {
+                masters.insert(String::from_utf8_lossy(name).into_owned(), values.clone());
+            }
+        }
+    }
+    let mut refused: Vec<String> = Vec::new();
+    for table in tables.iter() {
+        if table.root_page <= 0 {
+            continue;
+        }
+        let text = masters.get(&table.name).and_then(|values| text_of(values, 4)).unwrap_or(b"");
+        if contains(b"without rowid", &text.to_ascii_lowercase()) {
+            check_table_of_keys(pages, table)?;
+            continue;
+        }
+        let columns = columns_of(table, text);
+        let rows = check_table(pages, table, &columns, &masters)?;
+        if refused.len() < MOST {
+            list_refused(&table.name, text, &columns, &rows, &mut refused);
+        }
+    }
+    Ok(refused)
+}
+
+/// What `PRAGMA integrity_check` answers for the database of these pages, whose file has `bytes` bytes: nothing if all is well.
+#[unconfined]
+#[partial]
+pub(crate) fn faults(pages: &Pages, bytes: usize) -> Vec<String> {
+    match checked(pages, bytes) {
+        Ok(refused) => refused,
+        Err(err) => vec![format!("{MALFORMED}{err}")],
+    }
+}
