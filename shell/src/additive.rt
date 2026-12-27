@@ -1,0 +1,2889 @@
+//! S59.2: `br sync --reconcile-additive`, its plan and its apply (`plan_additive_reconcile` and `apply_additive_reconcile` in
+//! br-src/src/sync/mod.rs).
+//!
+//! It brings issues that only the file has into the database, closes what the file closed, and takes the file's words for the issues that
+//! `--resolve-source-id` names. All else that differs is a conflict, with which nothing is written. The plan says what the database will be
+//! afterwards, table by table, as digests; its own digest is the token that `--apply` asks for. All of them are digests of the rows as SQL
+//! gives them and of JSON as serde writes it, so the port's receipt is `br`'s to the byte, and each takes the other's token.
+
+use crate::brerror::{self, BrError};
+use crate::sqlwrite::{self, rfc3339_to_db, whole_rows, Database};
+use crate::store::doctor::{blocked_map, Standing};
+use crate::store::{self, date_shown, rows_of, text_of, Looked, Row, State, Table, Value};
+use crate::{dbpath, doctordb, fail, jsonlerr, setup, syncrest, write};
+use crate::{LOCKED, RULED, SET_UP_OTHERWISE, UNSURE};
+use beads_rattle::answer::push_quoted;
+use beads_rattle::dates::date;
+use beads_rattle::edgetext::trimmed_edge;
+use beads_rattle::fields::{find, has, text_in};
+use beads_rattle::history::sanitize_terminal;
+use beads_rattle::json::parts_of;
+use beads_rattle::record::parts_of_line;
+use beads_rattle::text::{contains, is_same, starts};
+use beads_rattle::{Date, Part, Token};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+const SCHEMA_NAME: &[u8] = b"br.sync.additive-reconciliation.v2";
+const ALGORITHM: &[u8] = b"exact-id-additive-create-monotonic-closure-explicit-scalar-v2";
+const TOOL_VERSION: &[u8] = b"0.7.6";
+const AUTHORITY: &[u8] = b"terminal_workspace_lock+canonical_database_family_lock+database_inode_lock";
+const FILE: &str = ".beads/issues.jsonl";
+/// How many witnesses of a kind the text shows (`HUMAN_WITNESS_LIMIT`).
+const SHOWN: usize = 32;
+
+// ---- JSON as serde writes it, without spaces
+
+/// The members of an object in their order, each value as JSON. One without a value isn't written.
+type Members = Vec<(&'static str, Vec<u8>)>;
+
+pub(crate) fn quoted(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_quoted(&mut out, text);
+    out
+}
+
+fn or_null(text: Option<&[u8]>) -> Vec<u8> {
+    match text {
+        Some(text) => quoted(text),
+        None => b"null".to_vec(),
+    }
+}
+
+fn number(n: usize) -> Vec<u8> {
+    n.to_string().into_bytes()
+}
+
+fn truth(is_so: bool) -> Vec<u8> {
+    if is_so { b"true".to_vec() } else { b"false".to_vec() }
+}
+
+/// An array of what is JSON already.
+pub(crate) fn listed(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = vec![b'['];
+    let mut is_first = true;
+    for item in items.iter() {
+        if !is_first {
+            out.push(b',');
+        }
+        out.extend_from_slice(item);
+        is_first = false;
+    }
+    out.push(b']');
+    out
+}
+
+/// An array of texts.
+fn texts(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = vec![b'['];
+    let mut is_first = true;
+    for item in items.iter() {
+        if !is_first {
+            out.push(b',');
+        }
+        push_quoted(&mut out, item);
+        is_first = false;
+    }
+    out.push(b']');
+    out
+}
+
+fn push_member(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
+    out.push(if out.is_empty() { b'{' } else { b',' });
+    push_quoted(out, name);
+    out.push(b':');
+    out.extend_from_slice(value);
+}
+
+fn closed(mut out: Vec<u8>) -> Vec<u8> {
+    if out.is_empty() {
+        out.push(b'{');
+    }
+    out.push(b'}');
+    out
+}
+
+pub(crate) fn object(members: &[(&'static str, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, value) in members.iter() {
+        if !value.is_empty() {
+            push_member(&mut out, name.as_bytes(), value);
+        }
+    }
+    closed(out)
+}
+
+/// A map from an id to what is JSON already.
+fn mapped(pairs: &BTreeMap<Vec<u8>, Vec<u8>>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (key, value) in pairs.iter() {
+        push_member(&mut out, key, value);
+    }
+    closed(out)
+}
+
+/// A map from a name to a text.
+fn mapped_texts(pairs: &BTreeMap<Vec<u8>, Vec<u8>>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (key, value) in pairs.iter() {
+        push_member(&mut out, key, &quoted(value));
+    }
+    closed(out)
+}
+
+/// `[["one","two"],…]`
+fn pairs_json(pairs: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    let items: Vec<Vec<u8>> = pairs.iter().map(|pair| texts(&[pair.0.clone(), pair.1.clone()])).collect();
+    listed(&items)
+}
+
+/// The digest of JSON, as a JSON text.
+#[partial]
+pub(crate) fn digest(json: &[u8]) -> Vec<u8> {
+    quoted(&write::sha256(json))
+}
+
+/// What stands between the quotes of a JSON text that needs no escapes, or a value that isn't a text as it is.
+fn bare(value: &[u8]) -> &[u8] {
+    match value.strip_prefix(b"\"").and_then(|rest| rest.strip_suffix(b"\"")) {
+        Some(inner) => inner,
+        None => value,
+    }
+}
+
+fn lossy(text: &[u8]) -> String {
+    String::from_utf8_lossy(text).into_owned()
+}
+
+fn put(members: &mut Members, name: &'static str, value: Vec<u8>) {
+    for member in members.iter_mut() {
+        if member.0 == name {
+            member.1 = value;
+            return;
+        }
+    }
+}
+
+pub(crate) fn value_in<'a>(members: &'a [(&'static str, Vec<u8>)], name: &str) -> &'a [u8] {
+    match members.iter().find(|member| member.0 == name) {
+        Some(member) => &member.1,
+        None => &[],
+    }
+}
+
+#[unconfined]
+#[partial]
+fn refused(said: String) -> BrError {
+    brerror::config(said.as_bytes())
+}
+
+// ---- An issue with all that `br` compares
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// A text that isn't there if it is empty.
+    Text,
+    /// A text that stays when it is empty.
+    Kept,
+    Status,
+    Type,
+    Number,
+    Day,
+    Flag,
+}
+
+/// What a row has where the issue has nothing.
+#[derive(Clone, Copy, PartialEq)]
+enum Missing {
+    Null,
+    Empty,
+    Zero,
+    Dot,
+}
+
+/// The columns of `issues` as `SELECT *` gives them. Each is named as in the file.
+const COLUMNS: [(&str, Kind, Missing); 39] = [
+    ("id", Kind::Kept, Missing::Empty),
+    ("content_hash", Kind::Kept, Missing::Null),
+    ("title", Kind::Kept, Missing::Empty),
+    ("description", Kind::Text, Missing::Empty),
+    ("design", Kind::Text, Missing::Empty),
+    ("acceptance_criteria", Kind::Text, Missing::Empty),
+    ("notes", Kind::Text, Missing::Empty),
+    ("status", Kind::Status, Missing::Empty),
+    ("priority", Kind::Number, Missing::Zero),
+    ("issue_type", Kind::Type, Missing::Empty),
+    ("assignee", Kind::Text, Missing::Null),
+    ("owner", Kind::Text, Missing::Empty),
+    ("estimated_minutes", Kind::Number, Missing::Null),
+    ("created_at", Kind::Day, Missing::Empty),
+    ("created_by", Kind::Text, Missing::Empty),
+    ("updated_at", Kind::Day, Missing::Empty),
+    ("closed_at", Kind::Day, Missing::Null),
+    ("close_reason", Kind::Text, Missing::Empty),
+    ("closed_by_session", Kind::Text, Missing::Empty),
+    ("due_at", Kind::Day, Missing::Null),
+    ("defer_until", Kind::Day, Missing::Null),
+    ("external_ref", Kind::Kept, Missing::Null),
+    ("source_system", Kind::Text, Missing::Empty),
+    ("source_repo", Kind::Text, Missing::Dot),
+    ("deleted_at", Kind::Day, Missing::Null),
+    ("deleted_by", Kind::Text, Missing::Empty),
+    ("delete_reason", Kind::Text, Missing::Empty),
+    ("original_type", Kind::Text, Missing::Empty),
+    ("compaction_level", Kind::Number, Missing::Zero),
+    ("compacted_at", Kind::Day, Missing::Null),
+    ("compacted_at_commit", Kind::Kept, Missing::Null),
+    ("original_size", Kind::Number, Missing::Zero),
+    ("sender", Kind::Text, Missing::Empty),
+    ("ephemeral", Kind::Flag, Missing::Zero),
+    ("pinned", Kind::Flag, Missing::Zero),
+    ("is_template", Kind::Flag, Missing::Zero),
+    ("source_repo_path", Kind::Text, Missing::Null),
+    ("agent_context", Kind::Text, Missing::Null),
+    ("prerequisites", Kind::Text, Missing::Empty),
+];
+
+/// The columns in the order of the members of an issue's JSON.
+const MEMBERS: [usize; 38] = [
+    0, 2, 3, 4, 5, 38, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 36, 37, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
+    35,
+];
+
+const ID: usize = 0;
+const HASH: usize = 1;
+const STATUS: usize = 7;
+const PRIORITY: usize = 8;
+const TYPE: usize = 9;
+const UPDATED: usize = 15;
+const CLOSED: usize = 16;
+const REASON: usize = 17;
+const REFERENCE: usize = 21;
+const REPO: usize = 23;
+const LEVEL: usize = 28;
+const SIZE: usize = 31;
+const WISP: usize = 33;
+const TEMPLATE: usize = 35;
+const FOLDER: usize = 36;
+
+#[derive(Clone, PartialEq, Eq, Drop)]
+struct Link {
+    from: Vec<u8>,
+    target: Vec<u8>,
+    kind: Vec<u8>,
+    at: (u64, u32),
+    made: Vec<u8>,
+    by: Vec<u8>,
+    metadata: Vec<u8>,
+    thread: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Eq, Drop)]
+struct Note {
+    id: i64,
+    from: Vec<u8>,
+    at: (u64, u32),
+    made: Vec<u8>,
+    author: Vec<u8>,
+    text: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Eq, Drop)]
+struct Whole {
+    /// By column: a text as it is, a number's digits, `true`, or a date as JSON has it. The content hash is left out.
+    said: Vec<Option<Vec<u8>>>,
+    updated: (u64, u32),
+    labels: Vec<Vec<u8>>,
+    links: Vec<Link>,
+    notes: Vec<Note>,
+}
+
+fn said_of(one: &Whole, at: usize) -> &[u8] {
+    match one.said.get(at) {
+        Some(Some(text)) => text,
+        _ => &[],
+    }
+}
+
+fn is_said(one: &Whole, at: usize) -> bool {
+    matches!(one.said.get(at), Some(Some(_)))
+}
+
+fn put_said(one: &mut Whole, at: usize, text: Option<Vec<u8>>) {
+    if let Some(place) = one.said.get_mut(at) {
+        *place = text;
+    }
+}
+
+#[unconfined]
+#[partial]
+fn day(d: &Date) -> ((u64, u32), Vec<u8>) {
+    ((d.at, d.nanos), syncrest::format_date_field(d))
+}
+
+#[partial]
+fn sort_links(links: &mut Vec<Link>) {
+    links.sort_by(|a, b| {
+        (&a.from, &a.target, &a.kind, a.at, &a.by, &a.metadata, &a.thread)
+            .cmp(&(&b.from, &b.target, &b.kind, b.at, &b.by, &b.metadata, &b.thread))
+    });
+}
+
+#[partial]
+fn sort_notes(notes: &mut Vec<Note>) {
+    notes.sort_by(|a, b| (&a.from, a.at, a.id, &a.author, &a.text).cmp(&(&b.from, b.at, b.id, &b.author, &b.text)));
+}
+
+/// `canonicalize_additive_issue_for_storage`
+#[partial]
+fn settle(one: &mut Whole) {
+    for (at, usual) in [(REPO, b".".as_slice()), (LEVEL, b"0"), (SIZE, b"0")].iter() {
+        if !is_said(one, *at) {
+            put_said(one, *at, Some(usual.to_vec()));
+        }
+    }
+    one.labels.sort_unstable();
+    sort_links(&mut one.links);
+    sort_notes(&mut one.notes);
+}
+
+/// The comments without their numbers, which each database gives anew.
+#[partial]
+fn unnumbered(notes: &[Note]) -> Vec<Note> {
+    let mut out: Vec<Note> = notes.to_vec();
+    for note in out.iter_mut() {
+        note.id = 0;
+    }
+    sort_notes(&mut out);
+    out
+}
+
+fn is_alike_in_relations(a: &Whole, b: &Whole) -> bool {
+    a.labels == b.labels && a.links == b.links && unnumbered(&a.notes) == unnumbered(&b.notes)
+}
+
+/// `additive_issues_semantically_equal`
+#[partial]
+fn is_alike(a: &Whole, b: &Whole) -> bool {
+    let mut at = 0usize;
+    for text in a.said.iter() {
+        if at != FOLDER && b.said.get(at) != Some(text) {
+            return false;
+        }
+        at = at.wrapping_add(1);
+    }
+    is_alike_in_relations(a, b)
+}
+
+fn link_json(link: &Link) -> Vec<u8> {
+    object(&[
+        ("issue_id", quoted(&link.from)),
+        ("depends_on_id", quoted(&link.target)),
+        ("type", quoted(&link.kind)),
+        ("created_at", quoted(&link.made)),
+        ("created_by", quoted(&link.by)),
+        ("metadata", quoted(&link.metadata)),
+        ("thread_id", quoted(&link.thread)),
+    ])
+}
+
+fn note_json(note: &Note) -> Vec<u8> {
+    object(&[
+        ("id", note.id.to_string().into_bytes()),
+        ("issue_id", quoted(&note.from)),
+        ("author", quoted(&note.author)),
+        ("text", quoted(&note.text)),
+        ("created_at", quoted(&note.made)),
+    ])
+}
+
+/// The members of the issue's JSON, without labels, links and comments.
+#[partial]
+fn scalars(one: &Whole) -> Members {
+    let mut out: Members = Vec::new();
+    for at in MEMBERS.iter() {
+        if let (Some(Some(text)), Some((name, kind, _))) = (one.said.get(*at), COLUMNS.get(*at)) {
+            let is_plain = *kind == Kind::Number || *kind == Kind::Flag;
+            out.push((*name, if is_plain { text.clone() } else { quoted(text) }));
+        }
+    }
+    out
+}
+
+fn links_json(links: &[Link]) -> Vec<u8> {
+    let items: Vec<Vec<u8>> = links.iter().map(link_json).collect();
+    listed(&items)
+}
+
+fn notes_json(notes: &[Note]) -> Vec<u8> {
+    let items: Vec<Vec<u8>> = notes.iter().map(note_json).collect();
+    listed(&items)
+}
+
+#[partial]
+fn issue_json(one: &Whole) -> Vec<u8> {
+    let mut members = scalars(one);
+    if !one.labels.is_empty() {
+        members.push(("labels", texts(&one.labels)));
+    }
+    if !one.links.is_empty() {
+        members.push(("dependencies", links_json(&one.links)));
+    }
+    if !one.notes.is_empty() {
+        members.push(("comments", notes_json(&one.notes)));
+    }
+    object(&members)
+}
+
+fn relations_json(labels: &[Vec<u8>], links: &[Link], notes: &[Note]) -> Vec<u8> {
+    listed(&[texts(labels), links_json(links), notes_json(notes)])
+}
+
+#[partial]
+fn issues_json(issues: &BTreeMap<Vec<u8>, Whole>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (id, one) in issues.iter() {
+        push_member(&mut out, id, &issue_json(one));
+    }
+    closed(out)
+}
+
+/// The row that an import writes for the issue (`import_issue_raw_row_for_witness`).
+#[partial]
+fn row_of(one: &Whole, hash: Option<&[u8]>) -> Vec<Value> {
+    let mut row: Vec<Value> = Vec::new();
+    let mut at = 0usize;
+    for (_, kind, missing) in COLUMNS.iter() {
+        let text = if at == HASH { hash } else { one.said.get(at).and_then(|said| said.as_deref()) };
+        row.push(match (text, *kind) {
+            (Some(text), Kind::Number) => counted(text),
+            (Some(_), Kind::Flag) => Value::Number(1),
+            (Some(text), Kind::Day) => Value::Text(rfc3339_to_db(text)),
+            (Some(text), _) => Value::Text(text.to_vec()),
+            (None, _) => match *missing {
+                Missing::Null => Value::Null,
+                Missing::Empty => Value::Text(Vec::new()),
+                Missing::Zero => Value::Number(0),
+                Missing::Dot => Value::Text(b".".to_vec()),
+            },
+        });
+        at = at.wrapping_add(1);
+    }
+    row
+}
+
+fn counted(digits: &[u8]) -> Value {
+    let text = std::str::from_utf8(digits).unwrap_or("");
+    match text.strip_prefix('-') {
+        Some(below) => Value::Below(below.parse::<u64>().unwrap_or(0)),
+        None => Value::Number(text.parse::<u64>().unwrap_or(0)),
+    }
+}
+
+#[partial]
+fn hash_of(one: &Whole) -> Vec<u8> {
+    crate::dbmade::content_hash_from_row(&row_of(one, None))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Counts {
+    labels: usize,
+    links: usize,
+    notes: usize,
+}
+
+const NONE: Counts = Counts { labels: 0, links: 0, notes: 0 };
+
+fn counts_of(one: &Whole) -> Counts {
+    Counts { labels: one.labels.len(), links: one.links.len(), notes: one.notes.len() }
+}
+
+fn with_counts(a: Counts, b: Counts) -> Counts {
+    Counts {
+        labels: a.labels.saturating_add(b.labels),
+        links: a.links.saturating_add(b.links),
+        notes: a.notes.saturating_add(b.notes),
+    }
+}
+
+fn counts_json(counts: Counts) -> Vec<u8> {
+    object(&[("labels", number(counts.labels)), ("dependencies", number(counts.links)), ("comments", number(counts.notes))])
+}
+
+/// As Rust's `{:?}` says it.
+#[partial]
+fn counts_text(counts: Counts) -> String {
+    format!("AdditiveRelationCounts {{ labels: {}, dependencies: {}, comments: {} }}", counts.labels, counts.links, counts.notes)
+}
+
+// ---- The database
+
+/// A table's rows as `br` witnesses them: each value as a text that says its kind.
+type Shown = Vec<Vec<Vec<u8>>>;
+
+#[partial]
+fn shown_value(value: &Value) -> Vec<u8> {
+    match value {
+        Value::Null => b"null".to_vec(),
+        Value::Number(n) => format!("integer:{n}").into_bytes(),
+        Value::Below(n) => format!("integer:-{n}").into_bytes(),
+        Value::Text(text) => [b"text:".as_slice(), text].concat(),
+        Value::Other(form, bytes) => {
+            let mut out = if *form == 7 { b"real:".to_vec() } else { b"blob:".to_vec() };
+            for byte in bytes.iter() {
+                out.extend_from_slice(format!("{byte:02x}").as_bytes());
+            }
+            out
+        }
+    }
+}
+
+fn shown_text(text: &[u8]) -> Vec<u8> {
+    [b"text:".as_slice(), text].concat()
+}
+
+#[partial]
+fn shown_rows(rows: &[Vec<Value>]) -> Shown {
+    rows.iter().map(|row| row.iter().map(shown_value).collect::<Vec<Vec<u8>>>()).collect()
+}
+
+fn rows_json(rows: &[Vec<Vec<u8>>]) -> Vec<u8> {
+    let items: Vec<Vec<u8>> = rows.iter().map(|row| texts(row)).collect();
+    listed(&items)
+}
+
+#[partial]
+fn table_json(rows: &[Vec<Vec<u8>>]) -> Vec<u8> {
+    object(&[("rows", number(rows.len())), ("payload_sha256", digest(&rows_json(rows)))])
+}
+
+/// The rows of a table as `SELECT *` gives them, ordered by all columns.
+#[partial]
+fn rows_in(tables: &[Table], name: &str) -> Vec<Vec<Value>> {
+    whole_rows(name, rows_of(name.as_bytes(), tables).unwrap_or(&[]))
+}
+
+fn text_at(row: &[Value], at: usize) -> &[u8] {
+    text_of(row, at).unwrap_or(b"")
+}
+
+/// All of the database that the plan needs.
+#[derive(Drop)]
+struct Held {
+    issues: BTreeMap<Vec<u8>, Whole>,
+    raw: BTreeMap<Vec<u8>, Vec<Vec<u8>>>,
+    hashes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    exported: Vec<Vec<Value>>,
+    /// Each dirty issue and when it was marked.
+    dirty: Vec<(Vec<u8>, Vec<u8>)>,
+    metadata: BTreeMap<Vec<u8>, Vec<u8>>,
+    sequence: BTreeMap<Vec<u8>, u64>,
+    blocked: Shown,
+    labels: Shown,
+    links: Shown,
+    notes: Shown,
+    counters: BTreeMap<Vec<u8>, u64>,
+    prefix: Option<Vec<u8>>,
+    events: usize,
+    relations: Counts,
+    witness: Members,
+}
+
+/// An issue's row as `issue_from_row` reads it.
+#[unconfined]
+#[partial]
+fn whole_of(row: &[Value]) -> Option<Whole> {
+    let mut one = Whole { said: Vec::new(), updated: (0, 0), labels: Vec::new(), links: Vec::new(), notes: Vec::new() };
+    let mut at = 0usize;
+    for (_, kind, _) in COLUMNS.iter() {
+        let text = text_of(row, at);
+        let filled = text.filter(|text| !text.is_empty());
+        let said = match *kind {
+            _ if at == HASH => None,
+            Kind::Text => filled.map(|text| text.to_vec()),
+            Kind::Kept => text.map(|text| text.to_vec()),
+            Kind::Status => crate::dbmade::raw_status_arg(&Some(text.unwrap_or(b"open").to_vec())),
+            Kind::Type => Some(jsonlerr::parse_issue_type_value(&lossy(text.unwrap_or(b"task"))).0.into_bytes()),
+            Kind::Number => match row.get(at) {
+                Some(Value::Number(n)) => Some(n.to_string().into_bytes()),
+                Some(Value::Below(n)) => Some(format!("-{n}").into_bytes()),
+                _ if at == PRIORITY => Some(b"2".to_vec()),
+                _ => None,
+            },
+            Kind::Flag => match row.get(at) {
+                None | Some(Value::Null) | Some(Value::Number(0)) => None,
+                Some(_) => Some(b"true".to_vec()),
+            },
+            Kind::Day => match filled {
+                None => None,
+                Some(text) => {
+                    let (moment, shown) = day(&date(&date_shown(text)?)?);
+                    if at == UPDATED {
+                        one.updated = moment;
+                    }
+                    Some(shown)
+                }
+            },
+        };
+        one.said.push(said);
+        at = at.wrapping_add(1);
+    }
+    Some(one)
+}
+
+/// The metadata that a merge or an export changes (`is_sync_merge_mutable_metadata_key`).
+const CHANGING: [&[u8]; 11] = [
+    b"sync_merge_pending_v2",
+    b"jsonl_content_hash",
+    b"jsonl_mtime",
+    b"jsonl_size",
+    b"jsonl_fast_witness",
+    b"jsonl_row_hashes",
+    b"jsonl_row_receipt_version",
+    b"jsonl_unimported_source",
+    b"last_export_time",
+    b"needs_flush",
+    b"purged_ids_pending_export",
+];
+
+/// `hydrate_additive_database_issues` and `additive_database_witness`. `None` if a value isn't one that `br` writes there.
+#[unconfined]
+#[partial]
+fn held_in(tables: &[Table], catalog: &[Row]) -> Option<Held> {
+    let mut issues: BTreeMap<Vec<u8>, Whole> = BTreeMap::new();
+    let mut raw: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
+    let mut hashes: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+    for row in rows_in(tables, "issues").iter() {
+        let one = whole_of(row)?;
+        let id = said_of(&one, ID).to_vec();
+        hashes.insert(id.clone(), text_of(row, HASH).map(|hash| hash.to_vec()));
+        raw.insert(id.clone(), row.iter().map(shown_value).collect());
+        issues.insert(id, one);
+    }
+    let labels = rows_in(tables, "labels");
+    for row in labels.iter() {
+        if let Some(one) = issues.get_mut(text_at(row, 0)) {
+            one.labels.push(text_at(row, 1).to_vec());
+        }
+    }
+    let links = rows_in(tables, "dependencies");
+    for row in links.iter() {
+        let Some(one) = issues.get_mut(text_at(row, 0)) else {
+            continue;
+        };
+        let (at, made) = day(&date(&date_shown(text_at(row, 3))?)?);
+        one.links.push(Link {
+            from: text_at(row, 0).to_vec(),
+            target: text_at(row, 1).to_vec(),
+            kind: beads_rattle::edgetext::uni_lower(text_at(row, 2)),
+            at,
+            made,
+            by: text_of(row, 4).unwrap_or(b"import").to_vec(),
+            metadata: text_of(row, 5).unwrap_or(b"{}").to_vec(),
+            thread: text_at(row, 6).to_vec(),
+        });
+    }
+    let notes = rows_in(tables, "comments");
+    for row in notes.iter() {
+        let Some(one) = issues.get_mut(text_at(row, 1)) else {
+            continue;
+        };
+        let (at, made) = day(&date(&date_shown(text_at(row, 4))?)?);
+        let id = match row.first() {
+            Some(Value::Number(n)) => i64::try_from(*n).ok()?,
+            _ => return None,
+        };
+        one.notes.push(Note {
+            id,
+            from: text_at(row, 1).to_vec(),
+            at,
+            made,
+            author: text_at(row, 2).to_vec(),
+            text: text_at(row, 3).to_vec(),
+        });
+    }
+    let mut relations = NONE;
+    for one in issues.values_mut() {
+        settle(one);
+        relations = with_counts(relations, counts_of(one));
+    }
+    let metadata_rows = rows_in(tables, "metadata");
+    let mut metadata: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    for row in metadata_rows.iter() {
+        metadata.insert(text_of(row, 0)?.to_vec(), text_of(row, 1)?.to_vec());
+    }
+    let mut dirty: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for row in rows_in(tables, "dirty_issues").iter() {
+        dirty.push((text_at(row, 0).to_vec(), text_at(row, 1).to_vec()));
+    }
+    dirty.sort_unstable();
+    let sequence_rows = rows_in(tables, "sqlite_sequence");
+    let mut sequence: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+    for row in sequence_rows.iter() {
+        let Some(Value::Number(n)) = row.get(1) else {
+            return None;
+        };
+        sequence.insert(text_of(row, 0)?.to_vec(), *n);
+    }
+    let counter_rows = rows_in(tables, "child_counters");
+    let mut counters: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+    for row in counter_rows.iter() {
+        let Some(Value::Number(n)) = row.get(1) else {
+            return None;
+        };
+        counters.insert(text_of(row, 0)?.to_vec(), *n);
+    }
+    let config = rows_in(tables, "config");
+    let prefix = config.iter().find(|row| text_at(row, 0) == b"issue_prefix").and_then(|row| text_of(row, 1)).map(|text| text.to_vec());
+    let events = rows_in(tables, "events");
+    let exported = rows_in(tables, "export_hashes");
+    let blocked = shown_rows(&rows_in(tables, "blocked_issues_cache"));
+    let (labels, links, notes) = (shown_rows(&labels), shown_rows(&links), shown_rows(&notes));
+
+    let mut schema: Vec<Vec<Value>> = Vec::new();
+    for row in catalog.iter() {
+        // `NOT LIKE 'sqlite_%'`, where `_` is any one letter
+        let name = text_at(&row.values, 1);
+        if name.len() < 7 || !name.get(..6).is_some_and(|front| front.eq_ignore_ascii_case(b"sqlite")) {
+            schema.push(row.values.clone());
+        }
+    }
+    sqlwrite::sort_as_sql(&mut schema);
+
+    let metadata_shown = shown_rows(&metadata_rows);
+    let mut stable: Shown = Vec::new();
+    for row in metadata_shown.iter() {
+        if !row.first().is_some_and(|key| CHANGING.iter().any(|name| is_same(key, &shown_text(name)))) {
+            stable.push(row.clone());
+        }
+    }
+    let raw_rows: Shown = raw.values().cloned().collect();
+    let exported_shown = shown_rows(&exported);
+    let events_shown = shown_rows(&events);
+    let counters_shown = shown_rows(&counter_rows);
+    let known = |key: &[u8]| metadata.get(key).map(|text| quoted(text)).unwrap_or_default();
+    let witness: Members = vec![
+        ("issues", number(issues.len())),
+        ("issue_payload_sha256", digest(&rows_json(&raw_rows))),
+        ("issue_semantic_payload_sha256", digest(&issues_json(&issues))),
+        ("issue_content_hashes", number(hashes.len())),
+        ("issue_content_hash_payload_sha256", digest(&hashes_json(&hashes))),
+        ("relations", counts_json(relations)),
+        ("label_payload_sha256", digest(&rows_json(&labels))),
+        ("dependency_payload_sha256", digest(&rows_json(&links))),
+        ("comment_payload_sha256", digest(&rows_json(&notes))),
+        ("export_hashes", number(exported_shown.len())),
+        ("export_hash_payload_sha256", digest(&rows_json(&exported_shown))),
+        ("events", number(events_shown.len())),
+        ("event_payload_sha256", digest(&rows_json(&events_shown))),
+        ("dirty_issues", number(dirty.len())),
+        ("dirty_payload_sha256", digest(&pairs_json(&dirty))),
+        ("metadata_rows", number(metadata_shown.len())),
+        ("metadata_payload_sha256", digest(&rows_json(&metadata_shown))),
+        ("stable_metadata", table_json(&stable)),
+        ("blocked_cache_entries", number(blocked.len())),
+        ("blocked_cache_payload_sha256", digest(&rows_json(&blocked))),
+        ("child_counter_entries", number(counters_shown.len())),
+        ("child_counter_payload_sha256", digest(&rows_json(&counters_shown))),
+        ("config", table_json(&shown_rows(&config))),
+        ("close_metadata", table_json(&shown_rows(&rows_in(tables, "close_metadata")))),
+        ("gate_results", table_json(&shown_rows(&rows_in(tables, "gate_results")))),
+        ("gate_result_history", table_json(&shown_rows(&rows_in(tables, "gate_result_history")))),
+        ("schema_catalog", table_json(&shown_rows(&schema))),
+        ("sqlite_sequence", table_json(&shown_rows(&sequence_rows))),
+        ("stored_jsonl_content_hash", known(b"jsonl_content_hash")),
+        ("stored_jsonl_mtime", known(b"jsonl_mtime")),
+        ("stored_jsonl_size", known(b"jsonl_size")),
+        ("needs_flush", known(b"needs_flush")),
+    ];
+    Some(Held {
+        issues,
+        raw,
+        hashes,
+        exported,
+        dirty,
+        metadata,
+        sequence,
+        blocked,
+        labels,
+        links,
+        notes,
+        counters,
+        prefix,
+        events: events.len(),
+        relations,
+        witness,
+    })
+}
+
+/// How many rows there are, and their digest, whatever their order was (`AdditiveTableWitness`).
+#[unconfined]
+#[partial]
+pub(crate) fn table_of(mut rows: Vec<Vec<Value>>) -> Vec<u8> {
+    sqlwrite::sort_as_sql(&mut rows);
+    table_json(&shown_rows(&rows))
+}
+
+/// The same of the pairs of an issue and its hash (`sync_merge_export_hash_mapping_witness`).
+#[unconfined]
+#[partial]
+pub(crate) fn hashes_of(rows: &[Row]) -> Vec<u8> {
+    let mut pairs: Vec<(Vec<u8>, Vec<u8>)> =
+        rows.iter().map(|row| (text_at(&row.values, 0).to_vec(), text_at(&row.values, 1).to_vec())).collect();
+    pairs.sort_unstable();
+    object(&[("rows", number(pairs.len())), ("payload_sha256", digest(&pairs_json(&pairs)))])
+}
+
+/// What `br` witnesses of a database (`AdditiveDatabaseWitness`), each member as JSON.
+#[unconfined]
+#[partial]
+pub(crate) fn witness_in(looked: &Looked) -> Option<Vec<(&'static str, Vec<u8>)>> {
+    held_in(&looked.tables, &looked.catalog).map(|held| held.witness.clone())
+}
+
+fn hashes_json(hashes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (id, hash) in hashes.iter() {
+        push_member(&mut out, id, &or_null(hash.as_deref()));
+    }
+    closed(out)
+}
+
+/// The tables whose rows belong to an issue, in the order of the schema, and the column that names it.
+const OWNED: [(&str, usize); 14] = [
+    ("dependencies", 0),
+    ("labels", 0),
+    ("comments", 1),
+    ("events", 1),
+    ("dirty_issues", 0),
+    ("export_hashes", 0),
+    ("blocked_issues_cache", 0),
+    ("child_counters", 0),
+    ("close_metadata", 0),
+    ("gate_results", 0),
+    ("gate_result_history", 1),
+    ("capacity_exemptions", 0),
+    ("capacity_exemption_history", 1),
+    ("capacity_occupancy", 0),
+];
+
+/// What `br` says about a database with an index that isn't its table's, or with rows of issues that aren't there
+/// (`require_healthy_additive_database`).
+#[unconfined]
+#[partial]
+fn unhealthy_err(looked: &Looked) -> Option<BrError> {
+    let tables = &looked.tables;
+    let mut ids: HashSet<Vec<u8>> = HashSet::new();
+    for row in rows_in(tables, "issues").iter() {
+        ids.insert(text_at(row, 0).to_vec());
+    }
+    let mut found: Vec<String> = Vec::new();
+    for (name, column) in OWNED.iter() {
+        for row in rows_of(name.as_bytes(), tables).unwrap_or(&[]).iter() {
+            if text_of(&row.values, *column).is_some_and(|id| !ids.contains(id)) {
+                found.push(format!("[{name:?}, \"{}\", \"issues\", \"0\"]", row.number));
+            }
+        }
+    }
+    if found.is_empty() && looked.fault.is_none() {
+        return None;
+    }
+    let integrity = match &looked.fault {
+        Some(fault) => format!("database disk image is malformed: {fault}"),
+        None => "ok".to_string(),
+    };
+    Some(refused(format!(
+        "Additive reconciliation preflight database health gate failed: integrity=[\"{integrity}\"], foreign_key_violations=[{}]",
+        found.join(", ")
+    )))
+}
+
+fn has_lost_link(held: &Held) -> bool {
+    held.issues.values().any(|one| one.links.iter().any(|link| !is_external(&link.target) && !held.issues.contains_key(&link.target)))
+}
+
+fn is_external(id: &[u8]) -> bool {
+    starts(b"external:", id)
+}
+
+// ---- The file
+
+const ISSUE_FIELDS: [&str; 45] = [
+    "id", "title", "description", "design", "acceptance_criteria", "prerequisites", "notes", "status", "priority", "issue_type", "assignee",
+    "owner", "estimated_minutes", "created_at", "created_by", "updated_at", "closed_at", "close_reason", "closed_by_session", "bypassed_policy",
+    "bypass_reason", "policy_gates_fired", "due_at", "defer_until", "external_ref", "source_system", "source_repo", "source_repo_path",
+    "agent_context", "deleted_at", "deleted_by", "delete_reason", "original_type", "compaction_level", "compacted_at", "compacted_at_commit",
+    "original_size", "sender", "ephemeral", "pinned", "is_template", "labels", "dependencies", "comments", "content_hash",
+];
+const LINK_FIELDS: [&str; 7] = ["issue_id", "depends_on_id", "type", "created_at", "created_by", "metadata", "thread_id"];
+const NOTE_FIELDS: [&str; 5] = ["id", "issue_id", "author", "text", "created_at"];
+/// The texts that a database would give back as missing, in the order in which `br` asks for them.
+const UNEMPTY: [&str; 18] = [
+    "description", "design", "acceptance_criteria", "prerequisites", "notes", "assignee", "owner", "created_by", "close_reason",
+    "closed_by_session", "source_system", "source_repo", "deleted_by", "delete_reason", "original_type", "sender", "source_repo_path",
+    "agent_context",
+];
+
+#[derive(Drop)]
+struct Source {
+    issues: BTreeMap<Vec<u8>, Whole>,
+    /// Each issue's id and the digest of its line.
+    lines: Vec<(Vec<u8>, Vec<u8>)>,
+    raw_sha: Vec<u8>,
+    content_sha: Vec<u8>,
+    size: usize,
+    mtime: Vec<u8>,
+}
+
+/// `additive_source_snapshot`
+#[unconfined]
+#[partial]
+fn source_in(text: &[u8]) -> Result<Source, BrError> {
+    let mut issues: BTreeMap<Vec<u8>, Whole> = BTreeMap::new();
+    let mut lines: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut content: Vec<u8> = Vec::new();
+    let mut n = 0usize;
+    for line in text.split_inclusive(|byte| *byte == b'\n') {
+        n = n.saturating_add(1);
+        if std::str::from_utf8(line).is_err() {
+            return Err(brerror::io_error(b"stream did not contain valid UTF-8"));
+        }
+        let line = line.trim_ascii();
+        if line.is_empty() {
+            continue;
+        }
+        content.extend_from_slice(line);
+        content.push(b'\n');
+        let one = strict_issue(line, n)?;
+        let id = said_of(&one, ID).to_vec();
+        if issues.contains_key(&id) {
+            return Err(refused(format!("Duplicate issue id '{}' in additive reconciliation source at line {n}", lossy(&id))));
+        }
+        lines.push((id.clone(), write::sha256(line)));
+        issues.insert(id, one);
+    }
+    Ok(Source {
+        issues,
+        lines,
+        raw_sha: write::sha256(text),
+        content_sha: write::sha256(&content),
+        size: text.len(),
+        mtime: syncrest::mtime_rfc3339(FILE),
+    })
+}
+
+#[unconfined]
+#[partial]
+fn refuse_unknown(parts: &[Part], known: &[&str], role: &str, n: usize) -> Result<(), BrError> {
+    for part in parts.iter() {
+        if !known.iter().any(|name| is_same(&part.key, name.as_bytes())) {
+            let key = lossy(&part.key);
+            return Err(refused(format!("Unknown {role} field '{key}' in additive reconciliation source at line {n}")));
+        }
+    }
+    Ok(())
+}
+
+/// The text of a member that has to be one where it is there.
+#[unconfined]
+#[partial]
+fn strict_text(parts: &[Part], name: &str, n: usize) -> Result<Option<Vec<u8>>, BrError> {
+    if !has(name.as_bytes(), parts) {
+        return Ok(None);
+    }
+    match find(name.as_bytes(), parts) {
+        [Token::Text(text)] => Ok(Some(text.clone())),
+        _ => Err(refused(format!("Additive reconciliation requires '{name}' to be a string at line {n}"))),
+    }
+}
+
+/// The items of an array: for each its JSON as tokens.
+fn items_of(parts: &[Part], name: &str) -> Vec<Vec<Token>> {
+    parts_of(find(name.as_bytes(), parts)).iter().map(|part| part.value.clone()).collect()
+}
+
+fn is_object(tokens: &[Token]) -> bool {
+    matches!(tokens.first(), Some(Token::Mark(b'{')))
+}
+
+/// `parse_strict_additive_issue`, and what is stored of the issue.
+#[unconfined]
+#[partial]
+fn strict_issue(line: &[u8], n: usize) -> Result<Whole, BrError> {
+    if let Some(err) = jsonlerr::single_named_err(line) {
+        return Err(refused(format!("Invalid JSON at line {n}: {}", lossy(&err))));
+    }
+    if line.first() != Some(&b'{') {
+        return Err(refused(format!("Additive reconciliation source record at line {n} must be a JSON object")));
+    }
+    let parts = parts_of_line(line);
+    refuse_unknown(&parts, &ISSUE_FIELDS, "issue", n)?;
+    if has(b"content_hash", &parts) {
+        return Err(refused(format!("Additive reconciliation source must not contain ignored field 'content_hash' at line {n}")));
+    }
+    let model = match jsonlerr::modelled(&lossy(line)) {
+        Ok(model) => model,
+        Err(err) => return Err(refused(format!("Invalid issue at line {n}: {err}"))),
+    };
+    let id = lossy(text_in(b"id", &parts));
+    if let Some(said) = strict_text(&parts, "status", n)? {
+        if !is_same(&said, model.status.as_bytes()) {
+            let (said, usual) = (lossy(&said), &model.status);
+            return Err(refused(format!(
+                "Status '{said}' at line {n} would be normalized to '{usual}'; additive reconciliation refuses lossy repairs"
+            )));
+        }
+    }
+    if let Some(said) = strict_text(&parts, "issue_type", n)? {
+        if !is_same(&said, model.kind.as_bytes()) {
+            let (said, usual) = (lossy(&said), &model.kind);
+            return Err(refused(format!(
+                "Issue type '{said}' at line {n} would be normalized to '{usual}'; additive reconciliation refuses lossy repairs"
+            )));
+        }
+    }
+    if let [Token::Text(said)] = find(b"external_ref", &parts) {
+        if said.is_empty() || !is_same(trimmed_edge(said), said) {
+            return Err(refused(format!("External reference for issue '{id}' at line {n} is blank or not trimmed")));
+        }
+    }
+    for name in UNEMPTY.iter() {
+        if matches!(find(name.as_bytes(), &parts), [Token::Text(said)] if said.is_empty()) {
+            return Err(refused(format!(
+                "Optional field '{name}' for issue '{id}' at line {n} is an empty string that storage would read back as null"
+            )));
+        }
+    }
+    if let [Token::Text(said)] = find(b"agent_context", &parts) {
+        if let Some(err) = jsonlerr::single_named_err(said) {
+            let err = lossy(&err);
+            return Err(refused(format!("Agent context for issue '{id}' at line {n} is not duplicate-free JSON: {err}")));
+        }
+        if !beads_rattle::changing::context_norm(false, said).is_some_and(|usual| is_same(&usual, said)) {
+            return Err(refused(format!("Agent context for issue '{id}' at line {n} is valid but not canonical JSON")));
+        }
+    }
+    let links = items_of(&parts, "dependencies");
+    let mut at = 0usize;
+    for link in links.iter() {
+        if !is_object(link) {
+            return Err(refused(format!("Dependency {at} at line {n} must be an object")));
+        }
+        let link = parts_of(link);
+        refuse_unknown(&link, &LINK_FIELDS, "dependency", n)?;
+        let Some(said) = strict_text(&link, "type", n)? else {
+            return Err(refused(format!("Dependency {at} at line {n} is missing 'type'")));
+        };
+        let usual = model.link_kinds.get(at).map(|kind| kind.as_str()).unwrap_or("");
+        if !is_same(&said, usual.as_bytes()) {
+            let said = lossy(&said);
+            return Err(refused(format!(
+                "Dependency type '{said}' at line {n} would be normalized to '{usual}'; additive reconciliation refuses lossy repairs"
+            )));
+        }
+        if matches!(find(b"metadata", &link), [Token::Text(said)] if trimmed_edge(said).is_empty()) {
+            return Err(refused(format!("Dependency metadata at line {n} is blank and would be normalized away")));
+        }
+        at = at.wrapping_add(1);
+    }
+    let notes = items_of(&parts, "comments");
+    let mut at = 0usize;
+    for note in notes.iter() {
+        if !is_object(note) {
+            return Err(refused(format!("Comment {at} at line {n} must be an object")));
+        }
+        refuse_unknown(&parts_of(note), &NOTE_FIELDS, "comment", n)?;
+        at = at.wrapping_add(1);
+    }
+    if !model.faults.is_empty() {
+        let faults = &model.faults;
+        return Err(refused(format!("Validation failed for issue {id} at line {n}: {faults}")));
+    }
+    match whole_from(&parts, &links, &notes, &model) {
+        Some(one) => Ok(one),
+        None => Err(refused(format!("Invalid issue at line {n}: a date that can't be kept"))),
+    }
+}
+
+#[unconfined]
+#[partial]
+fn whole_from(parts: &[Part], links: &[Vec<Token>], notes: &[Vec<Token>], model: &jsonlerr::Modelled) -> Option<Whole> {
+    let mut one = Whole { said: Vec::new(), updated: (0, 0), labels: Vec::new(), links: Vec::new(), notes: Vec::new() };
+    let mut at = 0usize;
+    for (name, kind, _) in COLUMNS.iter() {
+        one.said.push(match (find(name.as_bytes(), parts), *kind) {
+            (_, Kind::Status) => Some(model.status.clone().into_bytes()),
+            (_, Kind::Type) => Some(model.kind.clone().into_bytes()),
+            ([Token::Text(text)], Kind::Day) => {
+                let (moment, shown) = day(&date(text)?);
+                if at == UPDATED {
+                    one.updated = moment;
+                }
+                Some(shown)
+            }
+            ([Token::Text(text)], _) => Some(text.clone()),
+            ([Token::Number(digits)], _) => Some(digits.clone()),
+            ([Token::Yes], _) => Some(b"true".to_vec()),
+            _ if at == PRIORITY => Some(b"2".to_vec()),
+            _ => None,
+        });
+        at = at.wrapping_add(1);
+    }
+    for label in items_of(parts, "labels").iter() {
+        if let [Token::Text(text)] = label.as_slice() {
+            one.labels.push(text.clone());
+        }
+    }
+    for link in links.iter() {
+        let link = parts_of(link);
+        let (at, made) = day(&date(text_in(b"created_at", &link))?);
+        let or = |name: &[u8], usual: &[u8]| match find(name, &link) {
+            [Token::Text(text)] => text.clone(),
+            _ => usual.to_vec(),
+        };
+        one.links.push(Link {
+            from: text_in(b"issue_id", &link).to_vec(),
+            target: text_in(b"depends_on_id", &link).to_vec(),
+            kind: text_in(b"type", &link).to_vec(),
+            at,
+            made,
+            by: or(b"created_by", b"import"),
+            metadata: or(b"metadata", b"{}"),
+            thread: or(b"thread_id", b""),
+        });
+    }
+    for note in notes.iter() {
+        let note = parts_of(note);
+        let (at, made) = day(&date(text_in(b"created_at", &note))?);
+        let id = match find(b"id", &note) {
+            [Token::Number(digits)] => std::str::from_utf8(digits).ok()?.parse::<i64>().ok()?,
+            _ => return None,
+        };
+        one.notes.push(Note {
+            id,
+            from: text_in(b"issue_id", &note).to_vec(),
+            at,
+            made,
+            author: text_in(b"author", &note).to_vec(),
+            text: text_in(b"text", &note).to_vec(),
+        });
+    }
+    settle(&mut one);
+    Some(one)
+}
+
+// ---- Conflicts
+
+#[derive(Clone, Drop)]
+struct Detail {
+    reason: &'static str,
+    kind: &'static str,
+    ordinal: Option<usize>,
+    /// Digests of the ids that it is about.
+    related: Vec<Vec<u8>>,
+    subcodes: Vec<Vec<u8>>,
+    value: Option<Vec<u8>>,
+    digest: Vec<u8>,
+}
+
+#[derive(Drop)]
+struct Conflicts {
+    counts: BTreeMap<&'static str, usize>,
+    by_issue: BTreeMap<Vec<u8>, Vec<Detail>>,
+}
+
+/// `record_additive_conflict_detail_with_subcodes`: no id, value or comment is told, only its digest.
+#[partial]
+fn object_to(
+    conflicts: &mut Conflicts,
+    id: &[u8],
+    reason: &'static str,
+    kind: &'static str,
+    ordinal: Option<usize>,
+    about: &[Vec<u8>],
+    subcodes: Vec<Vec<u8>>,
+    value: Option<&[u8]>,
+) {
+    let seen = conflicts.counts.get(reason).copied().unwrap_or(0);
+    conflicts.counts.insert(reason, seen.saturating_add(1));
+    let mut related: Vec<Vec<u8>> = about.iter().map(|text| write::sha256(text)).collect();
+    related.sort_unstable();
+    related.dedup();
+    let value = value.map(write::sha256);
+    let whole = listed(&[
+        quoted(id),
+        quoted(reason.as_bytes()),
+        quoted(kind.as_bytes()),
+        ordinal.map(number).unwrap_or_else(|| b"null".to_vec()),
+        texts(&related),
+        texts(&subcodes),
+        or_null(value.as_deref()),
+    ]);
+    let detail = Detail { reason, kind, ordinal, related, subcodes, value, digest: write::sha256(&whole) };
+    match conflicts.by_issue.get_mut(id) {
+        Some(details) => details.push(detail),
+        None => {
+            conflicts.by_issue.insert(id.to_vec(), vec![detail]);
+        }
+    }
+}
+
+#[partial]
+fn object_simply(conflicts: &mut Conflicts, id: &[u8], reason: &'static str) {
+    object_to(conflicts, id, reason, "issue", None, &[], Vec::new(), None);
+}
+
+/// The details of an issue in `br`'s order, each once.
+#[partial]
+fn sort_details(details: &mut Vec<Detail>) {
+    details.sort_by(|a, b| {
+        (a.reason, a.kind, a.ordinal, &a.related, &a.subcodes, &a.value, &a.digest)
+            .cmp(&(b.reason, b.kind, b.ordinal, &b.related, &b.subcodes, &b.value, &b.digest))
+    });
+    details.dedup_by(|a, b| a.digest == b.digest);
+}
+
+fn reasons_of(details: &[Detail]) -> Vec<Vec<u8>> {
+    let mut reasons: Vec<Vec<u8>> = details.iter().map(|detail| detail.reason.as_bytes().to_vec()).collect();
+    reasons.sort_unstable();
+    reasons.dedup();
+    reasons
+}
+
+fn detail_json(detail: &Detail) -> Vec<u8> {
+    let or_none = |items: &[Vec<u8>]| if items.is_empty() { Vec::new() } else { texts(items) };
+    object(&[
+        ("reason", quoted(detail.reason.as_bytes())),
+        ("detail_kind", quoted(detail.kind.as_bytes())),
+        ("ordinal", detail.ordinal.map(number).unwrap_or_default()),
+        ("related_value_sha256", or_none(&detail.related)),
+        ("validation_subcodes", or_none(&detail.subcodes)),
+        ("value_sha256", detail.value.as_deref().map(quoted).unwrap_or_default()),
+        ("detail_sha256", quoted(&detail.digest)),
+    ])
+}
+
+/// How the words of an issue differ here and there (`additive_scalar_update_witness`).
+#[derive(Clone, Drop)]
+struct ScalarDiff {
+    id: Vec<u8>,
+    fields: Vec<Vec<u8>>,
+    digest: Vec<u8>,
+    before: Vec<u8>,
+    after: Vec<u8>,
+}
+
+#[partial]
+fn scalar_diff(before: &Whole, after: &Whole) -> ScalarDiff {
+    let (here, there) = (scalars(before), scalars(after));
+    let mut names: BTreeSet<&'static str> = BTreeSet::new();
+    for member in here.iter().chain(there.iter()) {
+        names.insert(member.0);
+    }
+    let mut fields: Vec<Vec<u8>> = Vec::new();
+    let mut items: Vec<Vec<u8>> = Vec::new();
+    for name in names.iter() {
+        let (one, other) = (value_in(&here, name), value_in(&there, name));
+        if one != other {
+            let or = |value: &[u8]| if value.is_empty() { b"null".to_vec() } else { value.to_vec() };
+            fields.push(name.as_bytes().to_vec());
+            items.push(listed(&[quoted(name.as_bytes()), or(one), or(other)]));
+        }
+    }
+    ScalarDiff {
+        id: said_of(after, ID).to_vec(),
+        fields,
+        digest: write::sha256(&listed(&items)),
+        before: write::sha256(&object(&here)),
+        after: write::sha256(&object(&there)),
+    }
+}
+
+/// How labels, links and comments differ (`additive_conflict_relation_diff_witness`).
+#[derive(Clone, Drop)]
+struct RelationDiff {
+    id: Vec<u8>,
+    classes: Vec<Vec<u8>>,
+    counts: (Counts, Counts),
+    payloads: (Vec<u8>, Vec<u8>),
+    added: Vec<Vec<u8>>,
+    removed: Vec<Vec<u8>>,
+    digest: Vec<u8>,
+}
+
+/// The digests of all labels, links and comments, sorted.
+#[partial]
+fn elements_of(one: &Whole, notes: &[Note]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for label in one.labels.iter() {
+        out.push(write::sha256(&listed(&[quoted(b"label"), quoted(label)])));
+    }
+    for link in one.links.iter() {
+        out.push(write::sha256(&listed(&[quoted(b"dependency"), link_json(link)])));
+    }
+    for note in notes.iter() {
+        out.push(write::sha256(&listed(&[quoted(b"comment"), note_json(note)])));
+    }
+    out.sort_unstable();
+    out
+}
+
+/// What `all` has more often than `others`. Both are sorted.
+#[partial]
+fn beyond(all: &[Vec<u8>], others: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut left: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+    for one in others.iter() {
+        let seen = left.get(one).copied().unwrap_or(0);
+        left.insert(one.clone(), seen.saturating_add(1));
+    }
+    for one in all.iter() {
+        match left.get(one).copied() {
+            Some(n) if n > 0 => {
+                left.insert(one.clone(), n.saturating_sub(1));
+            }
+            _ => out.push(one.clone()),
+        }
+    }
+    out
+}
+
+#[partial]
+fn relation_diff(before: &Whole, after: &Whole) -> RelationDiff {
+    let (here, there) = (unnumbered(&before.notes), unnumbered(&after.notes));
+    let mut classes: Vec<Vec<u8>> = Vec::new();
+    if before.labels != after.labels {
+        classes.push(b"labels".to_vec());
+    }
+    if before.links != after.links {
+        classes.push(b"dependencies".to_vec());
+    }
+    if here != there {
+        classes.push(b"comments".to_vec());
+    }
+    let (old, new) = (elements_of(before, &here), elements_of(after, &there));
+    let (added, removed) = (beyond(&new, &old), beyond(&old, &new));
+    let counts = (counts_of(before), counts_of(after));
+    let payloads = (
+        write::sha256(&relations_json(&before.labels, &before.links, &here)),
+        write::sha256(&relations_json(&after.labels, &after.links, &there)),
+    );
+    let digest = write::sha256(&listed(&[
+        texts(&classes),
+        counts_json(counts.0),
+        counts_json(counts.1),
+        quoted(&payloads.0),
+        quoted(&payloads.1),
+        texts(&added),
+        texts(&removed),
+    ]));
+    RelationDiff { id: said_of(after, ID).to_vec(), classes, counts, payloads, added, removed, digest }
+}
+
+/// The references of `issues` and who has each first, and those that two have.
+#[partial]
+fn references_in(issues: &BTreeMap<Vec<u8>, Whole>) -> (BTreeMap<Vec<u8>, Vec<u8>>, BTreeSet<Vec<u8>>) {
+    let mut owners: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut shared: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for (id, one) in issues.iter() {
+        let reference = trimmed_edge(said_of(one, REFERENCE)).to_vec();
+        if reference.is_empty() {
+            continue;
+        }
+        if owners.contains_key(&reference) {
+            shared.insert(reference);
+        } else {
+            owners.insert(reference, id.clone());
+        }
+    }
+    (owners, shared)
+}
+
+/// The conflicts that an issue of the file has by itself or with what else is there. Whether it has one.
+#[unconfined]
+#[partial]
+fn object_to_issue(
+    conflicts: &mut Conflicts,
+    id: &[u8],
+    one: &Whole,
+    shared_there: &BTreeSet<Vec<u8>>,
+    here: &(BTreeMap<Vec<u8>, Vec<u8>>, BTreeSet<Vec<u8>>),
+    known: &BTreeSet<Vec<u8>>,
+) -> bool {
+    let before = conflicts.by_issue.get(id).map(|details| details.len()).unwrap_or(0);
+    let none = Vec::new;
+    let reference = trimmed_edge(said_of(one, REFERENCE)).to_vec();
+    if !reference.is_empty() {
+        if shared_there.contains(&reference) {
+            object_to(conflicts, id, "duplicate_source_external_ref", "external_ref", None, &[], none(), Some(&reference));
+        }
+        if here.1.contains(&reference) {
+            object_to(conflicts, id, "ambiguous_database_external_ref", "external_ref", None, &[], none(), Some(&reference));
+        } else if let Some(owner) = here.0.get(&reference) {
+            if owner != id {
+                let owner = [owner.clone()];
+                object_to(conflicts, id, "external_ref_owned_by_other_id", "external_ref", None, &owner, none(), Some(&reference));
+            }
+        }
+    }
+    let mut labels: BTreeSet<&[u8]> = BTreeSet::new();
+    let mut at = 0usize;
+    for label in one.labels.iter() {
+        if !labels.insert(label.as_slice()) {
+            object_to(conflicts, id, "duplicate_label", "label", Some(at), &[], none(), Some(label));
+        }
+        at = at.wrapping_add(1);
+    }
+    let mut seen: BTreeSet<(&[u8], &[u8], &[u8])> = BTreeSet::new();
+    let mut parents: Vec<Vec<u8>> = Vec::new();
+    let mut at = 0usize;
+    for link in one.links.iter() {
+        let place = Some(at);
+        let target = [link.target.clone()];
+        if link.from != id {
+            let from = [link.from.clone()];
+            object_to(conflicts, id, "dependency_source_id_mismatch", "dependency", place, &from, none(), None);
+        }
+        if link.target == id {
+            object_to(conflicts, id, "self_dependency", "dependency", place, &target, none(), None);
+        }
+        if !seen.insert((link.from.as_slice(), link.target.as_slice(), link.kind.as_slice())) {
+            object_to(conflicts, id, "duplicate_dependency_target", "dependency", place, &target, none(), None);
+        }
+        if jsonlerr::validate_strict_json_err(&link.metadata).is_some() {
+            let said = Some(link.metadata.as_slice());
+            object_to(conflicts, id, "invalid_dependency_metadata", "dependency_metadata", place, &target, none(), said);
+        }
+        if link.kind == b"parent-child" {
+            parents.push(link.target.clone());
+            if is_external(&link.target) {
+                object_to(conflicts, id, "external_parent_child_endpoint", "parent_child_dependency", place, &target, none(), None);
+            }
+        }
+        if !is_external(&link.target) && !known.contains(&link.target) {
+            object_to(conflicts, id, "orphan_dependency_target", "dependency", place, &target, none(), None);
+        }
+        at = at.wrapping_add(1);
+    }
+    if parents.len() > 1 {
+        object_to(conflicts, id, "multiple_parent_child_dependencies", "parent_child_set", None, &parents, none(), None);
+    }
+    let mut at = 0usize;
+    for note in one.notes.iter() {
+        let payload = note_json(note);
+        if note.from != id {
+            let from = [note.from.clone()];
+            object_to(conflicts, id, "comment_source_id_mismatch", "comment", Some(at), &from, none(), Some(&payload));
+        }
+        let mut subcodes: Vec<Vec<u8>> = Vec::new();
+        if trimmed_edge(&note.author).is_empty() {
+            subcodes.push(b"author_empty".to_vec());
+        }
+        if note.author.len() > 200 {
+            subcodes.push(b"author_too_long".to_vec());
+        }
+        if note.text.contains(&0) {
+            subcodes.push(b"body_contains_nul".to_vec());
+        }
+        if trimmed_edge(&note.text).is_empty() {
+            subcodes.push(b"body_empty".to_vec());
+        }
+        if !subcodes.is_empty() {
+            object_to(conflicts, id, "invalid_comment", "comment_validation", Some(at), &[], subcodes, Some(&payload));
+        }
+        at = at.wrapping_add(1);
+    }
+    before != conflicts.by_issue.get(id).map(|details| details.len()).unwrap_or(0)
+}
+
+/// `additive_is_monotonic_closure`, for an issue that the file changed later.
+#[partial]
+fn is_closure(before: &Whole, after: &Whole, diff: &ScalarDiff) -> bool {
+    (said_of(before, STATUS) == b"open" || said_of(before, STATUS) == b"in_progress")
+        && said_of(after, STATUS) == b"closed"
+        && !is_said(before, CLOSED)
+        && is_said(after, CLOSED)
+        && !is_said(before, REASON)
+        && !said_of(after, REASON).is_empty()
+        && diff.fields.iter().all(|name| {
+            let name = name.as_slice();
+            name == b"status" || name == b"updated_at" || name == b"closed_at" || name == b"close_reason"
+        })
+}
+
+/// What `--resolve-source-id` may change.
+const RESOLVED: [&str; 19] = [
+    "title", "description", "design", "acceptance_criteria", "prerequisites", "notes", "priority", "issue_type", "assignee", "owner",
+    "estimated_minutes", "updated_at", "due_at", "defer_until", "external_ref", "source_system", "source_repo", "source_repo_path",
+    "agent_context",
+];
+
+type Graph = BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>>;
+
+#[partial]
+fn put_edge(graph: &mut Graph, from: &[u8], to: Option<&[u8]>) {
+    if !graph.contains_key(from) {
+        graph.insert(from.to_vec(), BTreeSet::new());
+    }
+    if let (Some(targets), Some(to)) = (graph.get_mut(from), to) {
+        targets.insert(to.to_vec());
+    }
+}
+
+/// The sets of issues that wait for each other in a ring (`additive_blocking_cycle_components`), sorted.
+#[partial]
+fn rings_in(issues: &BTreeMap<Vec<u8>, Whole>) -> Vec<Vec<Vec<u8>>> {
+    let mut graph: Graph = BTreeMap::new();
+    let mut back: Graph = BTreeMap::new();
+    for (id, one) in issues.iter() {
+        put_edge(&mut graph, id, None);
+        for link in one.links.iter() {
+            let is_parent = link.kind == b"parent-child";
+            let is_blocking = is_parent || link.kind == b"blocks" || link.kind == b"conditional-blocks" || link.kind == b"waits-for";
+            if !is_blocking || is_external(&link.target) {
+                continue;
+            }
+            let (from, to) = if is_parent { (&link.target, id) } else { (id, &link.target) };
+            put_edge(&mut graph, from, Some(to));
+            put_edge(&mut graph, to, None);
+            put_edge(&mut back, to, Some(from));
+        }
+    }
+    let mut visited: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut finished: Vec<Vec<u8>> = Vec::new();
+    for start in graph.keys() {
+        let mut stack: Vec<(Vec<u8>, bool)> = vec![(start.clone(), false)];
+        while let Some((node, is_done)) = stack.pop() {
+            if is_done {
+                finished.push(node);
+                continue;
+            }
+            if !visited.insert(node.clone()) {
+                continue;
+            }
+            stack.push((node.clone(), true));
+            if let Some(targets) = graph.get(&node) {
+                for target in targets.iter() {
+                    if !visited.contains(target) {
+                        stack.push((target.clone(), false));
+                    }
+                }
+            }
+        }
+    }
+    let mut taken: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut rings: Vec<Vec<Vec<u8>>> = Vec::new();
+    while let Some(start) = finished.pop() {
+        if !taken.insert(start.clone()) {
+            continue;
+        }
+        let mut ring: Vec<Vec<u8>> = Vec::new();
+        let mut stack = vec![start];
+        while let Some(node) = stack.pop() {
+            if let Some(sources) = back.get(&node) {
+                for source in sources.iter() {
+                    if taken.insert(source.clone()) {
+                        stack.push(source.clone());
+                    }
+                }
+            }
+            ring.push(node);
+        }
+        ring.sort_unstable();
+        let is_ring = ring.len() > 1 || ring.first().is_some_and(|node| graph.get(node).is_some_and(|targets| targets.contains(node)));
+        if is_ring {
+            rings.push(ring);
+        }
+    }
+    rings.sort_unstable();
+    rings
+}
+
+// ---- The plan
+
+#[derive(Drop)]
+struct Mutation {
+    is_new: bool,
+    issue: Whole,
+    hash: Vec<u8>,
+}
+
+#[derive(Drop)]
+struct Plan {
+    /// The receipt in `br`'s order. What it lacks has no value.
+    receipt: Members,
+    token: Vec<u8>,
+    conflicted: usize,
+    occurrences: usize,
+    is_idle: bool,
+    is_marks_only: bool,
+    mutations: Vec<Mutation>,
+    /// The issues whose content hash is made anew.
+    repairs: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The export hashes that change.
+    hashes: Vec<(Vec<u8>, Vec<u8>)>,
+    synchronized: BTreeSet<Vec<u8>>,
+    /// If the tables of who waits for whom and of the children are made anew, their rows.
+    rebuilt: Option<(Vec<(Vec<u8>, Vec<u8>)>, BTreeMap<Vec<u8>, u64>)>,
+    marks: Vec<(&'static [u8], Vec<u8>)>,
+    mtime: Vec<u8>,
+    before: Counts,
+    after: Counts,
+    planned: Counts,
+    expected: Members,
+    /// The lines of the text that name single issues.
+    witnesses: Vec<String>,
+}
+
+/// The files that the plan is about: the folder, the file and the database.
+#[derive(Drop)]
+struct Places {
+    /// Of each how the receipt names it, the digest of its path, and that of its path and its place on the disk.
+    folder: (Vec<u8>, Vec<u8>, Vec<u8>),
+    source: (Vec<u8>, Vec<u8>, Vec<u8>),
+    database: (Vec<u8>, Vec<u8>, Vec<u8>),
+    lock: Vec<u8>,
+}
+
+#[unconfined]
+#[partial]
+fn place_of(path: &Path, root: Option<&Path>, role: &str) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let whole = fs::canonicalize(path).ok()?;
+    let info = fs::metadata(&whole).ok()?;
+    let name = quoted(lossy(whole.as_os_str().as_bytes()).as_bytes());
+    let shown = match root.and_then(|root| whole.strip_prefix(root).ok()) {
+        Some(rest) => lossy(rest.as_os_str().as_bytes()),
+        None => format!("<external-{role}>"),
+    };
+    let identity = listed(&[name.clone(), format!("[{},{}]", info.dev(), info.ino()).into_bytes()]);
+    Some((quoted(shown.as_bytes()), digest(&name), digest(&identity)))
+}
+
+#[unconfined]
+#[partial]
+fn places(database: &Path) -> Option<Places> {
+    let folder = fs::canonicalize(setup::beads_dir()).ok()?;
+    let root = folder.parent();
+    let lock = doctordb::lock_authority_abs(b"beads-rust-database-write-authority-v1\0", database, ".br-db-write-")?;
+    Some(Places {
+        folder: place_of(&folder, root, "workspace")?,
+        source: place_of(Path::new(FILE), root, "source")?,
+        database: place_of(database, root, "database")?,
+        lock: quoted(&write::sha256(lossy(lock.as_os_str().as_bytes()).as_bytes())),
+    })
+}
+
+/// What the plan finds issue by issue.
+#[derive(Drop)]
+struct Found {
+    conflicts: Conflicts,
+    scalar_conflicts: BTreeMap<Vec<u8>, ScalarDiff>,
+    relation_conflicts: BTreeMap<Vec<u8>, RelationDiff>,
+    mutations: Vec<Mutation>,
+    /// Each update, whether it closes, and the digest of the relations that it leaves alone.
+    updates: Vec<(ScalarDiff, bool, Vec<u8>)>,
+    remaps: Vec<(Vec<u8>, i64, i64, Vec<u8>)>,
+    repairs: Vec<(Vec<u8>, Vec<u8>)>,
+    synchronized: Vec<(Vec<u8>, Vec<u8>)>,
+    equal: Vec<Vec<u8>>,
+    resolved: Vec<Vec<u8>>,
+    wisps: usize,
+    relations: Counts,
+    planned: Counts,
+}
+
+/// Compares an issue of the file with the database's.
+#[partial]
+fn compare(found: &mut Found, id: &[u8], here: &Whole, there: &Whole, stored_hash: Option<&[u8]>, is_asked: bool) {
+    let mut there = there.clone();
+    if is_said(here, FOLDER) {
+        // The folder of the repository is this machine's own
+        put_said(&mut there, FOLDER, Some(said_of(here, FOLDER).to_vec()));
+    }
+    if is_alike(here, &there) {
+        if is_asked {
+            object_simply(&mut found.conflicts, id, "source_authoritative_resolution_not_required");
+            return;
+        }
+        let hash = hash_of(here);
+        if stored_hash != Some(hash.as_slice()) {
+            found.repairs.push((id.to_vec(), hash.clone()));
+        }
+        found.synchronized.push((id.to_vec(), hash));
+        found.equal.push(id.to_vec());
+        return;
+    }
+    let diff = scalar_diff(here, &there);
+    let has_same_relations = is_alike_in_relations(here, &there);
+    let is_newer = here.updated < there.updated;
+    let is_deleted_there = said_of(&there, STATUS) == b"tombstone";
+    let is_closed = is_newer && is_closure(here, &there, &diff);
+    let reason = if said_of(here, STATUS) == b"tombstone" && !is_deleted_there {
+        Some("tombstone_resurrection")
+    } else if !has_same_relations {
+        Some("shared_relation_drift")
+    } else if is_closed && is_asked {
+        Some("source_authoritative_resolution_not_required")
+    } else if is_deleted_there {
+        Some("live_to_tombstone_forbidden")
+    } else if is_closed {
+        None
+    } else if !is_asked {
+        Some(if there.updated < here.updated {
+            "database_newer_shared_scalar_drift"
+        } else if is_newer {
+            "source_newer_scalar_drift_requires_resolution"
+        } else {
+            "equal_timestamp_shared_scalar_drift"
+        })
+    } else if there.updated < here.updated {
+        Some("database_newer_source_resolution_forbidden")
+    } else if !diff.fields.iter().all(|name| RESOLVED.iter().any(|one| is_same(name, one.as_bytes()))) {
+        Some("source_resolution_contains_forbidden_scalar")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        if !diff.fields.is_empty() {
+            found.scalar_conflicts.insert(id.to_vec(), diff);
+        }
+        if !has_same_relations {
+            found.relation_conflicts.insert(id.to_vec(), relation_diff(here, &there));
+        }
+        object_simply(&mut found.conflicts, id, reason);
+        return;
+    }
+    let relations = write::sha256(&relations_json(&here.labels, &here.links, &here.notes));
+    there.labels = here.labels.clone();
+    there.links = here.links.clone();
+    there.notes = here.notes.clone();
+    let hash = hash_of(&there);
+    found.synchronized.push((id.to_vec(), hash.clone()));
+    found.updates.push((diff, is_closed, relations));
+    if is_asked {
+        found.resolved.push(id.to_vec());
+    }
+    found.mutations.push(Mutation { is_new: false, issue: there, hash });
+}
+
+#[unconfined]
+#[partial]
+fn find_all(held: &Held, source: &Source, asked: &BTreeSet<Vec<u8>>) -> Found {
+    let mut found = Found {
+        conflicts: Conflicts { counts: BTreeMap::new(), by_issue: BTreeMap::new() },
+        scalar_conflicts: BTreeMap::new(),
+        relation_conflicts: BTreeMap::new(),
+        mutations: Vec::new(),
+        updates: Vec::new(),
+        remaps: Vec::new(),
+        repairs: Vec::new(),
+        synchronized: Vec::new(),
+        equal: Vec::new(),
+        resolved: Vec::new(),
+        wisps: 0,
+        relations: held.relations,
+        planned: NONE,
+    };
+    let known: BTreeSet<Vec<u8>> = held.issues.keys().chain(source.issues.keys()).cloned().collect();
+    let here = references_in(&held.issues);
+    let there = references_in(&source.issues);
+    let mut top = held.sequence.get(b"comments".as_slice()).copied().and_then(|n| i64::try_from(n).ok()).unwrap_or(0);
+    for one in held.issues.values() {
+        for note in one.notes.iter() {
+            top = top.max(note.id);
+        }
+    }
+    for (id, one) in source.issues.iter() {
+        if is_said(one, WISP) || contains(b"-wisp-", id) {
+            found.wisps = found.wisps.saturating_add(1);
+            object_simply(&mut found.conflicts, id, "ephemeral_source_issue");
+            continue;
+        }
+        if object_to_issue(&mut found.conflicts, id, one, &there.1, &here, &known) {
+            continue;
+        }
+        if let Some(stored) = held.issues.get(id) {
+            let hash = held.hashes.get(id).and_then(|hash| hash.as_deref());
+            compare(&mut found, id, stored, one, hash, asked.contains(id));
+            continue;
+        }
+        let mut one = one.clone();
+        for note in one.notes.iter_mut() {
+            top = top.saturating_add(1);
+            let payload = listed(&[quoted(&note.from), quoted(&note.author), quoted(&note.text), quoted(&note.made)]);
+            found.remaps.push((id.clone(), note.id, top, write::sha256(&payload)));
+            note.id = top;
+        }
+        let counts = counts_of(&one);
+        found.relations = with_counts(found.relations, counts);
+        found.planned = with_counts(found.planned, counts);
+        let hash = hash_of(&one);
+        found.synchronized.push((id.clone(), hash.clone()));
+        found.mutations.push(Mutation { is_new: true, issue: one, hash });
+    }
+    for id in asked.iter() {
+        if !found.resolved.contains(id) && !found.conflicts.by_issue.contains_key(id) {
+            object_simply(&mut found.conflicts, id, "source_authoritative_resolution_not_applicable");
+        }
+    }
+    found.remaps.sort_unstable();
+    found
+}
+
+/// What `blocked_issues_cache` holds for these issues.
+#[partial]
+fn waits_among(issues: &BTreeMap<Vec<u8>, Whole>) -> BTreeMap<Vec<u8>, Vec<Vec<u8>>> {
+    let mut all: Vec<Standing> = Vec::new();
+    let mut links: Vec<(String, String, String)> = Vec::new();
+    for (id, one) in issues.iter() {
+        all.push(Standing {
+            id: lossy(id),
+            status: lossy(said_of(one, STATUS)),
+            kind: lossy(said_of(one, TYPE)),
+            is_template: is_said(one, TEMPLATE),
+        });
+        for link in one.links.iter() {
+            links.push((lossy(&link.from), lossy(&link.target), lossy(&link.kind)));
+        }
+    }
+    let mut out: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
+    for (id, reasons) in blocked_map(&all, &links).iter() {
+        let mut reasons: Vec<Vec<u8>> = reasons.iter().map(|reason| reason.as_bytes().to_vec()).collect();
+        reasons.sort_unstable();
+        reasons.dedup();
+        if !reasons.is_empty() {
+            out.insert(id.as_bytes().to_vec(), reasons);
+        }
+    }
+    out
+}
+
+/// What the table `blocked_issues_cache` says now (`additive_actual_blocked_cache`). `None` if a row has no text.
+#[unconfined]
+#[partial]
+fn waits_stored(rows: &[Vec<Vec<u8>>]) -> Result<BTreeMap<Vec<u8>, Vec<Vec<u8>>>, Option<BrError>> {
+    let mut out: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
+    for row in rows.iter() {
+        let said = |at: usize| row.get(at).and_then(|value| value.strip_prefix(b"text:"));
+        let (Some(id), Some(why)) = (said(0), said(1)) else {
+            return Err(None);
+        };
+        let mut reasons: Vec<Vec<u8>> = match jsonlerr::text_list(why) {
+            Ok(reasons) => reasons.into_iter().map(|reason| reason.into_bytes()).collect(),
+            Err(err) => return Err(Some(refused(format!("Blocked-cache row for {} contains invalid JSON: {err}", lossy(id))))),
+        };
+        reasons.sort_unstable();
+        reasons.dedup();
+        if reasons.is_empty() {
+            return Err(Some(refused(format!("Blocked-cache row for {} is empty or duplicated", lossy(id)))));
+        }
+        out.insert(id.to_vec(), reasons);
+    }
+    Ok(out)
+}
+
+/// `plan_additive_reconcile_in_snapshot`, once the database and the file are read.
+#[unconfined]
+#[partial]
+fn planned(held: &Held, source: &Source, asked: &BTreeSet<Vec<u8>>, places: &Places) -> Result<Plan, Option<BrError>> {
+    let mut found = find_all(held, source, asked);
+
+    let mut expected = held.issues.clone();
+    for change in found.mutations.iter() {
+        let mut one = change.issue.clone();
+        settle(&mut one);
+        expected.insert(said_of(&one, ID).to_vec(), one);
+    }
+    let rings_before = rings_in(&held.issues);
+    let rings = rings_in(&expected);
+    let new_rings: Vec<Vec<Vec<u8>>> = rings.iter().filter(|ring| !rings_before.contains(ring)).cloned().collect();
+    for ring in new_rings.iter() {
+        for id in ring.iter() {
+            object_to(&mut found.conflicts, id, "projected_blocking_cycle", "blocking_cycle", None, ring, Vec::new(), None);
+        }
+    }
+    for details in found.conflicts.by_issue.values_mut() {
+        sort_details(details);
+    }
+
+    // What the database holds afterwards, table by table
+    let synchronized: BTreeSet<Vec<u8>> = found.synchronized.iter().map(|pair| pair.0.clone()).collect();
+    let dirty: Vec<(Vec<u8>, Vec<u8>)> = held.dirty.iter().filter(|pair| !synchronized.contains(&pair.0)).cloned().collect();
+    let cleared = held.dirty.len().saturating_sub(dirty.len());
+
+    let mut hashes_after: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut exported: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
+    for row in held.exported.iter() {
+        hashes_after.insert(text_at(row, 0).to_vec(), text_at(row, 1).to_vec());
+        exported.insert(text_at(row, 0).to_vec(), row.iter().map(shown_value).collect());
+    }
+    let mut hashes: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for (id, hash) in found.synchronized.iter() {
+        if hashes_after.get(id) != Some(hash) {
+            hashes.push((id.clone(), hash.clone()));
+            exported.insert(id.clone(), vec![shown_text(id), shown_text(hash), shown_text(&source.mtime)]);
+            hashes_after.insert(id.clone(), hash.clone());
+        }
+    }
+    let exported: Shown = exported.into_values().collect();
+
+    let mut raw = held.raw.clone();
+    let mut content_hashes = held.hashes.clone();
+    for change in found.mutations.iter() {
+        let id = said_of(&change.issue, ID).to_vec();
+        raw.insert(id.clone(), row_of(&change.issue, Some(&change.hash)).iter().map(shown_value).collect());
+        content_hashes.insert(id, Some(change.hash.clone()));
+    }
+    for (id, hash) in found.repairs.iter() {
+        if let Some(cell) = raw.get_mut(id).and_then(|row| row.get_mut(HASH)) {
+            *cell = shown_text(hash);
+        }
+        content_hashes.insert(id.clone(), Some(hash.clone()));
+    }
+    let raw: Shown = raw.into_values().collect();
+
+    let waits = waits_among(&expected);
+    let ids: HashSet<Vec<u8>> = expected.keys().cloned().collect();
+    let mut counters: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+    for (id, n) in sqlwrite::children_in(&ids).iter() {
+        counters.insert(id.clone(), *n);
+    }
+    let is_rebuilt = !found.mutations.is_empty() || waits_stored(&held.blocked)? != waits || held.counters != counters;
+    let wait_rows: Vec<(Vec<u8>, Vec<u8>)> = waits.iter().map(|(id, reasons)| (id.clone(), texts(reasons))).collect();
+    let blocked: Shown = if is_rebuilt {
+        wait_rows.iter().map(|row| vec![shown_text(&row.0), shown_text(&row.1), shown_text(&source.mtime)]).collect()
+    } else {
+        held.blocked.clone()
+    };
+
+    let mut sequence = held.sequence.clone();
+    let mut labels = held.labels.clone();
+    let mut links = held.links.clone();
+    let mut notes = held.notes.clone();
+    for change in found.mutations.iter() {
+        if !change.is_new {
+            continue;
+        }
+        let id = said_of(&change.issue, ID);
+        for label in change.issue.labels.iter() {
+            labels.push(vec![shown_text(id), shown_text(label)]);
+        }
+        for link in change.issue.links.iter() {
+            links.push(link_row(id, link).iter().map(shown_value).collect());
+        }
+        for note in change.issue.notes.iter() {
+            let mut row: Vec<Vec<u8>> = note_row(id, note).iter().map(shown_value).collect();
+            if let Some(first) = row.first_mut() {
+                *first = format!("integer:{}", note.id).into_bytes();
+            }
+            notes.push(row);
+            let top = u64::try_from(note.id).unwrap_or(0);
+            let last = sequence.get(b"comments".as_slice()).copied().unwrap_or(0);
+            sequence.insert(b"comments".to_vec(), last.max(top));
+        }
+    }
+    labels.sort_unstable();
+    links.sort_unstable();
+    // The old ones are in the order of their numbers, and the new ones have the next numbers
+
+    let only_here: Vec<Vec<u8>> = held.issues.keys().filter(|id| !source.issues.contains_key(*id)).cloned().collect();
+    let mut lines = source.lines.clone();
+    let mut marks: Vec<(&'static [u8], Vec<u8>)> = vec![
+        (b"jsonl_content_hash", source.content_sha.clone()),
+        (b"jsonl_mtime", source.mtime.clone()),
+        (b"jsonl_size", number(source.size)),
+        (b"needs_flush", truth(!only_here.is_empty())),
+        (b"jsonl_row_hashes", sqlwrite::format_row_hashes(&mut lines)),
+        (b"jsonl_row_receipt_version", b"1".to_vec()),
+        (b"jsonl_unimported_source", b"false".to_vec()),
+    ];
+    if is_rebuilt {
+        marks.push((b"blocked_cache_state", Vec::new()));
+    }
+    let mut metadata = held.metadata.clone();
+    for (key, value) in marks.iter() {
+        metadata.insert(key.to_vec(), value.clone());
+    }
+    let has_new_marks = metadata != held.metadata;
+
+    let metadata_rows: Shown = metadata.iter().map(|(key, value)| vec![shown_text(key), shown_text(value)]).collect();
+    let numbered = |pairs: &BTreeMap<Vec<u8>, u64>| -> Shown {
+        pairs.iter().map(|(key, n)| vec![shown_text(key), format!("integer:{n}").into_bytes()]).collect()
+    };
+    let counter_rows = numbered(&counters);
+    let digits = |pairs: &BTreeMap<Vec<u8>, u64>| -> Vec<u8> {
+        mapped(&pairs.iter().map(|(key, n)| (key.clone(), n.to_string().into_bytes())).collect())
+    };
+    let issues_json = issues_json(&expected);
+    let (raw_json, hashes_json, exported_json) = (rows_json(&raw), hashes_json(&content_hashes), rows_json(&exported));
+    let (dirty_json, metadata_json, blocked_json) = (pairs_json(&dirty), mapped_texts(&metadata), rows_json(&blocked));
+    let (counters_json, sequence_json) = (digits(&counters), digits(&sequence));
+
+    let mut target = held.witness.clone();
+    for (name, value) in [
+        ("issues", number(expected.len())),
+        ("issue_payload_sha256", digest(&raw_json)),
+        ("issue_semantic_payload_sha256", digest(&issues_json)),
+        ("issue_content_hashes", number(content_hashes.len())),
+        ("issue_content_hash_payload_sha256", digest(&hashes_json)),
+        ("relations", counts_json(found.relations)),
+        ("label_payload_sha256", digest(&rows_json(&labels))),
+        ("dependency_payload_sha256", digest(&rows_json(&links))),
+        ("comment_payload_sha256", digest(&rows_json(&notes))),
+        ("export_hashes", number(exported.len())),
+        ("export_hash_payload_sha256", digest(&exported_json)),
+        ("dirty_issues", number(dirty.len())),
+        ("dirty_payload_sha256", digest(&dirty_json)),
+        ("metadata_rows", number(metadata_rows.len())),
+        ("metadata_payload_sha256", digest(&rows_json(&metadata_rows))),
+        ("blocked_cache_entries", number(blocked.len())),
+        ("blocked_cache_payload_sha256", digest(&blocked_json)),
+        ("child_counter_entries", number(counter_rows.len())),
+        ("child_counter_payload_sha256", digest(&rows_json(&counter_rows))),
+        ("sqlite_sequence", table_json(&numbered(&sequence))),
+        ("stored_jsonl_content_hash", quoted(&source.content_sha)),
+        ("stored_jsonl_mtime", quoted(&source.mtime)),
+        ("stored_jsonl_size", quoted(&number(source.size))),
+        ("needs_flush", quoted(&truth(!only_here.is_empty()))),
+    ] {
+        put(&mut target, name, value);
+    }
+
+    // The receipt
+    let conflicted = found.conflicts.by_issue.len();
+    let occurrences = found.conflicts.counts.values().fold(0usize, |sum, n| sum.saturating_add(*n));
+    let is_marks_only = found.mutations.is_empty() && found.repairs.is_empty();
+    let is_idle = is_marks_only && !has_new_marks && !is_rebuilt && cleared == 0 && hashes.is_empty();
+    let status: &[u8] = if conflicted != 0 {
+        b"conflicted"
+    } else if is_idle {
+        b"no_changes"
+    } else if is_marks_only {
+        b"metadata_only_ready"
+    } else {
+        b"ready"
+    };
+    let ids_of = |is_new: bool| -> Vec<Vec<u8>> {
+        found.mutations.iter().filter(|change| change.is_new == is_new).map(|change| said_of(&change.issue, ID).to_vec()).collect()
+    };
+    let (created, updated) = (texts(&ids_of(true)), texts(&ids_of(false)));
+    let requested = texts(&asked.iter().cloned().collect::<Vec<Vec<u8>>>());
+    let resolved = texts(&found.resolved);
+    let updates = listed(&found.updates.iter().map(update_json).collect::<Vec<Vec<u8>>>());
+    let mut repair_items: Vec<Vec<u8>> = Vec::new();
+    for (id, hash) in found.repairs.iter() {
+        let old = held.hashes.get(id).and_then(|hash| hash.as_deref()).map(quoted).unwrap_or_default();
+        repair_items.push(object(&[("issue_id", quoted(id)), ("before", old), ("after", quoted(hash))]));
+    }
+    let repairs = listed(&repair_items);
+    let repaired = texts(&found.repairs.iter().map(|pair| pair.0.clone()).collect::<Vec<Vec<u8>>>());
+    let equal = texts(&found.equal);
+    let kept = texts(&only_here);
+    let conflict_ids = texts(&found.conflicts.by_issue.keys().cloned().collect::<Vec<Vec<u8>>>());
+    let mut reasons: Vec<u8> = Vec::new();
+    for (reason, n) in found.conflicts.counts.iter() {
+        push_member(&mut reasons, reason.as_bytes(), &number(*n));
+    }
+    let mut witness_items: Vec<Vec<u8>> = Vec::new();
+    for (id, details) in found.conflicts.by_issue.iter() {
+        witness_items.push(object(&[
+            ("issue_id", quoted(id)),
+            ("reasons", texts(&reasons_of(details))),
+            ("details", listed(&details.iter().map(detail_json).collect::<Vec<Vec<u8>>>())),
+        ]));
+    }
+    let conflict_witnesses = listed(&witness_items);
+    let scalar_diffs = listed(&found.scalar_conflicts.values().map(|diff| object(&diff_members(diff))).collect::<Vec<Vec<u8>>>());
+    let relation_diffs = listed(&found.relation_conflicts.values().map(relation_diff_json).collect::<Vec<Vec<u8>>>());
+    let mut remap_items: Vec<Vec<u8>> = Vec::new();
+    for (id, old, new, payload) in found.remaps.iter() {
+        remap_items.push(object(&[
+            ("issue_id", quoted(id)),
+            ("old_id", old.to_string().into_bytes()),
+            ("new_id", new.to_string().into_bytes()),
+            ("logical_payload_sha256", quoted(payload)),
+        ]));
+    }
+    let remaps = listed(&remap_items);
+    let events = value_in(&held.witness, "event_payload_sha256").to_vec();
+    let nothing: Vec<u8> = Vec::new();
+    let mut receipt: Members = vec![
+        ("schema", quoted(SCHEMA_NAME)),
+        ("algorithm", quoted(ALGORITHM)),
+        ("tool_version", quoted(TOOL_VERSION)),
+        ("plan_sha256", quoted(b"")),
+        ("status", quoted(status)),
+        ("workspace_path", places.folder.0.clone()),
+        ("workspace_path_sha256", places.folder.1.clone()),
+        ("workspace_identity_sha256", places.folder.2.clone()),
+        ("source_path", places.source.0.clone()),
+        ("source_path_sha256", places.source.1.clone()),
+        ("source_identity_sha256", places.source.2.clone()),
+        ("database_path", places.database.0.clone()),
+        ("database_path_sha256", places.database.1.clone()),
+        ("database_identity_sha256", places.database.2.clone()),
+        ("write_lock_authority", quoted(AUTHORITY)),
+        ("write_lock_authority_sha256", places.lock.clone()),
+        ("database_authority_preserved_after_commit", nothing.clone()),
+        ("database_poststate_preserved_after_commit", nothing.clone()),
+        ("workspace_authority_preserved_after_commit", nothing.clone()),
+        ("source_preserved_after_commit", nothing.clone()),
+        ("foreign_keys_restored_after_commit", nothing.clone()),
+        ("postcommit_failures", listed(&[])),
+        ("database_user_version", number(store::SCHEMA as usize)),
+        ("project_prefix", held.prefix.as_deref().map(quoted).unwrap_or_default()),
+        ("source_raw_sha256", quoted(&source.raw_sha)),
+        ("source_content_sha256", quoted(&source.content_sha)),
+        ("source_storage_projection_sha256", digest(&self::issues_json(&source.issues))),
+        ("source_size", number(source.size)),
+        ("source_mtime", quoted(&source.mtime)),
+        ("poststate_timestamp", quoted(&source.mtime)),
+        ("source_issues", number(source.issues.len())),
+        ("target_before", object(&held.witness)),
+        ("expected_target_after", object(&target)),
+        ("target_after", nothing.clone()),
+        ("health_before", healthy()),
+        ("health_after", nothing.clone()),
+        ("created", number(ids_of(true).len())),
+        ("created_issue_ids", created.clone()),
+        ("created_issue_ids_sha256", digest(&created)),
+        ("updated", number(found.updates.len())),
+        ("updated_issue_ids", updated.clone()),
+        ("updated_issue_ids_sha256", digest(&updated)),
+        ("requested_source_authoritative_issue_ids", requested.clone()),
+        ("requested_source_authoritative_issue_ids_sha256", digest(&requested)),
+        ("source_authoritative_issue_ids", resolved.clone()),
+        ("source_authoritative_issue_ids_sha256", digest(&resolved)),
+        ("scalar_updates", updates.clone()),
+        ("scalar_updates_sha256", digest(&updates)),
+        ("content_hash_repairs_planned", number(found.repairs.len())),
+        ("content_hash_repairs", repairs.clone()),
+        ("content_hash_repairs_sha256", digest(&repairs)),
+        ("content_hash_repair_issue_ids", repaired.clone()),
+        ("content_hash_repair_issue_ids_sha256", digest(&repaired)),
+        ("content_hash_repairs_applied", number(0)),
+        ("skipped_equal", number(found.equal.len())),
+        ("equal_issue_ids", equal.clone()),
+        ("equal_issue_ids_sha256", digest(&equal)),
+        ("skipped_ephemeral", number(found.wisps)),
+        ("synchronized", number(found.synchronized.len())),
+        ("export_hash_updates_planned", number(hashes.len())),
+        ("export_hashes_updated", number(0)),
+        ("dirty_markers_clear_planned", number(cleared)),
+        ("dirty_markers_cleared", number(0)),
+        ("conflicted", number(conflicted)),
+        ("conflict_occurrences", number(occurrences)),
+        ("deleted", number(0)),
+        ("db_only_preserved", number(only_here.len())),
+        ("db_only_issue_ids", kept.clone()),
+        ("db_only_issue_ids_sha256", digest(&kept)),
+        ("conflict_reasons", closed(reasons)),
+        ("conflict_issue_ids", conflict_ids.clone()),
+        ("conflict_issue_ids_sha256", digest(&conflict_ids)),
+        ("conflict_issue_ids_truncated", truth(false)),
+        ("conflict_witnesses", conflict_witnesses.clone()),
+        ("conflict_witnesses_sha256", digest(&conflict_witnesses)),
+        ("conflict_scalar_diffs", scalar_diffs.clone()),
+        ("conflict_scalar_diffs_sha256", digest(&scalar_diffs)),
+        ("conflict_relation_diffs", relation_diffs.clone()),
+        ("conflict_relation_diffs_sha256", digest(&relation_diffs)),
+        ("comment_id_remaps", remaps.clone()),
+        ("comment_id_remaps_sha256", digest(&remaps)),
+        ("preexisting_blocking_cycles", number(rings_before.len())),
+        ("projected_blocking_cycles", number(rings.len())),
+        ("new_blocking_cycles", number(new_rings.len())),
+        ("relations_before", counts_json(held.relations)),
+        ("relations_after", counts_json(found.relations)),
+        ("relation_rows_planned", counts_json(found.planned)),
+        ("relation_rows_applied", counts_json(NONE)),
+        ("expected_issue_raw_payload_sha256", digest(&raw_json)),
+        ("expected_issue_semantic_payload_sha256", digest(&issues_json)),
+        ("expected_issue_content_hash_payload_sha256", digest(&hashes_json)),
+        ("expected_export_hash_payload_sha256", digest(&exported_json)),
+        ("expected_dirty_payload_sha256", digest(&dirty_json)),
+        ("expected_metadata_payload_sha256", digest(&metadata_json)),
+        ("expected_blocked_cache_payload_sha256", digest(&blocked_json)),
+        ("expected_child_counter_payload_sha256", digest(&counters_json)),
+        ("expected_sqlite_sequence_payload_sha256", digest(&sequence_json)),
+        ("events_before", number(held.events)),
+        ("events_after", number(held.events)),
+        ("event_payload_sha256_before", events.clone()),
+        ("event_payload_sha256_after", events),
+        ("cache_rebuild_planned", truth(is_rebuilt)),
+        ("cache_rebuild_performed", truth(false)),
+        ("metadata_update_planned", truth(has_new_marks)),
+        ("metadata_changed", truth(false)),
+        ("jsonl_written", truth(false)),
+        ("base_snapshot_used", truth(false)),
+        ("merge_note_written", truth(false)),
+    ];
+    let mut changes: Vec<Vec<u8>> = Vec::new();
+    for change in found.mutations.iter() {
+        changes.push(object(&[(if change.is_new { "Create" } else { "UpdateScalars" }, issue_json(&change.issue))]));
+    }
+    let waits_json = mapped(&waits.iter().map(|(id, reasons)| (id.clone(), texts(reasons))).collect());
+    let token = write::sha256(&listed(&[
+        object(&receipt),
+        listed(&changes),
+        pairs_json(&found.repairs),
+        pairs_json(&found.synchronized),
+        issues_json,
+        raw_json,
+        hashes_json,
+        mapped_texts(&hashes_after),
+        exported_json,
+        dirty_json,
+        metadata_json,
+        waits_json,
+        blocked_json,
+        counters_json,
+        sequence_json,
+    ]));
+    put(&mut receipt, "plan_sha256", quoted(&token));
+    let witnesses = witnesses_text(&found, held, &receipt);
+    Ok(Plan {
+        receipt,
+        token,
+        conflicted,
+        occurrences,
+        is_idle,
+        is_marks_only,
+        repairs: found.repairs.clone(),
+        hashes,
+        synchronized,
+        rebuilt: if is_rebuilt { Some((wait_rows, counters)) } else { None },
+        marks,
+        mtime: source.mtime.clone(),
+        before: held.relations,
+        after: found.relations,
+        planned: found.planned,
+        expected: target,
+        witnesses,
+        mutations: std::mem::take(&mut found.mutations),
+    })
+}
+
+fn healthy() -> Vec<u8> {
+    object(&[("integrity_messages", texts(&[b"ok".to_vec()])), ("foreign_key_violations", listed(&[]))])
+}
+
+fn diff_members(diff: &ScalarDiff) -> Members {
+    vec![
+        ("issue_id", quoted(&diff.id)),
+        ("changed_fields", texts(&diff.fields)),
+        ("diff_sha256", quoted(&diff.digest)),
+        ("before_payload_sha256", quoted(&diff.before)),
+        ("after_payload_sha256", quoted(&diff.after)),
+    ]
+}
+
+fn resolution(is_closed: bool) -> &'static str {
+    if is_closed { "monotonic_closure" } else { "explicit_source_resolution" }
+}
+
+fn update_json(update: &(ScalarDiff, bool, Vec<u8>)) -> Vec<u8> {
+    let mut members = diff_members(&update.0);
+    members.insert(1, ("resolution", quoted(resolution(update.1).as_bytes())));
+    members.push(("relation_payload_sha256", quoted(&update.2)));
+    object(&members)
+}
+
+fn relation_diff_json(diff: &RelationDiff) -> Vec<u8> {
+    object(&[
+        ("issue_id", quoted(&diff.id)),
+        ("changed_relation_classes", texts(&diff.classes)),
+        ("before_counts", counts_json(diff.counts.0)),
+        ("after_counts", counts_json(diff.counts.1)),
+        ("before_payload_sha256", quoted(&diff.payloads.0)),
+        ("after_payload_sha256", quoted(&diff.payloads.1)),
+        ("added_element_sha256", texts(&diff.added)),
+        ("removed_element_sha256", texts(&diff.removed)),
+        ("diff_sha256", quoted(&diff.digest)),
+    ])
+}
+
+fn link_row(id: &[u8], link: &Link) -> Vec<Value> {
+    vec![
+        Value::Text(id.to_vec()),
+        Value::Text(link.target.clone()),
+        Value::Text(link.kind.clone()),
+        Value::Text(rfc3339_to_db(&link.made)),
+        Value::Text(link.by.clone()),
+        Value::Text(link.metadata.clone()),
+        Value::Text(link.thread.clone()),
+    ]
+}
+
+/// Its number is the row's.
+fn note_row(id: &[u8], note: &Note) -> Vec<Value> {
+    vec![
+        Value::Null,
+        Value::Text(id.to_vec()),
+        Value::Text(note.author.clone()),
+        Value::Text(note.text.clone()),
+        Value::Text(rfc3339_to_db(&note.made)),
+    ]
+}
+
+// ---- The text (`render_additive_reconcile_receipt`)
+
+#[partial]
+fn joined(items: &[Vec<u8>], between: &str) -> String {
+    items.iter().map(|item| lossy(item)).collect::<Vec<String>>().join(between)
+}
+
+/// An id as a terminal may show it.
+#[partial]
+fn plain(id: &[u8]) -> String {
+    lossy(&sanitize_terminal(false, id))
+}
+
+#[partial]
+fn witnesses_text(found: &Found, held: &Held, receipt: &Members) -> Vec<String> {
+    let said = |name: &str| lossy(bare(value_in(receipt, name)));
+    let more = |what: &str, all: usize, manifest: &str| {
+        format!(
+            "{what} output: total={all} shown={SHOWN} manifest_sha256={} truncated=true; use --robot for the complete manifest",
+            said(manifest)
+        )
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for (diff, is_closed, relations) in found.updates.iter().take(SHOWN) {
+        lines.push(format!(
+            "scalar witness: issue={} resolution={} fields={} diff_sha256={} before_sha256={} after_sha256={} relations_sha256={}",
+            lossy(&diff.id),
+            resolution(*is_closed),
+            joined(&diff.fields, ","),
+            lossy(&diff.digest),
+            lossy(&diff.before),
+            lossy(&diff.after),
+            lossy(relations)
+        ));
+    }
+    if found.updates.len() > SHOWN {
+        lines.push(more("scalar witness", found.updates.len(), "scalar_updates_sha256"));
+    }
+    for (id, hash) in found.repairs.iter().take(SHOWN) {
+        let (length, old) = match held.hashes.get(id).and_then(|hash| hash.as_deref()) {
+            Some(old) => (old.len(), lossy(&write::sha256(old))),
+            None => (0, "none".to_string()),
+        };
+        lines.push(format!(
+            "content-hash repair witness: issue={} before_len={length} before_sha256={old} after_len={} after_sha256={}",
+            lossy(id),
+            hash.len(),
+            lossy(&write::sha256(hash))
+        ));
+    }
+    if found.repairs.len() > SHOWN {
+        lines.push(more("content-hash repair", found.repairs.len(), "content_hash_repairs_sha256"));
+    }
+    for (id, old, new, payload) in found.remaps.iter().take(SHOWN) {
+        lines.push(format!(
+            "comment remap witness: issue={} old_id={old} new_id={new} logical_payload_sha256={}",
+            lossy(id),
+            lossy(payload)
+        ));
+    }
+    if found.remaps.len() > SHOWN {
+        lines.push(more("comment remap", found.remaps.len(), "comment_id_remaps_sha256"));
+    }
+    push_conflicts_text(&mut lines, found, receipt);
+    lines
+}
+
+/// `additive_conflict_human_lines`
+#[partial]
+fn push_conflicts_text(lines: &mut Vec<String>, found: &Found, receipt: &Members) {
+    let said = |name: &str| lossy(bare(value_in(receipt, name)));
+    let all = &found.conflicts.by_issue;
+    if all.is_empty() {
+        return;
+    }
+    let few = |n: usize| n.min(SHOWN);
+    let ids: Vec<String> = all.keys().take(SHOWN).map(|id| plain(id)).collect();
+    lines.push(format!(
+        "conflict issue IDs: total={} shown={} manifest_sha256={} truncated={}: {}",
+        all.len(),
+        ids.len(),
+        said("conflict_issue_ids_sha256"),
+        all.len() > SHOWN,
+        ids.join(", ")
+    ));
+    let reasons: Vec<String> = found.conflicts.counts.iter().map(|(reason, n)| format!("{reason}={n}")).collect();
+    lines.push(format!("conflict reasons: {}", reasons.join(", ")));
+    for (id, details) in all.iter().take(SHOWN) {
+        lines.push(format!("conflict witness: issue={} reasons={}", plain(id), joined(&reasons_of(details), ",")));
+    }
+    let mut total = 0usize;
+    for (id, details) in all.iter() {
+        for detail in details.iter() {
+            total = total.saturating_add(1);
+            if total > SHOWN {
+                continue;
+            }
+            lines.push(format!(
+                "conflict detail: issue={} reason={} kind={} ordinal={:?} validation_subcodes={} related_value_sha256={} value_sha256={} detail_sha256={}",
+                plain(id),
+                detail.reason,
+                detail.kind,
+                detail.ordinal,
+                joined(&detail.subcodes, ","),
+                joined(&detail.related, ","),
+                lossy(detail.value.as_deref().unwrap_or(b"none")),
+                lossy(&detail.digest)
+            ));
+        }
+    }
+    for diff in found.scalar_conflicts.values().take(SHOWN) {
+        lines.push(format!(
+            "conflict scalar witness: issue={} fields={} diff_sha256={} before_sha256={} after_sha256={}",
+            plain(&diff.id),
+            joined(&diff.fields, ","),
+            lossy(&diff.digest),
+            lossy(&diff.before),
+            lossy(&diff.after)
+        ));
+    }
+    for diff in found.relation_conflicts.values().take(SHOWN) {
+        lines.push(format!(
+            "conflict relation witness: issue={} classes={} before_counts={} after_counts={} added={} removed={} diff_sha256={} before_sha256={} after_sha256={}",
+            plain(&diff.id),
+            joined(&diff.classes, ","),
+            counts_text(diff.counts.0),
+            counts_text(diff.counts.1),
+            diff.added.len(),
+            diff.removed.len(),
+            lossy(&diff.digest),
+            lossy(&diff.payloads.0),
+            lossy(&diff.payloads.1)
+        ));
+    }
+    let (scalars, relations) = (found.scalar_conflicts.len(), found.relation_conflicts.len());
+    if all.len() > SHOWN || total > SHOWN || scalars > SHOWN || relations > SHOWN {
+        lines.push(format!(
+            "conflict witness output: issue_ids={}/{} witnesses={}/{} details={}/{total} scalar_diffs={}/{scalars} relation_diffs={}/{relations} witness_manifest_sha256={} scalar_diff_manifest_sha256={} relation_diff_manifest_sha256={} truncated=true; use --robot for complete manifests",
+            ids.len(),
+            all.len(),
+            few(all.len()),
+            all.len(),
+            few(total),
+            few(scalars),
+            few(relations),
+            said("conflict_witnesses_sha256"),
+            said("conflict_scalar_diffs_sha256"),
+            said("conflict_relation_diffs_sha256")
+        ));
+    }
+    if found.conflicts.counts.keys().any(|reason| {
+        *reason == "equal_timestamp_shared_scalar_drift"
+            || *reason == "database_newer_shared_scalar_drift"
+            || *reason == "source_newer_scalar_drift_requires_resolution"
+    }) {
+        lines.push("review hint: inspect each scalar diff, then re-plan with a separate --resolve-source-id <ISSUE_ID> for every source-authoritative resolution".to_string());
+    }
+}
+
+/// The receipt as the command tells it. `before` is what the database held, `applied` what was added to it.
+#[unconfined]
+#[partial]
+fn tell(plan: &Plan, receipt: &Members, use_json: bool, before: &Held, applied: Counts) -> u8 {
+    if use_json {
+        let mut out = object(receipt);
+        out.push(b'\n');
+        return syncrest::write_out(&out);
+    }
+    let said = |name: &str| lossy(bare(value_in(receipt, name)));
+    // As Rust's `{:?}` says an `Option<bool>`
+    let checked = |name: &str| if value_in(receipt, name).is_empty() { "None".to_string() } else { format!("Some({})", said(name)) };
+    let has_after = !value_in(receipt, "health_after").is_empty();
+    let failures = if value_in(receipt, "postcommit_failures") == b"[]" { "[]" } else { "[DatabasePoststateChanged]" };
+    let mut lines: Vec<String> = vec![
+        format!(
+            "additive reconciliation: status={} plan_sha256={} source={} target_before={} created={} updated={} equal={} synchronized={} conflicted_issues={} conflict_observations={} deleted=0",
+            said("status"), said("plan_sha256"), said("source_issues"), before.issues.len(), said("created"), said("updated"),
+            said("skipped_equal"), said("synchronized"), said("conflicted"), said("conflict_occurrences")
+        ),
+        format!(
+            "sync bookkeeping: export_hashes={}/{} dirty_markers={}/{} metadata_update_planned={} metadata_changed={}",
+            said("export_hashes_updated"), said("export_hash_updates_planned"), said("dirty_markers_cleared"),
+            said("dirty_markers_clear_planned"), said("metadata_update_planned"), said("metadata_changed")
+        ),
+        format!(
+            "audit events: {}/{} preserved; database-only issues preserved={}; jsonl_written=false",
+            said("events_before"), said("events_after"), said("db_only_preserved")
+        ),
+        format!(
+            "blocking cycles: preexisting={} projected={} new={}",
+            said("preexisting_blocking_cycles"), said("projected_blocking_cycles"), said("new_blocking_cycles")
+        ),
+        format!(
+            "authority witnesses: workspace_path_sha256={} workspace_identity_sha256={} source_path_sha256={} source_identity_sha256={} database_path_sha256={} database_identity_sha256={} write_lock_authority_sha256={} schema_version={}",
+            said("workspace_path_sha256"), said("workspace_identity_sha256"), said("source_path_sha256"), said("source_identity_sha256"),
+            said("database_path_sha256"), said("database_identity_sha256"), said("write_lock_authority_sha256"),
+            said("database_user_version")
+        ),
+        format!(
+            "source witnesses: raw_sha256={} content_sha256={} storage_projection_sha256={} size={} mtime={}",
+            said("source_raw_sha256"), said("source_content_sha256"), said("source_storage_projection_sha256"), said("source_size"),
+            said("source_mtime")
+        ),
+        format!(
+            "relation proof: before={} after={} planned={} applied={}",
+            counts_text(plan.before), counts_text(plan.after), counts_text(plan.planned), counts_text(applied)
+        ),
+        format!(
+            "expected poststate digests: issue_raw={} issue_semantic={} issue_content_hash={} export_hash={} dirty={} metadata={} blocked_cache={} child_counter={} sqlite_sequence={}",
+            said("expected_issue_raw_payload_sha256"), said("expected_issue_semantic_payload_sha256"),
+            said("expected_issue_content_hash_payload_sha256"), said("expected_export_hash_payload_sha256"),
+            said("expected_dirty_payload_sha256"), said("expected_metadata_payload_sha256"), said("expected_blocked_cache_payload_sha256"),
+            said("expected_child_counter_payload_sha256"), said("expected_sqlite_sequence_payload_sha256")
+        ),
+        format!(
+            "manifest digests: created={} updated={} equal={} db_only={} scalar_updates={} content_hash_repairs={} comment_remaps={} conflict_issue_ids={} conflict_witnesses={} conflict_scalar_diffs={} conflict_relation_diffs={}",
+            said("created_issue_ids_sha256"), said("updated_issue_ids_sha256"), said("equal_issue_ids_sha256"),
+            said("db_only_issue_ids_sha256"), said("scalar_updates_sha256"), said("content_hash_repairs_sha256"),
+            said("comment_id_remaps_sha256"), said("conflict_issue_ids_sha256"), said("conflict_witnesses_sha256"),
+            said("conflict_scalar_diffs_sha256"), said("conflict_relation_diffs_sha256")
+        ),
+        format!(
+            "health: before_integrity=1 before_fk_violations=0 {}",
+            if has_after { "after_integrity=1 after_fk_violations=0" } else { "after=not_checked" }
+        ),
+        format!(
+            "postcommit checks: database_authority={} database_poststate={} workspace_authority={} source={} foreign_keys={} failures={failures}",
+            checked("database_authority_preserved_after_commit"), checked("database_poststate_preserved_after_commit"),
+            checked("workspace_authority_preserved_after_commit"), checked("source_preserved_after_commit"),
+            checked("foreign_keys_restored_after_commit")
+        ),
+    ];
+    lines.extend(plan.witnesses.iter().cloned());
+    let mut out = lines.join("\n").into_bytes();
+    out.push(b'\n');
+    syncrest::write_out(&out)
+}
+
+// ---- The apply
+
+fn next_number(rows: &[Row]) -> u64 {
+    rows.iter().fold(0u64, |top, row| top.max(row.number)).saturating_add(1)
+}
+
+/// Does in the database what the plan says.
+#[partial]
+fn carry_out(db: &mut Database, plan: &Plan) {
+    let mut issues = sqlwrite::db_rows(db, "issues").to_vec();
+    let mut labels = sqlwrite::db_rows(db, "labels").to_vec();
+    let mut links = sqlwrite::db_rows(db, "dependencies").to_vec();
+    let mut notes = sqlwrite::db_rows(db, "comments").to_vec();
+    let mut top = 0u64;
+    let mut next = next_number(&issues);
+    let (mut next_label, mut next_link) = (next_number(&labels), next_number(&links));
+    for change in plan.mutations.iter() {
+        let id = said_of(&change.issue, ID);
+        let values = row_of(&change.issue, Some(&change.hash));
+        if !change.is_new {
+            for row in issues.iter_mut() {
+                if text_of(&row.values, ID) == Some(id) {
+                    row.values = values.clone();
+                }
+            }
+            continue;
+        }
+        issues.push(Row { number: next, values });
+        next = next.saturating_add(1);
+        for label in change.issue.labels.iter() {
+            labels.push(Row { number: next_label, values: vec![Value::Text(id.to_vec()), Value::Text(label.clone())] });
+            next_label = next_label.saturating_add(1);
+        }
+        for link in change.issue.links.iter() {
+            links.push(Row { number: next_link, values: link_row(id, link) });
+            next_link = next_link.saturating_add(1);
+        }
+        for note in change.issue.notes.iter() {
+            let n = u64::try_from(note.id).unwrap_or(0);
+            top = top.max(n);
+            notes.push(Row { number: n, values: note_row(id, note) });
+        }
+    }
+    for (id, hash) in plan.repairs.iter() {
+        for row in issues.iter_mut() {
+            if text_of(&row.values, ID) == Some(id.as_slice()) {
+                if let Some(cell) = row.values.get_mut(HASH) {
+                    *cell = Value::Text(hash.clone());
+                }
+            }
+        }
+    }
+    sqlwrite::db_set_rows(db, "issues", issues);
+    sqlwrite::db_set_rows(db, "labels", labels);
+    sqlwrite::db_set_rows(db, "dependencies", links);
+    sqlwrite::db_set_rows(db, "comments", notes);
+    if top > 0 {
+        sqlwrite::db_set_sequence(db, b"comments", top);
+    }
+
+    let mut hashes: Vec<Row> = Vec::new();
+    let changed: HashSet<Vec<u8>> = plan.hashes.iter().map(|pair| pair.0.clone()).collect();
+    for row in sqlwrite::db_rows(db, "export_hashes").iter() {
+        if !text_of(&row.values, 0).is_some_and(|id| changed.contains(id)) {
+            hashes.push(row.clone());
+        }
+    }
+    let mut next = next_number(&hashes);
+    for (id, hash) in plan.hashes.iter() {
+        let values = vec![Value::Text(id.clone()), Value::Text(hash.clone()), Value::Text(plan.mtime.clone())];
+        hashes.push(Row { number: next, values });
+        next = next.saturating_add(1);
+    }
+    sqlwrite::db_set_rows(db, "export_hashes", hashes);
+
+    let mut dirty: Vec<Row> = Vec::new();
+    for row in sqlwrite::db_rows(db, "dirty_issues").iter() {
+        if !text_of(&row.values, 0).is_some_and(|id| plan.synchronized.contains(id)) {
+            dirty.push(row.clone());
+        }
+    }
+    sqlwrite::db_set_rows(db, "dirty_issues", dirty);
+
+    if let Some((waits, counters)) = &plan.rebuilt {
+        let mut rows: Vec<Row> = Vec::new();
+        for (id, why) in waits.iter() {
+            let values = vec![Value::Text(id.clone()), Value::Text(why.clone()), Value::Text(plan.mtime.clone())];
+            rows.push(Row { number: next_number(&rows), values });
+        }
+        sqlwrite::db_set_rows(db, "blocked_issues_cache", rows);
+        let mut rows: Vec<Row> = Vec::new();
+        for (id, n) in counters.iter() {
+            rows.push(Row { number: next_number(&rows), values: vec![Value::Text(id.clone()), Value::Number(*n)] });
+        }
+        sqlwrite::db_set_rows(db, "child_counters", rows);
+    }
+    for (key, value) in plan.marks.iter() {
+        sqlwrite::db_set_metadata(db, key, value);
+    }
+}
+
+/// Whether the database holds what the plan expected. The port puts a new file in the old one's place, so the pages of the schema and its
+/// own mark of it (`runtime_schema_witness_v1`) may be other ones, and no more than that.
+fn is_as_expected(after: &Held, plan: &Plan) -> bool {
+    plan.expected.iter().all(|(name, value)| {
+        let is_of_the_file = *name == "schema_catalog" || *name == "metadata_payload_sha256" || *name == "stable_metadata";
+        is_of_the_file || value_in(&after.witness, name) == value.as_slice()
+    }) && plan.marks.iter().all(|(key, value)| after.metadata.get(*key) == Some(value))
+}
+
+// ---- The command
+
+/// Reads the database and the file and makes the plan, or says what `br` says.
+#[unconfined]
+#[partial]
+fn make_plan(asked: &BTreeSet<Vec<u8>>, database: &Path, is_apply: bool) -> Result<(Option<State>, Held, Plan), Option<BrError>> {
+    let looked = store::looked_at("beads.db", is_apply).ok_or(None)?;
+    if is_apply && !store::is_current(&looked) {
+        return Err(Some(not_current(database)));
+    }
+    if let Some(err) = unhealthy_err(&looked) {
+        return Err(Some(err));
+    }
+    // Not by `file_there`, which refuses the key `from_row`: here each unknown key is refused as `br` does
+    let text = match fs::read(FILE) {
+        Ok(text) => text,
+        Err(_) => {
+            let shown = doctordb::path_descriptor(&doctordb::canonical_jsonl_path(FILE), "source");
+            let said = format!("Could not canonicalize additive reconciliation source {shown}: No such file or directory (os error 2)");
+            return Err(Some(refused(said)));
+        }
+    };
+    let source = source_in(&text).map_err(Some)?;
+    let held = held_in(&looked.tables, &looked.catalog).ok_or(None)?;
+    if has_lost_link(&held) {
+        return Err(Some(refused(
+            "Additive reconciliation requires a referentially complete database; missing issue references in dependencies.depends_on_id"
+                .to_string(),
+        )));
+    }
+    let places = places(database).ok_or(None)?;
+    let plan = planned(&held, &source, asked, &places)?;
+    Ok((looked.state, held, plan))
+}
+
+#[unconfined]
+#[partial]
+fn not_current(database: &Path) -> BrError {
+    let shown = doctordb::path_descriptor(database, "database-authority");
+    refused(format!("Additive reconciliation requires an existing current-schema database at {shown}"))
+}
+
+/// What `br` says of a database that it doesn't open here: `open_current_read_only`, and for an apply the look at the schema before.
+#[unconfined]
+#[partial]
+fn unopened_err(database: &Path, is_apply: bool) -> Option<BrError> {
+    let shown = doctordb::path_descriptor(database, "database-authority");
+    let info = match fs::symlink_metadata(database) {
+        Ok(info) => info,
+        Err(_) => return Some(refused(format!("Could not inspect reviewed database {shown}: No such file or directory (os error 2)"))),
+    };
+    if info.file_type().is_symlink() && is_apply {
+        // An apply looks for a migration first (`secure_file_metadata`)
+        let said = format!("refusing schema migration file-family symlink {}", database.display());
+        return Some(brerror::internal(said.as_bytes()));
+    }
+    if info.file_type().is_symlink() {
+        return Some(refused(format!("Reviewed additive reconciliation refuses a symlinked database: {shown}")));
+    }
+    if !info.is_file() {
+        return Some(refused(format!("Reviewed additive reconciliation requires a regular database file: {shown}")));
+    }
+    let version = store::effective_schema_version("beads.db", true, true).map(|versions| versions.1);
+    match version {
+        Some(version) if version == store::SCHEMA => None,
+        Some(version) if is_apply && version != 0 => Some(doctordb::reviewed_schema_migration_required(version)),
+        None if store::is_db_sqlite_header("beads.db") => None,
+        _ => Some(not_current(database)),
+    }
+}
+
+#[unconfined]
+#[partial]
+pub fn run_reconcile_additive(
+    use_json: bool,
+    apply: bool,
+    expect_sha: Option<&str>,
+    resolve_ids: &[String],
+    mut no_db: bool,
+    mut wait: u64,
+    db_arg: Option<&Path>,
+) -> u8 {
+    let err_json = syncrest::err_json_mode(use_json);
+    let Some(target) = dbpath::enter(db_arg) else {
+        return doctordb::report_not_initialized_or_fail(db_arg, no_db, err_json);
+    };
+    if !target.is_standard {
+        return fail(SET_UP_OTHERWISE, 7);
+    }
+    let mut cfg_no_import = false;
+    let mut cfg_no_flush = false;
+    let mut cfg_wait = Some(wait);
+    if setup::apply_config_flags(&mut no_db, &mut cfg_no_import, &mut cfg_no_flush, &mut cfg_wait).is_err() {
+        return doctordb::report_sync_setup_err(SET_UP_OTHERWISE, no_db, FILE, err_json);
+    }
+    if let Some(asked) = cfg_wait {
+        wait = asked;
+    }
+    let name = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
+    let database = doctordb::canonical_db_path(&name);
+    let asked: BTreeSet<Vec<u8>> = resolve_ids.iter().map(|id| id.as_bytes().to_vec()).collect();
+
+    let mut _locks = None;
+    if apply {
+        let Some(workspace) = write::workspace_locked(wait) else {
+            return doctordb::report_write_failure(LOCKED, "beads.db", FILE, no_db, false, err_json);
+        };
+        let Some(family) = write::database_locked(wait) else {
+            return doctordb::report_write_failure(LOCKED, "beads.db", FILE, no_db, false, err_json);
+        };
+        _locks = Some((workspace, family));
+    }
+    if let Some(err) = unopened_err(&database, apply) {
+        return brerror::report(&err, err_json, false);
+    }
+    if apply {
+        if let Some(pending) = crate::pending::pending_at(&database) {
+            return brerror::report(&pending.refusal(false), err_json, false);
+        }
+    }
+    if setup::is_set_up_otherwise_db(setup::Kind::Show, target.has_cli_db, target.derived_from_cli, Some(&target.jsonl_dir)) {
+        return doctordb::report_sync_setup_err(SET_UP_OTHERWISE, no_db, FILE, err_json);
+    }
+    if store::is_no_file(FILE) {
+        let shown = doctordb::path_descriptor(&doctordb::canonical_jsonl_path(FILE), "source");
+        let said = format!("Could not validate path policy for reviewed source {shown} (path-sensitive detail suppressed)");
+        return brerror::report(&refused(said), err_json, false);
+    }
+    if setup::is_ruled(false) {
+        return doctordb::report_sync_setup_err(RULED, no_db, FILE, err_json);
+    }
+    if apply {
+        write::open_sync_lock();
+        syncrest::take_jsonl_family_lock("issues.jsonl");
+        if !Path::new(FILE).exists() {
+            let shown = doctordb::path_descriptor(&doctordb::canonical_jsonl_path(FILE), "source");
+            let said = format!("Could not open reviewed reconciliation source {shown}: No such file or directory (os error 2)");
+            return brerror::report(&refused(said), err_json, false);
+        }
+    }
+    let (state, held, plan) = match make_plan(&asked, &database, apply) {
+        Ok(made) => made,
+        Err(Some(err)) => return brerror::report(&err, err_json, false),
+        Err(None) if apply => return doctordb::report_write_failure(UNSURE, "beads.db", FILE, false, false, err_json),
+        Err(None) => return doctordb::report_read_failure(UNSURE, "beads.db", FILE, false, false, false, err_json),
+    };
+    if !apply {
+        let status = tell(&plan, &plan.receipt, use_json, &held, NONE);
+        return if status == 0 && plan.conflicted != 0 { 6 } else { status };
+    }
+    if expect_sha.map(|token| token.as_bytes()) != Some(plan.token.as_slice()) {
+        let said = b"Reviewed additive reconciliation plan SHA-256 is stale or mismatched; rerun the read-only plan and review its complete receipt before applying";
+        return brerror::report(&brerror::sync_conflict(said), err_json, false);
+    }
+    if plan.conflicted != 0 {
+        let said = format!(
+            "Additive reconciliation has {} conflicted issue(s) across {} observation(s); refusing to apply",
+            plan.conflicted, plan.occurrences
+        );
+        return brerror::report(&brerror::sync_conflict(said.as_bytes()), err_json, false);
+    }
+
+    let mut receipt = plan.receipt.clone();
+    let mut is_kept = true;
+    let mut witness = held.witness.clone();
+    if !plan.is_idle {
+        let Some(state) = state else {
+            return doctordb::report_write_failure(UNSURE, "beads.db", FILE, false, false, err_json);
+        };
+        let mut db = sqlwrite::db_from_state(&state);
+        carry_out(&mut db, &plan);
+        if !sqlwrite::db_save(&mut db, "beads.db") {
+            return fail("error: failed to write .beads/beads.db\n", 7);
+        }
+        let after = store::looked_at("beads.db", false).and_then(|looked| {
+            if unhealthy_err(&looked).is_some() { None } else { held_in(&looked.tables, &looked.catalog) }
+        });
+        match after {
+            Some(after) => {
+                is_kept = is_as_expected(&after, &plan);
+                witness = after.witness.clone();
+            }
+            None => is_kept = false,
+        }
+        for (name, planned) in [
+            ("content_hash_repairs_applied", "content_hash_repairs_planned"),
+            ("export_hashes_updated", "export_hash_updates_planned"),
+            ("dirty_markers_cleared", "dirty_markers_clear_planned"),
+            ("relation_rows_applied", "relation_rows_planned"),
+            ("cache_rebuild_performed", "cache_rebuild_planned"),
+            ("metadata_changed", "metadata_update_planned"),
+        ] {
+            let value = value_in(&receipt, planned).to_vec();
+            put(&mut receipt, name, value);
+        }
+        put(&mut receipt, "status", quoted(if plan.is_marks_only { b"applied_metadata_only" } else { b"applied" }));
+    }
+    put(&mut receipt, "target_after", object(&witness));
+    put(&mut receipt, "health_after", healthy());
+    put(&mut receipt, "database_authority_preserved_after_commit", truth(true));
+    put(&mut receipt, "database_poststate_preserved_after_commit", truth(is_kept));
+    put(&mut receipt, "workspace_authority_preserved_after_commit", truth(true));
+    put(&mut receipt, "source_preserved_after_commit", truth(true));
+    put(&mut receipt, "foreign_keys_restored_after_commit", truth(true));
+    if !is_kept {
+        put(&mut receipt, "postcommit_failures", texts(&[b"database_poststate_changed".to_vec()]));
+        put(&mut receipt, "status", quoted(b"committed_with_postcondition_failures"));
+    }
+    let status = tell(&plan, &receipt, use_json, &held, if plan.is_idle { NONE } else { plan.planned });
+    if status == 0 && !is_kept { 6 } else { status }
+}

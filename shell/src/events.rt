@@ -489,6 +489,8 @@ pub(crate) struct Changed {
     pub(crate) renamed: Option<(Vec<u8>, Vec<u8>)>,
     /// Issues that the file hasn't and the database keeps: a link to one of them stays.
     pub(crate) staying: HashSet<Vec<u8>>,
+    /// The links, from which issue to which, whose target the database hadn't before either, and that stay.
+    pub(crate) hanging: HashSet<(Vec<u8>, Vec<u8>)>,
     /// The comments of each issue with the numbers that they had before the write, where the file's own numbers don't tell them: two
     /// issues can claim one number there, and which other one the import gave depends on what stood in the file then.
     pub(crate) numbered: HashMap<Vec<u8>, Vec<Numbered>>,
@@ -516,6 +518,7 @@ pub(crate) fn no_change() -> Changed {
         deleted: HashSet::new(),
         renamed: None,
         staying: HashSet::new(),
+        hanging: HashSet::new(),
         numbered: HashMap::new(),
         assigned: HashSet::new(),
         is_hashing: false,
@@ -868,13 +871,27 @@ fn push_labels(all: &mut Telling, change: &Change, id: &[u8], before: &[Vec<u8>]
 /// Whether `update` only adds labels, or only removes some: `br` then goes label by label, and not issue by issue, and doesn't say
 /// who did it (`can_use_bulk_label_only_route`).
 #[partial]
-fn is_labels_alone(it: &Asked) -> bool {
+pub(crate) fn is_labels_alone(it: &Asked) -> bool {
     let change = &it.change;
     change.labels_in.is_empty() != change.labels_out.is_empty()
         && change.labels_set.is_none()
-        && change.texts.is_empty()
-        && change.status.is_none()
         && change.level.is_none()
+        && says_no_other(it)
+}
+
+/// Whether `update` says a priority, and no other field: labels at most. `br` writes a priority only where it is another one, and then
+/// has nothing to write (`update_issue`).
+#[partial]
+pub(crate) fn is_level_alone(it: &Asked) -> bool {
+    it.change.level.is_some() && says_no_other(it)
+}
+
+/// Whether `update` says nothing but labels and a priority.
+#[partial]
+fn says_no_other(it: &Asked) -> bool {
+    let change = &it.change;
+    change.texts.is_empty()
+        && change.status.is_none()
         && change.added.is_empty()
         && change.ticked.is_empty()
         && change.unticked.is_empty()
@@ -903,22 +920,36 @@ pub(crate) fn tell_labels(it: &Asked, opened: &Opened, is_add: bool, pairs: &[(V
 }
 
 /// `label rename`: one for each issue that had the old label, in the order in which the issues got it, as the rows of the labels have it.
+/// Those that the import before the command stored come last, in the order of the file.
 #[unconfined]
 #[partial]
 pub(crate) fn tell_renamed(it: &Asked, opened: &Opened, old: &[u8], new: &[u8]) {
     if it.no_db || is_same(old, new) {
         return;
     }
+    let (basis, _) = crate::basis_of(it, opened);
     let mut places: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut count = 0usize;
     if let Some(rows) = opened.locks.state.as_ref().and_then(|state| rows_of(b"labels", &state.tables)) {
-        for (at, row) in rows.iter().enumerate() {
+        for row in rows.iter() {
+            count = count.saturating_add(1);
             if let (Some(id), true) = (text_of(&row.values, 0), text_of(&row.values, 1) == Some(old)) {
-                places.insert(id.to_vec(), at);
+                if !basis.rewritten.contains(id) {
+                    places.insert(id.to_vec(), count);
+                }
+            }
+        }
+    }
+    if let Ok(lines) = beads_rattle::fast::read(&opened.disk) {
+        for one in lines.iter() {
+            count = count.saturating_add(1);
+            if basis.rewritten.contains(&one.id) {
+                places.insert(one.id.clone(), count);
             }
         }
     }
     let mut ids: Vec<Vec<u8>> = Vec::new();
-    if let Ok(issues) = beads_rattle::fast::read(&opened.text) {
+    if let Some(issues) = crate::dbread::own_issues(&opened.text) {
         for one in issues.iter() {
             if !is_same(&one.status, b"tombstone") && is_among(old, &one.labels) {
                 ids.push(one.id.clone());
@@ -1130,6 +1161,26 @@ pub(crate) fn tell_imported(
 
 // ---- Those that go
 
+/// The links that the database has between two ids, but for those of issues that the import before the command stored again. One can
+/// lead to an issue that isn't there: a rebuild puts the links of the issues that it keeps back as they were.
+#[unconfined]
+#[partial]
+fn hanging_links(it: &Asked, opened: &Opened) -> HashSet<Vec<u8>> {
+    let mut found: HashSet<Vec<u8>> = HashSet::new();
+    let Some(state) = opened.locks.state.as_ref() else {
+        return found;
+    };
+    let rewritten = crate::basis_of(it, opened).0.rewritten;
+    for row in rows_of(b"dependencies", &state.tables).unwrap_or(&[]).iter() {
+        if let (Some(id), Some(target)) = (text_of(&row.values, 0), text_of(&row.values, 1)) {
+            if !rewritten.contains(id) {
+                found.insert(row_key(&[id, target]));
+            }
+        }
+    }
+    found
+}
+
 /// `delete`: first the links of all of them, on either side, and then each issue.
 #[unconfined]
 #[partial]
@@ -1154,10 +1205,20 @@ pub(crate) fn tell_deleted(it: &Asked, opened: &Opened, ids: &[Vec<u8>], reason:
     }
     for one in issues.iter() {
         statuses.insert(one.id.clone(), one.status.clone());
+    }
+    let hanging = hanging_links(it, opened);
+    for one in issues.iter() {
         if is_over(&one.status) {
             gone.insert(one.id.clone());
         }
         for link in one.bonds.iter() {
+            // An import leaves out a link to an issue that isn't there
+            if !statuses.contains_key(&link.target)
+                && !beads_rattle::text::is_external_exact(&link.target)
+                && !hanging.contains(&row_key(&[&one.id, &link.target]))
+            {
+                continue;
+            }
             let from = order.get(&one.id).copied();
             let to = order.get(&link.target).copied();
             let owner = match (from, to) {
@@ -1366,6 +1427,29 @@ fn push_updated(all: &mut Telling, it: &Asked, opened: &Opened, old: &[u8], new:
     }
 }
 
+/// Whether `update` says a field that the hash of an issue is made of.
+#[partial]
+fn says_a_field(it: &Asked) -> bool {
+    it.change.status.is_some()
+        || it.change.claim
+        || it.change.level.is_some()
+        || !it.change.ticked.is_empty()
+        || !it.change.unticked.is_empty()
+        || it.change.texts.iter().any(|one| !is_same(&one.key, b"parent"))
+}
+
+/// An `update` that wrote `ids` with what they said already, at this same moment: nothing happened that has an event, and the hash is
+/// made all the same.
+#[unconfined]
+#[partial]
+pub(crate) fn tell_same(it: &Asked, ids: &[Vec<u8>]) {
+    if it.no_db || is_said() || ids.is_empty() {
+        return;
+    }
+    touch(ids);
+    host::taken(&TOLD).is_hashing = says_a_field(it);
+}
+
 /// What a command of `lib.rt` did, by the file that it writes: `new`, and `id` is the issue that it touched last. The first call
 /// counts. The commands of the other modules have said it before.
 #[unconfined]
@@ -1409,12 +1493,7 @@ pub(crate) fn tell(it: &Asked, opened: &Opened, new: &[u8], id: &[u8]) {
         Some(Command::Update) => {
             all.by = by_of(it);
             push_updated(&mut all, it, opened, old, new);
-            host::taken(&TOLD).is_hashing = it.change.status.is_some()
-                || it.change.claim
-                || it.change.level.is_some()
-                || !it.change.ticked.is_empty()
-                || !it.change.unticked.is_empty()
-                || it.change.texts.iter().any(|one| !is_same(&one.key, b"parent"));
+            host::taken(&TOLD).is_hashing = says_a_field(it);
         }
         Some(Command::Close) => {
             // Who did it is said where the policy asks for it (`resolve_attribution_for_close`)

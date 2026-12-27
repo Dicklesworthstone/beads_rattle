@@ -1,0 +1,1014 @@
+//! S59.6: a merge that ended between the database and the file (`SyncMergePendingReceipt` in br-src/src/sync/mod.rs).
+//!
+//! `br sync --merge` stores the merge in the database together with a receipt, then writes the file and the base, and takes the receipt
+//! away. If it is killed on the way, the receipt stays: then nothing may write but the next `sync --merge`, which finishes that merge.
+//! The port's own merge leaves no receipt, as its database says by itself what the file lacks, but it finds those of `br`, says what `br`
+//! says about them, and finishes such a merge.
+
+use crate::additive::{self, digest, listed, object, quoted, value_in};
+use crate::brerror::{self, BrError};
+use crate::jsonlerr::{items_in, read_record, text_list, written, EntryFields, Fields, Form};
+use crate::{doctordb, sqlwrite, store, syncrest, write};
+use crate::{fail, LOCKED, UNSURE};
+use beads_rattle::dates::date;
+use beads_rattle::text::is_same;
+use beads_rattle::Date;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+const CURRENT: &str = "sync_merge_pending_v2";
+const LEGACY: &str = "sync_merge_pending_v1";
+const FILE: &str = ".beads/issues.jsonl";
+const BASE: &str = ".beads/beads.base.jsonl";
+/// A date's seconds count from 1 March of the year -400.
+const TO_1970: u64 = 865565 * 86400;
+
+// ---- The receipt's types
+
+const TABLE: Form = Form::Record("struct AdditiveTableWitness", &[("rows", Form::Count("usize")), ("payload_sha256", Form::Text)]);
+
+const COUNTS: Form = Form::Record(
+    "struct AdditiveRelationCounts",
+    &[("labels", Form::Count("usize")), ("dependencies", Form::Count("usize")), ("comments", Form::Count("usize"))],
+);
+
+/// What a file was: missing, or its digest, date, size and place on the disk (`JsonlSourceStateWitness`).
+const SOURCE: Form = Form::Choice(&[
+    ("Missing", None),
+    (
+        "Present",
+        Some(Form::Record(
+            "struct variant JsonlSourceStateWitness::Present",
+            &[
+                ("raw_sha256", Form::Text),
+                ("mtime", Form::Text),
+                ("size", Form::Count("u64")),
+                (
+                    "identity",
+                    Form::Maybe(&Form::Choice(&[(
+                        "Unix",
+                        Some(Form::Record(
+                            "struct variant JsonlSourceIdentityWitness::Unix",
+                            &[("device_id", Form::Count("u64")), ("inode", Form::Count("u64"))],
+                        )),
+                    )])),
+                ),
+            ],
+        )),
+    ),
+]);
+
+const BEFORE: Form = Form::Record(
+    "struct AdditiveDatabaseWitness",
+    &[
+        ("issues", Form::Count("usize")),
+        ("issue_payload_sha256", Form::Text),
+        ("issue_semantic_payload_sha256", Form::Text),
+        ("issue_content_hashes", Form::Count("usize")),
+        ("issue_content_hash_payload_sha256", Form::Text),
+        ("relations", COUNTS),
+        ("label_payload_sha256", Form::Text),
+        ("dependency_payload_sha256", Form::Text),
+        ("comment_payload_sha256", Form::Text),
+        ("export_hashes", Form::Count("usize")),
+        ("export_hash_payload_sha256", Form::Text),
+        ("events", Form::Count("usize")),
+        ("event_payload_sha256", Form::Text),
+        ("dirty_issues", Form::Count("usize")),
+        ("dirty_payload_sha256", Form::Text),
+        ("metadata_rows", Form::Count("usize")),
+        ("metadata_payload_sha256", Form::Text),
+        ("stable_metadata", TABLE),
+        ("blocked_cache_entries", Form::Count("usize")),
+        ("blocked_cache_payload_sha256", Form::Text),
+        ("child_counter_entries", Form::Count("usize")),
+        ("child_counter_payload_sha256", Form::Text),
+        ("config", TABLE),
+        ("close_metadata", TABLE),
+        ("gate_results", TABLE),
+        ("gate_result_history", TABLE),
+        ("schema_catalog", TABLE),
+        ("sqlite_sequence", TABLE),
+        ("stored_jsonl_content_hash", Form::Unsaid(&Form::Text)),
+        ("stored_jsonl_mtime", Form::Unsaid(&Form::Text)),
+        ("stored_jsonl_size", Form::Unsaid(&Form::Text)),
+        ("needs_flush", Form::Unsaid(&Form::Text)),
+    ],
+);
+
+/// What the rest of the merge doesn't change in the database (`SyncMergeDatabaseCoreWitness`).
+const CORE: Fields = &[
+    ("issues", Form::Count("usize")),
+    ("issue_payload_sha256", Form::Text),
+    ("issue_semantic_payload_sha256", Form::Text),
+    ("issue_content_hash_payload_sha256", Form::Text),
+    ("relations", COUNTS),
+    ("label_payload_sha256", Form::Text),
+    ("dependency_payload_sha256", Form::Text),
+    ("comment_payload_sha256", Form::Text),
+    ("events", Form::Count("usize")),
+    ("event_payload_sha256", Form::Text),
+    ("stable_metadata", TABLE),
+    ("blocked_cache_entries", Form::Count("usize")),
+    ("blocked_cache_payload_sha256", Form::Text),
+    ("child_counter_entries", Form::Count("usize")),
+    ("child_counter_payload_sha256", Form::Text),
+    ("config", TABLE),
+    ("close_metadata", TABLE),
+    ("gate_results", TABLE),
+    ("gate_result_history", TABLE),
+    ("schema_catalog", TABLE),
+    ("sqlite_sequence", TABLE),
+];
+
+const INTENT: Fields = &[
+    ("schema_version", Form::Count("u32")),
+    ("database_authority_sha256", Form::Text),
+    ("jsonl_authority_sha256", Form::Text),
+    ("jsonl_path_sha256", Form::Text),
+    ("jsonl_before", SOURCE),
+    ("jsonl_before_content_sha256", Form::Maybe(&Form::Text)),
+    ("base_authority_sha256", Form::Text),
+    ("base_before", SOURCE),
+    ("base_before_content_sha256", Form::Maybe(&Form::Text)),
+    ("resolution", Form::Text),
+    ("actor", Form::Text),
+    ("event_attribution", Form::Free),
+    ("capacity_policy", Form::Free),
+    ("retention_days", Form::Maybe(&Form::Count("u64"))),
+    ("export_as_of", Form::Time),
+    ("changed_kept_issue_ids", Form::List(&Form::Text)),
+    (
+        "kept_issue_witnesses",
+        Form::List(&Form::Record("struct SyncMergeKeptIssueWitness", &[("issue_id", Form::Text), ("payload_sha256", Form::Text)])),
+    ),
+    ("deleted_issue_ids", Form::List(&Form::Text)),
+    (
+        "note_witnesses",
+        Form::List(&Form::Record("struct SyncMergeNoteWitness", &[("issue_id", Form::Text), ("note_sha256", Form::Text)])),
+    ),
+    ("database_before", BEFORE),
+];
+
+/// What the export leaves in the database (`SyncMergeExportFinalizationWitness`).
+const EXPORTED: Fields = &[
+    ("export_hashes", TABLE),
+    ("dirty_issues", TABLE),
+    ("jsonl_content_hash", Form::Maybe(&Form::Text)),
+    ("jsonl_mtime", Form::Maybe(&Form::Text)),
+    ("jsonl_size", Form::Maybe(&Form::Text)),
+    ("last_export_time", Form::Maybe(&Form::Text)),
+    ("needs_flush", Form::Maybe(&Form::Text)),
+    ("export_metadata", TABLE),
+];
+
+const RECEIPT: Fields = &[
+    ("schema_version", Form::Count("u32")),
+    ("receipt_id", Form::Text),
+    ("intent_sha256", Form::Text),
+    ("state_sha256", Form::Text),
+    ("created_at", Form::Text),
+    ("phase", Form::Choice(&[("database_committed", None), ("export_finalized", None)])),
+    ("intent", Form::Record("struct SyncMergeIntent", INTENT)),
+    ("database_after", Form::Record("struct SyncMergeDatabaseCoreWitness", CORE)),
+    ("jsonl_after_raw_sha256", Form::Text),
+    ("jsonl_after_content_sha256", Form::Text),
+    ("jsonl_after_issue_count", Form::Count("usize")),
+    ("jsonl_after_issue_hashes", TABLE),
+    ("capacity_warnings", Form::Free),
+    ("jsonl_after", Form::Maybe(&SOURCE)),
+    ("export_finalization", Form::Maybe(&Form::Record("struct SyncMergeExportFinalizationWitness", EXPORTED))),
+];
+
+/// A receipt that holds together, each of its members as JSON.
+#[derive(Clone, Drop)]
+pub(crate) struct Receipt {
+    whole: EntryFields,
+    intent: EntryFields,
+}
+
+/// The merge that didn't end, as `br` sees it before it does anything else (`PendingSyncMergeState`).
+#[derive(Clone, Drop)]
+pub(crate) struct Pending {
+    pub(crate) condition: &'static str,
+    /// The row of `metadata` that says it, or both.
+    pub(crate) key: String,
+    pub(crate) diagnostic: String,
+    pub(crate) receipt: Option<Receipt>,
+}
+
+/// What a JSON text says, or nothing for null.
+#[unconfined]
+#[partial]
+fn said(value: &[u8]) -> String {
+    text_list(&listed(&[value.to_vec()])).ok().and_then(|mut texts| texts.pop()).unwrap_or_default()
+}
+
+/// What a member says that is JSON's null, or isn't there.
+fn is_null(value: &[u8]) -> bool {
+    value.is_empty() || value == b"null"
+}
+
+impl Receipt {
+    #[unconfined]
+    #[partial]
+    fn text(&self, name: &str) -> String {
+        said(value_in(&self.whole, name))
+    }
+
+    #[unconfined]
+    #[partial]
+    fn wanted(&self, name: &str) -> String {
+        said(value_in(&self.intent, name))
+    }
+
+    #[unconfined]
+    #[partial]
+    fn is_exported(&self) -> bool {
+        value_in(&self.whole, "phase") == b"\"export_finalized\""
+    }
+}
+
+// ---- Whether it holds together (`SyncMergePendingReceipt::validate`)
+
+fn is_digest(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[unconfined]
+#[partial]
+fn check_digest(name: &str, value: &[u8]) -> Result<(), String> {
+    if is_digest(&said(value)) {
+        return Ok(());
+    }
+    Err(format!("Pending merge receipt field {name} is not a lowercase SHA-256 digest"))
+}
+
+/// The members of an object that serde wrote.
+#[unconfined]
+#[partial]
+fn members_of(value: &[u8], fields: Fields) -> EntryFields {
+    read_record(value, "", fields).unwrap_or_default()
+}
+
+const PRESENT: Fields = &[("Present", Form::Free)];
+const TOLD: Fields = &[("raw_sha256", Form::Text), ("mtime", Form::Text), ("size", Form::Count("u64")), ("identity", Form::Free)];
+const ROWS: Fields = &[("rows", Form::Count("usize")), ("payload_sha256", Form::Text)];
+
+/// What a file was, or nothing if it was missing.
+#[unconfined]
+#[partial]
+fn present(value: &[u8]) -> Option<EntryFields> {
+    if value.first() != Some(&b'{') {
+        return None;
+    }
+    let outer = members_of(value, PRESENT);
+    Some(members_of(value_in(&outer, "Present"), TOLD))
+}
+
+/// Chrono's words about a date that isn't one of RFC 3339.
+#[unconfined]
+#[partial]
+fn date_fault(text: &str) -> Option<String> {
+    if date(text.as_bytes()).is_some() {
+        return None;
+    }
+    let fault = crate::jsonlerr::chrono_rfc3339_err(text.as_bytes());
+    if fault.is_empty() { None } else { Some(String::from_utf8_lossy(fault).into_owned()) }
+}
+
+#[unconfined]
+#[partial]
+fn check_source(name: &str, state: &[u8], content: &[u8]) -> Result<(), String> {
+    let Some(state) = present(state) else {
+        if is_null(content) {
+            return Ok(());
+        }
+        return Err(format!("Pending merge receipt field {name} is missing but has a content digest"));
+    };
+    check_digest(&format!("{name}.raw_sha256"), value_in(&state, "raw_sha256"))?;
+    if let Some(fault) = date_fault(&said(value_in(&state, "mtime"))) {
+        return Err(format!("Pending merge receipt field {name}.mtime is not valid RFC 3339: {fault}"));
+    }
+    if is_null(content) {
+        return Err(format!("Pending merge receipt field {name} is present without a content digest"));
+    }
+    check_digest(&format!("{name}.content_sha256"), content)
+}
+
+#[unconfined]
+#[partial]
+fn check_ids(name: &str, ids: &[String]) -> Result<(), String> {
+    let mut last: Option<&String> = None;
+    for id in ids.iter() {
+        if id.trim().is_empty() || id.trim() != id.as_str() || last.is_some_and(|last| last >= id) {
+            return Err(format!("Pending merge receipt field {name} must contain sorted, unique, nonblank issue IDs"));
+        }
+        last = Some(id);
+    }
+    Ok(())
+}
+
+/// The ids in a list of witnesses, each of which names an issue and the digest `digest_name`.
+#[unconfined]
+#[partial]
+fn witnesses(value: &[u8], digest_name: &'static str) -> Vec<(String, Vec<u8>)> {
+    let fields: Fields =
+        if digest_name == "note_sha256" { &[("issue_id", Form::Text), ("note_sha256", Form::Text)] } else { &[("issue_id", Form::Text), ("payload_sha256", Form::Text)] };
+    items_in(value)
+        .iter()
+        .map(|item| {
+            let one = members_of(item, fields);
+            (said(value_in(&one, "issue_id")), value_in(&one, digest_name).to_vec())
+        })
+        .collect()
+}
+
+/// The digest of a value under a name of its own (`sync_merge_domain_separated_sha256`), as a JSON text.
+#[unconfined]
+#[partial]
+fn digest_as(domain: &[u8], value: &[u8]) -> Vec<u8> {
+    digest(&listed(&[quoted(domain), value.to_vec()]))
+}
+
+#[unconfined]
+#[partial]
+fn envelope_digest(receipt: &Receipt) -> Vec<u8> {
+    let mut members: EntryFields = Vec::new();
+    for name in [
+        "schema_version",
+        "intent_sha256",
+        "created_at",
+        "database_after",
+        "jsonl_after_raw_sha256",
+        "jsonl_after_content_sha256",
+        "jsonl_after_issue_count",
+        "jsonl_after_issue_hashes",
+        "capacity_warnings",
+    ] {
+        let value = value_in(&receipt.whole, name);
+        if !value.is_empty() {
+            members.push((name, value.to_vec()));
+        }
+    }
+    digest_as(b"beads-rust.sync-merge-receipt.immutable-envelope.v1", &written(&members))
+}
+
+#[unconfined]
+#[partial]
+fn state_digest(receipt: &Receipt) -> Vec<u8> {
+    let members: EntryFields = ["receipt_id", "phase", "jsonl_after", "export_finalization"]
+        .into_iter()
+        .map(|name| (name, value_in(&receipt.whole, name).to_vec()))
+        .collect();
+    digest_as(b"beads-rust.sync-merge-receipt.state.v1", &written(&members))
+}
+
+/// Whether both dates are the same moment.
+#[unconfined]
+#[partial]
+fn is_same_moment(one: &str, other: &str) -> bool {
+    match (date(one.as_bytes()), date(other.as_bytes())) {
+        (Some(one), Some(other)) => one.at == other.at && one.nanos == other.nanos,
+        _ => false,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn check(receipt: &Receipt) -> Result<(), String> {
+    let (whole, intent) = (&receipt.whole, &receipt.intent);
+    let versions = (value_in(whole, "schema_version"), value_in(intent, "schema_version"));
+    if versions.0 != b"2" || versions.1 != b"2" {
+        return Err(format!(
+            "Unsupported pending merge receipt schema {} (intent schema {})",
+            String::from_utf8_lossy(versions.0),
+            String::from_utf8_lossy(versions.1)
+        ));
+    }
+    for name in ["database_authority_sha256", "jsonl_authority_sha256", "jsonl_path_sha256", "base_authority_sha256"] {
+        check_digest(name, value_in(intent, name))?;
+    }
+    for name in ["jsonl_after_raw_sha256", "jsonl_after_content_sha256", "intent_sha256", "receipt_id", "state_sha256"] {
+        check_digest(name, value_in(whole, name))?;
+    }
+    let hashes = members_of(value_in(whole, "jsonl_after_issue_hashes"), ROWS);
+    check_digest("jsonl_after_issue_hashes", value_in(&hashes, "payload_sha256"))?;
+    if value_in(&hashes, "rows") != value_in(whole, "jsonl_after_issue_count") {
+        return Err("Pending merge receipt issue-hash mapping does not exactly cover the reviewed JSONL row count".to_string());
+    }
+    check_source("jsonl_before", value_in(intent, "jsonl_before"), value_in(intent, "jsonl_before_content_sha256"))?;
+    check_source("base_before", value_in(intent, "base_before"), value_in(intent, "base_before_content_sha256"))?;
+    let changed = text_list(value_in(intent, "changed_kept_issue_ids")).unwrap_or_default();
+    check_ids("changed_kept_issue_ids", &changed)?;
+    let kept = witnesses(value_in(intent, "kept_issue_witnesses"), "payload_sha256");
+    let kept_ids: Vec<String> = kept.iter().map(|one| one.0.clone()).collect();
+    check_ids("kept_issue_witnesses", &kept_ids)?;
+    if kept_ids != changed {
+        return Err("Pending merge kept payload witnesses do not exactly cover the reviewed kept issue IDs".to_string());
+    }
+    for one in kept.iter() {
+        check_digest("kept_issue_payload_sha256", &one.1)?;
+    }
+    let exported = value_in(whole, "export_finalization");
+    let exported = if is_null(exported) { None } else { Some(members_of(exported, EXPORTED)) };
+    if let Some(exported) = &exported {
+        for name in ["export_hashes", "dirty_issues", "export_metadata"] {
+            check_digest(name, value_in(&members_of(value_in(exported, name), ROWS), "payload_sha256"))?;
+        }
+    }
+    let gone = text_list(value_in(intent, "deleted_issue_ids")).unwrap_or_default();
+    check_ids("deleted_issue_ids", &gone)?;
+    if let Some(both) = changed.iter().find(|id| gone.contains(id)) {
+        return Err(format!("Pending merge receipt places issue {both} in both kept and deleted sets"));
+    }
+    let notes = witnesses(value_in(intent, "note_witnesses"), "note_sha256");
+    let note_ids: Vec<String> = notes.iter().map(|one| one.0.clone()).collect();
+    check_ids("note_witnesses", &note_ids)?;
+    for (id, note) in notes.iter() {
+        check_digest("note_sha256", note)?;
+        if !changed.contains(id) {
+            return Err(format!("Pending merge note target {id} is not a changed kept issue"));
+        }
+    }
+    let resolution = receipt.wanted("resolution");
+    if !["manual", "force-db", "force-jsonl", "force-newer", "source-repo-path-migration"].contains(&resolution.as_str()) {
+        return Err(format!("Pending merge receipt has unsupported resolution {resolution}"));
+    }
+    let actor = receipt.wanted("actor");
+    if actor.trim().is_empty() || actor.trim() != actor.as_str() {
+        return Err("Pending merge receipt actor must be nonblank and trimmed".to_string());
+    }
+    let made = receipt.text("created_at");
+    if let Some(fault) = date_fault(&made) {
+        return Err(format!("Pending merge receipt has invalid RFC 3339 creation time: {fault}"));
+    }
+    if !is_same_moment(&made, &receipt.wanted("export_as_of")) {
+        return Err("Pending merge receipt creation time does not match its frozen export cutoff".to_string());
+    }
+    let after = value_in(whole, "jsonl_after");
+    let content = value_in(whole, "jsonl_after_content_sha256");
+    if !is_null(after) {
+        check_source("jsonl_after", after, content)?;
+    }
+    if let Some(exported) = &exported {
+        let when = value_in(exported, "last_export_time");
+        if is_null(when) {
+            return Err("Export-finalized pending merge receipt lacks last_export_time metadata".to_string());
+        }
+        if let Some(fault) = date_fault(&said(when)) {
+            return Err(format!("Export-finalized pending merge receipt has invalid last_export_time metadata: {fault}"));
+        }
+    }
+    if !receipt.is_exported() {
+        if !is_null(after) || exported.is_some() {
+            return Err("Database-committed pending merge receipt already contains finalized export evidence".to_string());
+        }
+    } else if !exported.as_ref().is_some_and(|exported| is_evidence(receipt, after, exported)) {
+        return Err("Export-finalized pending merge receipt lacks exact JSONL or database-bookkeeping evidence".to_string());
+    }
+    if value_in(whole, "intent_sha256") != digest_as(b"beads-rust.sync-merge-intent.v1", &written(intent)).as_slice() {
+        return Err("Pending merge receipt intent hash is malformed or has been modified".to_string());
+    }
+    if value_in(whole, "receipt_id") != envelope_digest(receipt).as_slice() {
+        return Err("Pending merge receipt immutable envelope is malformed or has been modified".to_string());
+    }
+    if value_in(whole, "state_sha256") != state_digest(receipt).as_slice() {
+        return Err("Pending merge receipt state hash is malformed or has been modified".to_string());
+    }
+    Ok(())
+}
+
+/// Whether what the receipt says of the file and of the database after the export fits together.
+#[unconfined]
+#[partial]
+fn is_evidence(receipt: &Receipt, after: &[u8], exported: &EntryFields) -> bool {
+    let whole = &receipt.whole;
+    let Some(state) = present(after) else {
+        return false;
+    };
+    let rows = |name: &str| value_in(&members_of(value_in(exported, name), ROWS), "rows").to_vec();
+    let kept = rows("export_metadata");
+    value_in(&state, "raw_sha256") == value_in(whole, "jsonl_after_raw_sha256")
+        && value_in(exported, "export_hashes") == value_in(whole, "jsonl_after_issue_hashes")
+        && (kept == b"5" || kept == b"8")
+        && value_in(exported, "jsonl_content_hash") == value_in(whole, "jsonl_after_content_sha256")
+        && value_in(exported, "jsonl_mtime") == value_in(&state, "mtime")
+        && said(value_in(exported, "jsonl_size")).as_bytes() == value_in(&state, "size")
+        && rows("dirty_issues") == b"0"
+        && value_in(exported, "needs_flush") == b"\"false\""
+}
+
+// ---- What there is
+
+#[unconfined]
+#[partial]
+fn malformed(key: &str, diagnostic: String) -> Pending {
+    Pending { condition: "malformed", key: key.to_string(), diagnostic, receipt: None }
+}
+
+/// What the rows of both keys say, of which one may be NULL (`classify_pending_sync_merge_rows`). `None` where there are none.
+#[unconfined]
+#[partial]
+pub(crate) fn pending_in(current: &[Option<String>], legacy: &[Option<String>]) -> Option<Pending> {
+    let (now, before) = (current.len(), legacy.len());
+    if now == 0 && before == 0 {
+        return None;
+    }
+    if now != 0 && before != 0 {
+        return Some(malformed(
+            &format!("{LEGACY},{CURRENT}"),
+            format!("Found both legacy ({before}) and current ({now}) pending sync-merge metadata row(s); competing receipts are ambiguous and automatic mutation is disabled"),
+        ));
+    }
+    let (rows, key, name, title) = if now == 0 { (legacy, LEGACY, "legacy", "Legacy") } else { (current, CURRENT, "current", "Current") };
+    if rows.len() > 1 {
+        return Some(malformed(
+            key,
+            format!("Found {} {name} pending sync-merge metadata rows; duplicate receipts are ambiguous and automatic mutation is disabled", rows.len()),
+        ));
+    }
+    let text = match rows.first() {
+        Some(Some(text)) if !text.trim().is_empty() => text,
+        _ => return Some(malformed(key, format!("{title} pending sync-merge metadata is NULL or empty; automatic mutation is disabled"))),
+    };
+    if now == 0 {
+        return Some(Pending {
+            condition: "legacy",
+            key: key.to_string(),
+            diagnostic: "Legacy pending sync-merge state requires explicit `br sync --merge` reconciliation (1 metadata row(s))".to_string(),
+            receipt: None,
+        });
+    }
+    let whole = match read_record(text.as_bytes(), "struct SyncMergePendingReceipt", RECEIPT) {
+        Ok(whole) => whole,
+        Err(fault) => {
+            let fault = String::from_utf8_lossy(&fault).into_owned();
+            return Some(malformed(key, format!("Current pending sync-merge receipt is not valid JSON for schema v2: {fault}")));
+        }
+    };
+    let intent = members_of(value_in(&whole, "intent"), INTENT);
+    let receipt = Receipt { whole, intent };
+    if let Err(fault) = check(&receipt) {
+        return Some(malformed(
+            key,
+            format!("Current pending sync-merge receipt failed schema or intent-hash validation: Sync conflict: {fault}"),
+        ));
+    }
+    if written(&receipt.whole) != text.as_bytes() {
+        return Some(malformed(
+            key,
+            "Current pending sync-merge receipt is noncanonical or contains unrecognized fields; exact compare-and-swap recovery would be ambiguous"
+                .to_string(),
+        ));
+    }
+    Some(Pending {
+        condition: "valid",
+        key: key.to_string(),
+        diagnostic: "A committed sync merge still requires JSONL/base artifact reconciliation".to_string(),
+        receipt: Some(receipt),
+    })
+}
+
+/// The merge that didn't end in a database that was read (`store::doctor`).
+#[unconfined]
+#[partial]
+pub(crate) fn pending_of(db: &store::doctor::DoctorDb) -> Option<Pending> {
+    let current = store::doctor::all_metadata_rows_for_key(db, CURRENT);
+    let legacy = store::doctor::all_metadata_rows_for_key(db, LEGACY);
+    pending_in(&current, &legacy)
+}
+
+/// The same for the database at `path`. `None` too where it can't be read or is of another schema, which `br` says in other words
+/// (`doctordb::startup_merge_warning`).
+#[unconfined]
+#[partial]
+pub(crate) fn pending_at(path: &Path) -> Option<Pending> {
+    let db = store::doctor::read_doctor_db(path)?;
+    if db.is_canonical_v19 { pending_of(&db) } else { None }
+}
+
+impl Pending {
+    #[unconfined]
+    #[partial]
+    fn phase(&self) -> String {
+        self.receipt.as_ref().map(|receipt| receipt.text("phase")).unwrap_or_else(|| "unknown".to_string())
+    }
+
+    #[unconfined]
+    #[partial]
+    fn number(&self) -> String {
+        self.receipt.as_ref().map(|receipt| receipt.text("receipt_id")).unwrap_or_else(|| "unvalidated".to_string())
+    }
+
+    /// `PendingSyncMergeState` as JSON.
+    #[unconfined]
+    #[partial]
+    pub(crate) fn json(&self) -> Vec<u8> {
+        let mut members = vec![("condition", quoted(self.condition.as_bytes())), ("metadata_key", quoted(self.key.as_bytes()))];
+        if let Some(receipt) = &self.receipt {
+            members.push(("receipt_id", value_in(&receipt.whole, "receipt_id").to_vec()));
+            members.push(("phase", value_in(&receipt.whole, "phase").to_vec()));
+            members.push(("resolution", value_in(&receipt.intent, "resolution").to_vec()));
+            members.push(("created_at", value_in(&receipt.whole, "created_at").to_vec()));
+            members.push(("expected_jsonl_issue_count", value_in(&receipt.whole, "jsonl_after_issue_count").to_vec()));
+        }
+        members.push(("diagnostic", quoted(self.diagnostic.as_bytes())));
+        object(&members)
+    }
+
+    /// Why no command writes beside it.
+    #[unconfined]
+    #[partial]
+    pub(crate) fn refusal(&self, no_db: bool) -> BrError {
+        let said = if no_db {
+            format!(
+                "Refusing no-DB JSONL mutation while pending sync-merge state is {}: {}. The database saga owns this JSONL generation; rerun `br sync --merge` without `--no-db` to reconcile it first",
+                self.condition, self.diagnostic
+            )
+        } else {
+            format!(
+                "Refusing non-merge mutation while pending sync-merge state is {} (phase={}, receipt={}): {}. Run `br sync --merge` to resume and verify artifact reconciliation first",
+                self.condition,
+                self.phase(),
+                self.number(),
+                self.diagnostic
+            )
+        };
+        brerror::sync_conflict(said.as_bytes())
+    }
+
+    /// What a read says on standard error (`emit_pending_sync_merge_warning`).
+    #[unconfined]
+    #[partial]
+    pub(crate) fn warning(&self, is_json: bool) -> Vec<u8> {
+        if !is_json {
+            return format!(
+                "warning: pending sync merge is {} (phase={}, receipt={}): {}. Read-only command will proceed with automatic sync disabled; run `br sync --merge` before mutating.\n",
+                self.condition,
+                self.phase(),
+                self.number(),
+                self.diagnostic
+            )
+            .into_bytes();
+        }
+        let mut line = object(&[
+            ("level", quoted(b"warning")),
+            ("code", quoted(b"sync_merge_pending")),
+            ("message", quoted(b"Read-only command is proceeding with auto-import and auto-flush disabled because a sync merge is pending")),
+            ("pending_sync_merge", self.json()),
+            ("remediation", quoted(b"Run `br sync --merge` before any tracker mutation.")),
+        ]);
+        line.push(b'\n');
+        line
+    }
+}
+
+// ---- The rest of the merge (`reconcile_pending_sync_merge_artifacts`)
+
+#[unconfined]
+fn conflict(said: &str) -> BrError {
+    brerror::sync_conflict(said.as_bytes())
+}
+
+/// `CommittedStateUnwitnessed`: the merge is in the database, and the rest failed.
+#[unconfined]
+#[partial]
+fn unwitnessed(operation: &str, source: &BrError) -> BrError {
+    let mut context = vec![
+        ("operation", quoted(operation.as_bytes())),
+        ("primary_commit_state", quoted(b"committed_unwitnessed")),
+        ("primary_committed", b"true".to_vec()),
+        ("primary_witnessed", b"false".to_vec()),
+        ("retryable", b"false".to_vec()),
+        ("requires_reconciliation", b"true".to_vec()),
+    ];
+    if let Some(inner) = &source.context {
+        context.push(("source_context", inner.clone()));
+    }
+    let said = [
+        operation.as_bytes(),
+        b" committed, but database authority changed before it could be witnessed; reconcile committed state before retrying: ",
+        &source.message,
+    ]
+    .concat();
+    BrError {
+        code: source.code.clone(),
+        message: said,
+        hint: Some(b"Do not retry automatically. Reconcile the committed database state and authority first.".to_vec()),
+        retryable: false,
+        context: Some(object(&context)),
+    }
+}
+
+/// The digest of the name of the lock that guards a file, as a JSON text.
+#[unconfined]
+#[partial]
+fn guard_digest(domain: &[u8], path: &Path, form: &str) -> Vec<u8> {
+    match doctordb::lock_authority_abs(domain, path, form) {
+        Some(lock) => quoted(&write::sha256(lock.as_os_str().as_bytes())),
+        None => Vec::new(),
+    }
+}
+
+/// A file as it is now: its text, and what a receipt says of it.
+#[derive(Drop)]
+struct Now {
+    text: Option<Vec<u8>>,
+    state: Vec<u8>,
+    raw: Vec<u8>,
+    content: Vec<u8>,
+}
+
+#[unconfined]
+#[partial]
+fn now_at(path: &str) -> Now {
+    let (Ok(text), Ok(info)) = (fs::read(path), fs::metadata(path)) else {
+        return Now { text: None, state: quoted(b"Missing"), raw: Vec::new(), content: Vec::new() };
+    };
+    let raw = quoted(&write::sha256(&text));
+    let place = format!("{{\"Unix\":{{\"device_id\":{},\"inode\":{}}}}}", info.dev(), info.ino());
+    let present = object(&[
+        ("raw_sha256", raw.clone()),
+        ("mtime", quoted(&syncrest::mtime_rfc3339(path))),
+        ("size", info.len().to_string().into_bytes()),
+        ("identity", place.into_bytes()),
+    ]);
+    let content = quoted(&store::file_hash(&text));
+    Now { text: Some(text), state: object(&[("Present", present)]), raw, content }
+}
+
+impl Now {
+    /// Whether it is what it was before the merge (`optional_source_matches`).
+    #[unconfined]
+    #[partial]
+    fn is_as(&self, state: &[u8], content: &[u8]) -> bool {
+        self.state == state && (is_null(content) || self.content == content)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn is_after(&self, receipt: &Receipt) -> bool {
+        self.text.is_some()
+            && self.raw == value_in(&receipt.whole, "jsonl_after_raw_sha256")
+            && self.content == value_in(&receipt.whole, "jsonl_after_content_sha256")
+    }
+}
+
+/// Finishes the merge that `br` left in the database `name`, or says why it can't. `resolution` is the way that the command names, if it
+/// names one. The caller holds no locks.
+#[unconfined]
+#[partial]
+pub(crate) fn finish(name: &str, resolution: Option<&str>, use_json: bool, quiet: bool, wait: u64, at: write::Moment) -> u8 {
+    let err_json = syncrest::err_json_mode(use_json);
+    let Some(_workspace) = write::workspace_locked(wait) else {
+        return doctordb::report_write_failure(LOCKED, name, FILE, false, false, err_json);
+    };
+    let Some(_family) = write::database_locked(wait) else {
+        return doctordb::report_write_failure(LOCKED, name, FILE, false, false, err_json);
+    };
+    let Some(_file) = write::jsonl_locked(wait) else {
+        return fail(LOCKED, 7);
+    };
+    write::take_base_lock(wait);
+    let database = doctordb::canonical_db_path(name);
+    let Some(pending) = pending_at(&database) else {
+        return fail(UNSURE, 7);
+    };
+    let Some(receipt) = &pending.receipt else {
+        let said = match pending.condition {
+            "legacy" => pending.diagnostic.strip_suffix(" (1 metadata row(s))").unwrap_or(&pending.diagnostic).to_string(),
+            _ => pending.diagnostic.clone(),
+        };
+        let said = format!("{said}; refusing automatic recovery until `br sync --merge` reconciles it");
+        return brerror::report(&conflict(&said), err_json, false);
+    };
+    let id = receipt.text("receipt_id");
+    if let Err(fault) = finish_from(receipt, name, &database, resolution, wait, at) {
+        return match fault {
+            Fault::Resuming(fault) => brerror::report(&unwitnessed(&format!("resume committed sync merge {id}"), &fault), err_json, false),
+            Fault::Ending(fault) => brerror::report(&unwitnessed("terminal sync merge adoption and receipt cleanup", &fault), err_json, false),
+            Fault::Unsure => fail(UNSURE, 7),
+        };
+    }
+    let warnings = value_in(&receipt.whole, "capacity_warnings");
+    if use_json {
+        let mut out = object(&[
+            ("status", quoted(b"resumed")),
+            ("receipt_id", quoted(id.as_bytes())),
+            ("phase_before", value_in(&receipt.whole, "phase").to_vec()),
+            ("base_updated", b"true".to_vec()),
+            ("warnings", if warnings.is_empty() { b"[]".to_vec() } else { warnings.to_vec() }),
+        ]);
+        out.push(b'\n');
+        return syncrest::write_out(&out);
+    }
+    if quiet {
+        return 0;
+    }
+    let phase = if receipt.is_exported() { "ExportFinalized" } else { "DatabaseCommitted" };
+    let status = syncrest::write_out(format!("Resumed committed merge {id} from phase {phase}; JSONL and base are verified.\n").as_bytes());
+    for warning in items_in(warnings).iter() {
+        let line = format!("Warning: {}\n", warning_text(warning));
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+    }
+    status
+}
+
+/// Why a merge can't be finished.
+#[derive(Drop)]
+enum Fault {
+    /// Before the file and the base are as the merge makes them.
+    Resuming(BrError),
+    /// When the receipt goes.
+    Ending(BrError),
+    /// The database holds something that no `br` writes.
+    Unsure,
+}
+
+/// What the export leaves in the database, as it is now (`capture_sync_merge_export_finalization_witness`).
+#[unconfined]
+#[partial]
+fn exported_in(db: &sqlwrite::Database) -> EntryFields {
+    const NOTED: [&[u8]; 9] = [
+        b"jsonl_content_hash",
+        b"jsonl_row_hashes",
+        b"jsonl_row_receipt_version",
+        b"jsonl_unimported_source",
+        b"jsonl_mtime",
+        b"jsonl_size",
+        b"last_export_time",
+        b"needs_flush",
+        b"purged_ids_pending_export",
+    ];
+    let known = |name: &[u8]| match sqlwrite::db_get_metadata(db, name) {
+        Some(text) => quoted(&text),
+        None => b"null".to_vec(),
+    };
+    let all = |name: &str| sqlwrite::db_rows(db, name).iter().map(|row| row.values.clone()).collect::<Vec<Vec<store::Value>>>();
+    let mut noted: Vec<Vec<store::Value>> = Vec::new();
+    for row in all("metadata").iter() {
+        if let Some(store::Value::Text(key)) = row.first() {
+            if NOTED.iter().any(|name| is_same(name, key)) {
+                noted.push(row.clone());
+            }
+        }
+    }
+    vec![
+        ("export_hashes", additive::hashes_of(sqlwrite::db_rows(db, "export_hashes"))),
+        ("dirty_issues", additive::table_of(all("dirty_issues"))),
+        ("jsonl_content_hash", known(b"jsonl_content_hash")),
+        ("jsonl_mtime", known(b"jsonl_mtime")),
+        ("jsonl_size", known(b"jsonl_size")),
+        ("last_export_time", known(b"last_export_time")),
+        ("needs_flush", known(b"needs_flush")),
+        ("export_metadata", additive::table_of(noted)),
+    ]
+}
+
+/// The file, the base, and last the database, in one save, as it names the file. `br` stores after the file that the export is done, in
+/// a new state of the receipt. The port can't: a receipt names the root pages of the tables too, and a save of the port moves them. So
+/// a kill on the way, or a base that is another one, leaves the receipt as it was, with the file as the merge makes it, and the next
+/// `sync --merge` of either program goes on from there.
+#[unconfined]
+#[partial]
+fn finish_from(
+    receipt: &Receipt,
+    name: &str,
+    database: &Path,
+    resolution: Option<&str>,
+    wait: u64,
+    at: write::Moment,
+) -> Result<(), Fault> {
+    let (whole, intent) = (&receipt.whole, &receipt.intent);
+    let refuse = |said: &str| Err(Fault::Resuming(conflict(said)));
+    let file = doctordb::canonical_jsonl_path(FILE);
+    let base = doctordb::canonical_jsonl_path(BASE);
+    if guard_digest(b"beads-rust-database-write-authority-v1\0", database, ".br-db-write-") != value_in(intent, "database_authority_sha256") {
+        return refuse("Pending sync merge database authority does not match the current configured path");
+    }
+    if guard_digest(b"beads-rust-jsonl-write-authority-v1\0", &file, ".br-jsonl-write-") != value_in(intent, "jsonl_authority_sha256")
+        || quoted(&write::sha256(file.as_os_str().as_bytes())) != value_in(intent, "jsonl_path_sha256")
+    {
+        return refuse("Pending sync merge JSONL authority does not match the current configured path");
+    }
+    if guard_digest(b"beads-rust-jsonl-write-authority-v1\0", &base, ".br-jsonl-write-") != value_in(intent, "base_authority_sha256") {
+        return refuse("Pending sync merge base authority does not match the current configured path");
+    }
+    if resolution.is_some_and(|asked| asked != receipt.wanted("resolution").as_str()) {
+        return refuse("Resume flags select a different merge resolution than the committed receipt");
+    }
+    let looked = store::looked_at(name, true).ok_or(Fault::Unsure)?;
+    let witness = additive::witness_in(&looked).ok_or(Fault::Unsure)?;
+    let core: EntryFields = CORE.iter().map(|field| (field.0, value_in(&witness, field.0).to_vec())).collect();
+    if written(&core) != value_in(whole, "database_after") {
+        return refuse("Database merge-authoritative state drifted after the pending merge committed");
+    }
+    let state = looked.state.as_ref().ok_or(Fault::Unsure)?;
+    let mut db = sqlwrite::db_from_state(state);
+    let now = now_at(FILE);
+    let is_after = now.is_after(receipt);
+    let old_base = now_at(BASE);
+    let text = if receipt.is_exported() {
+        if !is_after || now.state != value_in(whole, "jsonl_after") {
+            return refuse("Finalized pending merge JSONL no longer matches its exact published witness");
+        }
+        now.text.clone().ok_or(Fault::Unsure)?
+    } else {
+        if !is_after && !now.is_as(value_in(intent, "jsonl_before"), value_in(intent, "jsonl_before_content_sha256")) {
+            return refuse("JSONL is neither the exact pre-merge generation nor the committed merge output");
+        }
+        let when: Date = date(receipt.wanted("export_as_of").as_bytes()).ok_or(Fault::Unsure)?;
+        let retention = std::str::from_utf8(value_in(intent, "retention_days")).ok().and_then(|days| days.parse::<u64>().ok());
+        let made = sqlwrite::export_db_jsonl(&db, when.at.saturating_sub(TO_1970), retention).ok_or(Fault::Unsure)?;
+        if quoted(&write::sha256(&made.file)) != value_in(whole, "jsonl_after_raw_sha256") {
+            return refuse("Deterministic merge export no longer matches the committed receipt");
+        }
+        if let Some(old) = &now.text {
+            if !write::back_up(at, old) {
+                return refuse("could not back up .beads/issues.jsonl");
+            }
+        }
+        if !write::replace(&made.file) {
+            return refuse("could not write .beads/issues.jsonl");
+        }
+        made.file
+    };
+    if !old_base.is_as(value_in(intent, "base_before"), value_in(intent, "base_before_content_sha256"))
+        && old_base.text.as_deref() != Some(text.as_slice())
+    {
+        return refuse("Base snapshot is neither the exact merge ancestor nor the published merge output");
+    }
+    if !write::write_base(&text, wait) {
+        return refuse("could not write .beads/beads.base.jsonl");
+    }
+    if receipt.is_exported() && written(&exported_in(&db)) != value_in(whole, "export_finalization") {
+        return Err(Fault::Ending(conflict("Database export bookkeeping changed before pending merge terminal cleanup")));
+    }
+    sqlwrite::db_delete_metadata(&mut db, CURRENT.as_bytes());
+    if receipt.is_exported() {
+        sqlwrite::db_delete_metadata(&mut db, b"import_omitted_ids");
+    } else {
+        sqlwrite::note_flushed(&mut db, &text, &write::stamp_of(at).ok_or(Fault::Unsure)?);
+    }
+    if !sqlwrite::db_save(&mut db, name) {
+        return Err(Fault::Ending(conflict("could not write .beads/beads.db")));
+    }
+    Ok(())
+}
+
+/// A warning about the capacity of a status (`WorkflowCapacityWarning`), as text.
+#[unconfined]
+#[partial]
+fn warning_text(warning: &[u8]) -> String {
+    const WARNING: Fields = &[
+        ("issue_id", Form::Text),
+        ("from_status", Form::Maybe(&Form::Text)),
+        ("to_status", Form::Text),
+        ("capacity_kind", Form::Text),
+        ("capacity_name", Form::Text),
+        ("scope", Form::Text),
+        ("scope_key", Form::Unsaid(&Form::Text)),
+        ("counting_mode", Form::Text),
+        ("aggregate_parents_excluded", Form::Unsaid(&Form::Count("u32"))),
+        ("exempt", Form::Unsaid(&Form::Count("u32"))),
+        ("current", Form::Count("u32")),
+        ("prospective", Form::Count("u32")),
+        ("soft_limit", Form::Count("u32")),
+        ("hard_limit", Form::Maybe(&Form::Count("u32"))),
+        ("policy_path", Form::Text),
+    ];
+    let all = members_of(warning, WARNING);
+    let text = |name: &str| said(value_in(&all, name));
+    let count = |name: &str| String::from_utf8_lossy(value_in(&all, name)).into_owned();
+    let before = if is_null(value_in(&all, "from_status")) { "<initial>".to_string() } else { text("from_status") };
+    let scope_key = if value_in(&all, "scope_key").is_empty() { String::new() } else { format!(" for '{}'", text("scope_key")) };
+    let mode = text("counting_mode");
+    let mut counting = String::new();
+    if mode != "all" {
+        counting.push_str(&format!(", counting: {mode}"));
+        if !value_in(&all, "aggregate_parents_excluded").is_empty() {
+            counting.push_str(&format!(", aggregate-excluded: {}", count("aggregate_parents_excluded")));
+        }
+    }
+    if !value_in(&all, "exempt").is_empty() {
+        counting.push_str(&format!(", exempt: {}", count("exempt")));
+    }
+    format!(
+        "transitioned {} from {} to {}; {} {} capacity '{}'{} has reached or exceeded its soft limit (current: {}, prospective: {}, soft: {}{}; policy: {}). Drain existing work before admitting more",
+        text("issue_id"),
+        before,
+        text("to_status"),
+        text("scope"),
+        text("capacity_kind"),
+        text("capacity_name"),
+        scope_key,
+        count("current"),
+        count("prospective"),
+        count("soft_limit"),
+        counting,
+        text("policy_path"),
+    )
+}

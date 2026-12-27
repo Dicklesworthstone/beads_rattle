@@ -3642,6 +3642,8 @@ pub(crate) struct Tied {
     pub(crate) target: Vec<u8>,
     pub(crate) kind: Vec<u8>,
     pub(crate) shown: Vec<u8>,
+    /// Whether the text says that the database has the link, and not its target (S2.15).
+    pub(crate) is_lost: bool,
 }
 
 /// The links of an issue's line in the order in which an import stores them: the last one of each target and type (S12.8.1).
@@ -3657,7 +3659,7 @@ fn ties_of(id: &[u8], parts: &[beads_rattle::Part]) -> Vec<Tied> {
             if !is_beaten {
                 let mut shown: Vec<u8> = Vec::new();
                 beads_rattle::write::push_link_row(&mut shown, id, dep);
-                out.push(Tied { target: bond.target.clone(), kind: bond.kind.clone(), shown });
+                out.push(Tied { target: bond.target.clone(), kind: bond.kind.clone(), shown, is_lost: bond.lost });
             }
         }
         at = at.wrapping_add(1);
@@ -3670,7 +3672,7 @@ fn ties_of(id: &[u8], parts: &[beads_rattle::Part]) -> Vec<Tied> {
 fn push_links(links: &mut Vec<Vec<u8>>, seen: &mut HashMap<Vec<u8>, u64>, ids: &[Vec<u8>], id: &[u8], ties: &[Tied]) -> bool {
     let mut are_there = true;
     for one in ties.iter() {
-        if ids.binary_search(&one.target).is_ok() || beads_rattle::text::starts(b"external:", &one.target) {
+        if one.is_lost || ids.binary_search(&one.target).is_ok() || beads_rattle::text::starts(b"external:", &one.target) {
             push_link(links, seen, id, &one.target, &one.kind, &one.shown);
         } else {
             are_there = false;
@@ -4197,6 +4199,21 @@ pub fn facts(name: &str, how: Use) -> Option<State> {
 #[unconfined]
 #[partial]
 pub fn facts_fixed(name: &str, how: Use, is_fixed: bool) -> Option<State> {
+    let family = family_now(name)?;
+    state_of(&family.main, &family.wal, family.index.as_deref(), how, is_fixed)
+}
+
+/// A database as it is on the disk at one moment: its file, its WAL and the index of that.
+#[derive(Drop)]
+struct Family {
+    main: Vec<u8>,
+    wal: Vec<u8>,
+    index: Option<Vec<u8>>,
+}
+
+#[unconfined]
+#[partial]
+fn family_now(name: &str) -> Option<Family> {
     let path = db_file(name);
     if is_link(path.as_str()) {
         return None;
@@ -4208,11 +4225,126 @@ pub fn facts_fixed(name: &str, how: Use, is_fixed: bool) -> Option<State> {
     else {
         return None;
     };
-    let (index, again) = (index.as_deref(), again.as_deref());
-    if header_of(index) != header_of(again) {
+    if header_of(index.as_deref()) != header_of(again.as_deref()) {
         return None;
     }
-    state_of(&main, &wal.unwrap_or(Vec::new()), index, how, is_fixed)
+    Some(Family { main, wal: wal.unwrap_or(Vec::new()), index })
+}
+
+/// A database as `br` looks at it without a word about what else is in it: objects that aren't its own, or an index of its own that
+/// is gone, are no harm to a reader.
+#[derive(Drop)]
+pub(crate) struct Looked {
+    /// `br`'s own tables.
+    pub(crate) tables: Vec<Table>,
+    /// The rows of `sqlite_master`: type, name, tbl_name, rootpage, sql.
+    pub(crate) catalog: Vec<Row>,
+    /// What `PRAGMA integrity_check` says of the first index that isn't its table's.
+    pub(crate) fault: Option<String>,
+    /// What a write starts from, if it was asked for and the database is one that `br` writes into.
+    pub(crate) state: Option<State>,
+}
+
+/// The database `name` as it is at one moment. `None` where `looked_at` finds no way through its pages.
+#[unconfined]
+#[partial]
+pub(crate) fn looked_at(name: &str, is_for_write: bool) -> Option<Looked> {
+    let family = family_now(name)?;
+    let index = family.index.as_deref();
+    let state = if is_for_write { state_of(&family.main, &family.wal, index, Use::Write, false) } else { None };
+    let (pages, mut used) = pages_of(&family.main, &family.wal, index, true)?;
+    let catalog = whole(&pages, 1, false, &mut used)?;
+    let mut tables: Vec<Table> = Vec::new();
+    let mut fault: Option<String> = None;
+    for row in catalog.iter() {
+        let (Some(name), Some(Value::Number(root))) = (text_of(&row.values, 1), row.values.get(3)) else {
+            continue;
+        };
+        if text_of(&row.values, 0) != Some(b"table".as_slice()) || !is_known_row(&row.values, &OWN_ROWS) {
+            continue;
+        }
+        let rows = whole(&pages, *root as usize, false, &mut used)?;
+        for one in catalog.iter() {
+            let (Some(own), Some(Value::Number(root))) = (text_of(&one.values, 1), one.values.get(3)) else {
+                continue;
+            };
+            if text_of(&one.values, 0) != Some(b"index".as_slice()) || text_of(&one.values, 2) != Some(name) {
+                continue;
+            }
+            for &(index_name, _, columns, takes) in INDEXES.iter() {
+                if own == index_name.as_bytes() {
+                    let entries = whole(&pages, *root as usize, true, &mut used)?;
+                    if fault.is_none() && !is_index_of(&entries, &rows, columns, takes) {
+                        fault = Some(index_fault(index_name, &String::from_utf8_lossy(name), &entries, &rows, columns, takes));
+                    }
+                }
+            }
+        }
+        tables.push(Table { name: name.to_vec(), rows });
+    }
+    Some(Looked { tables, catalog, fault, state })
+}
+
+/// Whether the objects of a database are `br`'s, each once, and besides them no more than plain indexes with which `br` opened it.
+pub(crate) fn is_current(looked: &Looked) -> bool {
+    let own = looked.catalog.iter().filter(|row| is_known_row(&row.values, &OWN_ROWS)).count();
+    own == OWN && (own == looked.catalog.len() || looked.state.is_some())
+}
+
+/// How an index differs from its table, in the words of `br`'s engine (`validate_database_integrity`). Of several missing rows it
+/// names any one, and this the first.
+#[partial]
+fn index_fault(index: &str, table: &str, entries: &[Row], rows: &[Row], columns: &[usize], takes: Takes) -> String {
+    let by_number: HashMap<u64, &Row> = rows.iter().map(|row| (row.number, row)).collect();
+    let mut seen: HashSet<u64> = HashSet::new();
+    for entry in entries.iter() {
+        let Some(Value::Number(number)) = entry.values.last() else {
+            return format!("index `{index}` contains an invalid key record payload");
+        };
+        let Some(&row) = by_number.get(number) else {
+            return format!("index `{index}` contains stale rowid {number} with no matching table row");
+        };
+        if !is_taken(takes, &row.values, columns.first().copied().unwrap_or(0)) {
+            return format!("index `{index}` contains rowid {number} for a table row that does not satisfy the partial index predicate");
+        }
+        if !is_index_of(&[entry.clone()], &[row.clone()], columns, takes) {
+            return format!("index `{index}` entry for rowid {number} does not match the table row payload");
+        }
+        if !seen.insert(*number) {
+            return format!("index `{index}` contains duplicate entries for rowid {number}");
+        }
+    }
+    for row in rows.iter() {
+        if is_taken(takes, &row.values, columns.first().copied().unwrap_or(0)) && !seen.contains(&row.number) {
+            return format!("table `{table}` rowid {} is missing from index `{index}`", row.number);
+        }
+    }
+    format!("index `{index}` entries are out of order for their declared key directions")
+}
+
+/// The pages of a database, and for each that it wasn't read yet.
+#[partial]
+fn pages_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, read_only: bool) -> Option<(Pages, Vec<bool>)> {
+    if main.len() < 100 || !is_sqlite(main) {
+        return None;
+    }
+    let read = frames_for(index, wal, false, read_only, read_only)?;
+    let pages = pages(main, wal, &read.frames)?;
+    if page_size(page(&pages, 1)?)? != pages.size {
+        return None;
+    }
+    let mut used: Vec<bool> = Vec::new();
+    while used.len() <= pages.count {
+        used.push(false);
+    }
+    Some((pages, used))
+}
+
+/// The rows of `sqlite_master`: type, name, tbl_name, rootpage, sql.
+#[partial]
+fn catalog_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, read_only: bool) -> Option<Vec<Row>> {
+    let (pages, mut used) = pages_of(main, wal, index, read_only)?;
+    whole(&pages, 1, false, &mut used)
 }
 
 /// The database at `main` with all that its WAL has committed: what a checkpoint would make of its file. `None` where the WAL has
@@ -4581,23 +4713,9 @@ pub(crate) fn first_trigger_name(name: &str, read_only: bool) -> Option<Vec<u8>>
     let main = db_file(name);
     let _shared = lease::reading(Path::new(main.as_str()))?;
     let main_bytes = contents(main.as_str())??;
-    if main_bytes.len() < 100 || main_bytes.get(..16) != Some(b"SQLite format 3\0".as_slice()) {
-        return None;
-    }
     let wal = contents(format!("{main}-wal").as_str())?.unwrap_or_default();
     let shm = contents(format!("{main}-shm").as_str())?;
-    let rf = frames_for(shm.as_deref(), &wal, false, read_only, read_only)?;
-    let pgs = pages(&main_bytes, &wal, &rf.frames)?;
-    let first = page(&pgs, 1)?;
-    if page_size(first)? != pgs.size {
-        return None;
-    }
-    let mut used: Vec<bool> = Vec::new();
-    while used.len() <= pgs.count {
-        used.push(false);
-    }
-    let schema = whole(&pgs, 1, false, &mut used)?;
-    for row in schema.iter() {
+    for row in catalog_of(&main_bytes, &wal, shm.as_deref(), read_only)?.iter() {
         if text_of(&row.values, 0) == Some(b"trigger".as_slice()) {
             if let Some(trig) = text_of(&row.values, 1) {
                 return Some(trig.to_vec());
@@ -4653,8 +4771,8 @@ pub(crate) fn is_shm_busy_recovery(name: &str, read_only: bool, can_recover_priv
                 (Some(a), Some(b)) => Some((a, b)),
                 _ => None,
             };
-        let last = word(one, 16, false).unwrap_or(0);
-        return !ver_ok || !init_ok || !sum_ok || last > 0;
+        // Frames that the index still names are no harm: `sqlite3` empties the WAL when it is done with it, and leaves the index
+        return !ver_ok || !init_ok || !sum_ok;
     }
     let (Some(magic), Some(version), Some(size_u32), Some(s1), Some(s2)) = (
         four(&wal, 0),

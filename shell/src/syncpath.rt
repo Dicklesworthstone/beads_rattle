@@ -1,0 +1,409 @@
+//! What `br` says of the path of the file of issues before a sync reads or writes it (br-src/src/sync/path.rs), and the doctor's
+//! check of it, `sync_jsonl_path` (S13).
+
+use crate::doctordb::path_descriptor;
+use std::env;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+/// `PathValidation`: each with the path that `br` names, where that isn't the one asked for.
+#[derive(Drop)]
+pub(crate) enum Verdict {
+    Allowed,
+    /// Outside of this folder, by its real name.
+    Outside(PathBuf),
+    Extension(PathBuf, String),
+    Traversal,
+    /// A link, and where it leads.
+    Escape(PathBuf, PathBuf),
+    Unknown(PathBuf, String),
+    Irregular,
+    Git(PathBuf),
+}
+
+const EXTENSIONS: &[&str] = &[
+    ".db",
+    ".db-wal",
+    ".db-wal-cert",
+    ".db-wal-cert-head",
+    ".db-shm",
+    ".db-journal",
+    ".db-fsqlite-ns-gate",
+    ".db-fsqlite-ns-use",
+    ".jsonl",
+    ".jsonl.tmp",
+];
+
+#[unconfined]
+#[partial]
+fn named(path: &Path) -> String {
+    match path.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => String::new(),
+    }
+}
+
+/// The path without `.` and `..`, or `None` where `..` leaves it (`normalize_path_lexically`).
+#[unconfined]
+#[partial]
+fn flat(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for one in path.components() {
+        match one {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            _ => out.push(one.as_os_str()),
+        }
+    }
+    Some(out)
+}
+
+#[unconfined]
+#[partial]
+fn names_git(path: &Path) -> bool {
+    if path.components().any(|one| matches!(one, Component::Normal(_)) && one.as_os_str() == ".git") {
+        return true;
+    }
+    let said = path.to_string_lossy();
+    said.contains("\\.git\\") || said.ends_with("\\.git")
+}
+
+/// The path, or a folder above it by its real name, that lies in git's own folder (`validate_no_git_path`).
+#[unconfined]
+#[partial]
+fn in_git(path: &Path) -> Option<PathBuf> {
+    if names_git(path) {
+        return Some(path.to_path_buf());
+    }
+    for above in path.ancestors() {
+        if let Ok(real) = fs::canonicalize(above) {
+            if names_git(&real) {
+                return Some(real);
+            }
+        }
+    }
+    None
+}
+
+/// Where a link leads (`resolve_symlink_target_for_validation`).
+#[unconfined]
+#[partial]
+fn led_to(link: &Path, target: &Path) -> PathBuf {
+    let from = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        match link.parent() {
+            Some(parent) => parent.join(target),
+            None => target.to_path_buf(),
+        }
+    };
+    let plain = match flat(&from) {
+        Some(plain) => plain,
+        None => from,
+    };
+    match fs::canonicalize(&plain) {
+        Ok(real) => real,
+        Err(_) => plain,
+    }
+}
+
+/// A link in the tracker's folder on the way to `path` that leads out of it (`symlink_escape_for_existing_ancestor`).
+#[unconfined]
+#[partial]
+fn escaping(path: &Path, folder: &Path, real_folder: &Path) -> Option<Verdict> {
+    for above in path.ancestors() {
+        if !above.starts_with(folder) && !above.starts_with(real_folder) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(above) else {
+            continue;
+        };
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        let target = match fs::read_link(above) {
+            Ok(target) => led_to(above, &target),
+            Err(_) => above.to_path_buf(),
+        };
+        let landing = match path.strip_prefix(above) {
+            Ok(rest) if !rest.as_os_str().is_empty() => target.join(rest),
+            _ => target.clone(),
+        };
+        let landing = match flat(&landing) {
+            Some(plain) => plain,
+            None => landing,
+        };
+        if !landing.starts_with(real_folder) {
+            return Some(Verdict::Escape(above.to_path_buf(), target));
+        }
+    }
+    None
+}
+
+/// `NAME.jsonl.tmp` and `NAME.jsonl.PID.tmp` (`is_allowed_jsonl_temp_name`).
+#[unconfined]
+#[partial]
+fn is_temporary(name: &str) -> bool {
+    if name.ends_with(".jsonl.tmp") {
+        return true;
+    }
+    let Some(rest) = name.strip_suffix(".tmp") else {
+        return false;
+    };
+    let Some((base, pid)) = rest.rsplit_once(".jsonl.") else {
+        return false;
+    };
+    !base.is_empty() && !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+#[unconfined]
+#[partial]
+fn by_name(path: &Path) -> Verdict {
+    let name = named(path);
+    if name == ".manifest.json" || name == "metadata.json" || is_temporary(&name) {
+        return Verdict::Allowed;
+    }
+    if EXTENSIONS.iter().any(|one| name.ends_with(one)) {
+        return Verdict::Allowed;
+    }
+    let said = match path.extension() {
+        Some(said) => said.to_string_lossy().into_owned(),
+        None => "none".to_string(),
+    };
+    Verdict::Extension(path.to_path_buf(), said)
+}
+
+/// Whether a sync may use `path` in the tracker `folder` (`validate_sync_path`).
+#[unconfined]
+#[partial]
+pub(crate) fn verdict_on(path: &Path, folder: &Path) -> Verdict {
+    if let Some(at) = in_git(path) {
+        return Verdict::Git(at);
+    }
+    let is_climbing = path.components().any(|one| matches!(one, Component::ParentDir));
+    let Some(plain) = flat(path) else {
+        return Verdict::Traversal;
+    };
+    let real_folder = match fs::canonicalize(folder) {
+        Ok(real) => real,
+        Err(err) => return Verdict::Unknown(folder.to_path_buf(), err.to_string()),
+    };
+    if let Some(wrong) = escaping(&plain, folder, &real_folder) {
+        return wrong;
+    }
+    let is_inside = plain.starts_with(folder) || plain.starts_with(&real_folder);
+    if is_climbing && !is_inside {
+        return Verdict::Traversal;
+    }
+    let is_there = plain.exists();
+    let mut looked_at = plain.clone();
+    if !is_there {
+        match plain.parent() {
+            Some(parent) if parent.exists() => looked_at = parent.to_path_buf(),
+            _ => {
+                if plain.strip_prefix(&real_folder).is_ok_and(|rest| !rest.to_string_lossy().contains("..")) {
+                    return by_name(&plain);
+                }
+            }
+        }
+    }
+    let mut real = match fs::canonicalize(&looked_at) {
+        Ok(real) => real,
+        Err(_) if !is_there && is_inside => return by_name(&plain),
+        Err(err) => return Verdict::Unknown(path.to_path_buf(), err.to_string()),
+    };
+    if let Ok(target) = fs::read_link(&plain) {
+        let target = led_to(&plain, &target);
+        if !target.starts_with(&real_folder) {
+            return Verdict::Escape(path.to_path_buf(), target);
+        }
+    }
+    if is_there {
+        match fs::symlink_metadata(&plain) {
+            Ok(meta) if !meta.is_file() => return Verdict::Irregular,
+            Ok(_) => {}
+            Err(err) => return Verdict::Unknown(path.to_path_buf(), err.to_string()),
+        }
+    } else {
+        real = real.join(named(&plain));
+    }
+    if !real.starts_with(&real_folder) {
+        return Verdict::Outside(real_folder);
+    }
+    by_name(&plain)
+}
+
+/// `rejection_reason`.
+#[unconfined]
+#[partial]
+fn reason(path: &Path, verdict: &Verdict) -> String {
+    let shown = path.display();
+    match verdict {
+        Verdict::Allowed => String::new(),
+        Verdict::Outside(folder) => format!("Path '{shown}' is outside the beads directory '{}'", folder.display()),
+        Verdict::Extension(at, said) => format!(
+            "Path '{}' has disallowed extension '{said}' (allowed: [\"db\", \"db-wal\", \"db-wal-cert\", \"db-wal-cert-head\", \"db-shm\", \"db-journal\", \"db-fsqlite-ns-gate\", \"db-fsqlite-ns-use\", \"jsonl\", \"jsonl.tmp\"], plus pid-scoped '*.jsonl.<pid>.tmp')",
+            at.display()
+        ),
+        Verdict::Traversal => format!("Path '{shown}' contains traversal sequences"),
+        Verdict::Escape(link, target) => {
+            format!("Symlink '{}' points outside beads directory to '{}'", link.display(), target.display())
+        }
+        Verdict::Unknown(at, err) => format!("Failed to canonicalize path '{}': {err}", at.display()),
+        Verdict::Irregular => format!("Path '{shown}' must be a regular file"),
+        Verdict::Git(at) => {
+            format!("Path '{}' targets git internals - sync never accesses .git/ (safety invariant NGI-3)", at.display())
+        }
+    }
+}
+
+/// Whether the file lies outside of the tracker's folder (`resolved_jsonl_path_is_external`).
+#[unconfined]
+#[partial]
+pub(crate) fn is_external(path: &Path, folder: &Path) -> bool {
+    let real_folder = match fs::canonicalize(folder) {
+        Ok(real) => real,
+        Err(_) => folder.to_path_buf(),
+    };
+    let real = if path.exists() {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        match path.parent() {
+            Some(parent) if parent.exists() => {
+                let parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                match path.file_name() {
+                    Some(name) => parent.join(name),
+                    None => parent,
+                }
+            }
+            _ => path.to_path_buf(),
+        }
+    };
+    !real.starts_with(folder) && !real.starts_with(&real_folder)
+}
+
+/// What is wrong with a file outside of the tracker's folder that was asked for by name (`validate_sync_path_with_external`).
+#[unconfined]
+#[partial]
+pub(crate) fn external_fault(path: &Path, folder: &Path) -> Option<String> {
+    let real_folder = match fs::canonicalize(folder) {
+        Ok(real) => real,
+        Err(_) => folder.to_path_buf(),
+    };
+    let whole = match env::current_dir() {
+        Ok(here) if path.is_relative() => here.join(path),
+        _ => path.to_path_buf(),
+    };
+    let is_in = |one: &Path| one.starts_with(folder) || one.starts_with(&real_folder);
+    let is_internal = is_in(path) || is_in(&whole) || flat(&whole).is_some_and(|plain| is_in(&plain));
+    let descriptor = path_descriptor(path, "external-path");
+    if let Some(at) = in_git(path) {
+        return Some(if is_internal {
+            reason(path, &Verdict::Git(at))
+        } else {
+            format!("{descriptor} targets git internals; sync never accesses .git/")
+        });
+    }
+    if is_internal {
+        let said = reason(path, &verdict_on(path, folder));
+        return if said.is_empty() { None } else { Some(said) };
+    }
+    let name = named(path);
+    if !name.ends_with(".jsonl") && !is_temporary(&name) {
+        return Some(format!("{descriptor} must be a .jsonl file"));
+    }
+    if path.components().any(|one| matches!(one, Component::ParentDir)) {
+        return Some(format!("{descriptor} contains traversal sequences"));
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Some(format!("{descriptor} must not be a symlink")),
+        Ok(meta) if !meta.is_file() => Some(format!("{descriptor} must be a regular file")),
+        _ => None,
+    }
+}
+
+/// What the doctor says of the path: its state (0 fine, 1 a warning, 2 an error), its words and the names and values beside them
+/// (`check_sync_jsonl_path`).
+#[unconfined]
+#[partial]
+pub(crate) fn looked_at(path: &Path, folder: &Path) -> (u8, String, Vec<(&'static str, Option<String>)>) {
+    let shown = |one: &Path| Some(one.to_string_lossy().into_owned());
+    let fix = |said: &str| ("remediation", Some(said.to_string()));
+    if path.file_name().is_none_or(|name| name.to_str().is_none()) {
+        return (
+            2,
+            "Invalid JSONL path (not valid UTF-8)".to_string(),
+            vec![("path", shown(path)), fix("Ensure the path is valid UTF-8")],
+        );
+    }
+    if let Some(at) = in_git(path) {
+        let said = reason(path, &Verdict::Git(at));
+        let words = format!("JSONL path targets git internals: {said}");
+        return (
+            2,
+            words,
+            vec![("path", shown(path)), ("reason", Some(said)), fix("Move JSONL file inside .beads/ directory")],
+        );
+    }
+    if is_external(path, folder) {
+        let beside = vec![("path", shown(path)), ("beads_dir", shown(folder)), ("external", None)];
+        return match external_fault(path, folder) {
+            None => (0, "Configured external JSONL path is valid for sync I/O".to_string(), beside),
+            Some(said) => (2, format!("Configured external JSONL path is invalid: Configuration error: {said}"), beside),
+        };
+    }
+    match verdict_on(path, folder) {
+        Verdict::Allowed => (
+            0,
+            "JSONL path is within sync allowlist".to_string(),
+            vec![("path", shown(path)), ("beads_dir", shown(folder))],
+        ),
+        Verdict::Outside(real_folder) => (
+            1,
+            "JSONL path is outside .beads/ directory".to_string(),
+            vec![
+                ("path", shown(path)),
+                ("beads_dir", shown(&real_folder)),
+                fix("Use --allow-external-jsonl flag or move JSONL inside .beads/"),
+            ],
+        ),
+        Verdict::Extension(at, said) => (
+            2,
+            format!("JSONL path has disallowed extension: {said}"),
+            vec![("path", shown(&at)), ("extension", Some(said)), fix("Use a .jsonl extension for JSONL files")],
+        ),
+        Verdict::Traversal => (
+            2,
+            "JSONL path contains traversal sequences".to_string(),
+            vec![("path", shown(path)), fix("Remove '..' sequences from path")],
+        ),
+        Verdict::Escape(link, target) => (
+            2,
+            "JSONL path is a symlink pointing outside .beads/".to_string(),
+            vec![
+                ("symlink", shown(&link)),
+                ("target", shown(&target)),
+                fix("Remove symlink and use a regular file inside .beads/"),
+            ],
+        ),
+        Verdict::Unknown(at, err) => (
+            1,
+            format!("Could not verify JSONL path: {err}"),
+            vec![("path", shown(&at)), ("error", Some(err))],
+        ),
+        Verdict::Irregular => (
+            2,
+            "JSONL path is not a regular file".to_string(),
+            vec![("path", shown(path)), fix("Replace the path with a regular .jsonl file")],
+        ),
+        Verdict::Git(at) => (
+            2,
+            "JSONL path targets git internals".to_string(),
+            vec![("path", shown(&at)), fix("Move JSONL file inside .beads/ directory")],
+        ),
+    }
+}

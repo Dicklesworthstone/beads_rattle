@@ -66,7 +66,7 @@ fn hydrate_db_with_import(
                     let merged = match store::merge::source(st, Some(src), store::Use::Write, no_import) {
                         Some(store::merge::Source::File(_)) => src.to_vec(),
                         Some(store::merge::Source::Rows(text, _)) => text,
-                        None => return Err(fail("error: cannot auto-import .beads/issues.jsonl\n", 7)),
+                        None => return Err(jsonlerr::report_jsonl_err(line, ".beads/issues.jsonl", src, false, 1)),
                     };
                     if !sqlwrite::repopulate_from_jsonl(&mut db, &merged, now_db, cfg_prefix) {
                         return Err(jsonlerr::report_jsonl_err(line, ".beads/issues.jsonl", src, false, 1));
@@ -1807,9 +1807,11 @@ pub fn run_flush_only_ex(
     // br's storage is open by now, and opening it loaded the policy: the warning of the keys it ignores
     // (sync_flush_setup_policy_unknown, and its `--no-db` and lone-file forms)
     crate::examining::warn_policy_unknown_keys();
-    // Validate --error-policy before inspecting files (matches br's ordering).
+    // `br` looks at --error-policy before the file, but for the one that it makes a missing database from
     if let Some(err) = jsonlerr::validate_export_policy_err(policy_word) {
-        return brerror::report(&err, err_json, false);
+        let making = if no_db || locks.state.is_some() { None } else { crate::file_there_at_io(jpath).ok().flatten() };
+        let first = making.and_then(|text| jsonlerr::diagnose_jsonl(&text, jpath, true));
+        return brerror::report(&first.unwrap_or(err), err_json, false);
     }
     let Ok(noop_out) = beads_rattle::sync::flushed(json, quiet, policy_word) else {
         return fail("error: no such --error-policy\n", 7);
@@ -2148,7 +2150,7 @@ pub fn run_flush_only_ex(
             let Some(db_all_exp) = sqlwrite::export_db_jsonl(&db, at.seconds, None) else {
                 return fail(UNSURE, 7);
             };
-            let Some(db_map) = crate::syncrest::parse_rich_jsonl(&db_all_exp.file) else {
+            let Some(db_map) = crate::syncrest::issues_of(&db_all_exp.file) else {
                 return fail(UNSURE, 7);
             };
             let Some((src_list, _)) = crate::syncrest::parse_rich_jsonl_list(text, true, false, false) else {
@@ -2577,6 +2579,7 @@ pub fn run_gate_report(line: &Line) -> u8 {
     if trimmed_prov.is_empty() {
         return crate::report_for(line, &crate::brerror::validation(b"provider", b"--provider must not be empty"));
     }
+    crate::note_missing(it.no_db, &locks, ".beads/issues.jsonl");
     if store::is_no_file(".beads/issues.jsonl") || setup::is_prefix_unusable() {
         return fail(SET_UP_OTHERWISE, 7);
     }
@@ -3153,6 +3156,7 @@ pub(crate) fn run_capacity_mutate(
             },
         }
     };
+    crate::note_missing(it.no_db, &locks, ".beads/issues.jsonl");
     let Ok(pol) = load_capacity_policy() else {
         // br's words for the policy it refuses (review_cap_policy_*: a provider twice, a TTL of 0, soft above hard), where
         // the port's diagnosis has them
@@ -3185,7 +3189,7 @@ pub(crate) fn run_capacity_mutate(
                     let merged = match store::merge::source(st, Some(src), store::Use::Write, it.no_import) {
                         Some(store::merge::Source::File(_)) => src.to_vec(),
                         Some(store::merge::Source::Rows(text, _)) => text,
-                        None => return fail("error: cannot auto-import .beads/issues.jsonl\n", 7),
+                        None => return jsonlerr::report_jsonl_err(line, ".beads/issues.jsonl", src, false, 1),
                     };
                     let old_cexs = sqlwrite::db_rows(&db, "capacity_exemptions").to_vec();
                     let old_chist = sqlwrite::db_rows(&db, "capacity_exemption_history").to_vec();
@@ -3446,7 +3450,8 @@ fn wisps_to_keep(
 
 /// Puts back what the file lacks, as `restore_preserved_issues_with_omissions` does: each row as it was, and marked as not written
 /// yet, so that the next flush writes it. Not so the tombstones in `omitted`: the file had them, and somebody took them out. `beside`
-/// has the ephemeral ones, which no export writes and which are marked all the same.
+/// has the ephemeral ones, which no export writes and which are marked all the same. `preserved` comes in the order in which `br`
+/// stores them (`snapshot_unflushed_state`).
 #[unconfined]
 #[partial]
 fn restore_preserved_into_db(
@@ -3466,14 +3471,20 @@ fn restore_preserved_into_db(
     let Some(cur_exp) = sqlwrite::export_db_jsonl(db, now_secs, None) else {
         return false;
     };
-    let Some(mut map) = crate::syncrest::parse_rich_jsonl(&cur_exp.file) else {
+    let Some(mut map) = crate::syncrest::issues_of(&cur_exp.file) else {
         return false;
     };
     let extras = crate::syncrest::save_db_extras(db);
     // What the file has. The rows that come back aren't in it as they are, or not at all
     let exported = sqlwrite::db_rows(db, "export_hashes").to_vec();
+    // The import counted the children of each issue, and what comes back isn't counted
+    let counted = sqlwrite::db_rows(db, "child_counters").to_vec();
+    // A comment that comes back keeps its number if the import gave it to no other one
+    let mut numbering = crate::syncrest::numbering_of(db);
     for it in preserved.iter() {
-        map.insert(it.id.clone(), it.clone());
+        let mut back = it.clone();
+        numbering.place(&back.id, &mut back.comments);
+        map.insert(back.id.clone(), back);
     }
     let mut rows: Vec<crate::syncrest::RichIssue> = map.values().cloned().collect();
     rows.sort_by(|a, b| a.id.cmp(&b.id));
@@ -3486,14 +3497,17 @@ fn restore_preserved_into_db(
     }
     let mut ids: Vec<Vec<u8>> = preserved.iter().map(|it| it.id.clone()).collect();
     ids.sort();
-    // The kept tombstones have no `closed_at` if `delete` left them without one
+    // The kept tombstones have no `closed_at` if `delete` left them without one, and stay changed before they were created if they were
+    let merged = store::merge::as_rows(&merged);
     if !sqlwrite::populate_from_jsonl_keeping(db, &merged, now_db, cfg_prefix, false, &ids, false, &changed) {
         return false;
     }
     crate::syncrest::restore_db_extras(db, &extras, false);
+    numbering.count(db);
     ids.extend(beside.ids.iter().cloned());
     sqlwrite::put_beside(db, beside, now_db);
     sqlwrite::db_set_rows(db, "export_hashes", exported);
+    sqlwrite::db_set_rows(db, "child_counters", counted);
     let mut keep_paths: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
     for it in preserved.iter() {
         if let Some(p) = preserved_paths.get(&it.id) {
@@ -3516,6 +3530,13 @@ fn restore_preserved_into_db(
     sqlwrite::sync_jsonl_receipt(db, disk_jsonl);
     sqlwrite::db_set_metadata(db, b"last_import_time", now_db);
     true
+}
+
+/// The issues of `db` but its ephemeral ones, or `None` if the port can't read them.
+#[unconfined]
+#[partial]
+fn issues_in(db: &Database, at: write::Moment) -> Option<std::collections::BTreeMap<Vec<u8>, crate::syncrest::RichIssue>> {
+    crate::syncrest::issues_of(&sqlwrite::export_db_jsonl(db, at.seconds, None)?.file)
 }
 
 /// Handles `sync --import-only` when writing/creating/updating `beads.db` on disk (DISC-059).
@@ -3541,13 +3562,15 @@ pub fn run_import_db_write(
     };
     let is_checked = force || rebuild || (is_gone && !rename_prefix);
     let is_read = if rename_prefix { force || rebuild } else { force && !rebuild && !is_gone };
-    if has_mark(text) {
-        return jsonlerr::report_import_err(err_json, text, is_read, is_checked);
-    }
-    if !rename_prefix && beads_rattle::importing::reconcile_seeds(text).is_err() {
-        return jsonlerr::report_import_err(err_json, text, is_read, is_checked);
-    }
-    let Some((parsed_issues, _)) = crate::syncrest::parse_rich_jsonl_list(text, true, true, rename_prefix) else {
+    let is_odd = has_mark(text) || !rename_prefix && beads_rattle::importing::reconcile_seeds(text).is_err();
+    let parsed = if is_odd { None } else { crate::syncrest::parse_rich_jsonl_list(text, true, true, rename_prefix) };
+    let Some((parsed_issues, _)) = parsed else {
+        // `br` looks at --orphans before it reads a file for the database that is there
+        if let (Some(raw), false, false) = (orphans, is_gone, rebuild) {
+            if let Some(err) = jsonlerr::validate_orphan_mode_err(raw.as_bytes()) {
+                return brerror::report(&err, err_json, false);
+            }
+        }
         return jsonlerr::report_import_err(err_json, text, is_read, is_checked);
     };
     let at = write::now(asked_now);
@@ -3604,7 +3627,11 @@ pub fn run_import_db_write(
     // Snapshot existing DB state (if present and non-empty) for tombstone/dirty preservation and incremental merge.
     let mut db = match state_opt {
         Some(st) if !st.is_empty_db && st.olds.is_none() && !st.is_replaced => sqlwrite::db_from_state(st),
-        _ => sqlwrite::db_empty(),
+        // As `br` makes an empty one: with its marks, and without a prefix
+        _ => match crate::dbmade::new_here(None, &now_db) {
+            Some(made) => made,
+            None => return fail("error: failed to create .beads/beads.db\n", 7),
+        },
     };
 
     // Case 3: `--rebuild` without `--rename-prefix` on existing DB -> delegates to `recover_database_from_jsonl`!
@@ -3620,37 +3647,45 @@ pub fn run_import_db_write(
             }
         }
         let mut old_dirty_ids: HashSet<Vec<u8>> = HashSet::new();
+        let mut marked: Vec<(Vec<u8>, u64, Vec<u8>)> = Vec::new();
         for r in sqlwrite::db_rows(&db, "dirty_issues").iter() {
             if let Some(id) = store::text_of(&r.values, 0) {
                 old_dirty_ids.insert(id.to_vec());
+                marked.push((store::text_of(&r.values, 1).unwrap_or(b"").to_vec(), r.number, id.to_vec()));
             }
         }
+        marked.sort();
         let old_paths = sqlwrite::collect_existing_source_paths(&db);
         let mut preserved: Vec<crate::syncrest::RichIssue> = Vec::new();
         let was_omitted = crate::syncrest::parse_metadata_id_set(&db, b"import_omitted_ids").unwrap_or_default();
         let mut omitted: BTreeSet<Vec<u8>> = BTreeSet::new();
-        if let Some(old_exp) = sqlwrite::export_db_jsonl(&db, at.seconds, None) {
-            if let Some(old_map) = crate::syncrest::parse_rich_jsonl(&old_exp.file) {
-                for (id, row) in old_map.into_iter() {
-                    if is_same(&row.status, b"tombstone") {
-                        if !jsonl_tomb_ids.contains(&id) {
-                            if was_omitted.contains(&id) && !old_dirty_ids.contains(&id) {
-                                omitted.insert(id);
-                            }
-                            preserved.push(row);
-                        }
-                    } else if old_dirty_ids.contains(&id) && !jsonl_tomb_ids.contains(&id) {
-                        let keep = match jsonl_live_upd.get(&id) {
-                            Some(j_upd) => is_earlier(j_upd, &row.updated_at),
-                            None => true,
-                        };
-                        if keep {
-                            preserved.push(row);
-                        }
+        let Some(old_map) = issues_in(&db, at) else {
+            return fail(UNSURE, 7);
+        };
+        for (id, row) in old_map.into_iter() {
+            if is_same(&row.status, b"tombstone") {
+                if !jsonl_tomb_ids.contains(&id) {
+                    if was_omitted.contains(&id) && !old_dirty_ids.contains(&id) {
+                        omitted.insert(id);
                     }
+                    preserved.push(row);
+                }
+            } else if old_dirty_ids.contains(&id) && !jsonl_tomb_ids.contains(&id) {
+                let keep = match jsonl_live_upd.get(&id) {
+                    Some(j_upd) => is_earlier(j_upd, &row.updated_at),
+                    None => true,
+                };
+                if keep {
+                    preserved.push(row);
                 }
             }
         }
+        // The tombstones first, by id, and then the others as they were marked
+        preserved.sort_by_cached_key(|it| {
+            let is_gone = is_same(&it.status, b"tombstone");
+            let place = if is_gone { None } else { marked.iter().position(|(_, _, id)| *id == it.id) };
+            (!is_gone, place, it.id.clone())
+        });
         let beside = sqlwrite::beside_of(&db, wisps_to_keep(&db, true, &jsonl_tomb_ids, &jsonl_live_upd));
         let Some(mut fresh) = crate::dbmade::new_here(Some(text), &now_db) else {
             return fail("error: failed to rebuild .beads/beads.db\n", 7);
@@ -3744,25 +3779,29 @@ pub fn run_import_db_write(
         let old_paths = sqlwrite::collect_existing_source_paths(&db);
         let mut preserved_tombs: Vec<crate::syncrest::RichIssue> = Vec::new();
         let mut res_attempts = 0u64;
-        if let Some(old_exp) = sqlwrite::export_db_jsonl(&db, at.seconds, None) {
-            if let Some(old_map) = crate::syncrest::parse_rich_jsonl(&old_exp.file) {
-                for (id, row) in old_map.into_iter() {
-                    if is_same(&row.status, b"tombstone") && !jsonl_tomb_ids.contains(&id) {
-                        if jsonl_live_upd.contains_key(&id) {
-                            res_attempts = res_attempts.saturating_add(1);
-                        }
-                        preserved_tombs.push(row);
-                    }
+        let Some(old_map) = issues_in(&db, at) else {
+            return fail(UNSURE, 7);
+        };
+        for (id, row) in old_map.into_iter() {
+            if is_same(&row.status, b"tombstone") && !jsonl_tomb_ids.contains(&id) {
+                if jsonl_live_upd.contains_key(&id) {
+                    res_attempts = res_attempts.saturating_add(1);
                 }
+                preserved_tombs.push(row);
             }
         }
+        preserved_tombs.sort_by(|a, b| a.id.cmp(&b.id));
         let beside = sqlwrite::beside_of(&db, wisps_to_keep(&db, false, &jsonl_tomb_ids, &jsonl_live_upd));
         for id in beside.ids.iter() {
             if jsonl_live_upd.contains_key(id) {
                 res_attempts = res_attempts.saturating_add(1);
             }
         }
+        // With its settings and marks also where the file has no issue (steps check, seed 15 run 99)
         let mut fresh = sqlwrite::db_empty();
+        if !sqlwrite::populate_from_jsonl(&mut fresh, b"", &now_db, eff_prefix.as_deref().or(Some(new_prefix.as_slice())), false) {
+            return fail("error: failed to rebuild .beads/beads.db\n", 7);
+        }
         let imp = match crate::syncrest::apply_direct_db_import(
             &mut fresh,
             text,
@@ -3894,6 +3933,8 @@ pub fn run_reconcile_apply(
         return crate::doctordb::report_sync_setup_err(RULED, no_db, ".beads/issues.jsonl", err_json);
     }
     let Ok(Some(text)) = file_there() else {
+        // `br` has opened the tracker by then, and made its database where it is missing
+        crate::note_missing(no_db, &locks, ".beads/issues.jsonl");
         let abs = crate::doctordb::canonical_jsonl_path(".beads/issues.jsonl");
         let msg = format!("Cannot reconcile: JSONL file not found at {}", abs.display());
         return brerror::report(&brerror::config(msg.as_bytes()), err_json, false);
@@ -3909,13 +3950,6 @@ pub fn run_reconcile_apply(
         return jsonlerr::report_import_err(err_json, &text, false, is_gone);
     };
     let at = write::now(asked_now);
-    let Some(now_db) = write::stamp_of(at) else {
-        return fail("error: the clock doesn't give a date\n", 7);
-    };
-    let cfg_prefix = match write::prefix(locks.state.as_ref()) {
-        Ok(p) => p,
-        Err(()) => None,
-    };
 
     let (rows, events, stored_hash, from_file) = match locks.state.as_ref() {
         Some(st) if !store::is_replaced(st) && st.olds.is_none() => match store::standing::reconcile_state(st) {
@@ -3947,7 +3981,12 @@ pub fn run_reconcile_apply(
             continue;
         }
         if from_file {
-            equal = equal.saturating_add(1);
+            // Against the database that `br` makes from the file, where a tombstone protects its issue as any other does
+            if is_same(&it.status, b"tombstone") {
+                tomb = tomb.saturating_add(1);
+            } else {
+                equal = equal.saturating_add(1);
+            }
             targets.insert(it.id.clone());
             continue;
         }
@@ -4007,49 +4046,13 @@ pub fn run_reconcile_apply(
             db_only = db_only.saturating_add(1);
         }
     }
-    let mut needs_flush = older > 0 || db_only > 0;
-    let mut orphan_deps = 0u64;
-
-    if !no_db {
-        let mut db = match locks.state.as_ref() {
-            Some(st) if !store::is_replaced(st) && st.olds.is_none() && !st.is_empty_db => sqlwrite::db_from_state(st),
-            _ => sqlwrite::db_empty(),
-        };
-        if from_file {
-            let _ = sqlwrite::repopulate_from_jsonl(&mut db, &text, &now_db, cfg_prefix.as_deref());
-            needs_flush = false;
-            orphan_deps = 0;
-        } else {
-            let imp = match crate::syncrest::apply_direct_db_import(
-                &mut db,
-                &text,
-                &now_db,
-                at.seconds,
-                cfg_prefix.as_deref(),
-                None,
-                true,
-                false,
-                None,
-                false,
-            ) {
-                Ok(res) => res,
-                Err(wrong) => return crate::syncrest::report_import_wrong(wrong, err_json),
-            };
-            orphan_deps = imp.orphan_deps_cleaned;
-            needs_flush = imp.uncertified_local_wins > 0 || db_only > 0;
-        }
-        sqlwrite::db_set_metadata(&mut db, b"jsonl_content_hash", &store::file_hash(&text));
-        sqlwrite::db_set_metadata(&mut db, b"last_import_time", &now_db);
-        if needs_flush {
-            sqlwrite::db_set_metadata(&mut db, b"needs_flush", b"true");
-        }
-        if !sqlwrite::db_save(&mut db, "beads.db") {
-            return fail("error: failed to write .beads/beads.db\n", 7);
-        }
-    }
+    let done = match crate::syncrest::reconcile_into(locks.state.as_ref(), &text, at, db_only, !no_db) {
+        Ok(done) => done,
+        Err(wrong) => return crate::syncrest::report_import_wrong(wrong, err_json),
+    };
     let out = reconcile_apply_text(
         quiet, all.len() as u64, ephemeral, created, updated, equal, older, tomb, db_only, events,
-        rel_labels, rel_deps, rel_comments, orphan_deps, hash_matches, true, needs_flush,
+        rel_labels, rel_deps, rel_comments, done.orphans, hash_matches, true, done.needs_flush,
     );
     write_out(&out)
 }
