@@ -11,6 +11,17 @@ check-spec:          ADMITTED, 154 modules, 17665 declarations, 0 refused
 
 No build, conform or errors gate has run on this tree yet; those below are older.
 
+12-27 18:2x, two lines that `rustc` takes and Rattle refuses, mended: `.map(<[u8]>::to_vec)` in `shell/src/sqlwrite.rt` ("this has
+no size, so it has to be behind a reference") and `at.seconds as i64` in `shell/src/mutate.rt` (a cast goal that nothing proves; now
+`i64::try_from(…).unwrap_or(i64::MAX)`, the same number for every clock before 2^63 seconds). The lab's join of the tree of 17:47
+(HEAD 7da77c0 with the four files then uncommitted) and the lab's own changes, with these two:
+
+```
+build:               bazel build //...  exit 0
+```
+
+That is a proof for that joined tree, not for this commit's. Its conform and errors gates are in the lab's notes.
+
 Phase: after join-96, at phase 4: **the program for macOS, and what a write does to `br`'s database** (2026-12-26). Of 26,130 cases,
 26,119 are answered as `br` answers them and 11 are refused as agreed. Four faults of the port's writes are gone, which no golden showed,
 since the goldens leave the database out (DISC-018):
