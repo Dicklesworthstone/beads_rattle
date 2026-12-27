@@ -7,9 +7,11 @@ BR and CLOCK as for legacy/oracle.py. For each of COUNT pairs (200) `br` makes a
 it, sometimes without writing to the file. Some get the number of an old schema. Then the file is changed line by line, as by
 somebody else, or is gone. Each question goes to the port and to `br`, which gets a copy of its own for each, since its import
 changes the database. Where the port answers, `br` has to say the same, and for a write (`comments add`, and one of each of the WRITERS
-of random_cases.py) and for `sync --flush-only` to leave the same files, `issues.jsonl` and `beads.base.jsonl`. Where only
+of random_cases.py) and for `sync --flush-only` to leave the same files, `issues.jsonl` and `beads.base.jsonl`, and the same rows in
+every table of the database, but for three notes that only `br` makes (ONLY_BRS). A command with nothing to write may leave the
+database as it was, also where `br` has imported the file by then: the next command imports it. Where only
 the port refuses, a pair is counted apart if by the rule of store_check.py the port could have answered. NUMBERs run those pairs
-alone. WORK is a new empty folder, where all of it stays.
+alone. WORK is a new empty folder, where the pairs that differ or are refused stay.
 
 JOBS pairs at a time (16). The last line is JSON. Exit status 1 if an answer differs, or if too few were compared.
 """
@@ -20,7 +22,6 @@ import json
 import os
 import pathlib
 import random
-import re
 import shutil
 import sqlite3
 import sys
@@ -38,13 +39,7 @@ def loaded(name):
 store_check, random_cases, corpus_check = (loaded(name) for name in ("store_check", "random_cases", "corpus_check"))
 NOW = store_check.NOW
 LATER = ["2026-03-01T00:00:00Z", "2026-09-21T14:13:20Z", "2026-09-21T14:13:20.5Z", "2026-09-22T00:00:00Z"]
-# The ids that `sync --flush-only` refuses for, which br collects in a HashSet: their order is new in each run (DISC-303)
-ABSENT = re.compile(rb"(absent from the database: )([^.]*)(\. Run)")
-
-
-def absent_sorted(out):
-    """OUT with each list of ids absent from the database sorted, as no order of br's is the one."""
-    return ABSENT.sub(lambda m: m.group(1) + b", ".join(sorted(m.group(2).split(b", "))) + m.group(3), out)
+absent_sorted = store_check.absent_sorted
 
 
 def lines_of(rng, names):
@@ -154,6 +149,45 @@ def questions(rng, names):
     return asked + [["comments", name] for name in rng.sample(names, min(len(names), 3))]
 
 
+# What only `br` notes, to see without reading it that the file is the one that it knows. Where it isn't there or is another file's, `br`
+# reads the file and compares its hash, `jsonl_content_hash`, which both write.
+ONLY_BRS = {b"jsonl_fast_witness", b"jsonl_mtime", b"jsonl_size"}
+
+
+def held(folder):
+    """The rows of each table of the database, by SQLite: what the next command of either program starts from."""
+    path = os.path.join(folder, ".beads", "beads.db")
+    if not os.path.exists(path):
+        return {}
+    db = sqlite3.connect(path)
+    db.text_factory = bytes
+    try:
+        whole = db.execute("PRAGMA integrity_check(3)").fetchall()
+        found = {"integrity_check": collections.Counter(whole)}
+        for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall():
+            name = name.decode()
+            found[name] = collections.Counter(
+                tuple(store_check.anywhere(folder, value) if isinstance(value, bytes) else value for value in row)
+                for row in db.execute(f'SELECT * FROM "{name}"') if name != "metadata" or row[0] not in ONLY_BRS)
+        return found
+    except sqlite3.Error as wrong:
+        return {"unreadable": collections.Counter([str(wrong)])}
+    finally:
+        db.close()
+
+
+def tables_apart(theirs, ours):
+    """The tables that differ, and of `metadata` the keys."""
+    apart = []
+    for name in sorted(theirs.keys() | ours.keys()):
+        here, there = theirs.get(name, collections.Counter()), ours.get(name, collections.Counter())
+        if here != there and name == "metadata":
+            apart += sorted({row[0].decode() for row in [*(here - there), *(there - here)]})
+        elif here != there:
+            apart.append(name)
+    return apart
+
+
 def main():
     if len(sys.argv) < 5:
         sys.exit(__doc__)
@@ -237,11 +271,21 @@ def main():
             for name in ("issues.jsonl", "beads.base.jsonl"):
                 path = os.path.join(copy, ".beads", name)
                 left.append(store_check.anywhere(copy, pathlib.Path(path).read_bytes()) if os.path.exists(path) else None)
-            return (done[0], store_check.anywhere(copy, done[1])), left
+            return ((done[0], store_check.anywhere(copy, done[1])), left), held(copy)
 
+        before = held(place)
         for name, words in writes.items():
-            mine = write(f"{name}-port", [port, "--now", NOW], env, words)
-            theirs = write(f"{name}-br", [br], fixed, words)
+            mine, ours = write(f"{name}-port", [port, "--now", NOW], env, words)
+            theirs, brs = write(f"{name}-br", [br], fixed, words)
+            if mine[0][0] == theirs[0][0] == 0:
+                apart = tables_apart(brs, ours)
+                if apart and ours == before:
+                    counts["tables: nothing to write, and br kept its import, which the port's next command makes again"] += 1
+                elif apart:
+                    counts["tables: DIFFERENT"] += 1
+                    differing.append(f"{number}: {' '.join(words + option)}: tables {', '.join(apart)}")
+                else:
+                    counts["tables: equal"] += 1
             if mine[0][0] != 7:
                 if mine != theirs and name == "flush" and mine[1] == theirs[1] and mine[0][0] == theirs[0][0] \
                         and absent_sorted(mine[0][1]) == absent_sorted(theirs[0][1]):
@@ -260,7 +304,7 @@ def main():
                 counts[f"{name}: the port refuses"] += 1
                 refusing.append(f"{number}: {' '.join(words + option)}")
             else:
-                alone = write(f"{name}-alone", [port, "--now", NOW], env, words, ("beads.db*",))
+                alone, _ = write(f"{name}-alone", [port, "--now", NOW], env, words, ("beads.db*",))
                 counts[f"{name}: the port refuses" + ", and br answers as with the file alone" * (alone == theirs)] += 1
                 refusing.append(f"{number}: {' '.join(words + option)}")
         could = False
@@ -279,6 +323,8 @@ def main():
                     could = store_check.met(ours, text, os.path.join(work, str(number), "0", ".beads", "beads.db")) == "answer"
             except (sqlite3.Error, ValueError):
                 pass
+        if not differing and not refusing:
+            shutil.rmtree(os.path.join(work, str(number)))
         return counts, differing, could, refusing
 
     counts, differing, could, refusing = collections.Counter(), [], [], []

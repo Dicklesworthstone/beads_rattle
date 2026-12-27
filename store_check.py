@@ -48,6 +48,8 @@ import tempfile
 AHEAD = b"database here may hold"  # the port's refusal of DISC-022
 SETUP = b"would read something here that the port doesn't"  # of DISC-020
 SHUT = b"br can't open or make its database here"  # S13.7
+# The ids that `sync --flush-only` refuses for, which br collects in a HashSet: their order is new in each run (DISC-303)
+ABSENT = re.compile(rb"(absent from the database: )(.*?)(\. Run)")
 # With a fraction, as a real clock has one (most of legacy/oracle.py's cases have none), and after every date of a real tracker, since
 # nothing can change before it was made: with an earlier clock both refused two of three questions that write.
 NOW = "1800000000.123456789"
@@ -463,6 +465,11 @@ def anywhere(place, text):
         place.encode(), b"<folder>")
 
 
+def absent_sorted(out):
+    """OUT with each list of ids absent from the database sorted, as no order of br's is the one."""
+    return ABSENT.sub(lambda m: m.group(1) + b", ".join(sorted(m.group(2).split(b", "))) + m.group(3), out)
+
+
 def left(place):
     """issues.jsonl and beads.base.jsonl after a command, and which locks are there: the database's and the file's by the folder's path."""
     texts = []
@@ -510,7 +517,7 @@ def written(folder, place, br, port, env, clock):
         elif mine[0] is None:
             found.append((f"{what}: UNCLEAR: the port was stopped", True))
         elif mine[0] != 7:
-            wrong = theirs[0] != mine[0] or mine[1] != theirs[1] or my_files[0] != their_files[0]
+            wrong = theirs[0] != mine[0] or absent_sorted(mine[1]) != absent_sorted(theirs[1]) or my_files[0] != their_files[0]
             found.append((f"{what}: port answers, " + (f"WRONG: br ends with {theirs[0]}" if theirs[0] != mine[0]
                           else "WRONG: br differs" if wrong else "as br does"), wrong))
         elif theirs[0] == 0:

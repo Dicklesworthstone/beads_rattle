@@ -5,6 +5,23 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### A program for macOS, and writes that treat `br`'s database as `br` does (2026-12-26)
+
+Conform 26,119 of 26,130 equal with 11 refused as agreed and none different, the errors gate 7,740 of 7,784 the same with none answered
+otherwise, the warnings gate all 18,258 the same, and `bazel build //...` exit 0.
+
+- **macOS on Apple silicon**: `bash macos/build.sh` compiles the same `.rt` files with `rustc`. Tested, not proved. `macos/cases.py` plays all
+  cases against `br`'s own macOS program, and `macos/goldens.json` has the answers that differ from those on Linux
+- **History**: each write adds the rows of `events` that `br` adds, with who did it where the policy asks for that (S12.13)
+- **A stop in the middle of a write** leaves the old database or the new one, whole (S12.14). `legacy/db_crash_check.py` kills the port
+  before each step, and `crash-bugs.toml` has three wrong orders, which it catches
+- **`br`'s lock for an open database**: the port takes it, and waits for others as long as `--lock-timeout` says (DISC-306)
+- **Indexes that somebody else made** stay, if they are on plain columns. Beside others the port refuses and changes nothing (DISC-308).
+  `legacy/db_index_check.py` compares twelve forms of them
+- After a write `br doctor` finds nothing wrong: the engine's own record names the new file
+- A REAL or a BLOB in a row that a write carries over stays what it is. It had come back as NULL
+- `export_hashes` leaves out the rows that a forced import put back, as `br` does
+
 ### Join 96: three cases of a key that is a flow collection (2026-12-26)
 
 Conform 26,113 of 26,130 equal with 11 refused as agreed and the 6 of `config path`, the errors gate 7,740 of 7,784 the same with
