@@ -116,7 +116,8 @@ the cases it explains. Any other difference is a bug.
 ### The gates
 
 The scripts are those of the skills porting-to-rattle (`$SKILL`) and rattle-mega-skill (`$RATTLE_SKILL`). Paste each one's last
-line into `docs/STATE.md`.
+line into `docs/STATE.md`. `legacy/oracle.py` makes its workspaces in `ORACLE_WS`, by default `/var/tmp/beads-rattle`, where the
+goldens were captured: some show that folder, and another one gives other panel widths.
 
 ```bash
 python3 -I $SKILL/scripts/spec_cases.py docs/SPEC.md cases.tsv

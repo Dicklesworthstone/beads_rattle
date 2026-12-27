@@ -54,7 +54,8 @@ findings. In their answers the folder's path shows as `<folder>`, its name as `<
 
 With ORACLE_SAY in the environment this prints what the program says on standard error, for a person who looks at one case.
 
-ORACLE_WS names the folder for all this. Calls of `ready` and `blocked` share its folder `shared`, and wait for each other.
+ORACLE_WS names the folder for all this, /var/tmp/beads-rattle if it isn't set: the folder of the goldens' capture, which some of them
+show. Calls of `ready` and `blocked` share its folder `shared`, and wait for each other.
 Both programs look for `.beads` upwards from where they run, so a tracker above the call's folder could answer for a case that
 has none. The oracle refuses to run where there is one.
 """
@@ -74,6 +75,9 @@ import tempfile
 import zlib
 
 NOW = "1790000000"  # 2026-09-21T14:13:20Z
+# Where cases run without ORACLE_WS: the folder of the goldens' capture. br lays its panels out with the case folder's real path and
+# wraps some, so a golden can hold this folder's name (started_hist_list_tty does). /var/tmp has no tracker above it.
+WORKSPACE = "/var/tmp/beads-rattle"
 WITHOUT_DATABASE = ("ready", "blocked")
 WRITES = (("comments", "add"), ("update",), ("close",), ("reopen",), ("create",), ("q",), ("dep", "add"), ("dep", "remove"),
           ("label", "add"), ("label", "remove"), ("sync",), ("delete",), ("defer",), ("undefer",), ("label", "rename"), ("dep", "import"),
@@ -302,8 +306,7 @@ def main():
     while rest and rest[0].startswith("@"):
         words.append(rest.pop(0))
     args = rest
-    here = os.path.dirname(os.path.abspath(__file__))
-    ws = os.path.abspath(os.environ.get("ORACLE_WS") or os.path.join(here, "..", ".oracle"))
+    ws = os.path.abspath(os.environ.get("ORACLE_WS") or WORKSPACE)
     os.makedirs(os.path.join(ws, "home"), exist_ok=True)
     above = tracker_above(ws)
     if above:
