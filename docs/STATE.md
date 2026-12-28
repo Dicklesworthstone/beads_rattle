@@ -1,5 +1,27 @@
 # State of the port of beads_rattle
 
+12-28 02:2x, `blocked --detailed` through the index (bdr-ps9.2.7). Main still doesn't build (the next paragraph), so this was
+joined on the last tree that builds, join-126's (12ffcaf with `fast::position_in` and the 64 KiB), with this one change.
+`blocked --detailed` looked up each blocker's issue with `graph::position`, a search from the front, for each blocker of each row,
+and `--wrap` did it once more to measure the titles. `saidlist.rt`'s `push_blocked_details` and `can_wrap_blockers`, and the four
+functions between them and `blocked_text_of`, take the index of `fast::index_of`, which `blocked_text_of` builds once. They look
+up through `fast::position_in`, under the same `ensures`. No hand answer changed. The lab's join of it (join-128), against
+join-126's goldens:
+
+```
+build:               bazel build //...  exit 0
+conform:             26,113 passed, 9 refused as agreed, 8 failed, of the 26,130 cases of this cases.tsv
+errors:              7,784 cases, 7,740 the same, answered_differ 0: PASS; 68 vary in br's runs, the port fits 16
+warnings:            18,258 cases, 18,250 the same, 8 differ
+```
+
+Each number is join-126's, with the same unclear names and the same 8 warnings. By callgrind, on 10,000 issues with 50,000 links
+beside `br`'s database, `rustc` builds of that tree before and after (opt-level 3): `blocked --detailed --wrap --limit 0` took
+73.3 billion instructions before and 65.1 after, and `blocked_text_of` itself 10.1 billion and 0.09. The output was the same. The
+times of that run say nothing: the host's load was 51 to 69. The large check of join-126's proved program on 100,000 issues, `br`
+in the same run: `blocked --detailed --limit 0` took 49.0 s where `br` took 8.5, and with `--wrap` 95.8 s where `br` took 13.0.
+That is maintenance until the large check runs again with this program.
+
 12-28 01:0x. **Main doesn't build since 94a7597.** At 00:30 an automatic sweep committed, as four commits (3a19418, 08fcb36,
 c992f39, 94a7597), 30 files of the shell, the core and the lists that another session had not committed, and left out others
 that they need: `shell/src/lib.rt` (`mod capacity;`), `setup.rt` (`issues_file`, `policy_file`, `plain_capacity`), `setting.rt`

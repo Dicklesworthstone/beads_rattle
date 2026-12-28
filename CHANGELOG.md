@@ -5,6 +5,14 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### `blocked --detailed` through the index (2026-12-28)
+
+`bazel build //...` exit 0, and conform, errors and warnings as before, on the last tree that builds (`docs/STATE.md`: main
+doesn't build since an automatic commit at 00:30).
+
+- `blocked --detailed` looked up each blocker by going through all issues, for each blocker of each row, and `--wrap` did it
+  twice. It uses the index now. On 10,000 issues the lookups took 0.09 billion instructions where they took 10.1.
+
 ### `dep tree` and `graph` through the index; a thread for each 64 KiB of a read (2026-12-28)
 
 `bazel build //...` exit 0, and conform, errors and warnings as on the tree before (`docs/STATE.md`).
