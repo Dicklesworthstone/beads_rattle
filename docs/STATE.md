@@ -8,7 +8,12 @@ build:               bazel build //...  exit 0
 conform:             26,113 passed, 9 refused as agreed, 8 failed, of the 26,130 cases of this cases.tsv
 errors:              7,784 cases, 7,514 the same, answered_differ 226
 warnings:            18,258 cases, 18,250 the same, 8 differ
+aged_check.py:       129 real trackers, 9,254 questions, 79 answered otherwise, standard error the same in all (12-27 20:01)
 ```
+
+The aged run's 79: 77 on the one tracker of DISC-022 and 2 searches with `--format` that the check doesn't classify; 961 searches
+are DISC-017's. The run used the `aged_check.py` and `corpus_check.py` that come in with this paragraph: their DISC-017 check also
+runs `br`'s query on the file's records where `br` warns that it reads the file instead of its database.
 
 What fails: in conform, 6 `setting_cfg_path_*` and `envfmt_cfg_path_toon`, from a user config file of the build host's own (not
 the port's), and `revdoc_fix_bad_cfg_json` and `revdoc_fix_bad_meta_json`, which the port now answers where DISC-069 agreed a

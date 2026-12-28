@@ -12,7 +12,9 @@ since it would import a file anew for each question.
 
 A `search` that differs counts as DISC-017 only if every byte of the port's answer has a source in br itself: the ids,
 their order, `hidden_closed_count` and `has_more` from br's own query, run by real SQLite on br's own database, and
-each row from br's `list --all` row of that issue, equal as JSON with its fields in the same order.
+each row from br's `list --all` row of that issue, equal as JSON with its fields in the same order. Where br reads the file
+instead (aged_check.py, beside a database that it refuses), the query runs on the file's records, and each issue that SQLite
+finds there and br doesn't must hold the text, in br's own `show`, in a comment alone: the rows that the engine loses.
 """
 import json
 import os
@@ -156,21 +158,73 @@ NEEDLE = ("(instr(lower(title), ?) > 0 OR instr(lower(description), ?) > 0 OR in
 TEMPLATES = "(is_template = 0 OR is_template IS NULL)"
 
 
-def by_br_query(place, words, br, env, ours):
-    """Is the port's search answer what br's own query gives, by real SQLite? See the docstring."""
+def file_database(path):
+    """The records of an issues.jsonl in a database of real SQLite in memory, with what br's search statement reads: None where
+    an id is there twice, or a line isn't JSON, since which one br keeps is then not known here."""
+    try:
+        records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    except (ValueError, OSError):
+        return None
+    if not all(isinstance(one, dict) for one in records) or len({one.get("id") for one in records}) != len(records):
+        return None
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE issues (id TEXT PRIMARY KEY, title TEXT, description TEXT, status TEXT, priority INTEGER, "
+               "created_at TEXT, is_template INTEGER)")
+    db.execute("CREATE TABLE comments (id INTEGER, issue_id TEXT, text TEXT)")
+    db.executemany("INSERT INTO issues VALUES (?, ?, ?, ?, ?, ?, ?)", [
+        (one.get("id"), one.get("title"), one.get("description"), one.get("status"), one.get("priority"), one.get("created_at"),
+         1 if one.get("is_template") else 0) for one in records])
+    db.executemany("INSERT INTO comments VALUES (?, ?, ?)", [
+        (c.get("id"), one.get("id"), c.get("text")) for one in records for c in one.get("comments") or [] if isinstance(c, dict)])
+    return db
+
+
+def engine_loses_only(place, text, over_too, needle, ids, closed, br, env):
+    """Where br reads the file, the records loaded here could hold what br's import doesn't. So each issue that SQLite finds
+    and br doesn't must hold the needle, in br's own `show`, in a comment and nowhere else: the rows that DISC-017's engine
+    loses. And br finds none that SQLite doesn't."""
+    def found(extra):
+        done = subprocess.run([br, "search", text, *extra, "--json", "--limit", "0"], cwd=place, env=env, capture_output=True,
+                              check=False)
+        return {one["id"] for one in json.loads(done.stdout)["issues"]} if done.returncode == 0 else None
+    theirs, theirs_closed = found(["--all"] if over_too else []), set() if over_too else found(["--status", "closed"])
+    if theirs is None or theirs_closed is None or not theirs <= set(ids) or not theirs_closed <= closed:
+        return False
+    low = lambda t: t.translate({c: c + 32 for c in range(65, 91)}) if isinstance(t, str) else ""
+    for one in (set(ids) - theirs) | (closed - theirs_closed):
+        done = subprocess.run([br, "show", one, "--json"], cwd=place, env=env, capture_output=True, check=False)
+        shown = json.loads(done.stdout) if done.returncode == 0 else None
+        shown = shown[0] if isinstance(shown, list) and shown else shown
+        if not isinstance(shown, dict) or any(needle in low(shown.get(key)) for key in ("title", "description", "id")):
+            return False
+        if not any(needle in low(c.get("text")) for c in shown.get("comments") or [] if isinstance(c, dict)):
+            return False
+    return True
+
+
+def by_br_query(place, words, br, env, ours, from_file=False):
+    """Is the port's search answer what br's own query gives, by real SQLite? See the docstring. With from_file, br has read
+    issues.jsonl directly (its warning "reads issues.jsonl directly instead", or --no-db), and the query runs on that file's
+    records instead of the database, with engine_loses_only besides."""
     text, over_too = words[1].strip(), "--all" in words
     limit = int(words[words.index("--limit") + 1]) if "--limit" in words else 50
     needle = text.translate({c: c + 32 for c in range(65, 91)})
-    db = sqlite3.connect(f"file:{place / '.beads/beads.db'}?mode=ro", uri=True)
+    db = file_database(place / ".beads/issues.jsonl") if from_file else sqlite3.connect(
+        f"file:{place / '.beads/beads.db'}?mode=ro", uri=True)
+    if db is None:
+        return False
     try:
         status = "status != 'tombstone'" if over_too else "status NOT IN ('closed', 'tombstone')"
         ids = [row[0] for row in db.execute(
             f"SELECT id FROM issues WHERE {status} AND {TEMPLATES} AND {NEEDLE} ORDER BY priority ASC, created_at DESC, id ASC",
             (needle,) * 4)]
-        hidden = 0 if over_too else db.execute(
-            f"SELECT COUNT(*) FROM issues WHERE status = 'closed' AND {TEMPLATES} AND {NEEDLE}", (needle,) * 4).fetchone()[0]
+        closed = set() if over_too else {row[0] for row in db.execute(
+            f"SELECT id FROM issues WHERE status = 'closed' AND {TEMPLATES} AND {NEEDLE}", (needle,) * 4)}
+        hidden = len(closed)
     finally:
         db.close()
+    if from_file and not engine_loses_only(place, text, over_too, needle, ids, closed, br, env):
+        return False
     page = json.loads(ours)
     shown = ids[:limit] if limit > 0 else ids
     if [one["id"] for one in page["issues"]] != shown or page["hidden_closed_count"] != hidden:
@@ -193,6 +247,9 @@ def is_known_search(place, words, br, port, env):
 def check(job):
     """The questions on the file alone, which test the core on every tracker, and a few with the files beside it."""
     number, path, br, port = job
+    if not path.is_file():
+        # A tracker of the list that is gone by its turn, such as a checkout that only lived for a while (12-26: one ended the run)
+        return Counter({"trackers gone before their turn, left out": 1})
     asks = os.environ.get("ASKS", "json").split(",")
     found = asked(number, path, br, port, (words for kind in asks for words in ASKED[kind](path, random.Random(number))), ())
     beside = [name for name in BESIDE if (path.parent / name).is_file()]

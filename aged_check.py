@@ -11,7 +11,8 @@ same order, each in its own copy, so that each meets the state that it left itse
 
 Compared: status and standard output, with the folder's name masked; standard error too, but a difference there counts apart.
 A `search` whose answers differ counts as DISC-017, and not as wrong, where the port's answer as JSON is what br's own query gives
-by SQLite on br's copy (corpus_check.py's by_br_query).
+by SQLite on br's copy (corpus_check.py's by_br_query): on its database, or, where br warns that it reads issues.jsonl directly
+instead, on that file's records, with each issue that br's engine loses shown by br itself to hold the text in a comment alone.
 LIST is private: this prints counts and the numbers of files only. The trackers are only read. Nothing is deleted outside the
 temporary folders of the run, which go at its end. CORPUS_CHECK is the corpus_check.py whose questions are asked (ASKED).
 """
@@ -63,8 +64,9 @@ def run(program, words, place):
     return (done.returncode, masked(done.stdout), masked(done.stderr))
 
 
-def is_disc_017(cc, sides, words, br, port, ours):
-    """A search whose answers differ, where the port's, as JSON, is what br's own query gives by SQLite on br's copy."""
+def is_disc_017(cc, sides, words, br, port, ours, their_error):
+    """A search whose answers differ, where the port's, as JSON, is what br's own query gives by SQLite on br's copy: on its
+    database, or on its issues.jsonl where br says that it reads that file directly instead (by_br_query's from_file)."""
     if "--json" not in words:
         if "--format" in words:
             return False
@@ -73,10 +75,11 @@ def is_disc_017(cc, sides, words, br, port, ours):
         mine = run(port, json_words, sides["port"])
         if mine[0] != 0 or mine[1] == theirs[1]:
             return False
-        words, ours = json_words, mine[1]
+        words, ours, their_error = json_words, mine[1], theirs[2]
     env = {"HOME": str(sides["br"]), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "TZ": "UTC"}
+    from_file = b"This read-only command reads issues.jsonl directly instead" in their_error
     try:
-        return cc.by_br_query(sides["br"], words, br, env, ours)
+        return cc.by_br_query(sides["br"], words, br, env, ours, from_file)
     except (ValueError, KeyError, TypeError, sqlite3.Error):
         return False
 
@@ -122,7 +125,7 @@ def check(job):
             elif ours[0] == 7:
                 found[name + ": ONLY THE PORT REFUSES"] += 1
                 found[f"file {number}, {name}: the port refuses"] += 1
-            elif ours[0] == 0 and words[0] == "search" and is_disc_017(cc, sides, words, br, port, ours[1]):
+            elif ours[0] == 0 and words[0] == "search" and is_disc_017(cc, sides, words, br, port, ours[1], theirs[2]):
                 # br's engine misses what its own query finds, by SQLite on br's copy (DISC-017, corpus_check.py)
                 found[name + ": br's engine misses what its own query finds by SQLite (DISC-017)"] += 1
             elif ours[0] != theirs[0] or ours[1] != theirs[1]:

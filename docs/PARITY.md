@@ -92,7 +92,10 @@ just made: 11,010 questions on such copies, none answered wrong. Copied with the
 age, the same trackers gave 579 answers that differ of 9,248 questions (JSON and text): what an older `br` wrote, a date of SQLite's
 `CURRENT_TIMESTAMP`, a WAL to recover, an older schema with its audit. Joins 79 to 81 answer most of them (STATE.md has the
 counts after each). On join-87's program, as on join-85's code, 79 of 9,255 differ: 77 on one tracker that the port refuses whole,
-and 2 searches as text on another, whose JSON the DISC-017 check couldn't compare. On that one tracker `br`'s first read changes
+and 2 searches as text on another, whose JSON the DISC-017 check couldn't compare. On the proved program of 3e7f0db (12-27, join-122)
+79 of 9,254, standard error the same in all: the 77, and 2 searches with `--format` on a third tracker, which the check doesn't
+classify. The two text searches are DISC-017's now: where `br` warns that it reads the file instead of the database, the check runs
+`br`'s own query by SQLite on the file's records, and it gives the port's numbers. On the tracker of the 77 `br`'s first read changes
 what its later reads meet. The first fails (`Validation failed: jsonl import: orphaned rows in export_hashes.issue_id`, its check of
 foreign keys after it imports the file, which has issues that the database lacks), yet that import has landed, so each later read
 answers from it, with the file's answer (`count` gives what `--no-db` gives). Its WAL decides it: copied without `beads.db-wal`,
