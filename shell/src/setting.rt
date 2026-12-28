@@ -1,24 +1,28 @@
 //! Thin shell for slice 04: `where`, `info`, `version`, and `config` (`path`, `schema`, `list`, `get`, `set`, `delete`/`unset`, `edit`).
-//! All formatting, parsing, YAML mutation, and key resolution live in proved `beads_rattle::setting`.
+//! The pages and the choice between the layers live in proved `beads_rattle::setting`. The YAML files themselves are read and written
+//! by `yaml.rt`, which is tested against `br` and not proved: the core gets the settings in them as a flat list (`flat_settings`).
 
-use crate::{brerror, fail, report_for};
+use crate::examining::{LockErr, writers_locked};
+use crate::{brerror, fail, host, report_for};
 use crate::line::{self, Key, Level, Line, More};
 use crate::store::inspect::{self, InspectOutcome};
 use crate::write::{self, Moment, sha256};
+use crate::yaml::{self, Value};
 use beads_rattle::edge_misc;
 use beads_rattle::fields::{find, text_in};
 use beads_rattle::json::{scan, split};
 use beads_rattle::setting::{
-    self, ConfigLayer, DeleteResult, EngineEntry, InfoData, LeaseInfo, PathData, SetResult,
+    self, ConfigLayer, EngineEntry, InfoData, LeaseInfo, PathData,
 };
 use beads_rattle::text::{is_blank, is_same, lowered, natural};
 use beads_rattle::{Named, Part, Token};
 use std::env;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, IsTerminal, Write as _};
+use std::io::{self, IsTerminal, Read as _, Write as _};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -246,21 +250,28 @@ fn write_stdout(out: &[u8]) -> u8 {
 #[unconfined]
 #[partial]
 fn collect_env_pairs() -> Result<Vec<Named>, u8> {
+    if env::vars_os().any(|(k, v)| k.to_str().is_none() || v.to_str().is_none()) {
+        return Err(fail("error: non-UTF-8 environment variable\n", 7));
+    }
+    Ok(env_texts())
+}
+
+/// The variables of the environment that are text, sorted by name.
+#[unconfined]
+#[partial]
+fn env_texts() -> Vec<Named> {
     let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     for (k, v) in env::vars_os() {
-        let kb = k.as_bytes();
-        let vb = v.as_bytes();
-        if std::str::from_utf8(kb).is_err() || std::str::from_utf8(vb).is_err() {
-            return Err(fail("error: non-UTF-8 environment variable\n", 7));
+        if k.to_str().is_some() && v.to_str().is_some() {
+            pairs.push((k.as_bytes().to_vec(), v.as_bytes().to_vec()));
         }
-        pairs.push((kb.to_vec(), vb.to_vec()));
     }
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
     let mut out = Vec::new();
     for (k, v) in pairs {
         out.push(Named { key: k, text: v });
     }
-    Ok(out)
+    out
 }
 
 fn cli_pairs_with_sync(opts: &Opts, force_no_auto_sync: bool) -> Vec<Named> {
@@ -293,10 +304,6 @@ fn cli_pairs_with_sync(opts: &Opts, force_no_auto_sync: bool) -> Vec<Named> {
         out.push(Named { key: b"lock-timeout".to_vec(), text: lt.to_string().into_bytes() });
     }
     out
-}
-
-fn cli_pairs(opts: &Opts) -> Vec<Named> {
-    cli_pairs_with_sync(opts, false)
 }
 
 pub(crate) fn is_beads_dir_name(name: &OsStr) -> bool {
@@ -381,10 +388,106 @@ fn beads_dir_override_from_env() -> Option<PathBuf> {
 pub(crate) fn resolve_cache_dir(beads_dir: &Path) -> PathBuf {
     if let Ok(cache_dir) = env::var("BEADS_CACHE_DIR") {
         if !cache_dir.is_empty() {
-            return PathBuf::from(cache_dir);
+            return from_start(PathBuf::from(cache_dir));
         }
     }
     beads_dir.to_path_buf()
+}
+
+/// The tracker that the program has gone to. `br` stays where it began, and takes what its user names from there.
+#[derive(Clone, Drop)]
+pub(crate) struct Gone {
+    /// The folder that the command began in.
+    start: PathBuf,
+    /// The folder above the tracker's, where the program is now.
+    above: PathBuf,
+    /// The database that `--db` names, made whole as `br` does it: one that isn't there may stay as the user wrote it.
+    named: Option<PathBuf>,
+    /// Whether the tracker's folder is `_beads`.
+    is_under: bool,
+}
+
+static GONE: Mutex<Option<Gone>> = Mutex::new(None);
+
+#[unconfined]
+#[partial]
+pub(crate) fn gone() -> Option<Gone> {
+    host::taken(&GONE).clone()
+}
+
+/// Goes back to a tracker that the program had gone to, by the option too that named its database.
+#[unconfined]
+#[partial]
+pub(crate) fn go_again(gone: Gone) -> bool {
+    let is_there = env::set_current_dir(&gone.above).is_ok();
+    *host::taken(&GONE) = Some(gone);
+    is_there
+}
+
+/// Goes back to the folder `here`, as if the program hadn't left it.
+#[unconfined]
+#[partial]
+pub(crate) fn leave_for(here: &Path) {
+    let _ = env::set_current_dir(here);
+    *host::taken(&GONE) = None;
+}
+
+/// What `look` sees in the folder that the command began in, where a path as `br` says it (`as_said`) leads to its place.
+#[unconfined]
+#[partial]
+pub(crate) fn at_start<T, L: Fn() -> T>(look: L) -> T {
+    let Some(gone) = gone() else {
+        return look();
+    };
+    let _ = env::set_current_dir(&gone.start);
+    let seen = look();
+    let _ = env::set_current_dir(&gone.above);
+    seen
+}
+
+/// The name of the tracker's folder, once the program is above it.
+#[unconfined]
+#[partial]
+pub(crate) fn folder_name() -> Option<&'static str> {
+    gone().map(|gone| if gone.is_under { "_beads" } else { ".beads" })
+}
+
+/// A path that the user names, as it is found from here.
+#[unconfined]
+#[partial]
+fn from_start(path: PathBuf) -> PathBuf {
+    match gone() {
+        Some(gone) if path.is_relative() => gone.start.join(path),
+        _ => path,
+    }
+}
+
+/// A place as `br` says it. It leaves a path that begins where it began itself where its user wrote `BEADS_JSONL` or
+/// `BEADS_CACHE_DIR` so, or `--db` for a database that it can't make whole.
+#[unconfined]
+#[partial]
+pub(crate) fn as_said(path: &Path) -> PathBuf {
+    let Some(gone) = gone() else {
+        return path.to_path_buf();
+    };
+    if let Ok(name) = env::var("BEADS_JSONL") {
+        let name = PathBuf::from(name);
+        if gone.start.join(&name) == path {
+            return name;
+        }
+    }
+    let is_in_cache = match env::var("BEADS_CACHE_DIR") {
+        Ok(cache) => !cache.is_empty() && Path::new(&cache).is_relative() && path.starts_with(gone.start.join(&cache)),
+        Err(_) => false,
+    };
+    let is_beside = match gone.named.as_ref().filter(|named| named.is_relative()).and_then(|named| named.parent()) {
+        Some(parent) => path.parent().is_some_and(|folder| folder == gone.start.join(parent)),
+        None => false,
+    };
+    match path.strip_prefix(&gone.start) {
+        Ok(rest) if is_in_cache || is_beside => rest.to_path_buf(),
+        _ => path.to_path_buf(),
+    }
 }
 
 #[unconfined]
@@ -640,6 +743,50 @@ pub(crate) fn tracker_folder(cli_db: Option<&Path>, optional: bool) -> Result<Op
     }
 }
 
+/// Goes into the folder above the tracker's, which `--db` (CLI_DB), the environment or the folders above name. The folder that the command
+/// began in, or none where there is no tracker, or `br` refuses what names it (`doctordb::report_not_initialized_or_fail` says why).
+#[unconfined]
+#[partial]
+pub(crate) fn go_to(cli_db: Option<&Path>) -> Option<PathBuf> {
+    if let Some(gone) = gone() {
+        env::set_current_dir(&gone.start).ok()?;
+    }
+    let start = env::current_dir().ok()?;
+    let folder = tracker_folder(cli_db, false).ok()??;
+    let named = cli_db.map(normalize_db_override_path);
+    go_above(&folder, start.clone(), named)?;
+    Some(start)
+}
+
+/// Goes above the tracker's FOLDER that a route leads to. No `--db` counts there (`cli_for_routed_workspace`).
+#[unconfined]
+#[partial]
+pub(crate) fn go_by_route(folder: &Path) -> Option<()> {
+    let start = match gone() {
+        Some(gone) => gone.start,
+        None => env::current_dir().ok()?,
+    };
+    go_above(folder, start, None)
+}
+
+#[unconfined]
+#[partial]
+fn go_above(folder: &Path, start: PathBuf, named: Option<PathBuf>) -> Option<()> {
+    let is_under = folder.file_name() == Some(OsStr::new("_beads"));
+    let above = folder.parent()?.to_path_buf();
+    env::set_current_dir(&above).ok()?;
+    *host::taken(&GONE) = Some(Gone { start, above, named, is_under });
+    Some(())
+}
+
+/// The places of the tracker that the program has gone to, or of the one right here.
+#[unconfined]
+#[partial]
+pub(crate) fn places_here() -> Option<Places> {
+    let named = gone().and_then(|gone| gone.named).map(from_start);
+    places_of(&crate::doctordb::canonical_beads_dir(), named.as_deref(), false)
+}
+
 /// Where a tracker's database and its file are, and what its settings say to a doctor.
 #[derive(Drop)]
 pub(crate) struct Places {
@@ -659,11 +806,9 @@ pub(crate) struct Places {
 #[unconfined]
 #[partial]
 pub(crate) fn places_of(beads_dir: &Path, cli_db: Option<&Path>, no_db: bool) -> Option<Places> {
-    let legacy_yaml = settings_text(get_legacy_user_config_path())?;
-    let user_yaml = settings_text(get_user_config_path())?;
-    let project_yaml = settings_text(Some(beads_dir.join("config.yaml")))?;
+    let layers = layers_of(Some(beads_dir)).ok()?;
     let env_pairs = collect_env_pairs().ok()?;
-    let layer = edge_misc::build_startup_layer_ext(&legacy_yaml, &user_yaml, &project_yaml, &env_pairs).ok()?;
+    let layer = edge_misc::build_startup_layer_ext(&layers.legacy, &layers.user, &layers.project, &env_pairs).ok()?;
     let named_db = match cli_db {
         Some(path) => Some(path.to_path_buf()),
         None => db_override_from_layer(beads_dir, &layer),
@@ -672,28 +817,8 @@ pub(crate) fn places_of(beads_dir: &Path, cli_db: Option<&Path>, no_db: bool) ->
     let (db, jsonl) = paths_from(beads_dir, named_db.as_deref(), &meta_db, &meta_jsonl);
     let is_default_jsonl =
         jsonl_from_env().is_none() && meta_jsonl == "issues.jsonl" && jsonl == beads_dir.join("issues.jsonl");
-    let mut wait = None;
-    for it in &layer.startup {
-        if matches!(it.key.as_slice(), b"lock-timeout" | b"lock_timeout") {
-            wait = std::str::from_utf8(&it.text).ok().and_then(|text| text.trim().parse::<u64>().ok());
-            break;
-        }
-    }
+    let wait = wait_in(&layer);
     Some(Places { db, jsonl, named_db, is_no_db: no_db || layer_no_db(&layer), is_default_jsonl, wait })
-}
-
-/// The text of a settings file, or `Some(None)` where there is none, or none where it can't be read.
-#[unconfined]
-#[partial]
-fn settings_text(path: Option<PathBuf>) -> Option<Option<Vec<u8>>> {
-    let Some(path) = path else {
-        return Some(None);
-    };
-    match fs::read(&path) {
-        Ok(text) => Some(Some(crate::dbmade::normalize_block_scalars_yaml(&text).unwrap_or(text))),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Some(None),
-        Err(_) => None,
-    }
 }
 
 #[unconfined]
@@ -702,44 +827,47 @@ fn discover_beads_dir(line: &Line, cli_db: Option<&Path>, optional: bool) -> Res
     tracker_folder(cli_db, optional).map_err(|err| report_for(line, &err))
 }
 
+/// The settings in the file at PATH, for the core (`setup::flat_settings`), or None where there is no file, or the error of `br`'s
+/// reader (`ConfigLayer::from_yaml`).
 #[unconfined]
 #[partial]
-fn report_startup_yaml_err(
-    line: &Line,
-    legacy_yaml: &Option<Vec<u8>>,
-    user_yaml: &Option<Vec<u8>>,
-    project_yaml: &Option<Vec<u8>>,
-) -> u8 {
-    for opt in [legacy_yaml, user_yaml, project_yaml] {
-        if let Some(bytes) = opt {
-            if let Some(msg) = crate::jsonlerr::diagnose_yaml_syntax_err(bytes) {
-                return report_for(line, &brerror::yaml_error(msg.as_bytes()));
-            }
-        }
+pub(crate) fn settings_at(path: Option<PathBuf>) -> Result<Option<Vec<u8>>, brerror::BrError> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    if !path.exists() {
+        return Ok(None);
     }
-    fail(DISC_104, 7)
+    let text = crate::setup::text_at(&path)?;
+    match crate::setup::flat_settings(text.as_bytes()) {
+        Ok(flat) => Ok(Some(flat)),
+        Err(said) => Err(brerror::yaml_error(said.as_bytes())),
+    }
+}
+
+/// The settings of the old place, of the user and of the tracker in BEADS_DIR, read in `br`'s order.
+#[derive(Drop)]
+pub(crate) struct Layers {
+    legacy: Option<Vec<u8>>,
+    user: Option<Vec<u8>>,
+    project: Option<Vec<u8>>,
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn layers_of(beads_dir: Option<&Path>) -> Result<Layers, brerror::BrError> {
+    let legacy = settings_at(get_legacy_user_config_path())?;
+    let user = settings_at(get_user_config_path())?;
+    let project = settings_at(beads_dir.map(|dir| dir.join("config.yaml")))?;
+    Ok(Layers { legacy, user, project })
 }
 
 /// The names of the database and of the file in `metadata.json` (`Metadata::load`), or the error of `br`'s reader.
 #[unconfined]
 #[partial]
 pub(crate) fn metadata_names(beads_dir: &Path) -> Result<(String, String), brerror::BrError> {
-    let bytes = match fs::read(beads_dir.join("metadata.json")) {
-        Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Ok(("beads.db".to_string(), "issues.jsonl".to_string()));
-        }
-        Err(e) => return Err(brerror::io_error(e.to_string().as_bytes())),
-    };
-    if std::str::from_utf8(&bytes).is_err() {
-        return Err(brerror::io_error(b"stream did not contain valid UTF-8"));
-    }
-    let (db, jsonl) = crate::jsonlerr::metadata_in(&bytes).map_err(|said| brerror::json_error(&said))?;
-    let or = |name: Option<String>, standard: &str| match name {
-        Some(name) if !name.trim().is_empty() => name,
-        _ => standard.to_string(),
-    };
-    Ok((or(db, "beads.db"), or(jsonl, "issues.jsonl")))
+    let said = crate::setup::metadata_of(beads_dir)?;
+    Ok((said.database.clone(), said.jsonl_export.clone()))
 }
 
 fn is_excluded_jsonl(filename: &str) -> bool {
@@ -763,21 +891,12 @@ fn discover_jsonl(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-#[unconfined]
-#[partial]
-fn resolve_paths(line: &Line, beads_dir: &Path, db_override: Option<&Path>) -> Result<(PathBuf, PathBuf), u8> {
-    match metadata_names(beads_dir) {
-        Ok((meta_db, meta_jsonl)) => Ok(paths_from(beads_dir, db_override, &meta_db, &meta_jsonl)),
-        Err(err) => Err(report_for(line, &err)),
-    }
-}
-
 /// The file that the environment names (`BEADS_JSONL`), if it names one.
 #[unconfined]
 #[partial]
 fn jsonl_from_env() -> Option<PathBuf> {
     match env::var("BEADS_JSONL") {
-        Ok(name) if !name.trim().is_empty() => Some(PathBuf::from(name)),
+        Ok(name) if !name.trim().is_empty() => Some(from_start(PathBuf::from(name))),
         _ => None,
     }
 }
@@ -842,19 +961,6 @@ fn get_legacy_user_config_path() -> Option<PathBuf> {
 
 #[unconfined]
 #[partial]
-fn read_opt_file(path: Option<&Path>) -> Result<Option<Vec<u8>>, u8> {
-    let Some(p) = path else {
-        return Ok(None);
-    };
-    match fs::read(p) {
-        Ok(b) => Ok(Some(b)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(fail("error: cannot read config file\n", 7)),
-    }
-}
-
-#[unconfined]
-#[partial]
 fn read_opt_jsonl(path: &Path) -> Option<Vec<u8>> {
     if !path.is_file() {
         return None;
@@ -888,19 +994,55 @@ fn layer_no_db(layer: &ConfigLayer) -> bool {
     false
 }
 
+/// The setting `lock-timeout`, in milliseconds (`lock_timeout_from_layer`).
 #[unconfined]
 #[partial]
-fn resolve_startup_paths(
-    line: &Line,
-    beads_dir: &Path,
-    cli_db: Option<&Path>,
-    startup: &ConfigLayer,
-) -> Result<(PathBuf, PathBuf), u8> {
-    let effective_ov = match cli_db {
-        Some(p) => Some(p.to_path_buf()),
-        None => db_override_from_layer(beads_dir, startup),
+fn wait_in(layer: &ConfigLayer) -> Option<u64> {
+    let set = layer.startup.iter().find(|it| matches!(it.key.as_slice(), b"lock-timeout" | b"lock_timeout"))?;
+    std::str::from_utf8(&set.text).ok()?.trim().parse::<u64>().ok()
+}
+
+/// What `br` reads before it looks at the command: the settings, and where the database and the file are (`StartupContext::init`).
+#[derive(Drop)]
+struct Start {
+    layers: Layers,
+    /// The settings of the files and of the environment, one over the other.
+    layer: ConfigLayer,
+    db: PathBuf,
+    jsonl: PathBuf,
+}
+
+/// Reads the start of the tracker in BEADS_DIR, or tells the first error. The commands that import no issues by themselves go on
+/// after one as if there were no tracker, and come upon it again if they need what it is about (`StartupContext::empty`).
+#[unconfined]
+#[partial]
+fn start_of(beads_dir: &Path, cli_db: Option<&Path>, env_pairs: &[Named]) -> Result<Start, brerror::BrError> {
+    let layers = layers_of(Some(beads_dir))?;
+    let layer = edge_misc::build_startup_layer_ext(&layers.legacy, &layers.user, &layers.project, env_pairs)
+        .map_err(|_| brerror::internal(b"the settings aren't text"))?;
+    let named_db = match cli_db {
+        Some(path) => Some(path.to_path_buf()),
+        None => db_override_from_layer(beads_dir, &layer),
     };
-    resolve_paths(line, beads_dir, effective_ov.as_deref())
+    let (meta_db, meta_jsonl) = metadata_names(beads_dir)?;
+    let (db, jsonl) = paths_from(beads_dir, named_db.as_deref(), &meta_db, &meta_jsonl);
+    Ok(Start { layers, layer, db, jsonl })
+}
+
+/// How long a command waits for the writers' locks, in milliseconds (`startup_write_lock_timeout`).
+#[unconfined]
+#[partial]
+fn wait_of(opts: &Opts, start: &Start) -> u64 {
+    opts.lock_timeout.or_else(|| wait_in(&start.layer)).unwrap_or(30000)
+}
+
+/// The settings of the files and of the environment, for a command that looks only for a tracker right here.
+#[unconfined]
+#[partial]
+pub(crate) fn settings_here(in_folder: bool) -> Result<ConfigLayer, brerror::BrError> {
+    let layers = layers_of(if in_folder { Some(Path::new(".beads")) } else { None })?;
+    edge_misc::build_startup_layer_ext(&layers.legacy, &layers.user, &layers.project, &env_texts())
+        .map_err(|_| brerror::internal(b"the settings aren't text"))
 }
 
 // ---- Locks & atomic YAML writes
@@ -943,68 +1085,9 @@ pub(crate) fn db_authority_lock_path(tag: &[u8], prefix: &str, db_path: &Path) -
 
 #[unconfined]
 #[partial]
-fn acquire_write_locks(line: &Line, beads_dir: &Path, db_path: &Path, wait_ms: u64) -> Result<(File, File), u8> {
-    let ws_path = beads_dir.join(".write.lock");
-    if let Ok(meta) = fs::symlink_metadata(&ws_path) {
-        if !meta.file_type().is_file() {
-            return Err(fail("error: cannot acquire workspace write lock\n", 7));
-        }
-    }
-    let ws_file = match OpenOptions::new().read(true).write(true).create(true).open(&ws_path) {
-        Ok(f) => f,
-        Err(e) => {
-            let msg = format!("Failed to open workspace write lock at {}: {e}", ws_path.display());
-            return Err(report_for(line, &brerror::config(msg.as_bytes())));
-        }
-    };
-    let mut waited = 0u64;
-    loop {
-        if ws_file.try_lock().is_ok() {
-            break;
-        }
-        if wait_ms <= waited {
-            return Err(fail("error: cannot acquire workspace write lock\n", 7));
-        }
-        thread::sleep(Duration::from_millis(10));
-        waited = waited.saturating_add(10);
-    }
-    let abs_db = if db_path.is_absolute() {
-        db_path.to_path_buf()
-    } else {
-        match env::current_dir() {
-            Ok(cwd) => cwd.join(db_path),
-            Err(_) => db_path.to_path_buf(),
-        }
-    };
-    let canon_db = match fs::canonicalize(&abs_db) {
-        Ok(c) => c,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let Some(parent) = abs_db.parent() else {
-                return Err(fail("error: cannot resolve database write lock path\n", 7));
-            };
-            let Some(fname) = abs_db.file_name() else {
-                return Err(fail("error: cannot resolve database write lock path\n", 7));
-            };
-            match fs::canonicalize(parent) {
-                Ok(cp) => cp.join(fname),
-                Err(pe) => {
-                    let desc = crate::doctordb::path_descriptor(db_path, "database-authority");
-                    let msg = format!("Could not canonicalize database lock authority parent for {desc}: {pe}");
-                    return Err(report_for(line, &brerror::config(msg.as_bytes())));
-                }
-            }
-        }
-        Err(_) => return Err(fail("error: cannot resolve database write lock path\n", 7)),
-    };
-    let db_lock_path = db_authority_lock_path(
-        b"beads-rust-database-write-authority-v1\0",
-        ".br-db-write-",
-        &canon_db,
-    )
-    .ok_or_else(|| fail("error: cannot resolve database write lock path\n", 7))?;
-    let db_lock = lock_regular(&db_lock_path, wait_ms)
-        .ok_or_else(|| fail("error: cannot acquire database write lock\n", 7))?;
-    Ok((ws_file, db_lock))
+fn acquire_write_locks(line: &Line, beads_dir: &Path, db_path: &Path, wait_ms: u64) -> Result<Vec<File>, u8> {
+    writers_locked(beads_dir, db_path, wait_ms)
+        .map_err(|(LockErr::Shut(err) | LockErr::Held(err) | LockErr::Other(err))| report_for(line, &err))
 }
 
 /// Why br's read-only open of the database would fail on its opener lease (`br-src/src/sync/mod.rs::open_lock_sidecar`), in br's
@@ -1264,35 +1347,16 @@ fn run_where(line: &Line, opts: &Opts) -> u8 {
         Ok(d) => d,
         Err(err) => return report_for(line, &err),
     };
-    let legacy_yaml = match read_opt_file(get_legacy_user_config_path().as_deref()) {
-        Ok(y) => y,
+    let start = match start_of(&final_dir, opts.db.as_deref(), &env_pairs) {
+        Ok(start) => start,
+        Err(err) => return report_for(line, &err),
+    };
+    let now_secs = write::now(opts.now).seconds;
+    let _locks = match startup_config_db_gate(line, opts, &final_dir, &start, now_secs) {
+        Ok((locks, _, _)) => locks,
         Err(st) => return st,
     };
-    let user_yaml = match read_opt_file(get_user_config_path().as_deref()) {
-        Ok(y) => y,
-        Err(st) => return st,
-    };
-    let project_yaml = match read_opt_file(Some(&final_dir.join("config.yaml"))) {
-        Ok(y) => y,
-        Err(st) => return st,
-    };
-    let startup = match edge_misc::build_startup_layer_ext(&legacy_yaml, &user_yaml, &project_yaml, &env_pairs) {
-        Ok(l) => l,
-        Err(_) => return report_startup_yaml_err(line, &legacy_yaml, &user_yaml, &project_yaml),
-    };
-    let (db_path, jsonl_path) = match resolve_startup_paths(line, &final_dir, opts.db.as_deref(), &startup) {
-        Ok(p) => p,
-        Err(st) => return st,
-    };
-    let no_db = opts.no_db || layer_no_db(&startup);
-    let _locks = if !no_db {
-        match acquire_write_locks(line, &final_dir, &db_path, opts.lock_timeout.unwrap_or(30000)) {
-            Ok(l) => Some(l),
-            Err(st) => return st,
-        }
-    } else {
-        None
-    };
+    let Start { layers, layer: _, db: db_path, jsonl: jsonl_path } = start;
 
     let canon_final = canonicalize_lossy(&final_dir);
     let canon_db = canonicalize_lossy(&db_path);
@@ -1303,16 +1367,11 @@ fn run_where(line: &Line, opts: &Opts) -> u8 {
         Some(canonicalize_lossy(&source_dir).as_os_str().as_bytes().to_vec())
     };
 
-    let now_secs = write::now(opts.now).seconds;
     let (db_cfg_prefix, db_first_id) = match inspect::inspect_db(&db_path, now_secs, false) {
         InspectOutcome::Missing => (None, None),
+        InspectOutcome::Unreadable if !is_sqlite_file(&db_path) => (None, None),
         InspectOutcome::Unreadable => return fail(DISC_104, 7),
-        InspectOutcome::Ok(info) => {
-            if !no_db && info.has_pending_merge {
-                // Pending merge is fine for read-only `where` unless we can't verify
-            }
-            (info.db_config_prefix, info.first_id_rowid)
-        }
+        InspectOutcome::Ok(info) => (info.db_config_prefix, info.first_id_rowid),
     };
     let jsonl = read_opt_jsonl(&jsonl_path);
     let is_json = mode == OutMode::Json || mode == OutMode::Toon || mode == OutMode::Rich;
@@ -1322,9 +1381,9 @@ fn run_where(line: &Line, opts: &Opts) -> u8 {
         &redirected_from,
         canon_db.as_os_str().as_bytes(),
         canon_jsonl.as_os_str().as_bytes(),
-        &legacy_yaml,
-        &user_yaml,
-        &project_yaml,
+        &layers.legacy,
+        &layers.user,
+        &layers.project,
         &env_pairs,
         &db_cfg_prefix,
         &db_first_id,
@@ -1394,58 +1453,32 @@ fn run_info(line: &Line, opts: &Opts) -> u8 {
     }) else {
         return report_for(line, &brerror::not_initialized());
     };
-    let legacy_yaml = match read_opt_file(get_legacy_user_config_path().as_deref()) {
-        Ok(y) => y,
-        Err(st) => return st,
+    let start = match start_of(&beads_dir, opts.db.as_deref(), &env_pairs) {
+        Ok(start) => start,
+        Err(err) => return report_for(line, &err),
     };
-    let user_yaml = match read_opt_file(get_user_config_path().as_deref()) {
-        Ok(y) => y,
-        Err(st) => return st,
-    };
-    let project_yaml = match read_opt_file(Some(&beads_dir.join("config.yaml"))) {
-        Ok(y) => y,
-        Err(st) => return st,
-    };
-    let startup = match edge_misc::build_startup_layer_ext(&legacy_yaml, &user_yaml, &project_yaml, &env_pairs) {
-        Ok(l) => l,
-        Err(_) => return report_startup_yaml_err(line, &legacy_yaml, &user_yaml, &project_yaml),
-    };
-    let (db_path, jsonl_path) = match resolve_startup_paths(line, &beads_dir, opts.db.as_deref(), &startup) {
-        Ok(p) => p,
-        Err(st) => return st,
-    };
-    let no_db = opts.no_db || layer_no_db(&startup);
-    let _locks = if !no_db {
-        match acquire_write_locks(line, &beads_dir, &db_path, opts.lock_timeout.unwrap_or(30000)) {
-            Ok(l) => {
-                if db_path.is_file() {
-                    if let Err(st) = touch_opener_lease(&db_path) {
-                        return st;
-                    }
-                }
-                Some(l)
-            }
-            Err(st) => return st,
-        }
-    } else {
-        None
-    };
-
     let now_secs = write::now(opts.now).seconds;
+    let _locks = match startup_config_db_gate(line, opts, &beads_dir, &start, now_secs) {
+        Ok((locks, _, _)) => locks,
+        Err(st) => return st,
+    };
+    let no_db = opts.no_db || layer_no_db(&start.layer);
+    let Start { layers: _, layer: startup, db: db_path, jsonl: jsonl_path } = start;
+    // Each opening takes the lease, one only to read too, and there the gate has said what is wrong with it
+    if !no_db && is_sqlite_file(&db_path) && (_locks.is_some() || opener_lease_unusable(&db_path).is_none()) {
+        if let Err(st) = touch_opener_lease(&db_path) {
+            return st;
+        }
+    }
+
+    // `br` tells two or more settings of the database in the random order of its hash map; the port in that of their rows
     let inspected = match inspect::inspect_db(&db_path, now_secs, opts.projections) {
         InspectOutcome::Missing => None,
+        InspectOutcome::Unreadable if !is_sqlite_file(&db_path) => None,
         InspectOutcome::Unreadable => return fail(DISC_104, 7),
         InspectOutcome::Ok(d) => Some(d),
     };
     let is_json = mode == OutMode::Json || mode == OutMode::Toon;
-    if is_json {
-        if let Some(ref d) = inspected {
-            if d.config.len() >= 2 {
-                // HashMap iteration order in br is random when >= 2 rows exist in DB `config` table
-                return fail(DISC_104, 7);
-            }
-        }
-    }
 
     let db_str = db_path.to_string_lossy().into_owned();
     let mut sidecars = Vec::new();
@@ -1515,8 +1548,8 @@ fn run_config_path(line: &Line, opts: &Opts) -> u8 {
         Err(st) => return st,
     };
     if let Some(ref dir) = beads_dir {
-        if let Err(st) = resolve_paths(line, dir, opts.db.as_deref()) {
-            return st;
+        if let Err(err) = metadata_names(dir) {
+            return report_for(line, &err);
         }
     }
     let user_p = get_user_config_path();
@@ -1577,19 +1610,27 @@ fn startup_probe_warning(db: &Path, jsonl: &Path) -> Option<brerror::BrError> {
     warn
 }
 
+/// The same for the database of the tracker that the program has gone to.
+#[unconfined]
+#[partial]
+pub(crate) fn recovery_refusal_here() -> Option<brerror::BrError> {
+    let db = as_said(&places_here()?.db);
+    at_start(|| startup_recovery_refusal(&db))
+}
+
 /// br's startup WAL-index recovery runs before every command that takes the write lock, `config list` and `config get` too
 /// (`main.rs`, `torn_wal_present`/`wal_index_needs_recovery`): a family file that isn't a regular file of its own refuses
 /// there, as for a write (`doctordb::check_hidden_err`), and so does a WAL with frames beside no usable SHM
-/// (`conflict::startup_engine_recovery_err`). None where DB isn't in the tracker's folder, where that check looks.
+/// (`conflict::startup_engine_recovery_err`).
 #[unconfined]
 #[partial]
 fn startup_recovery_refusal(db: &Path) -> Option<brerror::BrError> {
-    let name = db.file_name()?.to_str()?;
-    let wanted = fs::canonicalize(db.parent()?).ok()?.join(name);
-    if crate::doctordb::canonical_db_path(name) != wanted {
-        return None;
+    if let Some(err) = crate::doctordb::db_leaf_err(db, db, false) {
+        return Some(err);
     }
-    crate::doctordb::check_hidden_err(name, true).or_else(|| crate::conflict::startup_engine_recovery_err(&wanted))
+    let whole = if db.is_absolute() { db.to_path_buf() } else { env::current_dir().ok()?.join(db) };
+    let wanted = fs::canonicalize(whole.parent()?).ok()?.join(whole.file_name()?);
+    crate::doctordb::check_hidden_err(wanted.to_str()?, true).or_else(|| crate::conflict::startup_engine_recovery_err(&wanted))
 }
 
 /// The healing of an older schema at startup opens the storage under the JSONL-family write lock too (`config/mod.rs`,
@@ -1608,6 +1649,212 @@ fn healing_jsonl_lock(line: &Line, jsonl: &Path) -> Result<(), u8> {
     }
 }
 
+/// Whether errors are told as JSON.
+#[unconfined]
+#[partial]
+fn is_err_json(opts: &Opts) -> bool {
+    opts.json || matches!(detect_env_fmt(), EnvFmt::Json | EnvFmt::Toon)
+}
+
+/// What `br`'s start does for each command that takes the writers' locks: the recovery's refusals of the family's files (slice 91:
+/// br refuses `config list` beside a WAL, SHM or main file that is a FIFO or a second hard link), and the healing of an older schema
+/// (`main.rs:170-244`). Returns whether the database was made again from the file.
+#[unconfined]
+#[partial]
+fn healed(line: &Line, start: &Start, err_json: bool) -> Result<Option<bool>, u8> {
+    if let Some(err) = startup_recovery_refusal(&start.db) {
+        return Err(brerror::report(&err, err_json, false));
+    }
+    if fs::symlink_metadata(&start.db).is_err() {
+        return Ok(None);
+    }
+    match crate::doctor_writes::check_automatic_stale_heal(&start.db, &start.jsonl) {
+        crate::doctor_writes::StaleHealCheck::Refused => {
+            let db_abs = canonicalize_lossy(&start.db);
+            let jl_abs = canonicalize_lossy(&start.jsonl);
+            if let Some(err) = crate::store::diagnose_stale_schema_heal(
+                db_abs.to_string_lossy().as_ref(),
+                jl_abs.to_string_lossy().as_ref(),
+            ) {
+                return Err(brerror::report(&err, err_json, false));
+            }
+            if let Some(err) = crate::store::diagnose_stale_schema_heal(
+                start.db.to_string_lossy().as_ref(),
+                start.jsonl.to_string_lossy().as_ref(),
+            ) {
+                return Err(report_for(line, &err));
+            }
+            Err(fail("error: automatic schema upgrade refused for stale database\n", 7))
+        }
+        crate::doctor_writes::StaleHealCheck::RebuiltFromJsonl => Ok(Some(true)),
+        crate::doctor_writes::StaleHealCheck::MigratedInPlace => Ok(Some(false)),
+        crate::doctor_writes::StaleHealCheck::NotStaleOrUnreadable => Ok(None),
+    }
+}
+
+/// The start of a command that changes settings: the writers' locks, with `--no-db` too, once an older database is healed; or the
+/// refusal beside a merge that didn't end, or beside a database that can't be read.
+#[unconfined]
+#[partial]
+fn begun_change(line: &Line, opts: &Opts, dir: &Path, start: &Start) -> Result<Vec<File>, u8> {
+    let no_db = opts.no_db || layer_no_db(&start.layer);
+    if !no_db {
+        healed(line, start, is_err_json(opts))?;
+    }
+    let locks = acquire_write_locks(line, dir, &start.db, wait_of(opts, start))?;
+    // A file of something else holds no merge that didn't end (`inspect_pending_sync_merge_under_authority`)
+    if !is_sqlite_file(&start.db) {
+        return Ok(locks);
+    }
+    match inspect::inspect_db(&start.db, write::now(opts.now).seconds, false) {
+        InspectOutcome::Ok(found) if found.schema_version.as_slice() != b"19" => {
+            match std::str::from_utf8(&found.schema_version).ok().and_then(|text| text.parse::<u32>().ok()) {
+                Some(version) => Err(report_for(line, &crate::doctordb::reviewed_schema_migration_required(version))),
+                None => Err(fail(DISC_104, 7)),
+            }
+        }
+        InspectOutcome::Ok(found) if found.has_pending_merge => Err(refused_beside_merge(line, &start.db, no_db)),
+        InspectOutcome::Unreadable => Err(refused_unreadable(line, opts, start, no_db)),
+        _ => Ok(locks),
+    }
+}
+
+/// The start of `init`, `agents` and `history`, which open no storage by themselves, beside the tracker in BEADS_DIR: the writers'
+/// locks, or the status that `br` ends with. It goes on as if there were no tracker where the settings can't be read, and heals no
+/// older database.
+#[unconfined]
+#[partial]
+pub(crate) fn begun_beside(line: &Line, beads_dir: &Path) -> Result<Vec<File>, u8> {
+    let (mut no_db, mut wait) = (false, None);
+    for one in &line.given {
+        match one.opt.key {
+            Key::NoDb => no_db = true,
+            Key::LockTimeout => wait = Some(amount(one.value.as_str())),
+            _ => {}
+        }
+    }
+    let Ok(start) = start_of(beads_dir, crate::dbpath::db_arg(line).as_deref(), &env_texts()) else {
+        return Ok(Vec::new());
+    };
+    if !no_db && !layer_no_db(&start.layer) {
+        if let Some(err) = startup_recovery_refusal(&start.db) {
+            return Err(report_for(line, &err));
+        }
+    }
+    acquire_write_locks(line, beads_dir, &start.db, wait.or_else(|| wait_in(&start.layer)).unwrap_or(30000))
+}
+
+/// Whether the file at PATH begins as each SQLite database does.
+#[unconfined]
+#[partial]
+fn is_sqlite_file(path: &Path) -> bool {
+    let mut head = [0u8; 16];
+    match File::open(path) {
+        Ok(mut file) => file.read_exact(&mut head).is_ok() && head == *b"SQLite format 3\0",
+        Err(_) => false,
+    }
+}
+
+/// `br`'s refusal of a change beside a database that can't be read.
+#[unconfined]
+#[partial]
+fn refused_unreadable(line: &Line, opts: &Opts, start: &Start, no_db: bool) -> u8 {
+    let name = start.db.file_name().and_then(|name| name.to_str()).unwrap_or("");
+    let jsonl = start.jsonl.to_string_lossy();
+    match crate::doctordb::write_failure_err(name, jsonl.as_ref(), no_db, false, opts.now, None) {
+        Some(err) if crate::doctordb::canonical_db_path(name) == canonicalize_lossy(&start.db) => report_for(line, &err),
+        _ => fail(DISC_104, 7),
+    }
+}
+
+/// The error of a prefix in the settings without a letter or digit, which keeps `br` from making a database.
+#[unconfined]
+#[partial]
+fn unusable_prefix_err(layer: &ConfigLayer) -> Option<brerror::BrError> {
+    for name in [b"issue_prefix".as_slice(), b"issue-prefix", b"prefix"] {
+        if let Some(found) = layer.runtime.iter().rev().find(|it| is_same(&it.key, name)) {
+            if crate::setup::is_usable_prefix(&found.text) {
+                return None;
+            }
+            let shown = String::from_utf8_lossy(&found.text).into_owned();
+            let said = format!("issue_prefix {shown:?} contains no usable ASCII letters, digits, or separators");
+            return Some(brerror::config(said.as_bytes()));
+        }
+    }
+    None
+}
+
+/// What `config list` and `config get` choose from (`build_layers`).
+#[derive(Drop)]
+struct Stock {
+    layers: Layers,
+    jsonl: Option<Vec<u8>>,
+    /// The settings in the database; none where it can't be read.
+    in_db: Vec<Named>,
+    db: Option<PathBuf>,
+    /// Whether `br` goes on without importing and exporting by itself.
+    is_forced: bool,
+    _locks: Option<Vec<File>>,
+}
+
+/// Begins `config list` or `config get`. Its start's error is one only where the command needs all the settings.
+#[unconfined]
+#[partial]
+fn stock_of(line: &Line, opts: &Opts, dir: Option<&Path>, env_pairs: &[Named], needs_all: bool) -> Result<Stock, u8> {
+    let mut stock = Stock {
+        layers: Layers { legacy: None, user: None, project: None },
+        jsonl: None,
+        in_db: Vec::new(),
+        db: None,
+        is_forced: false,
+        _locks: None,
+    };
+    let now_secs = write::now(opts.now).seconds;
+    if let Some(dir) = dir {
+        match start_of(dir, opts.db.as_deref(), env_pairs) {
+            Ok(start) => {
+                let (locks, is_forced, was_rebuilt) = startup_config_db_gate(line, opts, dir, &start, now_secs)?;
+                stock.is_forced = is_forced;
+                stock._locks = locks;
+                if needs_all {
+                    stock.jsonl = inferable(&start.jsonl).map_err(|err| report_for(line, &err))?;
+                    if !was_rebuilt && !crate::doctor_writes::db_has_malformed_schema(&start.db) {
+                        if let InspectOutcome::Ok(found) = inspect::inspect_db(&start.db, now_secs, false) {
+                            stock.in_db = found.config;
+                        }
+                    }
+                }
+                stock.db = Some(start.db);
+            }
+            Err(err) if needs_all => return Err(report_for(line, &err)),
+            Err(_) => {}
+        }
+    }
+    if needs_all {
+        stock.layers = layers_of(dir).map_err(|err| report_for(line, &err))?;
+    }
+    Ok(stock)
+}
+
+/// The issues' file, whose first id may give the prefix. `br` reads its lines up to there, and one of them that isn't UTF-8 is an
+/// error (`first_prefix_from_jsonl`).
+#[unconfined]
+#[partial]
+fn inferable(jsonl: &Path) -> Result<Option<Vec<u8>>, brerror::BrError> {
+    let Some(text) = read_opt_jsonl(jsonl) else {
+        return Ok(None);
+    };
+    for line in text.split(|byte| *byte == 10) {
+        if std::str::from_utf8(line).is_err() {
+            return Err(brerror::io_error(b"stream did not contain valid UTF-8"));
+        }
+        if setting::first_jsonl_prefix_text(line).is_some() {
+            break;
+        }
+    }
+    Ok(Some(text))
+}
+
 /// Startup stale-schema and pending-merge gate for read-only `config list` / `config get`
 /// (`br-src/src/main.rs:170-278`, S74).
 /// Returns `(locks, forced_no_auto_sync, rebuilt_stale)`.
@@ -1615,21 +1862,21 @@ fn healing_jsonl_lock(line: &Line, jsonl: &Path) -> Result<(), u8> {
 #[partial]
 fn startup_config_db_gate(
     line: &Line,
+    opts: &Opts,
     dir: &Path,
-    startup_db: &Path,
-    startup_jsonl: &Path,
-    no_db: bool,
-    lock_timeout: u64,
+    start: &Start,
     now_secs: u64,
-    err_json: bool,
-) -> Result<(Option<(File, File)>, bool, bool), u8> {
-    if no_db {
+) -> Result<(Option<Vec<File>>, bool, bool), u8> {
+    if opts.no_db || layer_no_db(&start.layer) {
         return Ok((None, false, false));
     }
-    // 0. The startup recovery's refusals of the family's files (slice 91: br refuses `config list` beside a WAL, SHM or main
-    // file that is a FIFO or a second hard link, and the port answered)
-    if let Some(err) = startup_recovery_refusal(startup_db) {
-        return Err(crate::brerror::report(&err, err_json, false));
+    let (startup_db, startup_jsonl) = (start.db.as_path(), start.jsonl.as_path());
+    let (lock_timeout, err_json) = (wait_of(opts, start), is_err_json(opts));
+    // 1. The recovery's refusals, and the healing of an older schema
+    if let Some(was_rebuilt) = healed(line, start, err_json)? {
+        let locks = acquire_write_locks(line, dir, startup_db, lock_timeout)?;
+        healing_jsonl_lock(line, startup_jsonl)?;
+        return Ok((Some(locks), false, was_rebuilt));
     }
     if fs::symlink_metadata(startup_db).is_err() {
         // br's probe takes the opener lease where no database is there too (add_setup_lock_openers_link: after its refused write
@@ -1640,37 +1887,6 @@ fn startup_config_db_gate(
         }
         let locks = acquire_write_locks(line, dir, startup_db, lock_timeout)?;
         return Ok((Some(locks), false, false));
-    }
-    // 1. Stale-schema automatic heal preflight (`main.rs:170-244`).
-    match crate::doctor_writes::check_automatic_stale_heal(startup_db, startup_jsonl) {
-        crate::doctor_writes::StaleHealCheck::Refused => {
-            let db_abs = fs::canonicalize(startup_db).unwrap_or_else(|_| startup_db.to_path_buf());
-            let jl_abs = fs::canonicalize(startup_jsonl).unwrap_or_else(|_| startup_jsonl.to_path_buf());
-            if let Some(err) = crate::store::diagnose_stale_schema_heal(
-                db_abs.to_string_lossy().as_ref(),
-                jl_abs.to_string_lossy().as_ref(),
-            ) {
-                return Err(crate::brerror::report(&err, err_json, false));
-            }
-            if let Some(err) = crate::store::diagnose_stale_schema_heal(
-                startup_db.to_string_lossy().as_ref(),
-                startup_jsonl.to_string_lossy().as_ref(),
-            ) {
-                return Err(report_for(line, &err));
-            }
-            return Err(fail("error: automatic schema upgrade refused for stale database\n", 7));
-        }
-        crate::doctor_writes::StaleHealCheck::RebuiltFromJsonl => {
-            let locks = acquire_write_locks(line, dir, startup_db, lock_timeout)?;
-            healing_jsonl_lock(line, startup_jsonl)?;
-            return Ok((Some(locks), false, true));
-        }
-        crate::doctor_writes::StaleHealCheck::MigratedInPlace => {
-            let locks = acquire_write_locks(line, dir, startup_db, lock_timeout)?;
-            healing_jsonl_lock(line, startup_jsonl)?;
-            return Ok((Some(locks), false, false));
-        }
-        crate::doctor_writes::StaleHealCheck::NotStaleOrUnreadable => {}
     }
     // 2. Pending sync-merge / newer-schema / unreadable startup probe (`main.rs:246-278`).
     // Any pending merge, non-current schema (e.g. v20 or malformed v0), or unreadable DB puts
@@ -1736,189 +1952,99 @@ fn run_config_list(line: &Line, opts: &Opts) -> u8 {
         Ok(d) => d,
         Err(st) => return st,
     };
-    let legacy_yaml = match read_opt_file(get_legacy_user_config_path().as_deref()) {
-        Ok(y) => y.map(|b| crate::dbmade::normalize_block_scalars_yaml(&b).unwrap_or(b)),
+    let is_one = opts.project_only || opts.user_only;
+    let stock = match stock_of(line, opts, beads_dir.as_deref(), &env_pairs, !is_one) {
+        Ok(stock) => stock,
         Err(st) => return st,
     };
-    let user_yaml = match read_opt_file(get_user_config_path().as_deref()) {
-        Ok(y) => y.map(|b| crate::dbmade::normalize_block_scalars_yaml(&b).unwrap_or(b)),
-        Err(st) => return st,
-    };
-    let project_yaml = match beads_dir.as_ref() {
-        Some(dir) => match read_opt_file(Some(&dir.join("config.yaml"))) {
-            Ok(y) => y.map(|b| crate::dbmade::normalize_block_scalars_yaml(&b).unwrap_or(b)),
-            Err(st) => return st,
-        },
-        None => None,
-    };
-
-    // Startup stale-schema + pending-merge + lock check if workspace exists
-    let now_secs = write::now(opts.now).seconds;
-    let mut resolved_ws_paths: Option<(PathBuf, PathBuf)> = None;
-    let mut forced_no_auto_sync = false;
-    let mut rebuilt_stale = false;
-    let err_json = opts.json || matches!(detect_env_fmt(), EnvFmt::Json | EnvFmt::Toon);
-    let _locks = if let Some(ref dir) = beads_dir {
-        let startup = match edge_misc::build_startup_layer_ext(&legacy_yaml, &user_yaml, &project_yaml, &env_pairs) {
-            Ok(l) => l,
-            Err(_) => return report_startup_yaml_err(line, &legacy_yaml, &user_yaml, &project_yaml),
-        };
-        let (startup_db, startup_jsonl) = match resolve_startup_paths(line, dir, opts.db.as_deref(), &startup) {
-            Ok(p) => p,
-            Err(st) => return st,
-        };
-        let no_db = opts.no_db || layer_no_db(&startup);
-        let (locks, forced, rebuilt) = match startup_config_db_gate(
-            line,
-            dir,
-            &startup_db,
-            &startup_jsonl,
-            no_db,
-            opts.lock_timeout.unwrap_or(30000),
-            now_secs,
-            err_json,
-        ) {
-            Ok(res) => res,
-            Err(st) => return st,
-        };
-        forced_no_auto_sync = forced;
-        rebuilt_stale = rebuilt;
-        resolved_ws_paths = Some((startup_db, startup_jsonl));
-        locks
-    } else {
-        None
-    };
-
-    if mode == OutMode::Rich {
-        let tty = crate::panels::tty_info(opts.no_color);
-        let rich = if opts.project_only {
-            if beads_dir.is_none() {
-                beads_rattle::panels::config_list_rich(tty.color_on, tty.width, b"Project Configuration", &[], &[])
-            } else {
-                let layer = match project_yaml.as_deref() {
-                    Some(bytes) => match setting::layer_from_yaml(bytes) {
-                        Ok(l) => l,
-                        Err(_) => return fail(DISC_104, 7),
-                    },
-                    None => ConfigLayer { runtime: Vec::new(), startup: Vec::new() },
-                };
-                let rows = crate::panels::config_rows_fixed(&layer, b".beads/config");
-                beads_rattle::panels::config_list_rich(tty.color_on, tty.width, b"Project Configuration", &rows, &[])
-            }
-        } else if opts.user_only {
-            let layer = match user_yaml.as_deref() {
-                Some(bytes) => match setting::layer_from_yaml(bytes) {
-                    Ok(l) => l,
-                    Err(_) => return fail(DISC_104, 7),
-                },
-                None => ConfigLayer { runtime: Vec::new(), startup: Vec::new() },
+    let is_json = mode == OutMode::Json;
+    let tty = crate::panels::tty_info(opts.no_color);
+    if is_one {
+        if opts.project_only && beads_dir.is_none() {
+            return match mode {
+                OutMode::Quiet => 0,
+                OutMode::Rich => write_stdout(&beads_rattle::panels::config_list_rich(
+                    tty.color_on,
+                    tty.width,
+                    b"Project Configuration",
+                    &[],
+                    &[],
+                )),
+                _ => write_stdout(&setting::config_list_no_project(is_json)),
             };
-            let rows = crate::panels::config_rows_fixed(&layer, b"user config");
-            beads_rattle::panels::config_list_rich(tty.color_on, tty.width, b"User Configuration", &rows, &[])
+        }
+        // Only the file asked for is read, so that a fault in the other says nothing
+        let (name, title, source, place): (&[u8], &[u8], &[u8], Option<PathBuf>) = if opts.project_only {
+            (b"Project", b"Project Configuration", b".beads/config", beads_dir.map(|dir| dir.join("config.yaml")))
         } else {
-            let (jsonl, db_pairs) = if let Some((ref db_p, ref jsonl_p)) = resolved_ws_paths {
-                let now_secs = write::now(opts.now).seconds;
-                let db_cfg = match inspect::inspect_db(db_p, now_secs, false) {
-                    InspectOutcome::Missing => Vec::new(),
-                    InspectOutcome::Unreadable => return fail(DISC_104, 7),
-                    InspectOutcome::Ok(d) => d.config,
-                };
-                (read_opt_jsonl(jsonl_p), db_cfg)
-            } else {
-                (None, Vec::new())
-            };
-            let c_pairs = cli_pairs(opts);
-            let env_user = env::var("USER").ok().map(|s| s.into_bytes());
-            let layer = match setting::build_merged_layers(
-                &jsonl,
-                &db_pairs,
-                &legacy_yaml,
-                &user_yaml,
-                &project_yaml,
-                &env_pairs,
-                &c_pairs,
-            ) {
-                Ok(l) => l,
-                Err(_) => return fail(DISC_104, 7),
-            };
-            let plain = match setting::config_list_merged_run(
-                false,
-                &jsonl,
-                &db_pairs,
-                &legacy_yaml,
-                &user_yaml,
-                &project_yaml,
-                &env_pairs,
-                &c_pairs,
-                &env_user,
-            ) {
-                Ok(b) => b,
-                Err(_) => return fail(DISC_104, 7),
-            };
-            let rows = crate::panels::config_rows_merged(
-                &layer,
-                &jsonl,
-                &db_pairs,
-                &legacy_yaml,
-                &user_yaml,
-                &project_yaml,
-                &env_pairs,
-                &c_pairs,
-            );
-            let computed = crate::panels::extract_computed_from_config_text(&plain);
-            beads_rattle::panels::config_list_rich(tty.color_on, tty.width, b"Configuration", &rows, &computed)
+            (b"User", b"User Configuration", b"user config", get_user_config_path())
         };
-        return write_stdout(&rich);
+        let yaml = match settings_at(place) {
+            Ok(yaml) => yaml,
+            Err(err) => return report_for(line, &err),
+        };
+        if mode == OutMode::Rich {
+            let Ok(layer) = edge_misc::build_startup_layer_ext(&None, &None, &yaml, &[]) else {
+                return fail(DISC_104, 7);
+            };
+            let rows = crate::panels::config_rows_fixed(&layer, source);
+            return write_stdout(&beads_rattle::panels::config_list_rich(tty.color_on, tty.width, title, &rows, &[]));
+        }
+        return match edge_misc::config_list_single_run_ext(is_json, name, &yaml) {
+            Ok(_) if mode == OutMode::Quiet => 0,
+            Ok(out) => write_stdout(&out),
+            Err(_) => fail(DISC_104, 7),
+        };
     }
 
-    let is_json = mode == OutMode::Json;
-    let out = if opts.project_only {
-        if beads_dir.is_none() {
-            setting::config_list_no_project(is_json)
-        } else {
-            match edge_misc::config_list_single_run_ext(is_json, b"Project", &project_yaml) {
-                Ok(b) => b,
-                Err(_) => return fail(DISC_104, 7),
-            }
-        }
-    } else if opts.user_only {
-        match edge_misc::config_list_single_run_ext(is_json, b"User", &user_yaml) {
-            Ok(b) => b,
-            Err(_) => return fail(DISC_104, 7),
-        }
-    } else {
-        let (jsonl, db_pairs) = if let Some((ref db_p, ref jsonl_p)) = resolved_ws_paths {
-            let db_cfg = if rebuilt_stale || crate::doctor_writes::db_has_malformed_schema(db_p) {
-                Vec::new()
-            } else {
-                match inspect::inspect_db(db_p, now_secs, false) {
-                    InspectOutcome::Missing | InspectOutcome::Unreadable => Vec::new(),
-                    InspectOutcome::Ok(d) => d.config,
-                }
-            };
-            (read_opt_jsonl(jsonl_p), db_cfg)
-        } else {
-            (None, Vec::new())
-        };
-        let c_pairs = cli_pairs_with_sync(opts, forced_no_auto_sync);
-        let env_user = env::var("USER").ok().map(|s| s.into_bytes());
-        match edge_misc::config_list_merged_run_ext(
-            is_json,
-            &jsonl,
-            &db_pairs,
-            &legacy_yaml,
-            &user_yaml,
-            &project_yaml,
-            &env_pairs,
-            &c_pairs,
-            &env_user,
-        ) {
-            Ok(b) => b,
-            Err(_) => return fail(DISC_104, 7),
-        }
+    let c_pairs = cli_pairs_with_sync(opts, stock.is_forced);
+    let env_user = env::var("USER").ok().map(|s| s.into_bytes());
+    let Ok(out) = edge_misc::config_list_merged_run_ext(
+        is_json,
+        &stock.jsonl,
+        &stock.in_db,
+        &stock.layers.legacy,
+        &stock.layers.user,
+        &stock.layers.project,
+        &env_pairs,
+        &c_pairs,
+        &env_user,
+    ) else {
+        return fail(DISC_104, 7);
     };
     if mode == OutMode::Quiet {
         return 0;
+    }
+    if mode == OutMode::Rich {
+        let Ok(layer) = edge_misc::build_merged_layers_ext(
+            &stock.jsonl,
+            &stock.in_db,
+            &stock.layers.legacy,
+            &stock.layers.user,
+            &stock.layers.project,
+            &env_pairs,
+            &c_pairs,
+        ) else {
+            return fail(DISC_104, 7);
+        };
+        let rows = crate::panels::config_rows_merged(
+            &layer,
+            &stock.jsonl,
+            &stock.in_db,
+            &stock.layers.legacy,
+            &stock.layers.user,
+            &stock.layers.project,
+            &env_pairs,
+            &c_pairs,
+        );
+        let computed = crate::panels::extract_computed_from_config_text(&out);
+        return write_stdout(&beads_rattle::panels::config_list_rich(
+            tty.color_on,
+            tty.width,
+            b"Configuration",
+            &rows,
+            &computed,
+        ));
     }
     write_stdout(&out)
 }
@@ -1935,83 +2061,22 @@ fn run_config_get(line: &Line, opts: &Opts, raw_key: &str) -> u8 {
         Ok(d) => d,
         Err(st) => return st,
     };
-    let legacy_yaml = match read_opt_file(get_legacy_user_config_path().as_deref()) {
-        Ok(y) => y.map(|b| crate::dbmade::normalize_block_scalars_yaml(&b).unwrap_or(b)),
+    let stock = match stock_of(line, opts, beads_dir.as_deref(), &env_pairs, true) {
+        Ok(stock) => stock,
         Err(st) => return st,
     };
-    let user_yaml = match read_opt_file(get_user_config_path().as_deref()) {
-        Ok(y) => y.map(|b| crate::dbmade::normalize_block_scalars_yaml(&b).unwrap_or(b)),
-        Err(st) => return st,
-    };
-    let project_yaml = match beads_dir.as_ref() {
-        Some(dir) => match read_opt_file(Some(&dir.join("config.yaml"))) {
-            Ok(y) => y.map(|b| crate::dbmade::normalize_block_scalars_yaml(&b).unwrap_or(b)),
-            Err(st) => return st,
-        },
-        None => None,
-    };
-
-    let now_secs = write::now(opts.now).seconds;
-    let mut resolved_ws_paths: Option<(PathBuf, PathBuf)> = None;
-    let mut forced_no_auto_sync = false;
-    let mut rebuilt_stale = false;
-    let err_json = opts.json || matches!(detect_env_fmt(), EnvFmt::Json | EnvFmt::Toon);
-    let _locks = if let Some(ref dir) = beads_dir {
-        let startup = match edge_misc::build_startup_layer_ext(&legacy_yaml, &user_yaml, &project_yaml, &env_pairs) {
-            Ok(l) => l,
-            Err(_) => return report_startup_yaml_err(line, &legacy_yaml, &user_yaml, &project_yaml),
-        };
-        let (startup_db, startup_jsonl) = match resolve_startup_paths(line, dir, opts.db.as_deref(), &startup) {
-            Ok(p) => p,
-            Err(st) => return st,
-        };
-        let no_db = opts.no_db || layer_no_db(&startup);
-        let (locks, forced, rebuilt) = match startup_config_db_gate(
-            line,
-            dir,
-            &startup_db,
-            &startup_jsonl,
-            no_db,
-            opts.lock_timeout.unwrap_or(30000),
-            now_secs,
-            err_json,
-        ) {
-            Ok(res) => res,
-            Err(st) => return st,
-        };
-        forced_no_auto_sync = forced;
-        rebuilt_stale = rebuilt;
-        resolved_ws_paths = Some((startup_db, startup_jsonl));
-        locks
-    } else {
-        None
-    };
-
-    let (jsonl, db_pairs, eff_db, db_exists) = if let Some((ref db_p, ref jsonl_p)) = resolved_ws_paths {
-        let db_cfg = if rebuilt_stale || crate::doctor_writes::db_has_malformed_schema(db_p) {
-            Vec::new()
-        } else {
-            match inspect::inspect_db(db_p, now_secs, false) {
-                InspectOutcome::Missing | InspectOutcome::Unreadable => Vec::new(),
-                InspectOutcome::Ok(d) => d.config,
-            }
-        };
-        let exists = db_p.exists();
-        let eff = Some(db_p.as_os_str().as_bytes().to_vec());
-        (read_opt_jsonl(jsonl_p), db_cfg, eff, exists)
-    } else {
-        (None, Vec::new(), None, false)
-    };
-    let c_pairs = cli_pairs_with_sync(opts, forced_no_auto_sync);
+    let eff_db = stock.db.as_ref().map(|db| db.as_os_str().as_bytes().to_vec());
+    let db_exists = stock.db.as_ref().is_some_and(|db| db.exists());
+    let c_pairs = cli_pairs_with_sync(opts, stock.is_forced);
     let is_json = mode == OutMode::Json || mode == OutMode::Rich;
     let out = match edge_misc::config_get_run_ext(
         is_json,
         raw_key.as_bytes(),
-        &jsonl,
-        &db_pairs,
-        &legacy_yaml,
-        &user_yaml,
-        &project_yaml,
+        &stock.jsonl,
+        &stock.in_db,
+        &stock.layers.legacy,
+        &stock.layers.user,
+        &stock.layers.project,
         &env_pairs,
         &c_pairs,
         &eff_db,
@@ -2028,14 +2093,17 @@ fn run_config_get(line: &Line, opts: &Opts, raw_key: &str) -> u8 {
     }
     if mode == OutMode::Rich {
         let tty = crate::panels::tty_info(opts.no_color);
-        let val = crate::panels::json_str_opt(&out, b"value").unwrap_or_default();
+        let Some(val) = crate::panels::json_str_opt(&out, b"value") else {
+            let msg = format!("Config key not found: {raw_key}");
+            return report_for(line, &brerror::config(msg.as_bytes()));
+        };
         let src = crate::panels::resolve_config_source(
             raw_key.as_bytes(),
-            &jsonl,
-            &db_pairs,
-            &legacy_yaml,
-            &user_yaml,
-            &project_yaml,
+            &stock.jsonl,
+            &stock.in_db,
+            &stock.layers.legacy,
+            &stock.layers.user,
+            &stock.layers.project,
             &env_pairs,
             &c_pairs,
         );
@@ -2045,15 +2113,149 @@ fn run_config_get(line: &Line, opts: &Opts, raw_key: &str) -> u8 {
     write_stdout(&out)
 }
 
+/// The settings file at PATH, to be changed; an empty map where it has nothing or isn't there (`load_mutable_yaml_config`).
 #[unconfined]
 #[partial]
-fn old_yaml_config_val(existing: &[u8], key: &str) -> Option<Vec<u8>> {
-    if existing.is_empty() {
-        return None;
+fn changeable(line: &Line, path: &Path) -> Result<Value, u8> {
+    if validate_edit_target(line, path)?.is_none() {
+        return Ok(Value::Map(Vec::new()));
     }
+    let text = match crate::setup::text_at(path) {
+        Ok(text) => text,
+        Err(err) => return Err(report_for(line, &err)),
+    };
+    match yaml::read(text.as_bytes()) {
+        Ok(Value::Null) => Ok(Value::Map(Vec::new())),
+        Ok(value) => Ok(value),
+        Err(said) => {
+            let msg = format!("Failed to parse YAML config {}: {said}", path.display());
+            Err(report_for(line, &brerror::config(msg.as_bytes())))
+        }
+    }
+}
+
+/// Where ENTRIES have the text NAME as a key.
+#[unconfined]
+#[partial]
+fn place_of(entries: &[(Value, Value)], name: &[u8]) -> Option<usize> {
+    entries.iter().position(|(key, _)| matches!(key, Value::Text(text) if text.as_slice() == name))
+}
+
+/// Takes the entry at AT out and puts the last one in its place (`Mapping::remove`).
+#[unconfined]
+#[partial]
+fn take_out(entries: &mut Vec<(Value, Value)>, at: usize) {
+    if let Some(last) = entries.pop() {
+        if let Some(slot) = entries.get_mut(at) {
+            *slot = last;
+        }
+    }
+}
+
+/// Sets KEY to NEW (`set_yaml_config_value`).
+#[unconfined]
+#[partial]
+fn set_setting(config: &mut Value, key: &str, new: Value) {
     let canon = setting::canonical_key(key.as_bytes());
     if beads_rattle::text::starts(b"external_projects.", &canon) {
-        let Ok(layer) = edge_misc::build_startup_layer_ext(&None, &None, &Some(existing.to_vec()), &[]) else {
+        drop_project(config, b"", &canon);
+        // One key with all its dots, since a project's name may have some
+        set_in(config, &[canon.as_slice()], new);
+        return;
+    }
+    let parts: Vec<&[u8]> = key.split('.').map(|part| part.as_bytes()).collect();
+    set_in(config, &parts, new);
+}
+
+/// `set_yaml_value`: what isn't a map on the way there becomes one.
+#[unconfined]
+#[partial]
+fn set_in(config: &mut Value, parts: &[&[u8]], new: Value) {
+    let [part, rest @ ..] = parts else {
+        return;
+    };
+    if !matches!(config, Value::Map(_)) {
+        *config = Value::Map(Vec::new());
+    }
+    let Value::Map(entries) = config else {
+        return;
+    };
+    let at = match place_of(entries, part) {
+        Some(at) => at,
+        None => {
+            entries.push((Value::Text(part.to_vec()), Value::Map(Vec::new())));
+            entries.len().saturating_sub(1)
+        }
+    };
+    if let Some((_, item)) = entries.get_mut(at) {
+        if rest.is_empty() {
+            *item = new;
+        } else {
+            set_in(item, rest, new);
+        }
+    }
+}
+
+/// Drops the key that PARTS lead to, under each of its names, and says whether there was one (`delete_nested`).
+#[unconfined]
+#[partial]
+fn drop_setting(config: &mut Value, parts: &[&str]) -> bool {
+    let ([part, rest @ ..], Value::Map(entries)) = (parts, config) else {
+        return false;
+    };
+    let mut had = false;
+    for name in key_names(part).iter() {
+        let Some(at) = place_of(entries, name) else {
+            continue;
+        };
+        if rest.is_empty() {
+            take_out(entries, at);
+            had = true;
+        } else if let Some((_, item)) = entries.get_mut(at) {
+            had = drop_setting(item, rest) || had;
+        }
+    }
+    had
+}
+
+/// Drops each key whose whole path is the external project WANTED (`delete_external_project_from_yaml`).
+#[unconfined]
+#[partial]
+fn drop_project(config: &mut Value, prefix: &[u8], wanted: &[u8]) -> bool {
+    let Value::Map(entries) = config else {
+        return false;
+    };
+    let keys: Vec<Value> = entries.iter().map(|(key, _)| key.clone()).collect();
+    let mut had = false;
+    for key in keys.iter() {
+        let Some(part) = key.name() else {
+            continue;
+        };
+        let path = if prefix.is_empty() { part.to_vec() } else { [prefix, b".".as_slice(), part].concat() };
+        let Some(at) = entries.iter().position(|(other, _)| yaml::is_same_value(other, key)) else {
+            continue;
+        };
+        let Some((_, item)) = entries.get_mut(at) else {
+            continue;
+        };
+        if matches!(item, Value::Map(_)) {
+            had = drop_project(item, &path, wanted) || had;
+        } else if is_same(&setting::canonical_key(&path), wanted) {
+            take_out(entries, at);
+            had = true;
+        }
+    }
+    had
+}
+
+/// What KEY is set to in CONFIG, for the panel (`get_yaml_value`).
+#[unconfined]
+#[partial]
+fn old_setting(config: &Value, key: &str) -> Option<Vec<u8>> {
+    let canon = setting::canonical_key(key.as_bytes());
+    if beads_rattle::text::starts(b"external_projects.", &canon) {
+        let flat = crate::setup::flat_of(config);
+        let Ok(layer) = edge_misc::build_startup_layer_ext(&None, &None, &Some(flat), &[]) else {
             return None;
         };
         let mut found: Option<Vec<u8>> = None;
@@ -2069,27 +2271,17 @@ fn old_yaml_config_val(existing: &[u8], key: &str) -> Option<Vec<u8>> {
         }
         return found;
     }
-    let doc = crate::setup::parse_yaml_doc(existing)?;
-    let mut cur = &doc;
+    let mut found = config;
     for part in key.split('.') {
-        let crate::setup::YamlVal::Map(entries) = cur else {
+        let Value::Map(entries) = found else {
             return None;
         };
-        let mut next: Option<&crate::setup::YamlVal> = None;
-        for (k, v) in entries.iter() {
-            if k.as_slice() == part.as_bytes() {
-                next = Some(v);
-                break;
-            }
-        }
-        cur = next?;
+        let (_, item) = entries.get(place_of(entries, part.as_bytes())?)?;
+        found = item;
     }
-    match cur {
-        crate::setup::YamlVal::Null => Some(b"null".to_vec()),
-        crate::setup::YamlVal::Bool(true) => Some(b"true".to_vec()),
-        crate::setup::YamlVal::Bool(false) => Some(b"false".to_vec()),
-        crate::setup::YamlVal::Scalar(s) => Some(s.clone()),
-        _ => None,
+    match found {
+        Value::Text(text) => Some(text.clone()),
+        _ => yaml::text_of(found).ok().map(|text| beads_rattle::tasks::trimmed(&text)),
     }
 }
 
@@ -2101,51 +2293,18 @@ fn run_config_set(line: &Line, opts: &Opts, words: &[String]) -> u8 {
         Ok(p) => p,
         Err(st) => return st,
     };
-    let beads_dir = match discover_beads_dir(line, opts.db.as_deref(), true) {
-        Ok(d) => d,
-        Err(st) => return st,
-    };
-
-    // `main.rs` takes write locks BEFORE argument errors whenever a workspace exists (even with `--no-db`!)
-    let _locks = if let Some(ref dir) = beads_dir {
-        let legacy_yaml = match read_opt_file(get_legacy_user_config_path().as_deref()) {
-            Ok(y) => y,
-            Err(st) => return st,
-        };
-        let user_yaml = match read_opt_file(get_user_config_path().as_deref()) {
-            Ok(y) => y,
-            Err(st) => return st,
-        };
-        let project_yaml = match read_opt_file(Some(&dir.join("config.yaml"))) {
-            Ok(y) => y,
-            Err(st) => return st,
-        };
-        let startup = match edge_misc::build_startup_layer_ext(&legacy_yaml, &user_yaml, &project_yaml, &env_pairs) {
-            Ok(l) => l,
-            Err(_) => return report_startup_yaml_err(line, &legacy_yaml, &user_yaml, &project_yaml),
-        };
-        let (startup_db, _) = match resolve_startup_paths(line, dir, opts.db.as_deref(), &startup) {
-            Ok(p) => p,
-            Err(st) => return st,
-        };
-        match acquire_write_locks(line, dir, &startup_db, opts.lock_timeout.unwrap_or(30000)) {
-            Ok(l) => {
-                // Pending merge gate
-                let now_secs = write::now(opts.now).seconds;
-                match inspect::inspect_db(&startup_db, now_secs, false) {
-                    InspectOutcome::Ok(d) if d.has_pending_merge => {
-                        return refused_beside_merge(line, &startup_db);
-                    }
-                    InspectOutcome::Unreadable => return fail(DISC_104, 7),
-                    _ => {}
-                }
-                Some(l)
+    // The start takes the writers' locks, with `--no-db` too, before the command looks at its words. An error of the start isn't told
+    // here: the command goes on without the locks, and comes upon it again if it needs the folder or file that it is about
+    let beads_dir = tracker_folder(opts.db.as_deref(), true);
+    let mut _locks: Option<Vec<File>> = None;
+    if let Ok(Some(dir)) = &beads_dir {
+        if let Ok(start) = start_of(dir, opts.db.as_deref(), &env_pairs) {
+            match begun_change(line, opts, dir, &start) {
+                Ok(locks) => _locks = Some(locks),
+                Err(st) => return st,
             }
-            Err(st) => return st,
         }
-    } else {
-        None
-    };
+    }
 
     let (key, val): (&str, &str) = match words {
         [one] => match one.split_once('=') {
@@ -2170,44 +2329,38 @@ fn run_config_set(line: &Line, opts: &Opts, words: &[String]) -> u8 {
         return report_for(line, &brerror::config(msg.as_bytes()));
     }
 
+    // `br` says this before it looks at the file
+    let warning = setting::unknown_key_warning(key.as_bytes());
+    if let Some(warning) = &warning {
+        let _ = io::stderr().write_all(&[b"warning: ".as_slice(), warning, b"\n"].concat());
+    }
+
     let (target_path, is_project) = match &beads_dir {
-        Some(dir) => (dir.join("config.yaml"), true),
-        None => match get_user_config_path() {
+        Err(err) => return report_for(line, err),
+        Ok(Some(dir)) => (dir.join("config.yaml"), true),
+        Ok(None) => match get_user_config_path() {
             Some(p) => (p, false),
-            None => return fail("error: HOME environment variable not set\n", 7),
+            None => return report_for(line, &brerror::config(b"HOME environment variable not set")),
         },
     };
-    if let Err(st) = validate_edit_target(line, &target_path) {
-        return st;
-    }
-    let existing = match fs::read(&target_path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(_) => return fail("error: cannot read config file\n", 7),
-    };
-    let is_json = mode == OutMode::Json;
-    let SetResult { out, file } = match edge_misc::config_set_ext(
-        is_json,
-        is_project,
-        key.as_bytes(),
-        val.as_bytes(),
-        target_path.as_os_str().as_bytes(),
-        &existing,
-    ) {
-        Ok(r) => r,
-        Err(_) => {
-            if let Some(yerr) = crate::jsonlerr::diagnose_yaml_syntax_err(&existing) {
-                let msg = format!("Failed to parse YAML config {}: {yerr}", target_path.display());
-                return report_for(line, &brerror::config(msg.as_bytes()));
-            }
-            return fail(DISC_104, 7);
+    if let Some(parent) = target_path.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            return report_for(line, &brerror::io_error(err.to_string().as_bytes()));
         }
-    };
-    if let Some(warn) = setting::unknown_key_warning(key.as_bytes()) {
-        let _ = io::stderr().write_all(b"warning: ");
-        let _ = io::stderr().write_all(&warn);
-        let _ = io::stderr().write_all(b"\n");
     }
+    let mut config = match changeable(line, &target_path) {
+        Ok(config) => config,
+        Err(st) => return st,
+    };
+    let old_val = old_setting(&config, key);
+    let is_json = mode == OutMode::Json;
+    let shown_path = target_path.as_os_str().as_bytes();
+    set_setting(&mut config, key, yaml::setting_of(val.as_bytes()));
+    let file = match yaml::text_of(&config) {
+        Ok(file) => file,
+        Err(said) => return report_for(line, &brerror::yaml_error(said.as_bytes())),
+    };
+    let out = setting::config_set_answer(is_json, is_project, key.as_bytes(), val.as_bytes(), shown_path, &warning);
     if let Err(st) = write_config_atomically(line, &target_path, &file) {
         return st;
     }
@@ -2216,7 +2369,6 @@ fn run_config_set(line: &Line, opts: &Opts, words: &[String]) -> u8 {
     }
     if mode == OutMode::Rich {
         let tty = crate::panels::tty_info(opts.no_color);
-        let old_val = old_yaml_config_val(&existing, key);
         let rich = beads_rattle::panels::config_set_rich(
             tty.color_on,
             tty.width,
@@ -2233,26 +2385,25 @@ fn run_config_set(line: &Line, opts: &Opts, words: &[String]) -> u8 {
 
 #[unconfined]
 #[partial]
-fn prepare_yaml_del(line: &Line, path: &Path, key: &[u8]) -> Result<Option<(PathBuf, Vec<u8>)>, u8> {
-    if fs::symlink_metadata(path).is_err() {
+fn prepare_yaml_del(line: &Line, path: &Path, key: &str) -> Result<Option<(PathBuf, Vec<u8>)>, u8> {
+    if !path.exists() {
         return Ok(None);
     }
-    validate_edit_target(line, path)?;
-    let existing = match fs::read(path) {
-        Ok(b) => b,
-        Err(_) => return Err(fail("error: cannot read config file\n", 7)),
+    let mut config = changeable(line, path)?;
+    let canon = setting::canonical_key(key.as_bytes());
+    let had = if beads_rattle::text::starts(b"external_projects.", &canon) {
+        drop_project(&mut config, b"", &canon)
+    } else {
+        let parts: Vec<&str> = key.split('.').collect();
+        drop_setting(&mut config, &parts)
     };
-    let DeleteResult { changed, file } = match edge_misc::config_delete_file_ext(key, &existing) {
-        Ok(r) => r,
-        Err(_) => {
-            if let Some(yerr) = crate::jsonlerr::diagnose_yaml_syntax_err(&existing) {
-                let msg = format!("Failed to parse YAML config {}: {yerr}", path.display());
-                return Err(report_for(line, &brerror::config(msg.as_bytes())));
-            }
-            return Err(fail(DISC_104, 7));
-        }
-    };
-    if changed { Ok(Some((path.to_path_buf(), file))) } else { Ok(None) }
+    if !had {
+        return Ok(None);
+    }
+    match yaml::text_of(&config) {
+        Ok(file) => Ok(Some((path.to_path_buf(), file))),
+        Err(said) => Err(report_for(line, &brerror::yaml_error(said.as_bytes()))),
+    }
 }
 
 /// The names under which `br` looks for KEY in the database (`config_key_aliases`).
@@ -2302,12 +2453,84 @@ fn delete_in_db(path: &Path, key: &str, wait_ms: u64) -> Option<bool> {
     Some(had)
 }
 
+/// Deletes KEY from the settings in the database, which is made from the file first where there is none, as for each other command
+/// that opens the store. Says whether it had the key.
+#[unconfined]
+#[partial]
+fn deleted_in_store(line: &Line, opts: &Opts, dir: &Path, start: &Start, key: &str) -> Result<bool, u8> {
+    let wait_ms = wait_of(opts, start);
+    match inspect::inspect_db(&start.db, write::now(opts.now).seconds, false) {
+        InspectOutcome::Ok(found) => {
+            let names = key_names(key);
+            if !found.config.iter().any(|it| names.iter().any(|name| is_same(name, &it.key))) {
+                return Ok(false);
+            }
+            delete_in_db(&start.db, key, wait_ms).ok_or_else(|| fail(DISC_104, 7))
+        }
+        // An empty file gets the tables, and nothing from the issues' file
+        InspectOutcome::Unreadable if fs::metadata(&start.db).is_ok_and(|meta| meta.is_file() && meta.len() == 0) => {
+            made_without(opts, dir, start, None, key)
+        }
+        InspectOutcome::Unreadable => Err(refused_unreadable(line, opts, start, false)),
+        InspectOutcome::Missing => {
+            let mut _file_lock: Option<File> = None;
+            if start.jsonl.is_file() {
+                if let Some(place) =
+                    db_authority_lock_path(b"beads-rust-jsonl-write-authority-v1\0", ".br-jsonl-write-", &start.jsonl)
+                {
+                    _file_lock = lock_regular(&place, wait_ms);
+                }
+            }
+            let file = importable(line, dir, start, false)?;
+            made_without(opts, dir, start, file, key)
+        }
+    }
+}
+
+/// The issues' file of a store that has to be made from it, in memory if IN_MEMORY; none where there is no file. An error of it is
+/// told, as is that of a prefix in the settings that `br` can't use, which a database made without a file doesn't need.
+#[unconfined]
+#[partial]
+fn importable(line: &Line, dir: &Path, start: &Start, in_memory: bool) -> Result<Option<Vec<u8>>, u8> {
+    let has_file = start.jsonl.is_file();
+    if has_file || in_memory {
+        if let Some(said) = crate::syncpath::fault_beside(&start.jsonl, &start.db, dir) {
+            return Err(report_for(line, &brerror::config(said.as_bytes())));
+        }
+        if let Some(err) = unusable_prefix_err(&start.layer) {
+            return Err(report_for(line, &err));
+        }
+    }
+    if !has_file {
+        return Ok(None);
+    }
+    let raw = match fs::read(&start.jsonl) {
+        Ok(raw) => raw,
+        Err(err) => return Err(report_for(line, &brerror::io_error(err.to_string().as_bytes()))),
+    };
+    let shown = start.jsonl.to_string_lossy().into_owned();
+    match crate::jsonlerr::diagnose_jsonl(&raw, shown.as_str(), !in_memory) {
+        Some(err) => Err(report_for(line, &err)),
+        None => Ok(Some(raw)),
+    }
+}
+
+/// Makes the database, from FILE if there is one, without the setting KEY. Says whether it would have had it.
+#[unconfined]
+#[partial]
+fn made_without(opts: &Opts, dir: &Path, start: &Start, file: Option<Vec<u8>>, key: &str) -> Result<bool, u8> {
+    let made = write::stamp_of(write::now(opts.now)).and_then(|now_db| {
+        crate::dbmade::bootstrap_config_delete_db(dir, &start.db, file.as_deref(), &key_names(key), &now_db)
+    });
+    made.ok_or_else(|| fail(DISC_104, 7))
+}
+
 /// A setting isn't changed beside a merge that didn't end (S59.6).
 #[unconfined]
 #[partial]
-fn refused_beside_merge(line: &Line, db: &Path) -> u8 {
+fn refused_beside_merge(line: &Line, db: &Path, no_db: bool) -> u8 {
     match crate::pending::pending_at(db) {
-        Some(pending) => report_for(line, &pending.refusal(false)),
+        Some(pending) => report_for(line, &pending.refusal(no_db)),
         None => fail(DISC_104, 7),
     }
 }
@@ -2324,102 +2547,32 @@ fn run_config_delete(line: &Line, opts: &Opts, key: &str) -> u8 {
         Ok(d) => d,
         Err(st) => return st,
     };
-    let mut deleted_from_db = false;
-    let mut bootstrap_db_target: Option<(PathBuf, PathBuf, PathBuf)> = None;
-    // The database that has the key, and how long to wait for it
-    let mut own_db: Option<(PathBuf, u64)> = None;
-    let mut _jsonl_lock: Option<File> = None;
-
-    // Take write locks inside workspace (matches main.rs pending-merge gate even with --no-db)
-    let _locks = if let Some(ref dir) = beads_dir {
-        let legacy_yaml = match read_opt_file(get_legacy_user_config_path().as_deref()) {
-            Ok(y) => y,
+    // An error of the start is told only once the files are read, and only if the database is needed
+    let start = beads_dir.as_ref().map(|dir| start_of(dir, opts.db.as_deref(), &env_pairs));
+    let mut _locks: Option<Vec<File>> = None;
+    if let (Some(dir), Some(Ok(start))) = (&beads_dir, &start) {
+        match begun_change(line, opts, dir, start) {
+            Ok(locks) => _locks = Some(locks),
             Err(st) => return st,
-        };
-        let user_yaml = match read_opt_file(get_user_config_path().as_deref()) {
-            Ok(y) => y,
-            Err(st) => return st,
-        };
-        let project_yaml = match read_opt_file(Some(&dir.join("config.yaml"))) {
-            Ok(y) => y,
-            Err(st) => return st,
-        };
-        match edge_misc::build_startup_layer_ext(&legacy_yaml, &user_yaml, &project_yaml, &env_pairs) {
-            Ok(startup) => {
-                let (startup_db, startup_jsonl) = match resolve_startup_paths(line, dir, opts.db.as_deref(), &startup) {
-                    Ok(p) => p,
-                    Err(st) => return st,
-                };
-                let no_db = opts.no_db || layer_no_db(&startup);
-                let wait_ms = opts.lock_timeout.unwrap_or(30000);
-                match acquire_write_locks(line, dir, &startup_db, wait_ms) {
-                    Ok(l) => {
-                        let now_secs = write::now(opts.now).seconds;
-                        match inspect::inspect_db(&startup_db, now_secs, false) {
-                            InspectOutcome::Ok(d) if d.has_pending_merge => {
-                                return refused_beside_merge(line, &startup_db);
-                            }
-                            InspectOutcome::Unreadable => return fail(DISC_104, 7),
-                            InspectOutcome::Ok(d) => {
-                                let names = key_names(key);
-                                if !no_db && d.config.iter().any(|it| names.iter().any(|name| is_same(name, &it.key))) {
-                                    own_db = Some((startup_db.clone(), wait_ms));
-                                }
-                            }
-                            InspectOutcome::Missing => {
-                                if !no_db {
-                                    if startup_jsonl.is_file() {
-                                        if let Some(jl_path) = db_authority_lock_path(
-                                            b"beads-rust-jsonl-write-authority-v1\0",
-                                            ".br-jsonl-write-",
-                                            &startup_jsonl,
-                                        ) {
-                                            _jsonl_lock = lock_regular(&jl_path, wait_ms);
-                                        }
-                                        if let Ok(raw) = fs::read(&startup_jsonl) {
-                                            let shown = startup_jsonl.to_string_lossy().into_owned();
-                                            if let Some(err) = crate::jsonlerr::diagnose_jsonl(&raw, shown.as_str(), true) {
-                                                return report_for(line, &err);
-                                            }
-                                        }
-                                    }
-                                    deleted_from_db = is_same(&setting::canonical_key(key.as_bytes()), b"issue_prefix");
-                                    bootstrap_db_target = Some((dir.clone(), startup_db.clone(), startup_jsonl.clone()));
-                                }
-                            }
-                        }
-                        Some(l)
-                    }
-                    Err(st) => return st,
-                }
-            }
-            Err(_) => {
-                if !opts.no_db {
-                    return report_startup_yaml_err(line, &legacy_yaml, &user_yaml, &project_yaml);
-                }
-                None
-            }
         }
-    } else {
-        None
-    };
+    }
 
     let prep_proj = match &beads_dir {
-        Some(dir) => match prepare_yaml_del(line, &dir.join("config.yaml"), key.as_bytes()) {
+        Some(dir) => match prepare_yaml_del(line, &dir.join("config.yaml"), key) {
             Ok(p) => p,
             Err(st) => return st,
         },
         None => None,
     };
     let prep_user = match get_user_config_path() {
-        Some(p) => match prepare_yaml_del(line, &p, key.as_bytes()) {
+        Some(p) => match prepare_yaml_del(line, &p, key) {
             Ok(r) => r,
             Err(st) => return st,
         },
         None => None,
     };
     let prep_legacy = match get_legacy_user_config_path() {
-        Some(p) => match prepare_yaml_del(line, &p, key.as_bytes()) {
+        Some(p) => match prepare_yaml_del(line, &p, key) {
             Ok(r) => r,
             Err(st) => return st,
         },
@@ -2427,12 +2580,19 @@ fn run_config_delete(line: &Line, opts: &Opts, key: &str) -> u8 {
     };
 
     // `br` deletes in the database first, once it has seen that each YAML file can be changed
-    if let Some((path, wait_ms)) = own_db {
-        if delete_in_db(&path, key, wait_ms).is_none() {
-            return fail(DISC_104, 7);
-        }
-        deleted_from_db = true;
-    }
+    let deleted_from_db = match (&beads_dir, &start) {
+        (Some(_), Some(Err(err))) if !opts.no_db => return report_for(line, err),
+        // With `no-db` in the settings, the store is one in memory, made from the file, and always with a prefix
+        (Some(dir), Some(Ok(start))) if !opts.no_db && layer_no_db(&start.layer) => match importable(line, dir, start, true) {
+            Ok(_) => key_names(key).iter().any(|name| is_same(name, b"issue_prefix")),
+            Err(st) => return st,
+        },
+        (Some(dir), Some(Ok(start))) if !opts.no_db => match deleted_in_store(line, opts, dir, start, key) {
+            Ok(had) => had,
+            Err(st) => return st,
+        },
+        _ => false,
+    };
 
     let mut from_proj = false;
     if let Some((path, bytes)) = prep_proj {
@@ -2453,12 +2613,6 @@ fn run_config_delete(line: &Line, opts: &Opts, key: &str) -> u8 {
             return st;
         }
         from_user = true;
-    }
-
-    if let Some((bdir, dbp, jlp)) = bootstrap_db_target {
-        if let Some(now_db) = write::stamp_of(write::now(opts.now)) {
-            let _ = crate::dbmade::bootstrap_config_delete_db(&bdir, &dbp, &jlp, key.as_bytes(), &now_db);
-        }
     }
 
     if mode == OutMode::Quiet {

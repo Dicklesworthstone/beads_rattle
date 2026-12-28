@@ -2,6 +2,7 @@
 //! markdown bulk import (`br create --file` / `-f`, S31.9), and non-UTC refusal wiring (DISC-068).
 
 use crate::brerror::{self, BrError};
+use crate::capacity::{self, Scale};
 use crate::dbread;
 use crate::line::{Key, Level, Line};
 use crate::{
@@ -9,6 +10,7 @@ use crate::{
     SET_UP_OTHERWISE, SHUT,
 };
 use beads_rattle::answer::{push_number, push_quoted};
+use beads_rattle::setup_rest::CapEvidence;
 use beads_rattle::text::is_same;
 use beads_rattle::{Change, Creation, Date, Imported, Issue, Named};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -1700,7 +1702,7 @@ pub fn agent_context_arg(start: &Path, raw: &[u8]) -> Option<Named> {
             return None;
         }
         let body = if is_yaml_path(path_bytes) {
-            yaml_to_json(&bytes)?
+            crate::yaml::json_of(&crate::yaml::read(&bytes).ok()?).ok()?
         } else {
             bytes
         };
@@ -1845,158 +1847,301 @@ fn say_ambiguous(kind: &str, reference: &[u8], issue: &[u8], ids: &[Vec<u8>]) {
     ));
 }
 
-#[unconfined]
-#[partial]
-fn insert_source_repo_path(line: &[u8], place: &[u8]) -> Vec<u8> {
-    if place.is_empty() {
-        return line.to_vec();
-    }
-    let needle = b"\"source_repo\":";
-    if line.len() < needle.len() {
-        return line.to_vec();
-    }
-    let mut i = 0usize;
-    let limit = line.len().saturating_sub(needle.len());
-    while i <= limit {
-        if let Some(win) = line.get(i..i.saturating_add(needle.len())) {
-            if is_same(win, needle) {
-                let mut pos = i.saturating_add(needle.len());
-                if byte(line, pos) == 34 {
-                    pos = pos.saturating_add(1);
-                    while pos < line.len() {
-                        let c = byte(line, pos);
-                        if c == 92 {
-                            pos = pos.saturating_add(2);
-                            continue;
-                        }
-                        if c == 34 {
-                            pos = pos.saturating_add(1);
-                            break;
-                        }
-                        pos = pos.saturating_add(1);
-                    }
-                    let mut out = Vec::with_capacity(line.len().saturating_add(place.len()).saturating_add(32));
-                    out.extend_from_slice(line.get(..pos).unwrap_or(b""));
-                    out.extend_from_slice(b",\"source_repo_path\":");
-                    push_quoted(&mut out, place);
-                    out.extend_from_slice(line.get(pos..).unwrap_or(b""));
-                    return out;
+/// What `create --file` makes of a page.
+#[derive(Drop)]
+struct Filed {
+    /// The issues in the order in which they are made, and the place of each one's item.
+    made: Vec<beads_rattle::Made>,
+    places: Vec<usize>,
+    /// The links that it then asks storage for (from, to and kind), and those that it gets.
+    links: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,
+    wired: Vec<beads_rattle::Planned>,
+    /// The tracker with all of it.
+    issues: Vec<Issue>,
+}
+
+/// The items of the page that `create --file` reads, and what the limits of `workflow.capacity` say of them (S99.2).
+#[derive(Drop)]
+struct Page {
+    items: Vec<beads_rattle::Parsed>,
+    /// Why storage refuses each. Such an item gets a priority that the core refuses, so it isn't made, but the others still know its
+    /// name, as in `br`.
+    refusals: Vec<Option<BrError>>,
+    warnings: Vec<CapEvidence>,
+}
+
+impl Page {
+    /// The page of MD. Storage weighs each item as it comes to it, beside those that it has stored before.
+    #[unconfined]
+    #[partial]
+    fn of(it: &crate::Asked, opened: &crate::Opened, md: &[u8], numbers: &[u64]) -> Self {
+        let mut page = Self {
+            items: beads_rattle::changing::parse_markdown(md).unwrap_or_default(),
+            refusals: Vec::new(),
+            warnings: Vec::new(),
+        };
+        if it.is_dry {
+            return page;
+        }
+        let (Some(mut scale), Some(mut walk)) = (Scale::of(&opened.text, opened.state()), Walk::of(it, opened, &page.items, numbers)) else {
+            return page;
+        };
+        let (actor, by) = (write::actor_of(bytes_of(&opened.actor)), crate::events::by_of(it));
+        let status = it.new.status.as_deref().map(setup::br_status).unwrap_or_else(|| b"open".to_vec());
+        for item in page.items.iter() {
+            let mut step = walk.next(item);
+            let mut why = None;
+            if let Some((id, kind, new_assignee)) = walk.weighed_as(item, &step) {
+                let one = capacity::Move { id, from: None, to: status.clone(), kind: Some(kind), assignee: None, new_assignee };
+                match scale.weighed(opened.state(), &[one], &actor, &by, &opened.clock) {
+                    Ok(told) if step.is_some() => page.warnings.extend(told),
+                    Ok(_) => {}
+                    Err(e) => why = Some(e),
                 }
             }
+            if why.is_some() {
+                step = None;
+            }
+            for new in step.as_ref().and_then(|made| beads_rattle::fast::read(&made.line).ok()).unwrap_or_default() {
+                scale.add(new, &actor, &by);
+            }
+            walk.take(&step);
+            page.refusals.push(why);
         }
-        i = i.saturating_add(1);
+        for (item, why) in page.items.iter_mut().zip(page.refusals.iter()) {
+            if why.is_some() {
+                item.priority = Some(b"refused".to_vec());
+            }
+        }
+        page
     }
-    line.to_vec()
+
+    #[partial]
+    fn refusal(&self, nth: usize) -> Option<&BrError> {
+        self.refusals.get(nth).and_then(|why| why.as_ref())
+    }
+
+    #[partial]
+    fn has_refusal(&self) -> bool {
+        self.refusals.iter().any(|why| why.is_some())
+    }
+
+    /// OUT, what `create --file` says of the issues that it made, with the warnings.
+    #[unconfined]
+    #[partial]
+    fn answer(&self, it: &crate::Asked, out: Vec<u8>) -> Vec<u8> {
+        let is_structured = it.json || it.toon;
+        if is_structured && it.new.silent {
+            return out;
+        }
+        let tty = crate::panels::tty_info(it.no_color);
+        let is_rich = !is_structured && !it.env_toon && !it.quiet && !it.new.silent && tty.is_rich;
+        let how = capacity::how(is_structured, it.quiet, if is_rich { Some(tty.color_on) } else { None });
+        capacity::answer(out, &self.warnings, b"created", how)
+    }
+}
+
+/// Phase 1 of `create --file`, item by item, with the core's own step and as its `import_page` goes. For what the core decides and
+/// doesn't tell: `Imported` has no outcome for each item.
+#[derive(Drop)]
+struct Walk<'a> {
+    it: &'a crate::Asked,
+    clock: &'a Date,
+    is_dry: bool,
+    prefix: Vec<u8>,
+    all_standins: Vec<Vec<u8>>,
+    all_titles: Vec<Vec<u8>>,
+    numbers: &'a [u64],
+    /// The tracker, with the items made so far, and the names of those.
+    issues: Vec<Issue>,
+    count: u128,
+    standins: Vec<Named>,
+    titles: Vec<Named>,
+}
+
+impl<'a> Walk<'a> {
+    /// None beside a tracker that can't be read.
+    #[unconfined]
+    #[partial]
+    fn of(it: &'a crate::Asked, opened: &'a crate::Opened, items: &[beads_rattle::Parsed], numbers: &'a [u64]) -> Option<Self> {
+        let all = beads_rattle::fast::read(&opened.text).ok()?;
+        let prefix = beads_rattle::create::prefix_for(&it.new.prefix, &opened.text, &all);
+        let issues = beads_rattle::issues::kept(all);
+        Some(Self {
+            it,
+            clock: &opened.clock,
+            is_dry: beads_rattle::create::is_dry(&it.new),
+            prefix,
+            all_standins: beads_rattle::changing::parsed_standin_keys(items),
+            all_titles: beads_rattle::changing::parsed_title_keys(items),
+            numbers,
+            count: issues.len() as u128,
+            issues,
+            standins: Vec::new(),
+            titles: Vec::new(),
+        })
+    }
+
+    /// What is made of ITEM, the next one; None if nothing is.
+    #[unconfined]
+    #[partial]
+    fn next(&self, item: &beads_rattle::Parsed) -> Option<beads_rattle::Made> {
+        beads_rattle::create::import_try_one(
+            self.clock,
+            &self.it.new,
+            &self.prefix,
+            &self.all_standins,
+            &self.all_titles,
+            &self.standins,
+            &self.titles,
+            &self.issues,
+            self.count,
+            item,
+            self.numbers.get(..10).unwrap_or(self.numbers),
+        )
+    }
+
+    /// Goes on to the item behind it.
+    #[unconfined]
+    #[partial]
+    fn take(&mut self, step: &Option<beads_rattle::Made>) {
+        beads_rattle::create::push_step_issues(&mut self.issues, self.is_dry, step);
+        beads_rattle::create::push_step_standins(&mut self.standins, step);
+        beads_rattle::create::push_step_titles(&mut self.titles, step);
+        if step.is_some() {
+            self.count = self.count.saturating_add(1);
+        }
+        self.numbers = self.numbers.get(10..).unwrap_or(&[]);
+    }
+
+    /// Says why ITEM, the next one, isn't made: WHY, if storage refuses it.
+    #[unconfined]
+    #[partial]
+    fn say_not_made(&self, item: &beads_rattle::Parsed, why: Option<&BrError>) {
+        let dead = || self.dead_parent(item).and_then(|id| dead_target(&self.issues, &id));
+        let said = match (why, self.fault_of(item)) {
+            (Some(why), _) => said_of_item(item, why),
+            (None, Some(fault)) => fault,
+            (None, None) => match dead() {
+                Some(why) => said_of_item(item, &why),
+                None => return,
+            },
+        };
+        say(&format!("\u{2717} Failed to {said}\n"));
+    }
+
+    /// What `br` finds wrong with ITEM, the next one, before storage sees it (`create.rs` 975-1131), in the order of its checks: an empty
+    /// title; a parent that it can't resolve (one that names an item of the page waits for Phase 2, unless an item made before already
+    /// has its name); a parent made by this import, under `--dry-run`, where `generate_new_id` finds no such issue; then the priority,
+    /// the type and the title's length.
+    #[unconfined]
+    #[partial]
+    fn fault_of(&self, item: &beads_rattle::Parsed) -> Option<String> {
+        let title = write::trimmed(&item.title);
+        if title.is_empty() {
+            return Some("create issue: title cannot be empty".to_string());
+        }
+        if let Some(raw) = self.named_parent(item) {
+            if beads_rattle::changing::lookup_count(&self.standins, &self.titles, raw) == 1 {
+                if self.is_dry {
+                    let made = beads_rattle::changing::lookup_id(&self.standins, &self.titles, raw);
+                    return Some(said_of_item(item, &brerror::issue_not_found(&made)));
+                }
+            } else if let Err(why) = resolve_one_id_err(raw, &sorted_issue_ids(&self.issues), &default_id_prefix()) {
+                return Some(format!("resolve parent for {}: {}", shown(title), String::from_utf8_lossy(&why.message)));
+            }
+        }
+        if let Some(Err(why)) = item.priority.as_ref().map(|raw| parse_priority_err(raw)) {
+            return Some(said_of_item(item, &why));
+        }
+        if item.kind.as_ref().is_some_and(|raw| 50 < write::trimmed(raw).len()) {
+            return Some(said_of_item(item, &brerror::validation(b"issue_type", b"custom issue type exceeds 50 characters")));
+        }
+        if 500 < title.len() {
+            return Some(said_of_item(item, &brerror::validation(b"title", b"exceeds 500 characters")));
+        }
+        None
+    }
+
+    /// The parent that ITEM, or `--parent`, names, unless it waits for Phase 2.
+    #[unconfined]
+    #[partial]
+    fn named_parent<'b>(&'b self, item: &'b beads_rattle::Parsed) -> Option<&'b Vec<u8>> {
+        if beads_rattle::create::is_deferred_parent(&self.all_standins, &self.all_titles, &self.standins, &self.titles, &item.parent) {
+            return None;
+        }
+        item.parent.as_ref().or(self.it.new.parent.as_ref())
+    }
+
+    /// The parent of ITEM, the next one, if it is deleted: `br` finds it, and storage then refuses the link.
+    #[unconfined]
+    #[partial]
+    fn dead_parent(&self, item: &beads_rattle::Parsed) -> Option<Vec<u8>> {
+        let raw = self.named_parent(item)?;
+        if beads_rattle::changing::lookup_count(&self.standins, &self.titles, raw) == 1 {
+            return None;
+        }
+        let id = resolve_one_id_err(raw, &sorted_issue_ids(&self.issues), &default_id_prefix()).ok()?;
+        dead_target(&self.issues, &id).map(|_| id)
+    }
+
+    /// The new issue that storage weighs for ITEM, of which STEP is made: its id, type and assignee. Also one under a deleted parent,
+    /// which it refuses only then.
+    #[unconfined]
+    #[partial]
+    fn weighed_as(&self, item: &beads_rattle::Parsed, step: &Option<beads_rattle::Made>) -> Option<(Vec<u8>, Vec<u8>, Option<Vec<u8>>)> {
+        let id = match step {
+            Some(made) => made.id.clone(),
+            None if self.fault_of(item).is_some() => return None,
+            None => beads_rattle::create::child_id(&self.issues, &[self.dead_parent(item)?.as_slice(), b"."].concat())?,
+        };
+        let kind = match &item.kind {
+            Some(raw) => beads_rattle::text::lowered(write::trimmed(raw)),
+            None => b"task".to_vec(),
+        };
+        let assignee = item.assignee.clone().or_else(|| last_named_value(b"assignee", &self.it.new.texts));
+        Some((id, kind, assignee))
+    }
 }
 
 #[unconfined]
 #[partial]
-fn import_created_order(
-    parsed: &[beads_rattle::Parsed],
-    orig_kept: &[Issue],
-    new_file: &[u8],
-) -> Vec<(Vec<u8>, usize)> {
-    let mut orig_ids: HashSet<Vec<u8>> = HashSet::new();
-    for iss in orig_kept.iter() {
-        orig_ids.insert(iss.id.clone());
-    }
-    let new_all = match beads_rattle::fast::read(new_file) {
-        Ok(a) => a,
-        Err(_) => Vec::new(),
-    };
-    let mut new_only: Vec<Issue> = Vec::new();
-    for iss in new_all.into_iter() {
-        if !orig_ids.contains(&iss.id) {
-            new_only.push(iss);
-        }
-    }
-    let mut used: Vec<bool> = vec![false; new_only.len()];
-    let mut created_order: Vec<(Vec<u8>, usize)> = Vec::new();
-    let mut p_idx = 0usize;
-    while p_idx < parsed.len() {
-        if let Some(p) = parsed.get(p_idx) {
-            let mut n_idx = 0usize;
-            while n_idx < new_only.len() {
-                if !used.get(n_idx).copied().unwrap_or(true) {
-                    if let Some(iss) = new_only.get(n_idx) {
-                        if is_same(&iss.title, &p.title) {
-                            if let Some(slot) = used.get_mut(n_idx) {
-                                *slot = true;
-                            }
-                            created_order.push((iss.id.clone(), p_idx));
-                            break;
-                        }
-                    }
-                }
-                n_idx = n_idx.saturating_add(1);
-            }
-        }
-        p_idx = p_idx.saturating_add(1);
-    }
-    created_order
+fn said_of_item(item: &beads_rattle::Parsed, why: &BrError) -> String {
+    format!("create {}: {}", shown(write::trimmed(&item.title)), String::from_utf8_lossy(&why.message))
 }
 
 /// What `br` says on standard error as `create --file` imports (`create.rs` 975-1420), in its order. Phase 1, for each item in
-/// turn: why it isn't created (`✗ Failed to …`, `diagnose_import_one_item`), or each label of it that is skipped. Then, but under
+/// turn: why it isn't created (`✗ Failed to …`, `Walk::say_not_made`), or each label of it that is skipped. Then, but under
 /// `--dry-run`, Phase 2: each deferred parent that can't be wired (ambiguous, unresolved, the issue itself), then each dependency
-/// of each item (ambiguous, unresolved, the issue itself, a marker). The core decides all of it and says nothing: `Imported` has no
-/// outcome for each item. So this walks Phase 1 again with the core's own step, `import_try_one`, as `import_page` does it, with the
-/// same numbers, and Phase 2 with the core's own lookups: the ids and the outcomes are the core's, and only the words are the
-/// shell's. Returns the edges that Phase 2 hands to `br`'s bulk insert, parents first, for `import_warn_cycles`.
+/// of each item (ambiguous, unresolved, the issue itself, a marker), with the core's own lookups: the ids and the outcomes are the
+/// core's, and only the words are the shell's. Last, each link that storage refuses (`say_unwired`). Returns the issues made and the
+/// links, parents first.
 #[unconfined]
 #[partial]
-fn import_say(it: &crate::Asked, opened: &crate::Opened, md: &[u8], numbers: &[u64]) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> {
-    let Some(parsed) = beads_rattle::changing::parse_markdown(md) else {
-        return Vec::new();
+fn import_say(it: &crate::Asked, opened: &crate::Opened, page: &Page, numbers: &[u64]) -> Filed {
+    let mut filed = Filed { made: Vec::new(), places: Vec::new(), links: Vec::new(), wired: Vec::new(), issues: Vec::new() };
+    let Some(mut walk) = Walk::of(it, opened, &page.items, numbers) else {
+        return filed;
     };
-    let Ok(all) = beads_rattle::fast::read(&opened.text) else {
-        return Vec::new();
-    };
-    let new = &it.new;
-    let dry = beads_rattle::create::is_dry(new);
-    let all_standins = beads_rattle::changing::parsed_standin_keys(&parsed);
-    let all_titles = beads_rattle::changing::parsed_title_keys(&parsed);
-    let prefix = beads_rattle::create::prefix_for(&new.prefix, &opened.text, &all);
-    let mut issues = beads_rattle::issues::kept(all);
-    let mut count = issues.len() as u128;
-    let mut standins: Vec<Named> = Vec::new();
-    let mut titles: Vec<Named> = Vec::new();
-    let mut made: Vec<beads_rattle::Made> = Vec::new();
-    let mut nums_left = numbers;
-    for p in parsed.iter() {
-        let nums = nums_left.get(..10).unwrap_or(nums_left);
-        let step = beads_rattle::create::import_try_one(
-            &opened.clock,
-            new,
-            &prefix,
-            &all_standins,
-            &all_titles,
-            &standins,
-            &titles,
-            &issues,
-            count,
-            p,
-            nums,
-        );
+    for (nth, p) in page.items.iter().enumerate() {
+        let step = walk.next(p);
         match &step {
-            None => diagnose_import_one_item(it, p, dry, &all_standins, &all_titles, &standins, &titles, &issues),
-            Some(m) => say_skipped_import_labels(p, new, &m.id),
+            None => walk.say_not_made(p, page.refusal(nth)),
+            Some(m) => say_skipped_import_labels(p, &it.new, &m.id),
         }
-        beads_rattle::create::push_step_issues(&mut issues, dry, &step);
-        beads_rattle::create::push_step_standins(&mut standins, &step);
-        beads_rattle::create::push_step_titles(&mut titles, &step);
+        walk.take(&step);
         if let Some(m) = step {
-            count = count.saturating_add(1);
-            made.push(m);
+            filed.made.push(m);
+            filed.places.push(nth);
         }
-        nums_left = nums_left.get(10..).unwrap_or(&[]);
     }
-    if dry {
-        return Vec::new();
+    if walk.is_dry {
+        return filed;
     }
+    let Walk { issues, standins, titles, .. } = walk;
     let mut edges: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
     // Phase 2: the deferred parents (`create.rs` 1253-1286)
-    for m in made.iter() {
+    for m in filed.made.iter() {
         let Some(pref) = &m.deferred_parent else {
             continue;
         };
@@ -2011,7 +2156,7 @@ fn import_say(it: &crate::Asked, opened: &crate::Opened, md: &[u8], numbers: &[u
     // Phase 2: the dependencies (`create.rs` 1288-1377), with the core's decisions (`push_planned_dep_one`)
     let sorted = sorted_issue_ids(&issues);
     let pfx = default_id_prefix();
-    for m in made.iter() {
+    for m in filed.made.iter() {
         for dep in m.deps.iter() {
             let ids = import_ref_ids(&standins, &titles, dep);
             let (kind, to) = match ids.as_slice() {
@@ -2032,15 +2177,19 @@ fn import_say(it: &crate::Asked, opened: &crate::Opened, md: &[u8], numbers: &[u
                         }
                         [] => match beads_rattle::changing::resolve_storage_dep(&issues, &dep_id) {
                             Some(to) => (kind, to),
-                            None => {
-                                say(&format!(
-                                    "warning: unresolved dependency '{}' for issue {}: {}\n",
-                                    shown(&dep_id),
-                                    shown(&m.id),
-                                    unresolved_dep_why(&dep_id, &issues, &sorted, &pfx)
-                                ));
-                                continue;
-                            }
+                            None => match resolve_one_id_err(&dep_id, &sorted, &pfx) {
+                                // A deleted issue, which only storage refuses
+                                Ok(to) => (kind, to),
+                                Err(why) => {
+                                    say(&format!(
+                                        "warning: unresolved dependency '{}' for issue {}: {}\n",
+                                        shown(&dep_id),
+                                        shown(&m.id),
+                                        unresolved_dep_why(&dep_id, &issues, &why)
+                                    ));
+                                    continue;
+                                }
+                            },
                         },
                     }
                 }
@@ -2056,18 +2205,131 @@ fn import_say(it: &crate::Asked, opened: &crate::Opened, md: &[u8], numbers: &[u
             edges.push((m.id.clone(), to, kind));
         }
     }
-    edges
+    (filed.issues, filed.wired) = wired(issues, &edges);
+    filed.links = edges;
+    filed
 }
 
-/// Why `br`'s `resolve_dependency_id` (`create.rs` 725) found no issue for a dependency: the error of its lookup by id, or, where
-/// that fails and the exact title is that of more than one issue, its own (`dependency title 'T' matches multiple issues: IDS`).
+/// Why storage takes no link to the issue ID: it is deleted.
 #[unconfined]
 #[partial]
-fn unresolved_dep_why(dep_id: &[u8], issues: &[Issue], sorted: &[Vec<u8>], pfx: &[u8]) -> String {
-    let err = match resolve_one_id_err(dep_id, sorted, pfx) {
-        Ok(_) => return format!("Issue not found: {}", shown(dep_id)),
-        Err(err) => err,
+fn dead_target(issues: &[Issue], id: &[u8]) -> Option<BrError> {
+    let found = issues.iter().find(|one| is_same(&one.id, id))?;
+    if !is_same(&beads_rattle::text::lowered(&found.status), b"tombstone") {
+        return None;
+    }
+    Some(brerror::validation(b"depends_on_id", &[b"cannot depend on tombstone issue: ".as_slice(), id].concat()))
+}
+
+/// What is wrong with the ends of a link to TO of KIND.
+#[unconfined]
+#[partial]
+fn end_fault(issues: &[Issue], to: &[u8], kind: &[u8]) -> Option<BrError> {
+    if is_same(kind, b"parent-child") && to.starts_with(b"external:") {
+        let why = [b"parent-child dependencies must link local issues: ".as_slice(), to].concat();
+        return Some(brerror::validation(b"depends_on_id", &why));
+    }
+    dead_target(issues, to)
+}
+
+/// The parent that FROM has already, if it is another than TO, which a link of KIND would make its parent.
+#[unconfined]
+#[partial]
+fn parent_fault(issues: &[Issue], from: &[u8], to: &[u8], kind: &[u8]) -> Option<BrError> {
+    if !is_same(kind, b"parent-child") {
+        return None;
+    }
+    let child = issues.iter().find(|one| is_same(&one.id, from))?;
+    let parent = &child.edges.iter().find(|edge| edge.parent)?.target;
+    if is_same(parent, to) {
+        return None;
+    }
+    let why = [b"issue ".as_slice(), from, b" already has parent ", parent, b"; clear or replace the existing parent before adding ", to];
+    Some(brerror::validation(b"depends_on_id", &why.concat()))
+}
+
+/// The tracker ISSUES with those LINKS of a page that storage takes, and these. `br` puts them in all at once. Where storage refuses
+/// that, because of one of them or of any circle, also one that was there before, it says so and tries one after another, and says which
+/// it leaves out (`create.rs` 1379-1418).
+#[unconfined]
+#[partial]
+fn wired(mut issues: Vec<Issue>, links: &[(Vec<u8>, Vec<u8>, Vec<u8>)]) -> (Vec<Issue>, Vec<beads_rattle::Planned>) {
+    let mut taken: Vec<beads_rattle::Planned> = Vec::new();
+    if links.is_empty() {
+        return (issues, taken);
+    }
+    // A child waits for its parent the other way round
+    let arc = |from: &[u8], to: &[u8], kind: &[u8]| {
+        if is_same(kind, b"parent-child") {
+            Some((to.to_vec(), from.to_vec()))
+        } else if beads_rattle::issues::is_blocking(kind) {
+            Some((from.to_vec(), to.to_vec()))
+        } else {
+            None
+        }
     };
+    let mut arcs = crate::links::arcs_of(&issues);
+    let mut parents: HashMap<&Vec<u8>, &Vec<u8>> = HashMap::new();
+    let mut why: Option<BrError> = None;
+    for (from, to, kind) in links.iter() {
+        why = end_fault(&issues, to, kind);
+        if why.is_none() && is_same(kind, b"parent-child") {
+            let named = *parents.entry(from).or_insert(to);
+            if !is_same(named, to) {
+                let said = [b"issue ".as_slice(), from, b" has multiple imported parents: ", named, b" and ", to].concat();
+                why = Some(brerror::validation(b"depends_on_id", &said));
+            }
+        }
+        why = why.or_else(|| parent_fault(&issues, from, to, kind));
+        if why.is_some() {
+            break;
+        }
+    }
+    if why.is_none() {
+        let mut whole = arcs.clone();
+        whole.extend(links.iter().filter_map(|(from, to, kind)| arc(from, to, kind)));
+        why = crate::links::circle_in(&whole).map(|path| brerror::dependency_cycle(path.join(" -> ").as_bytes()));
+    }
+    if let Some(why) = why {
+        let why = String::from_utf8_lossy(&why.message).into_owned();
+        say(&format!("warning: bulk dependency import failed ({why}); retrying dependencies one by one\n"));
+    }
+    for (from, to, kind) in links.iter() {
+        let mut why = end_fault(&issues, to, kind).or_else(|| parent_fault(&issues, from, to, kind));
+        let is_there = taken.iter().any(|one| is_same(&one.from, from) && is_same(&one.to, to) && is_same(&one.kind, kind))
+            || issues.iter().any(|one| is_same(&one.id, from) && one.bonds.iter().any(|bond| is_same(&bond.target, to) && is_same(&bond.kind, kind)));
+        if why.is_none() && is_there {
+            continue;
+        }
+        if let (None, Some((before, behind))) = (&why, arc(from, to, kind)) {
+            if crate::links::is_reached(&arcs, &behind, &before) {
+                let path = [b"Adding dependency ".as_slice(), from, b" -> ", to, b" would create a cycle"].concat();
+                why = Some(brerror::dependency_cycle(&path));
+            } else {
+                arcs.push((before, behind));
+            }
+        }
+        if why.is_none() {
+            issues = beads_rattle::create::with_issue_edge(from, to, kind, issues);
+            taken.push(beads_rattle::Planned { from: from.clone(), to: to.clone(), kind: kind.clone() });
+        }
+        if let Some(why) = why {
+            say(&format!(
+                "warning: failed to add dependency {} \u{2192} {}: {}\n",
+                shown(from),
+                shown(to),
+                String::from_utf8_lossy(&why.message)
+            ));
+        }
+    }
+    (issues, taken)
+}
+
+/// Why `br`'s `resolve_dependency_id` (`create.rs` 725) found no issue for a dependency: ERR, the error of its lookup by id, or, where
+/// the exact title is that of more than one issue, its own (`dependency title 'T' matches multiple issues: IDS`).
+#[unconfined]
+#[partial]
+fn unresolved_dep_why(dep_id: &[u8], issues: &[Issue], err: &BrError) -> String {
     let title = write::trimmed(dep_id);
     // `find_ids_by_exact_title`: ORDER BY created_at ASC, id ASC
     let mut same: Vec<(u64, u32, Vec<u8>)> = Vec::new();
@@ -2113,177 +2375,26 @@ fn say_skipped_import_labels(p: &beads_rattle::Parsed, new: &Creation, id: &[u8]
     }
 }
 
-#[unconfined]
-#[partial]
-fn import_warn_cycles(opened_text: &[u8], resolved_deps: &[(Vec<u8>, Vec<u8>, Vec<u8>)]) {
-    if resolved_deps.is_empty() {
-        return;
-    }
-    let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    for (from, to, dtype) in resolved_deps.iter() {
-        if is_same(dtype, b"parent-child") {
-            pairs.push((to.clone(), from.clone()));
-        } else if beads_rattle::issues::is_blocking(dtype) {
-            pairs.push((from.clone(), to.clone()));
-        }
-    }
-    let Some(cycle) = crate::links::find_cycle_witness_pairs(opened_text, &pairs) else {
-        return;
-    };
-    let bulk_msg = format!(
-        "warning: bulk dependency import failed (Cycle detected in dependencies: {}); retrying dependencies one by one\n",
-        cycle.join(" -> ")
-    );
-    let _ = io::stderr().write_all(bulk_msg.as_bytes());
-    let mut active_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    for (from, to, dtype) in resolved_deps.iter() {
-        let blocking_pair = if is_same(dtype, b"parent-child") {
-            Some((to.clone(), from.clone()))
-        } else if beads_rattle::issues::is_blocking(dtype) {
-            Some((from.clone(), to.clone()))
-        } else {
-            None
-        };
-        if let Some(bp) = blocking_pair {
-            active_pairs.push(bp);
-            if crate::links::find_cycle_witness_pairs(opened_text, &active_pairs).is_some() {
-                active_pairs.pop();
-                let fail_msg = format!(
-                    "warning: failed to add dependency {} \u{2192} {}: Cycle detected in dependencies: Adding dependency {} -> {} would create a cycle\n",
-                    String::from_utf8_lossy(from),
-                    String::from_utf8_lossy(to),
-                    String::from_utf8_lossy(from),
-                    String::from_utf8_lossy(to)
-                );
-                let _ = io::stderr().write_all(fail_msg.as_bytes());
-            }
-        }
-    }
-}
-
-#[unconfined]
-#[partial]
-fn import_build_output(
-    it: &crate::Asked,
-    import_path: &str,
-    parsed: &[beads_rattle::Parsed],
-    created_order: &[(Vec<u8>, usize)],
-    new_file: &[u8],
-) -> Vec<u8> {
-    let mut out = Vec::new();
-    if it.new.silent {
-        for (cid, _) in created_order.iter() {
-            out.extend_from_slice(cid);
-            out.push(10);
-        }
-        return out;
-    }
-    if it.json || it.toon {
-        let mut line_by_id: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
-        for raw_line in new_file.split(|&b| b == 10) {
-            if raw_line.is_empty() {
-                continue;
-            }
-            let parts = beads_rattle::record::parts_of_line(raw_line);
-            let id = beads_rattle::fields::text_in(b"id", &parts);
-            if !id.is_empty() {
-                line_by_id.insert(id.to_vec(), raw_line.to_vec());
-            }
-        }
-        out.push(91);
-        let mut first = true;
-        for (cid, _) in created_order.iter() {
-            if let Some(raw_line) = line_by_id.get(cid) {
-                if !first {
-                    out.push(44);
-                }
-                first = false;
-                let with_path = insert_source_repo_path(raw_line, &it.new.place);
-                out.extend_from_slice(&with_path);
-            }
-        }
-        out.push(93);
-        out.push(10);
-        return out;
-    }
-    out.extend_from_slice(
-        format!("\u{2713} Created {} issues from {import_path}:\n", created_order.len()).as_bytes(),
-    );
-    for (cid, pidx) in created_order.iter() {
-        let title = parsed.get(*pidx).map(|p| p.title.as_slice()).unwrap_or(b"");
-        out.extend_from_slice(b"  ");
-        out.extend_from_slice(cid);
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(title);
-        out.push(10);
-    }
-    let tty = crate::panels::tty_info(it.no_color);
-    if !it.env_toon && !it.quiet && tty.is_rich {
-        out = beads_rattle::panels::upgrade_semantic_plain(tty.color_on, &out);
-    }
-    out
-}
-
 /// What `create --file` did, for the events: each new issue in the order of its page, and the links between them.
 #[unconfined]
 #[partial]
 fn tell_import(
     it: &crate::Asked,
     opened: &crate::Opened,
-    md: &[u8],
+    page: &Page,
     new_file: &[u8],
-    lines: &[u8],
-    links: &[(Vec<u8>, Vec<u8>, Vec<u8>)],
+    filed: &Filed,
 ) {
-    let (Some(parsed), Ok(all)) = (beads_rattle::changing::parse_markdown(md), beads_rattle::fast::read(&opened.text)) else {
-        return;
-    };
     let mut made: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
-    // Two of one title are told apart by the order in which they were made, which `lines` has
-    for (id, at) in import_created_order(&parsed, &beads_rattle::issues::kept(all), lines).into_iter() {
-        let mut labels: Vec<Vec<u8>> = match parsed.get(at) {
+    for (one, at) in filed.made.iter().zip(filed.places.iter()) {
+        let mut labels: Vec<Vec<u8>> = match page.items.get(*at) {
             Some(one) => one.labels.clone(),
             None => Vec::new(),
         };
         labels.extend(it.new.labels.iter().cloned());
-        made.push((id, labels));
+        made.push((one.id.clone(), labels));
     }
-    crate::events::tell_imported(it, opened, new_file, &made, links);
-}
-
-#[unconfined]
-#[partial]
-fn handle_import_failed_edges(
-    it: &crate::Asked,
-    opened: &mut crate::Opened,
-    import_path: &str,
-    md: &[u8],
-    numbers: &[u64],
-    imported: &Imported,
-) -> u8 {
-    let new_file = match &imported.file {
-        Some(f) => f.as_slice(),
-        None => b"",
-    };
-    let parsed = match beads_rattle::changing::parse_markdown(md) {
-        Some(p) => p,
-        None => Vec::new(),
-    };
-    let orig_all = match beads_rattle::fast::read(&opened.text) {
-        Ok(a) => a,
-        Err(_) => Vec::new(),
-    };
-    let orig_kept = beads_rattle::issues::kept(orig_all);
-    let created_order = import_created_order(&parsed, &orig_kept, new_file);
-    let resolved_deps = import_say(it, opened, md, numbers);
-    import_warn_cycles(&opened.text, &resolved_deps);
-    let out = import_build_output(it, import_path, &parsed, &created_order, new_file);
-    tell_import(it, opened, md, new_file, new_file, &resolved_deps);
-    let status = finished(it, opened, bytes_of(&imported.file), &imported.id, &out);
-    if status != 0 {
-        return status;
-    }
-    5
+    crate::events::tell_imported(it, opened, new_file, &made, &filed.links);
 }
 
 #[unconfined]
@@ -2342,83 +2453,14 @@ fn wisp_export_error_with_db(disk: &[u8], sim_file: &[u8]) -> BrError {
     brerror::config(&msg)
 }
 
-/// Why `br` doesn't create item `p` of `create --file` (`create.rs` 975-1131), in the order of its checks: an empty title; a
-/// parent that it can't resolve (one that names an item of the file waits for Phase 2, unless an item made before already has its
-/// name); a parent made by this import, under `--dry-run`, where `generate_new_id` finds no such issue; then the priority, the type
-/// and the title's length. `standins` and `titles` are those of the items made before this one, `issues` the tracker as it is then.
-#[unconfined]
-#[partial]
-fn diagnose_import_one_item(
-    it: &crate::Asked,
-    p: &beads_rattle::Parsed,
-    dry: bool,
-    all_standins: &[Vec<u8>],
-    all_titles: &[Vec<u8>],
-    standins: &[Named],
-    titles: &[Named],
-    issues: &[Issue],
-) {
-    let title = write::trimmed(&p.title);
-    if title.is_empty() {
-        say("\u{2717} Failed to create issue: title cannot be empty\n");
-        return;
-    }
-    let title_str = shown(title);
-    if let Some(parent_raw) = p.parent.as_ref().or(it.new.parent.as_ref()) {
-        if !beads_rattle::create::is_deferred_parent(all_standins, all_titles, standins, titles, &p.parent) {
-            if beads_rattle::changing::lookup_count(standins, titles, parent_raw) == 1 {
-                if dry {
-                    let made = beads_rattle::changing::lookup_id(standins, titles, parent_raw);
-                    say(&format!(
-                        "\u{2717} Failed to create {title_str}: Issue not found: {}\n",
-                        String::from_utf8_lossy(&made)
-                    ));
-                    return;
-                }
-            } else if let Err(err) = resolve_one_id_err(parent_raw, &sorted_issue_ids(issues), &default_id_prefix()) {
-                say(&format!(
-                    "\u{2717} Failed to resolve parent for {title_str}: {}\n",
-                    String::from_utf8_lossy(&err.message)
-                ));
-                return;
-            }
-        }
-    }
-    if let Some(prio_raw) = &p.priority {
-        if let Err(err) = parse_priority_err(prio_raw) {
-            let line = format!(
-                "\u{2717} Failed to create {title_str}: {}\n",
-                String::from_utf8_lossy(&err.message)
-            );
-            let _ = io::stderr().write_all(line.as_bytes());
-            return;
-        }
-    }
-    if let Some(kind_raw) = &p.kind {
-        let tk = write::trimmed(kind_raw);
-        if tk.len() > 50 {
-            let line = format!(
-                "\u{2717} Failed to create {title_str}: Validation failed: issue_type: custom issue type exceeds 50 characters\n"
-            );
-            let _ = io::stderr().write_all(line.as_bytes());
-            return;
-        }
-    }
-    if title.len() > 500 {
-        let line = format!(
-            "\u{2717} Failed to create {title_str}: Validation failed: title: exceeds 500 characters\n"
-        );
-        let _ = io::stderr().write_all(line.as_bytes());
-    }
-}
-
 #[unconfined]
 #[partial]
 fn diagnose_import_zero_created(
     it: &crate::Asked,
     opened: &crate::Opened,
     import_path: &str,
-    md: &[u8],
+    page: &Page,
+    numbers: &[u64],
 ) -> Option<BrError> {
     if let Some(due) = last_named_value(b"due_at", &it.new.texts) {
         if !due.is_empty() {
@@ -2434,22 +2476,20 @@ fn diagnose_import_zero_created(
             }
         }
     }
-    let Some(parsed) = beads_rattle::changing::parse_markdown(md) else {
+    if page.items.is_empty() {
         return Some(brerror::validation(
             b"file",
             b"no issues found; expected '## Title' headers",
         ));
-    };
-    let issues = match beads_rattle::fast::read(&opened.text) {
-        Ok(a) => beads_rattle::issues::kept(a),
-        Err(_) => Vec::new(),
-    };
-    // No item was made: each is diagnosed as the first one would be
-    let dry = beads_rattle::create::is_dry(&it.new);
-    let all_standins = beads_rattle::changing::parsed_standin_keys(&parsed);
-    let all_titles = beads_rattle::changing::parsed_title_keys(&parsed);
-    for p in parsed.iter() {
-        diagnose_import_one_item(it, p, dry, &all_standins, &all_titles, &[], &[], &issues);
+    }
+    if let Some(mut walk) = Walk::of(it, opened, &page.items, numbers) {
+        for (nth, item) in page.items.iter().enumerate() {
+            let step = walk.next(item);
+            if step.is_none() {
+                walk.say_not_made(item, page.refusal(nth));
+            }
+            walk.take(&step);
+        }
     }
     Some(brerror::nothing_to_do(
         format!("failed to create any issues from {import_path}").as_bytes(),
@@ -2492,18 +2532,16 @@ where
         Ok(start) => start,
         Err(status) => return Some(status),
     };
-    if setup::is_unloadable_db(setup::Kind::Write, it.db.is_some(), it.derived_db, None) {
+    if setup::is_unloadable(setup::Kind::Write) {
         return Some(crate::doctordb::report_setup_failure(
             setup::Kind::Write,
-            &start,
-            it.db.is_some(),
             it.no_db,
             false,
             SET_UP_OTHERWISE,
             it.err_json,
         ));
     }
-    if !it.no_db && store::is_hidden("beads.db") {
+    if !it.no_db && store::is_hidden(setup::db_here().as_str()) {
         return Some(fail(SHUT, 7));
     }
     let (md, wrong) = if it.has_title {
@@ -2575,42 +2613,44 @@ where
     for seed in import_seeds(&opened.clock, &md).iter() {
         numbers.push(write::first_eight(&write::sha256(seed)));
     }
-    Some(match import_create(
-        &opened.clock,
-        it.no_db,
-        it.json || it.toon,
-        &it.new,
-        import_path.as_bytes(),
-        &md,
-        &numbers,
-        &opened.text,
-    ) {
+    let page = Page::of(&it, &opened, &md, &numbers);
+    let clock = opened.clock.clone();
+    let text = opened.text.clone();
+    let made = |no_db: bool, is_json: bool, new: &Creation| {
+        if !page.has_refusal() {
+            return import_create(&clock, no_db, is_json, new, import_path.as_bytes(), &md, &numbers, &text);
+        }
+        let all = beads_rattle::fast::read(&text)?;
+        beads_rattle::create::import_page(&clock, no_db, is_json, new, import_path.as_bytes(), &text, &page.items, &numbers, all)
+    };
+    Some(match made(it.no_db, it.json || it.toon, &it.new) {
         Ok(imported) => {
-            if imported.failed {
-                return Some(handle_import_failed_edges(
-                    &it,
-                    &mut opened,
-                    import_path.as_str(),
-                    &md,
-                    &numbers,
-                    &imported,
-                ));
-            }
-            // What br says for each item that it doesn't create, each label that it skips, and each edge that it can't wire. No
-            // edge is dropped here (else `failed`), so there is no cycle to retry
-            let links = import_say(&it, &opened, &md, &numbers);
+            // What br says for each item that it doesn't create, each label that it skips, and each edge that it can't wire
+            let filed = import_say(&it, &opened, &page, &numbers);
+            // The core gives no answer where an edge is lost: br prints what it made all the same, and ends with 5
+            let is_lost = imported.failed;
+            let listed = |is_json: bool, new: &Creation| {
+                let (made, wired) = (&filed.made, &filed.wired);
+                beads_rattle::create::import_lost_answer(&clock, is_json, new, import_path.as_bytes(), &text, &filed.issues, made, wired)
+            };
+            let is_json = it.json || it.toon;
+            let plain = if is_lost { listed(is_json, &it.new) } else { imported.out };
             // The issues as `--json` prints them, in the order in which they were made. `--silent` prints their ids alone
-            let said = if (it.json || it.toon) && !it.new.silent {
-                imported.out.clone()
+            let said = if is_json && !it.new.silent {
+                plain.clone()
             } else {
                 let is_silent = it.new.silent;
                 it.new.silent = false;
-                let whole = import_create(&opened.clock, false, true, &it.new, import_path.as_bytes(), &md, &numbers, &opened.text);
+                let whole = if is_lost {
+                    listed(true, &it.new)
+                } else {
+                    match made(false, true, &it.new) {
+                        Ok(whole) => whole.out,
+                        Err(_) => Vec::new(),
+                    }
+                };
                 it.new.silent = is_silent;
-                match whole {
-                    Ok(whole) => whole.out,
-                    Err(_) => Vec::new(),
-                }
+                whole
             };
             let mut lines: Vec<u8> = Vec::new();
             for one in crate::dbmade::split_json_objects(&said).iter() {
@@ -2623,15 +2663,16 @@ where
                     Some(file) if !is_apart => file.clone(),
                     _ => crate::with_lines(&opened.text, &lines),
                 };
-                tell_import(&it, &opened, &md, &whole, &lines, &links);
+                tell_import(&it, &opened, &page, &whole, &filed);
             }
             let tty = crate::panels::tty_info(it.no_color);
             let out = if !it.json && !it.toon && !it.env_toon && !it.quiet && !it.new.silent && tty.is_rich {
-                beads_rattle::panels::upgrade_semantic_plain(tty.color_on, &imported.out)
+                beads_rattle::panels::upgrade_semantic_plain(tty.color_on, &plain)
             } else {
-                imported.out
+                plain
             };
-            if is_apart && opened.locks.state.is_none() && opened.plan.is_none() {
+            let out = page.answer(&it, out);
+            let status = if is_apart && opened.locks.state.is_none() && opened.plan.is_none() {
                 let extra = crate::dbmade::Extra::EphemeralCreate(said);
                 crate::finished_db(&it, &mut opened, None, &imported.id, &out, Some(&extra))
             } else if is_apart {
@@ -2649,20 +2690,12 @@ where
                 finished(&it, &mut opened, None, &imported.id, &out)
             } else {
                 finished(&it, &mut opened, bytes_of(&imported.file), &imported.id, &out)
-            }
+            };
+            if status == 0 && is_lost { 5 } else { status }
         }
         Err(line_no) => {
             if line_no == 0 && it.no_db {
-                if let Ok(sim) = import_create(
-                    &opened.clock,
-                    false,
-                    it.json || it.toon,
-                    &it.new,
-                    import_path.as_bytes(),
-                    &md,
-                    &numbers,
-                    &opened.text,
-                ) {
+                if let Ok(sim) = made(false, it.json || it.toon, &it.new) {
                     if opened.had_file {
                         let _ = write::back_up_at(opened.at, &opened.disk, opened.jsonl.as_str());
                     }
@@ -2674,7 +2707,7 @@ where
                 }
             }
             if line_no == 0 {
-                if let Some(err) = diagnose_import_zero_created(&it, &opened, import_path.as_str(), &md) {
+                if let Some(err) = diagnose_import_zero_created(&it, &opened, import_path.as_str(), &page, &numbers) {
                     return Some(crate::report_opened(&it, &opened, &err));
                 }
             }
@@ -3469,13 +3502,17 @@ pub(crate) fn agent_context_arg_checked(start: &Path, raw: &[u8]) -> Result<Name
         };
         let bytes = contents.into_bytes();
         let body = if is_yaml_path(path_bytes) {
-            match yaml_to_json(&bytes) {
-                Some(json) => json,
-                None => {
-                    let msg = match diagnose_agent_ctx_yaml_err(&bytes) {
-                        Some(detail) => format!("agent-context: YAML parse failed for {path_str}: {detail}"),
-                        None => format!("agent-context: YAML parse failed for {path_str}"),
-                    };
+            let value = match crate::yaml::read(&bytes) {
+                Ok(value) => value,
+                Err(said) => {
+                    let msg = format!("agent-context: YAML parse failed for {path_str}: {said}");
+                    return Err(brerror::config(msg.as_bytes()));
+                }
+            };
+            match crate::yaml::json_of(&value) {
+                Ok(json) => json,
+                Err(said) => {
+                    let msg = format!("agent-context: YAML to JSON conversion failed for {path_str}: {said}");
                     return Err(brerror::config(msg.as_bytes()));
                 }
             }
@@ -3984,6 +4021,23 @@ fn kept_words(current: &[u8], incoming: &[u8]) -> (u64, u64) {
 fn words_of(text: &[u8]) -> Vec<Vec<u8>> {
     let s = String::from_utf8_lossy(text);
     s.split_whitespace().map(|w| w.as_bytes().to_vec()).collect()
+}
+
+/// Whether one of the issues IDS was closed before it was created, by the clocks of two machines. A merge stores that, and `br` checks
+/// the whole issue again when a command changes a field of it (`IssueValidator`).
+#[unconfined]
+#[partial]
+pub(crate) fn has_closed_early(text: &[u8], ids: &[Vec<u8>]) -> bool {
+    text.split(|byte| *byte == 10).any(|line| {
+        let parts = beads_rattle::record::parts_of_line(line);
+        let closed = beads_rattle::fields::text_in(b"closed_at", &parts);
+        !closed.is_empty()
+            && beads_rattle::issues::is_among(beads_rattle::fields::text_in(b"id", &parts), ids)
+            && beads_rattle::dates::is_earlier(
+                &beads_rattle::issues::date_in(b"closed_at", &parts),
+                &beads_rattle::issues::date_in(b"created_at", &parts),
+            )
+    })
 }
 
 /// `br`'s first error of `update`, by its steps in `update.rs` (numbered below), up to step `upto`: 3 for what comes before its check
@@ -4733,6 +4787,11 @@ pub(crate) fn diagnose_update_error(
                             v_msgs.push(b"exceeds maximum (525960 minutes / ~1 year)".to_vec());
                         }
                     }
+                }
+                // A new status brings its own `closed_at`, or takes it away
+                if !change.claim && change.status.is_none() && has_closed_early(text, std::slice::from_ref(id)) {
+                    v_fields.push(b"closed_at".to_vec());
+                    v_msgs.push(b"cannot be before created_at".to_vec());
                 }
                 if !v_fields.is_empty() {
                     return Some(brerror::validation_errors(&v_fields, &v_msgs));

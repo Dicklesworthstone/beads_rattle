@@ -3,7 +3,7 @@
 use crate::brerror::{self, BrError};
 use crate::line::{Key, Level, Line, More};
 use crate::setting::Places;
-use crate::{dbpath, fail, setup, store, write, yaml};
+use crate::{dbpath, fail, jsonlerr, setup, store, write, yaml};
 use beads_rattle::answer::push_quoted;
 use beads_rattle::examining::{AnomalyItem, CheckItem, EngineFile, EngineInfo, HealthInput, OpenerLease, ReportInput, RunEntry};
 use beads_rattle::fields::{find, flag_in, text_in};
@@ -19,8 +19,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::thread;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Instant, UNIX_EPOCH};
 
 const DISC_062: &str = "error: br doctor --selftest and --bundle run br as a subprocess, which the port cannot do (DISC-062)\n";
 const DISC_069: &str = "error: the port cannot honestly run this br doctor check without SQLite/git/parser support (DISC-069)\n";
@@ -3055,40 +3054,34 @@ fn check_sync_conflict_markers(jsonl_path: &Path, checks: &mut Vec<CheckItem>) {
     if !jsonl_path.exists() {
         return;
     }
-    let Ok(bytes) = fs::read(jsonl_path) else {
-        return;
+    let found = match fs::read(jsonl_path) {
+        _ if !jsonl_path.is_file() => Err(crate::doctordb::irregular_err(jsonl_path)),
+        Ok(bytes) => jsonlerr::scan_conflict_markers(&bytes),
+        Err(err) => Err(brerror::io_error(err.to_string().as_bytes())),
     };
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return;
-    };
-    let mut marker_objs: Vec<String> = Vec::new();
-    let mut total = 0usize;
-    let mut line_no = 0usize;
-    for raw in text.lines() {
-        line_no = line_no.saturating_add(1);
-        let line = match raw.strip_suffix('\r') {
-            Some(l) => l,
-            None => raw,
-        };
-        let found = if let Some(branch) = line.strip_prefix("<<<<<<<") {
-            Some(("Start", branch.trim()))
-        } else if line.starts_with("=======") {
-            Some(("Separator", ""))
-        } else if let Some(branch) = line.strip_prefix(">>>>>>>") {
-            Some(("End", branch.trim()))
-        } else {
-            None
-        };
-        if let Some((kind, branch)) = found {
-            total = total.saturating_add(1);
-            if marker_objs.len() < 5 {
-                marker_objs.push(format!(
-                    "{{\"line\":{line_no},\"type\":{},\"branch\":{}}}",
-                    json_str(kind),
-                    json_str(branch)
-                ));
-            }
+    let markers = match found {
+        Ok(markers) => markers,
+        Err(err) => {
+            let why = String::from_utf8_lossy(&err.message).into_owned();
+            push_check(
+                checks,
+                "sync_conflict_markers",
+                1,
+                Some(format!("Could not scan for conflict markers: {why}")),
+                Some(format!("\"path\":{},\"error\":{}", json_str(&path_str(jsonl_path)), json_str(&why))),
+            );
+            return;
         }
+    };
+    let total = markers.len();
+    let mut marker_objs: Vec<String> = Vec::new();
+    for marker in markers.iter().take(5) {
+        marker_objs.push(format!(
+            "{{\"line\":{},\"type\":{},\"branch\":{}}}",
+            marker.line,
+            json_str(jsonlerr::marker_kind_str(marker.kind)),
+            json_str(marker.branch.as_deref().unwrap_or(""))
+        ));
     }
     if total == 0 {
         push_check(
@@ -3119,10 +3112,7 @@ fn check_jsonl_parse(jsonl_path: &Path, checks: &mut Vec<CheckItem>) -> (u8, usi
     let p = path_str(jsonl_path);
     let read = match text_at(jsonl_path) {
         Err(_) if jsonl_path.exists() && !jsonl_path.is_file() => {
-            let named = crate::doctordb::path_descriptor(jsonl_path, "external-path");
-            Err(format!(
-                "Configuration error: Opened fd for {named} is not a regular file (possible TOCTOU swap after path validation)"
-            ))
+            Err(String::from_utf8_lossy(&crate::doctordb::irregular_err(jsonl_path).message).into_owned())
         }
         read => read.map_err(|err| format!("I/O error: {err}")),
     };
@@ -3177,18 +3167,6 @@ fn check_jsonl_parse(jsonl_path: &Path, checks: &mut Vec<CheckItem>) -> (u8, usi
     (1, 0)
 }
 
-#[derive(Drop)]
-struct GraphIssue {
-    id: String,
-    status: String,
-    kind: String,
-    pinned: bool,
-    template: bool,
-    ephemeral: bool,
-    defer_secs: u64,
-    bonds: Vec<(String, String)>,
-}
-
 #[unconfined]
 #[partial]
 fn is_term_status(s: &str) -> bool {
@@ -3203,70 +3181,21 @@ fn is_forward_blocking_kind(k: &str) -> bool {
 
 #[unconfined]
 #[partial]
-fn raw_graph_extras(bytes: &[u8]) -> HashMap<String, (bool, Vec<(String, String)>)> {
-    let mut extras: HashMap<String, (bool, Vec<(String, String)>)> = HashMap::new();
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return extras;
-    };
-    for raw in text.lines() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some(tokens) = scan(trimmed.as_bytes()) else {
-            continue;
-        };
-        let parts = parts_of(&tokens);
-        let id = String::from_utf8_lossy(text_in(b"id", &parts)).into_owned();
-        if id.is_empty() {
-            continue;
-        }
-        let ephemeral = flag_in(b"ephemeral", &parts);
-        let mut raw_bonds: Vec<(String, String)> = Vec::new();
-        for dep in issues::deps_in(&parts) {
-            let target = String::from_utf8_lossy(text_in(b"depends_on_id", &dep)).into_owned();
-            let kind = String::from_utf8_lossy(&issues::kind_shown(lowered(text_in(b"type", &dep)))).into_owned();
-            raw_bonds.push((target, kind));
-        }
-        extras.insert(id, (ephemeral, raw_bonds));
-    }
-    extras
-}
-
-#[unconfined]
-#[partial]
 fn check_dependency_graph_jsonl(jsonl_path: &Path, now_secs: u64, checks: &mut Vec<CheckItem>) {
-    let Ok(bytes) = fs::read(jsonl_path) else { return };
-    let Ok(parsed) = issues::read(&bytes) else { return };
-    let mut extras = raw_graph_extras(&bytes);
-    let mut g_issues: Vec<GraphIssue> = Vec::new();
-    for it in &parsed {
-        let id = String::from_utf8_lossy(&it.id).into_owned();
-        let (ephemeral, bonds) = match extras.remove(&id) {
-            Some(v) => v,
-            None => {
-                let mut fb: Vec<(String, String)> = Vec::new();
-                for b in &it.bonds {
-                    fb.push((
-                        String::from_utf8_lossy(&b.target).into_owned(),
-                        String::from_utf8_lossy(&b.kind).into_owned(),
-                    ));
-                }
-                (it.wisp, fb)
-            }
-        };
-        let defer_secs = it.defer.saturating_sub(865565 * 86400);
-        g_issues.push(GraphIssue {
-            id,
-            status: String::from_utf8_lossy(&it.status).into_owned(),
-            kind: String::from_utf8_lossy(&it.kind).into_owned(),
-            pinned: it.pinned,
-            template: it.template,
-            ephemeral,
-            defer_secs,
-            bonds,
-        });
-    }
+    let text = match setup::text_at(jsonl_path) {
+        Ok(text) => text,
+        Err(err) => {
+            push_check(
+                checks,
+                "dep.dead_closed_blocking_edges",
+                1,
+                Some(format!("Could not read JSONL for dependency audit: {}", String::from_utf8_lossy(&err.message))),
+                Some(format!("\"path\":{}", json_str(&path_str(jsonl_path)))),
+            );
+            return;
+        }
+    };
+    let g_issues = jsonlerr::linked_in(&text);
     let mut by_id: HashMap<String, usize> = HashMap::new();
     let mut idx = 0usize;
     for gi in &g_issues {
@@ -3541,96 +3470,41 @@ fn db_prefix_str(db_path: &Path) -> String {
 
 #[unconfined]
 #[partial]
-pub(crate) fn recovery_artifacts_for_db(beads_dir: &Path, db_path: &Path) -> Vec<PathBuf> {
+pub(crate) fn recovery_artifacts_for_db(beads_dir: &Path, db_path: &Path) -> io::Result<Vec<PathBuf>> {
     let prefix = db_prefix_str(db_path);
     let bad_prefix = format!("{prefix}.bad_");
     let mut out: Vec<PathBuf> = Vec::new();
-    let rec_dir = db_path.parent().unwrap_or(beads_dir).join(".br_recovery");
+    // The folder of a database that its user names by a bare name is "", which can't be listed
+    let db_parent = db_path.parent().unwrap_or(beads_dir);
+    let rec_dir = db_parent.join(".br_recovery");
     if rec_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(&rec_dir) {
-            for entry in entries {
-                if let Ok(entry) = entry {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    if name.starts_with(prefix.as_str()) {
-                        out.push(entry.path());
-                    }
-                }
+        for entry in fs::read_dir(&rec_dir)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with(prefix.as_str()) {
+                out.push(entry.path());
             }
         }
     }
-    let db_parent = match db_path.parent() {
-        Some(p) => p,
-        None => beads_dir,
-    };
-    if let Ok(entries) = fs::read_dir(db_parent) {
-        for entry in entries {
-            if let Ok(entry) = entry {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with(bad_prefix.as_str()) {
-                    out.push(entry.path());
-                }
-            }
+    for entry in fs::read_dir(db_parent)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(bad_prefix.as_str()) {
+            out.push(entry.path());
         }
     }
     sort_paths(&mut out);
     dedup_sorted_paths(&mut out);
-    out
+    Ok(out)
 }
 
 #[unconfined]
 #[partial]
-fn json_closing_brace_pos(bytes: &[u8]) -> (usize, usize) {
-    let mut line = 1usize;
-    let mut col = 0usize;
-    let mut last_line = 1usize;
-    let mut last_col = 1usize;
-    for &b in bytes {
-        if b == 10 {
-            line = line.saturating_add(1);
-            col = 0;
-        } else {
-            col = col.saturating_add(1);
-            if b == 125 {
-                last_line = line;
-                last_col = col;
-            }
-        }
-    }
-    (last_line, last_col)
-}
-
-#[unconfined]
-#[partial]
-fn extract_json_str_array(tokens: &[Token]) -> Option<Vec<String>> {
-    if !matches!(tokens.first(), Some(Token::Mark(91))) {
-        return None;
-    }
-    let mut out: Vec<String> = Vec::new();
-    let mut i = 1usize;
-    while let Some(tok) = tokens.get(i) {
-        i = i.saturating_add(1);
-        match tok {
-            Token::Mark(93) => return Some(out),
-            Token::Mark(44) => {}
-            Token::Text(bytes) => {
-                let s = String::from_utf8(bytes.clone()).ok()?;
-                out.push(s);
-            }
-            _ => return None,
-        }
-    }
-    None
-}
-
-#[unconfined]
-#[partial]
-fn read_preservation_marker(path: &Path) -> Result<(bool, Vec<String>, Vec<String>), String> {
+fn read_preservation_marker(path: &Path) -> Result<jsonlerr::FailedRebuild, String> {
     const MAX_MARKER_BYTES: u64 = 16 * 1024 * 1024;
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
-        Err(e) => return Err(format!("{e}")),
+        Err(e) => return Err(format!("I/O error: {e}")),
     };
-    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_MARKER_BYTES {
+    if !meta.is_file() || meta.len() > MAX_MARKER_BYTES {
         return Err("Configuration error: verification marker is not a regular file within the 16 MiB limit".to_string());
     }
     let bytes = match fs::read(path) {
@@ -3640,54 +3514,20 @@ fn read_preservation_marker(path: &Path) -> Result<(bool, Vec<String>, Vec<Strin
     if bytes.len() as u64 > MAX_MARKER_BYTES {
         return Err("Configuration error: verification marker exceeds the 16 MiB limit".to_string());
     }
-    let Some(tokens) = scan(&bytes) else {
-        return Err("JSON error: invalid marker JSON".to_string());
+    let marker = match jsonlerr::failed_rebuild_in(&bytes) {
+        Ok(marker) => marker,
+        Err(why) => return Err(format!("JSON error: {}", String::from_utf8_lossy(&why))),
     };
-    if !is_json(&tokens) || !matches!(tokens.first(), Some(Token::Mark(123))) {
-        return Err("JSON error: invalid marker JSON".to_string());
-    }
-    let parts = parts_of(&tokens);
-    let outcome_tok = find(b"outcome", &parts);
-    if outcome_tok.is_empty() {
-        let (ln, col) = json_closing_brace_pos(&bytes);
-        return Err(format!("JSON error: missing field `outcome` at line {ln} column {col}"));
-    }
-    let outcome_bytes = text_in(b"outcome", &parts);
-    if !is_same(&outcome_bytes, b"verification_failed") {
+    if marker.outcome != "verification_failed" {
         return Err("Configuration error: verification marker does not describe a failed verification".to_string());
     }
-    let preserv_false = match find(b"preservation_verified", &parts) {
-        [Token::No] => true,
-        _ => false,
-    };
-    let dirty_tok = find(b"dirty_preservation_warnings", &parts);
-    let dirty = if dirty_tok.is_empty() {
-        Vec::new()
-    } else {
-        match extract_json_str_array(dirty_tok) {
-            Some(v) => v,
-            None => return Err("invalid dirty_preservation_warnings".to_string()),
-        }
-    };
-    let hist_tok = find(b"history_preservation_warnings", &parts);
-    let hist = if hist_tok.is_empty() {
-        Vec::new()
-    } else {
-        match extract_json_str_array(hist_tok) {
-            Some(v) => v,
-            None => return Err("invalid history_preservation_warnings".to_string()),
-        }
-    };
-    Ok((preserv_false, dirty, hist))
+    Ok(marker)
 }
 
+/// Says each failed rebuild of before that lost something, or whose marker can't be read (`check_recovery_preservation`).
 #[unconfined]
 #[partial]
-fn check_recovery_preservation(
-    artifacts: &[PathBuf],
-    db_path: &Path,
-    checks: &mut Vec<CheckItem>,
-) -> (Vec<String>, Vec<String>, Vec<String>) {
+fn check_recovery_preservation(artifacts: &[PathBuf], db_path: &Path, checks: &mut Vec<CheckItem>) {
     let prefix = db_prefix_str(db_path);
     let marker_prefix = format!("{prefix}.");
     let mut markers: Vec<String> = Vec::new();
@@ -3699,15 +3539,11 @@ fn check_recovery_preservation(
             continue;
         }
         match read_preservation_marker(p) {
-            Ok((preserv_false, dirty, hist)) => {
-                if preserv_false || !dirty.is_empty() || !hist.is_empty() {
+            Ok(marker) => {
+                if marker.is_unverified || !marker.dirty.is_empty() || !marker.history.is_empty() {
                     markers.push(path_str(p));
-                    for w in dirty {
-                        dirty_warnings.push(w);
-                    }
-                    for w in hist {
-                        history_warnings.push(w);
-                    }
+                    dirty_warnings.extend_from_slice(&marker.dirty);
+                    history_warnings.extend_from_slice(&marker.history);
                 }
             }
             Err(err) => {
@@ -3740,71 +3576,16 @@ fn check_recovery_preservation(
             )),
         );
     }
-    (markers, dirty_warnings, history_warnings)
 }
 
-#[unconfined]
-#[partial]
-fn read_preservation_marker_warnings(path: &Path) -> Option<(bool, Vec<String>, Vec<String>)> {
-    let bytes = match fs::read(path) {
-        Ok(b) => b,
-        Err(err) => {
-            let msg = format!(
-                "prior verification evidence '{}' could not be read ({err}); preservation of earlier local state could not be established",
-                path.display()
-            );
-            return Some((true, vec![msg], Vec::new()));
-        }
-    };
-    let Some(tokens) = scan(&bytes) else {
-        let msg = format!(
-            "prior verification evidence '{}' could not be read (invalid JSON); preservation of earlier local state could not be established",
-            path.display()
-        );
-        return Some((true, vec![msg], Vec::new()));
-    };
-    if !is_json(&tokens) || !matches!(tokens.first(), Some(Token::Mark(123))) {
-        let msg = format!(
-            "prior verification evidence '{}' could not be read (invalid JSON); preservation of earlier local state could not be established",
-            path.display()
-        );
-        return Some((true, vec![msg], Vec::new()));
-    }
-    let parts = parts_of(&tokens);
-    let pv_false = matches!(find(b"preservation_verified", &parts), [Token::No]);
-    let mut dirty = Vec::new();
-    let mut history = Vec::new();
-    for &(key, is_hist) in &[(b"dirty_preservation_warnings".as_slice(), false), (b"history_preservation_warnings".as_slice(), true)] {
-        let toks = find(key, &parts);
-        if toks.len() >= 2 && matches!(toks.first(), Some(Token::Mark(91))) {
-            let mut i = 1usize;
-            let end = toks.len().saturating_sub(1);
-            while i < end {
-                if let Some(Token::Text(b)) = toks.get(i) {
-                    if let Ok(s) = String::from_utf8(b.clone()) {
-                        if is_hist {
-                            history.push(s);
-                        } else {
-                            dirty.push(s);
-                        }
-                    }
-                }
-                i = i.saturating_add(1);
-            }
-        }
-    }
-    if pv_false || !dirty.is_empty() || !history.is_empty() {
-        Some((true, dirty, history))
-    } else {
-        None
-    }
-}
-
-/// Those of ARTIFACTS that are old enough to go.
+/// Those of ARTIFACTS that are old enough to go: none where a rebuild failed, whose files have to stay together.
 #[unconfined]
 #[partial]
 pub(crate) fn aged_artifacts(artifacts: &[PathBuf], now: write::Moment) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    if artifacts.iter().any(|path| is_failed_rebuild(path)) {
+        return out;
+    }
     for path in artifacts {
         if fs::metadata(path).is_ok_and(|info| age_gt_secs(&info, now, RECOVERY_AGED_TTL_DAYS.saturating_mul(86400))) {
             out.push(path.clone());
@@ -3823,56 +3604,16 @@ pub(crate) fn is_failed_rebuild(path: &Path) -> bool {
     }
 }
 
+/// What repairs of before have left beside the database at DB_PATH, and what of it is old enough to go.
 #[unconfined]
 #[partial]
-fn check_recovery_and_debris(beads_dir: &Path, db_path: &Path, now: write::Moment, checks: &mut Vec<CheckItem>) -> Result<(), ()> {
-    let artifacts = recovery_artifacts_for_db(beads_dir, db_path);
-    let prefix = db_prefix_str(db_path);
-    let marker_prefix = format!("{prefix}.");
-    let mut markers: Vec<String> = Vec::new();
-    let mut dirty_warnings: Vec<String> = Vec::new();
-    let mut history_warnings: Vec<String> = Vec::new();
-    for p in &artifacts {
-        if let Some(name) = file_name_str(p) {
-            if name.starts_with(marker_prefix.as_str()) && name.ends_with(".verification-failed.json") {
-                if let Some((_, d, h)) = read_preservation_marker_warnings(p) {
-                    markers.push(path_str(p));
-                    for item in d {
-                        dirty_warnings.push(item);
-                    }
-                    for item in h {
-                        history_warnings.push(item);
-                    }
-                }
-            }
-        }
-    }
-    if !markers.is_empty() {
-        sort_strings(&mut dirty_warnings);
-        dedup_sorted_strings(&mut dirty_warnings);
-        sort_strings(&mut history_warnings);
-        dedup_sorted_strings(&mut history_warnings);
-        push_check(
-            checks,
-            "db.recovery_preservation",
-            2,
-            Some(format!(
-                "Local-state preservation remains unverified from {} previous repair attempt(s). Inspect the retained recovery files and resolve the preservation failures before retiring their verification markers; --allow-repeated-repair does not establish preservation.",
-                markers.len()
-            )),
-            Some(format!(
-                "\"markers\":{},\"preservation_verified\":false,\"dirty_preservation_warnings\":{},\"history_preservation_warnings\":{}",
-                json_str_array(&markers),
-                json_str_array(&dirty_warnings),
-                json_str_array(&history_warnings)
-            )),
-        );
-    }
+fn tell_recovery_artifacts(artifacts: &[PathBuf], db_path: &Path, now: write::Moment, checks: &mut Vec<CheckItem>) {
+    check_recovery_preservation(artifacts, db_path, checks);
     if artifacts.is_empty() {
         push_check(checks, "db.recovery_artifacts", 0, None, None);
     } else {
         let mut disp: Vec<String> = Vec::new();
-        for p in &artifacts {
+        for p in artifacts {
             disp.push(path_str(p));
         }
         push_check(
@@ -3884,7 +3625,7 @@ fn check_recovery_and_debris(beads_dir: &Path, db_path: &Path, now: write::Momen
         );
     }
     let mut aged: Vec<String> = Vec::new();
-    for p in &aged_artifacts(&artifacts, now) {
+    for p in &aged_artifacts(artifacts, now) {
         aged.push(path_str(p));
     }
     if aged.is_empty() {
@@ -3900,6 +3641,21 @@ fn check_recovery_and_debris(beads_dir: &Path, db_path: &Path, now: write::Momen
             )),
             Some(format!("\"artifacts\":{},\"ttl_days\":{RECOVERY_AGED_TTL_DAYS}", json_str_array(&aged))),
         );
+    }
+}
+
+#[unconfined]
+#[partial]
+fn check_recovery_and_debris(beads_dir: &Path, db_path: &Path, now: write::Moment, checks: &mut Vec<CheckItem>) -> Result<(), ()> {
+    let prefix = db_prefix_str(db_path);
+    match recovery_artifacts_for_db(beads_dir, db_path) {
+        Ok(artifacts) => tell_recovery_artifacts(&artifacts, db_path, now, checks),
+        Err(err) => {
+            let preserved = format!("Failed to inspect preserved recovery artifacts: I/O error: {err}");
+            push_check(checks, "db.recovery_artifacts", 2, Some(preserved), None);
+            let aged = format!("Failed to inspect aged recovery artifacts: I/O error: {err}");
+            push_check(checks, "db.recovery_artifacts.aged", 2, Some(aged), None);
+        }
     }
     let mut f_dirs: Vec<String> = Vec::new();
     let mut f_files: Vec<String> = Vec::new();
@@ -4116,7 +3872,7 @@ fn check_wal_oversized(db_path: &Path, checks: &mut Vec<CheckItem>) {
 
 /// Why the writers' locks can't be taken.
 #[derive(Drop)]
-enum LockErr {
+pub(crate) enum LockErr {
     /// The workspace's lock file isn't writable by its owner.
     Shut(BrError),
     /// Another process holds the workspace's lock.
@@ -4130,136 +3886,51 @@ fn lock_err(said: String) -> LockErr {
     LockErr::Other(brerror::config(said.as_bytes()))
 }
 
-#[unconfined]
-#[partial]
-fn is_valid_waiter_name(name: &str) -> bool {
-    let Some(stem) = name.strip_suffix(".waiter") else {
-        return false;
-    };
-    let Some((seq, nonce)) = stem.split_once('-') else {
-        return false;
-    };
-    if seq.len() != 20 || nonce.len() != 16 {
-        return false;
-    }
-    for &b in seq.as_bytes() {
-        if b < 48 || 57 < b {
-            return false;
-        }
-    }
-    for &b in nonce.as_bytes() {
-        if !b.is_ascii_alphanumeric() {
-            return false;
-        }
-    }
-    true
-}
-
-#[unconfined]
-#[partial]
-fn check_workspace_waiters(beads_dir: &Path) -> Result<(), LockErr> {
-    let queue = beads_dir.join(".write-waiters.lock");
-    let q_disp = path_str(&queue);
-    // br's words, `workspace_waiter_error` in br-src src/sync/mod.rs: "Workspace write waiter queue {path}: {error}", the path as
-    // joined for the check of the folder and as resolved for its entries (slice 90's three doctor cases, join-45)
-    match fs::symlink_metadata(&queue) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(lock_err(format!("Workspace write waiter queue {q_disp}: {err}")));
-        }
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-            return Err(lock_err(format!(
-                "Workspace write waiter queue {q_disp}: expected a directory, not a symlink or special file"
-            )));
-        }
-        Ok(_) => {}
-    }
-    let resolved_disp = match fs::canonicalize(&queue) {
-        Ok(p) => path_str(&p),
-        Err(_) => q_disp.clone(),
-    };
-    let entries = match fs::read_dir(&queue) {
-        Ok(it) => it,
-        Err(err) => {
-            return Err(lock_err(format!("Failed to inspect workspace write waiter queue at {q_disp}: {err}")));
-        }
-    };
-    for entry in entries {
-        let Ok(entry) = entry else { continue };
-        let Ok(name) = entry.file_name().into_string() else {
-            return Err(lock_err(format!("Workspace write waiter queue {resolved_disp}: non-UTF-8 waiter name")));
-        };
-        if name == "." || name == ".." {
-            continue;
-        }
-        if !is_valid_waiter_name(name.as_str()) {
-            return Err(lock_err(format!("Workspace write waiter queue {resolved_disp}: unexpected waiter entry")));
-        }
-    }
-    Ok(())
-}
-
-/// Tries to lock `file` until `wait` milliseconds have gone by since `begun`.
-#[unconfined]
-#[partial]
-pub(crate) fn is_locked_in(file: &File, begun: Instant, wait: u64) -> bool {
-    loop {
-        if file.try_lock().is_ok() {
-            return true;
-        }
-        if begun.elapsed().as_millis() >= u128::from(wait) {
-            return false;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
 /// Takes the workspace's lock and then the database's (`blocking_database_family_write_lock_with_timeout`), waiting for both
 /// together at most `wait` milliseconds.
 #[unconfined]
 #[partial]
-fn writers_locked(beads_dir: &Path, db_path: &Path, wait: u64) -> Result<Vec<File>, LockErr> {
+pub(crate) fn writers_locked(beads_dir: &Path, db_path: &Path, wait: u64) -> Result<Vec<File>, LockErr> {
     let begun = Instant::now();
-    let lock_path = beads_dir.join(".write.lock");
-    let lock_disp = path_str(&lock_path);
-    if let Some(err) = crate::doctordb::check_lock_file_err(&lock_path, "workspace write lock", None, true) {
-        let is_shut =
-            fs::symlink_metadata(&lock_path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o200 == 0);
-        return Err(if is_shut { LockErr::Shut(err) } else { LockErr::Other(err) });
-    }
-    let workspace = match OpenOptions::new().read(true).write(true).create(true).open(&lock_path) {
-        Ok(file) => file,
-        Err(err) => return Err(lock_err(format!("Failed to open workspace write lock at {lock_disp}: {err}"))),
-    };
-    check_workspace_waiters(beads_dir)?;
-    if !is_locked_in(&workspace, begun, wait) {
-        return Err(LockErr::Held(brerror::write_lock_timeout(
-            b"workspace write lock",
-            lock_disp.as_bytes(),
-            i64::try_from(wait).unwrap_or(i64::MAX),
-            true,
+    // `reject_unsafe_database_routing_leaf`, before it takes any lock
+    if fs::symlink_metadata(db_path).is_ok_and(|meta| !meta.is_file()) {
+        let whole = match env::current_dir() {
+            Ok(here) if !db_path.is_absolute() => here.join(db_path),
+            _ => db_path.to_path_buf(),
+        };
+        let shown = crate::doctordb::path_descriptor(&whole, "database-authority");
+        return Err(lock_err(format!(
+            "Refusing unsafe configured database leaf {shown}: expected a regular file, not a symlink or special file"
         )));
     }
+    let lock_path = beads_dir.join(".write.lock");
+    let workspace = match write::lock_in(&lock_path, "workspace write lock", None, write::left_of(begun, wait)) {
+        Ok(file) => file,
+        Err(err) if write::is_held_err(&err) => return Err(LockErr::Held(err)),
+        Err(err) => {
+            let is_shut =
+                fs::symlink_metadata(&lock_path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o200 == 0);
+            return Err(if is_shut { LockErr::Shut(err) } else { LockErr::Other(err) });
+        }
+    };
     let mut locks = vec![workspace];
-    let real = fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+    let whole = match env::current_dir() {
+        Ok(here) if !db_path.is_absolute() => here.join(db_path),
+        _ => db_path.to_path_buf(),
+    };
+    let real = match (fs::canonicalize(&whole), whole.parent().map(|parent| fs::canonicalize(parent))) {
+        (Ok(real), _) => real,
+        (Err(_), Some(Err(err))) => {
+            let shown = crate::doctordb::path_descriptor(db_path, "database-authority");
+            return Err(lock_err(format!("Could not canonicalize database lock authority parent for {shown}: {err}")));
+        }
+        (Err(_), _) => whole,
+    };
     let authority = crate::setting::db_authority_lock_path(b"beads-rust-database-write-authority-v1\0", ".br-db-write-", &real);
     if let Some(path) = authority {
-        let role = "database-family write lock";
-        if let Some(err) = crate::doctordb::check_lock_file_err(&path, role, Some("database-authority"), true) {
-            return Err(LockErr::Other(err));
-        }
-        if let Ok(file) = OpenOptions::new().read(true).write(true).create(true).open(&path) {
-            let left = wait.saturating_sub(u64::try_from(begun.elapsed().as_millis()).unwrap_or(u64::MAX));
-            if !is_locked_in(&file, Instant::now(), left) {
-                let shown = crate::doctordb::path_descriptor(&path, "database-authority");
-                return Err(LockErr::Other(brerror::write_lock_timeout(
-                    role.as_bytes(),
-                    shown.as_bytes(),
-                    i64::try_from(left).unwrap_or(i64::MAX),
-                    false,
-                )));
-            }
-            locks.push(file);
+        match write::lock_in(&path, "database-family write lock", Some("database-authority"), write::left_of(begun, wait)) {
+            Ok(file) => locks.push(file),
+            Err(err) => return Err(LockErr::Other(err)),
         }
     }
     // `br` locks the database's own file too, for which it has to be writable
@@ -4558,7 +4229,7 @@ pub(crate) fn held(f: &DoctorFlags) -> Result<(Look, Vec<File>), u8> {
     let db = f.db.as_deref();
     let beads_dir = match crate::setting::tracker_folder(db, true) {
         Ok(Some(dir)) => dir,
-        Ok(None) => return Err(crate::doctordb::report_not_initialized_or_fail(db, false, f.err_json)),
+        Ok(None) => return Err(crate::doctordb::report_no_tracker(db, f.err_json)),
         Err(err) => return Err(brerror::report(&err, f.err_json, false)),
     };
     match look_in(beads_dir, db, f.no_db, f.asked_now) {
@@ -4784,7 +4455,7 @@ fn check_database_group(
     checks: &mut Vec<CheckItem>,
 ) -> Result<(), ()> {
     let db_path = &look.places.db;
-    if !db_path.exists() {
+    if fs::symlink_metadata(db_path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
         let dp = path_str(db_path);
         push_check(
             checks,
@@ -4839,8 +4510,13 @@ fn check_database_group(
             Some("--no-db (JSONL-only): skipped 4 DB-backed check(s)".to_string()),
             Some("\"skipped_checks\":[\"db.recovery_dir_writable\",\"db.bloat_vs_jsonl\",\"db.wal_oversized\",\"db.inspect\"]".to_string()),
         );
-        let artifacts = recovery_artifacts_for_db(&look.beads_dir, db_path);
-        let _ = check_recovery_preservation(&artifacts, db_path, checks);
+        match recovery_artifacts_for_db(&look.beads_dir, db_path) {
+            Ok(artifacts) => check_recovery_preservation(&artifacts, db_path, checks),
+            Err(err) => {
+                let said = format!("Failed to inspect retained preservation evidence: I/O error: {err}");
+                push_check(checks, "db.recovery_preservation", 2, Some(said), None);
+            }
+        }
     } else {
         crate::doctordb::check_db_bloat(db_path, selected_jsonl.as_deref(), checks);
         check_wal_oversized(db_path, checks);
@@ -5096,7 +4772,7 @@ pub(crate) fn check_doctor_prefix_flags(line: &Line, has_subcommand: bool) -> Op
             Ok(Some(_)) => {}
             Ok(None) => {
                 let err_json = crate::jsonlerr::is_json_error_mode(line);
-                return Some(crate::doctordb::report_not_initialized_or_fail(cli_db.as_deref(), no_db, err_json));
+                return Some(crate::doctordb::report_no_tracker(cli_db.as_deref(), err_json));
             }
             Err(err) => return Some(crate::report_for(line, &err)),
         }

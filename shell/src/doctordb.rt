@@ -1922,12 +1922,9 @@ fn check_suspect_close_reasons(db: &DoctorDb, checks: &mut Vec<CheckItem>) {
 #[unconfined]
 #[partial]
 fn allowed_statuses(beads_dir: &Path) -> Result<Option<Vec<String>>, String> {
-    let path = beads_dir.join("policy.yaml");
-    if let Some(err) = diagnose_policy_err_at(&path) {
-        return Err(String::from_utf8_lossy(&err.message).into_owned());
-    }
-    let Ok(policy) = setup::policy_at(&path_str(&path)) else {
-        return Err(format!("Configuration error: failed to parse {}: the port can't read all of it", path_str(&path)));
+    let policy = match setup::policy_file(&beads_dir.join("policy.yaml")) {
+        Ok(policy) => policy,
+        Err(err) => return Err(String::from_utf8_lossy(&err.message).into_owned()),
     };
     crate::examining::warn_policy_keys_in(beads_dir);
     if !policy.strict || policy.statuses.is_empty() {
@@ -3360,7 +3357,7 @@ const WAL_CHECKPOINT_SKIPPED_MSG: &[u8] = b"WAL checkpoint skipped: another br p
 /// Canonical absolute path to `.beads` (or `_beads`).
 #[unconfined]
 #[partial]
-fn canonical_beads_dir() -> PathBuf {
+pub(crate) fn canonical_beads_dir() -> PathBuf {
     let bdir = setup::beads_dir();
     if let Ok(c) = fs::canonicalize(bdir) {
         return c;
@@ -3417,6 +3414,15 @@ pub(crate) fn path_descriptor(path: &Path, role: &str) -> String {
     let hex_bytes = write::sha256(raw.as_bytes());
     let hex = String::from_utf8(hex_bytes).unwrap_or_default();
     format!("<{role} sha256={hex}>")
+}
+
+/// `br`'s error where it has opened something at PATH that is no file (`regular_jsonl_fd_metadata`).
+#[unconfined]
+#[partial]
+pub(crate) fn irregular_err(path: &Path) -> BrError {
+    let named = path_descriptor(path, "external-path");
+    let msg = format!("Opened fd for {named} is not a regular file (possible TOCTOU swap after path validation)");
+    brerror::config(msg.as_bytes())
 }
 
 /// Exact `br` authority lock path for `target`.
@@ -3540,6 +3546,25 @@ pub(crate) fn startup_merge_warning(name: &str) -> Option<BrError> {
         return Some(schema_unknown(&canonical_db_path(name)));
     }
     None
+}
+
+/// What a `sync` that only observes warns of as it starts beside a database that is a link or no regular file, before it looks at
+/// anything else.
+#[unconfined]
+#[partial]
+pub(crate) fn leaf_merge_warning(name: &str) -> Option<BrError> {
+    let db = canonical_db_path(name);
+    let kind = fs::symlink_metadata(&db).ok()?.file_type();
+    let what = if kind.is_symlink() {
+        "a symlink"
+    } else if kind.is_file() {
+        return None;
+    } else {
+        "not a regular file"
+    };
+    let shown = crate::setting::as_said(&db);
+    let said = format!("Cannot inspect pending sync-merge state because database path '{}' is {what}", shown.display());
+    Some(brerror::sync_conflict(said.as_bytes()))
 }
 
 /// `BeadsError::reviewed_schema_migration_required(SchemaMismatch { expected: 19, found })`.
@@ -3802,17 +3827,8 @@ pub(crate) fn check_hidden_err(name: &str, check_main: bool) -> Option<BrError> 
     let db_exists = fs::symlink_metadata(&db).is_ok();
     if db_exists {
         if check_main {
-            if let Ok(meta) = fs::symlink_metadata(&db) {
-                if meta.file_type().is_symlink() {
-                    return Some(brerror::internal(
-                        format!("refusing schema migration file-family symlink {}", db.display()).as_bytes(),
-                    ));
-                }
-                if !meta.file_type().is_file() {
-                    return Some(brerror::internal(
-                        format!("schema migration family member is not a regular file: {}", db.display()).as_bytes(),
-                    ));
-                }
+            if let Some(err) = diagnose_db_leaf_err(name, false) {
+                return Some(err);
             }
         }
         for suffix in ["-wal", "-shm"] {
@@ -3993,50 +4009,25 @@ fn unimported_err(name: &str, jsonl: &str) -> Option<BrError> {
     }
 }
 
-/// Diagnoses syntax/deserialization errors in `.beads/config.yaml` and `.beads/metadata.json`.
-#[unconfined]
-#[partial]
-pub(crate) fn diagnose_config_and_metadata_err() -> Option<BrError> {
-    let cfg_path = setup::beads_path("config.yaml");
-    if let Ok(bytes) = fs::read(cfg_path.as_str()) {
-        if let Some(msg) = crate::jsonlerr::diagnose_yaml_syntax_err(&bytes) {
-            return Some(brerror::yaml_error(msg.as_bytes()));
-        }
-    }
-    let meta_path = setup::beads_path("metadata.json");
-    if let Ok(bytes) = fs::read(meta_path.as_str()) {
-        if let Err(said) = crate::jsonlerr::metadata_in(&bytes) {
-            return Some(brerror::json_error(&said));
-        }
-    }
-    None
-}
-
-/// Diagnoses `.beads/policy.yaml` syntax errors (`br-src/src/policy/mod.rs`).
-#[unconfined]
-#[partial]
-pub(crate) fn diagnose_policy_yaml_err() -> Option<BrError> {
-    let pol_rel = setup::beads_path("policy.yaml");
-    let Ok(bytes) = fs::read(pol_rel.as_str()) else {
-        return None;
-    };
-    let msg = crate::jsonlerr::diagnose_yaml_syntax_err(&bytes)?;
-    let abs = canonical_jsonl_path(pol_rel.as_str());
-    let full = format!("failed to parse {}: {msg}", abs.display());
-    Some(brerror::config(full.as_bytes()))
-}
-
 /// Diagnoses non-regular/symlinked database leaf files for `sync` (`br-src/src/sync/mod.rs` & `schema_migration.rs`).
 #[unconfined]
 #[partial]
 pub(crate) fn diagnose_db_leaf_err(name: &str, no_db: bool) -> Option<BrError> {
     let db = canonical_db_path(name);
-    let Ok(meta) = fs::symlink_metadata(&db) else {
+    db_leaf_err(&db, &crate::setting::as_said(&db), no_db)
+}
+
+/// Why `br` refuses the database at PLACE, which it calls DB, where a link or something else than a file is there.
+#[unconfined]
+#[partial]
+pub(crate) fn db_leaf_err(place: &Path, db: &Path, no_db: bool) -> Option<BrError> {
+    let Ok(meta) = fs::symlink_metadata(place) else {
         return None;
     };
     if no_db {
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            let desc = path_descriptor(&db, "database-authority");
+            // The lock goes by the real name of the database's folder, whatever the user wrote
+            let desc = path_descriptor(place, "database-authority");
             let msg = format!(
                 "Refusing unsafe configured database leaf {desc}: expected a regular file, not a symlink or special file"
             );
@@ -4055,50 +4046,25 @@ pub(crate) fn diagnose_db_leaf_err(name: &str, no_db: bool) -> Option<BrError> {
     None
 }
 
-/// Diagnoses non-regular or symlinked JSONL paths (`br-src/src/sync/path.rs` & `cli/commands/sync.rs`).
+/// Why `br` can't lock the issues' file for a sync, which has found its path good by then (`syncpath::sync_fault`): it is no file
+/// (`blocking_jsonl_family_write_lock_with_timeout`).
 #[unconfined]
 #[partial]
 pub(crate) fn diagnose_jsonl_leaf_err(jpath: &str) -> Option<BrError> {
     let abs = canonical_jsonl_path(jpath);
-    let Ok(meta) = fs::symlink_metadata(&abs) else {
+    if fs::symlink_metadata(&abs).ok()?.file_type().is_file() {
         return None;
-    };
-    if meta.file_type().is_symlink() {
-        match fs::canonicalize(&abs) {
-            Err(_) => {
-                let desc = path_descriptor(&abs, "jsonl-authority");
-                let msg = format!(
-                    "Refusing unsafe JSONL authority leaf {desc}: expected a regular file, not a symlink or special file"
-                );
-                return Some(brerror::config(msg.as_bytes()));
-            }
-            Ok(target) => {
-                let bdir = canonical_beads_dir();
-                if !target.starts_with(&bdir) {
-                    let msg = format!(
-                        "Refusing to use JSONL path through symlink escaping .beads: {} -> {}",
-                        abs.display(),
-                        target.display()
-                    );
-                    return Some(brerror::config(msg.as_bytes()));
-                }
-                let msg = format!("Path '{}' must be a regular file", abs.display());
-                return Some(brerror::config(msg.as_bytes()));
-            }
-        }
     }
-    if !meta.file_type().is_file() {
-        let msg = format!("Path '{}' must be a regular file", abs.display());
-        return Some(brerror::config(msg.as_bytes()));
-    }
-    None
+    let desc = path_descriptor(&abs, "jsonl-authority");
+    let msg = format!("Refusing unsafe JSONL authority leaf {desc}: expected a regular file, not a symlink or special file");
+    Some(brerror::config(msg.as_bytes()))
 }
 
 /// Diagnoses non-regular, symlinked, or unreadable `.beads/beads.base.jsonl`.
 #[unconfined]
 #[partial]
 pub(crate) fn diagnose_base_leaf_err(for_witness: bool) -> Option<BrError> {
-    let abs = canonical_jsonl_path(".beads/beads.base.jsonl");
+    let abs = canonical_beads_dir().join("beads.base.jsonl");
     let Ok(meta) = fs::symlink_metadata(&abs) else {
         return None;
     };
@@ -4128,11 +4094,39 @@ pub(crate) fn diagnose_base_leaf_err(for_witness: bool) -> Option<BrError> {
     None
 }
 
+/// Why `br` refuses a sync before it opens the tracker that the program has gone to: the path of the issues' file by sync's own rules,
+/// where IS_ASKED says `--allow-external-jsonl`. With LOCKS its start has taken the writers' locks before.
+#[unconfined]
+#[partial]
+pub(crate) fn diagnose_sync_path_err(no_db: bool, is_asked: bool, locks: bool) -> Option<BrError> {
+    if let Some(err) = setup_err(&canonical_beads_dir()) {
+        return Some(err);
+    }
+    if locks {
+        if let Some(err) = diagnose_db_parent_err() {
+            return Some(err);
+        }
+        let err = if no_db {
+            diagnose_db_leaf_err(setup::database_name()?.as_str(), true)
+        } else {
+            crate::setting::recovery_refusal_here()
+        };
+        if err.is_some() {
+            return err;
+        }
+    }
+    let said = crate::syncpath::sync_fault(&setup::jsonl_here()?, is_asked)?;
+    Some(brerror::config(said.as_bytes()))
+}
+
 /// Reports sync config/metadata/DB-leaf/JSONL-leaf/policy setup failures via `brerror::report`.
 #[unconfined]
 #[partial]
 pub(crate) fn report_sync_setup_err(fallback: &str, no_db: bool, jpath: &str, json_mode: bool) -> u8 {
-    if let Some(err) = diagnose_config_and_metadata_err() {
+    if let Some(err) = setup_err(&canonical_beads_dir()) {
+        return brerror::report(&err, json_mode, false);
+    }
+    if let Some(err) = diagnose_db_parent_err() {
         return brerror::report(&err, json_mode, false);
     }
     let db_name = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
@@ -4140,25 +4134,46 @@ pub(crate) fn report_sync_setup_err(fallback: &str, no_db: bool, jpath: &str, js
         return brerror::report(&err, json_mode, false);
     }
     if let Some(err) = diagnose_jsonl_leaf_err(jpath) {
+        // `br` locks the file once it has opened the tracker, and made its database where it was missing
+        crate::note_empty(no_db, Path::new(jpath));
         return brerror::report(&err, json_mode, false);
     }
-    if let Some(err) = diagnose_policy_yaml_err() {
+    if let Some(err) = crate::opening_err(no_db) {
         return brerror::report(&err, json_mode, false);
     }
     fail(fallback, 7)
+}
+
+/// Reports why a sync that only reads the issues' file can't: as `report_sync_setup_err`, but it locks no file, and so meets a link that
+/// leads nowhere as it reads.
+#[unconfined]
+#[partial]
+pub(crate) fn report_sync_source_err(no_db: bool, json_mode: bool) -> u8 {
+    let jpath = setup::issues_file();
+    let err = if no_db && setup::is_jsonl_dead_link(&jpath) { diagnose_jsonl_path_err(&jpath, true) } else { None };
+    match err {
+        Some(err) => brerror::report(&err, json_mode, false),
+        None => report_sync_setup_err(crate::SET_UP_OTHERWISE, no_db, &jpath, json_mode),
+    }
 }
 
 /// Reports an unusable `issue_prefix` error via `brerror::report`, falling back to `fallback`.
 #[unconfined]
 #[partial]
 pub(crate) fn report_prefix_unusable(fallback: &str, json_mode: bool) -> u8 {
-    match setup::unusable_prefix() {
-        Some(p) => {
-            let msg = format!("issue_prefix {:?} contains no usable ASCII letters, digits, or separators", p);
-            brerror::report(&brerror::config(msg.as_bytes()), json_mode, false)
-        }
+    match prefix_err() {
+        Some(e) => brerror::report(&e, json_mode, false),
         None => fail(fallback, 7),
     }
+}
+
+/// Why `br` can't use the `issue_prefix` that the settings name, if it can't.
+#[unconfined]
+#[partial]
+pub(crate) fn prefix_err() -> Option<BrError> {
+    let p = setup::unusable_prefix()?;
+    let msg = format!("issue_prefix {:?} contains no usable ASCII letters, digits, or separators", p);
+    Some(brerror::config(msg.as_bytes()))
 }
 
 /// Reports a JSONL parse/conflict/duplicate/UTF-8 error via `brerror::report`, falling back to `fallback`.
@@ -4283,119 +4298,18 @@ fn check_unmakeable_err(name: &str, has_file: bool, db_exists: bool) -> Option<(
     None
 }
 
-/// Reports `NOT_INITIALIZED` or explicit `--db` path errors when entering a tracker fails.
+/// Says why the command finds no tracker, by `--db` (DB) where that is given, and gives the status.
 #[unconfined]
 #[partial]
-pub(crate) fn report_not_initialized_or_fail(db_arg: Option<&Path>, no_db: bool, json_mode: bool) -> u8 {
-    let has_env = ["BEADS_DIR", "BD_DB", "BD_DATABASE", "BEADS_DB"]
-        .iter()
-        .any(|k| env::var_os(k).is_some_and(|v| !v.is_empty()));
-    let cwd = env::current_dir().ok();
-    if let Some(raw_db) = db_arg {
-        if let Some(said) = crate::host::name_refused(raw_db) {
-            return brerror::report(&brerror::io_error(said), json_mode, false);
-        }
-        let raw_bytes = raw_db.as_os_str().as_bytes();
-        if let Some(derived) = beads_rattle::dbpath::beads_dir_of(raw_bytes) {
-            if !beads_rattle::dbpath::is_underscore_dir(&derived) {
-                let dp = PathBuf::from(String::from_utf8_lossy(&derived).into_owned());
-                let cand = if dp.is_absolute() {
-                    dp.clone()
-                } else {
-                    cwd.as_ref().map(|c| c.join(&dp)).unwrap_or_else(|| dp.clone())
-                };
-                if !cand.is_dir() {
-                    let msg = format!(
-                        "database override '{}' not found or not a .beads directory: {}",
-                        raw_db.display(),
-                        dp.display()
-                    );
-                    return brerror::report(&brerror::config(msg.as_bytes()), json_mode, false);
-                }
-                if let Err(inner) = crate::setting::follow_redirects(&cand) {
-                    let ctx = format!("database override '{}' is invalid", raw_db.display());
-                    return brerror::report(&brerror::with_context(ctx.as_bytes(), &inner), json_mode, false);
-                }
-            }
-        }
-        // Check if raw_db itself is a directory (e.g. `--db .beads`)
-        if let Some(start) = cwd.as_ref() {
-            let abs = if raw_db.is_absolute() { raw_db.to_path_buf() } else { start.join(raw_db) };
-            if fs::symlink_metadata(&abs).is_ok() && abs.is_dir() {
-                let canon_dir = fs::canonicalize(&abs).unwrap_or(abs.clone());
-                if no_db {
-                    let sib = canon_dir.parent().unwrap_or(start.as_path()).join("issues.jsonl");
-                    let desc = path_descriptor(&sib, "external-path");
-                    let msg = format!("{desc} is outside .beads; pass --allow-external-jsonl to authorize it");
-                    return brerror::report(&brerror::config(msg.as_bytes()), json_mode, false);
-                }
-                let msg = format!("schema migration family member is not a regular file: {}", canon_dir.display());
-                return brerror::report(&brerror::internal(msg.as_bytes()), json_mode, false);
-            }
-        }
-        // Check workspace existence vs missing parent directory for external `--db`
-        if !has_env && beads_rattle::dbpath::beads_dir_of(raw_bytes).is_none() {
-            let mut found_dir = false;
-            if let Some(mut here) = cwd.clone() {
-                loop {
-                    if here.join(".beads").is_dir() || here.join("_beads").is_dir() {
-                        found_dir = true;
-                        break;
-                    }
-                    if !here.pop() {
-                        break;
-                    }
-                }
-            }
-            if !found_dir {
-                let ctx = format!(
-                    "Cannot resolve the project .beads directory for database override '{}'; run from the target workspace or set BEADS_DIR",
-                    raw_db.display()
-                );
-                return brerror::report(&brerror::with_context(ctx.as_bytes(), &brerror::not_initialized()), json_mode, false);
-            }
-            if let Some(start) = cwd.as_ref() {
-                let abs = if raw_db.is_absolute() { raw_db.to_path_buf() } else { start.join(raw_db) };
-                if let Some(parent) = abs.parent() {
-                    if !parent.is_dir() {
-                        if no_db {
-                            let sib = parent.join("issues.jsonl");
-                            let desc = path_descriptor(&sib, "external-path");
-                            let msg = format!("Could not securely traverse JSONL source {desc}: No such file or directory (os error 2)");
-                            return brerror::report(&brerror::config(msg.as_bytes()), json_mode, false);
-                        }
-                        let desc = path_descriptor(&abs, "database-authority");
-                        let msg = format!("Could not canonicalize database lock authority parent for {desc}: No such file or directory (os error 2)");
-                        return brerror::report(&brerror::config(msg.as_bytes()), json_mode, false);
-                    }
-                }
-            }
-        }
+pub(crate) fn report_no_tracker(db: Option<&Path>, json_mode: bool) -> u8 {
+    if let Some(said) = db.and_then(crate::host::name_refused) {
+        return brerror::report(&brerror::io_error(said), json_mode, false);
     }
-    if let Some(start) = cwd.as_ref() {
-        if let Some(err) = diagnose_redirect_init_err(db_arg, has_env, start) {
-            return brerror::report(&err, json_mode, false);
-        }
+    match crate::setting::tracker_folder(db, false) {
+        Err(err) => brerror::report(&err, json_mode, false),
+        Ok(None) => brerror::report(&brerror::not_initialized(), json_mode, false),
+        Ok(Some(_)) => fail("error: a variable of the environment isn't text, or the tracker's folder can't be entered\n", 7),
     }
-    let cli_names_beads = db_arg.is_some_and(|p| beads_rattle::dbpath::beads_dir_of(p.as_os_str().as_bytes()).is_some());
-    if !has_env && !cli_names_beads {
-        let mut found_dir = false;
-        if let Some(mut here) = cwd {
-            loop {
-                if here.join(".beads").is_dir() || here.join("_beads").is_dir() {
-                    found_dir = true;
-                    break;
-                }
-                if !here.pop() {
-                    break;
-                }
-            }
-        }
-        if !found_dir {
-            return brerror::report(&brerror::not_initialized(), json_mode, false);
-        }
-    }
-    fail("error: no .beads/ here or in a folder above\n", 7)
 }
 
 /// Reads `--now <val>` from process arguments (or falls back to the real clock), matching `write::now(it.now)`.
@@ -4720,6 +4634,12 @@ pub(crate) fn classify_read_failure(
     is_fixed: bool,
     is_sync_status: bool,
 ) -> (Option<BrError>, Option<String>, Option<BrError>) {
+    if let Some(err) = write::held_err() {
+        return (None, None, Some(err));
+    }
+    if crate::is_to_repeat() {
+        return (None, None, Some(brerror::internal(b"the command begins anew")));
+    }
     let db = canonical_db_path(name);
     let db_exists = store::is_there(name);
     if store::is_shared() {
@@ -4778,13 +4698,8 @@ pub(crate) fn classify_read_failure(
     // `beads.db` exists!
     if is_sync_status {
         if let Ok(meta) = fs::symlink_metadata(&db) {
+            // The start has warned of it (`leaf_merge_warning`)
             if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                let kind_msg = if meta.file_type().is_symlink() {
-                    format!("Cannot inspect pending sync-merge state because database path '{}' is a symlink", db.display())
-                } else {
-                    format!("Cannot inspect pending sync-merge state because database path '{}' is not a regular file", db.display())
-                };
-                let warn = brerror::sync_conflict(kind_msg.as_bytes());
                 let err = brerror::config(
                     format!(
                         "Refusing unsafe configured database leaf {}: expected a regular file, not a symlink or special file",
@@ -4792,7 +4707,7 @@ pub(crate) fn classify_read_failure(
                     )
                     .as_bytes(),
                 );
-                return (Some(warn), None, Some(err));
+                return (None, None, Some(err));
             }
         }
     }
@@ -5046,7 +4961,7 @@ pub(crate) fn report_write_failure_rec(
 /// The error that a write that took no locks fails with, in `br`'s order; None for the one it falls back to.
 #[unconfined]
 #[partial]
-fn write_failure_err(
+pub(crate) fn write_failure_err(
     name: &str,
     jsonl: &str,
     no_db: bool,
@@ -5054,6 +4969,10 @@ fn write_failure_err(
     now: Option<write::Moment>,
     add_issue_id: Option<&str>,
 ) -> Option<BrError> {
+    // Another process held a lock to the end: the command got no further than that
+    if let Some(err) = write::held_err() {
+        return Some(err);
+    }
     if !no_db {
         if let Some(err) = check_hidden_err(name, true) {
             return Some(err);
@@ -5298,7 +5217,11 @@ pub(crate) fn heal_refusal_at_start(name: &str, jsonl: &Path) -> Option<BrError>
     let mut unread: Option<BrError> = None;
     let is_audit_refused = match crate::doctor_writes::check_automatic_stale_heal(&db, jsonl) {
         crate::doctor_writes::StaleHealCheck::RebuiltFromJsonl | crate::doctor_writes::StaleHealCheck::MigratedInPlace => false,
-        crate::doctor_writes::StaleHealCheck::Refused => true,
+        crate::doctor_writes::StaleHealCheck::Refused => {
+            // Also where the port's reader gets by a table that `br` can't open (12-27: db_list_aged_damaged and seven others)
+            unread = unread_heal_refusal(name, &db, jsonl);
+            true
+        }
         _ => {
             unread = Some(unread_heal_refusal(name, &db, jsonl)?);
             true
@@ -5870,46 +5793,6 @@ fn unquote_yaml_key_str(raw: &[u8]) -> String {
 
 #[unconfined]
 #[partial]
-fn diagnose_redirect_init_err(db_arg: Option<&Path>, has_env: bool, start: &Path) -> Option<BrError> {
-    if let Ok(val) = env::var("BEADS_DIR") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            let p = Path::new(trimmed);
-            let cand = if p.is_absolute() { p.to_path_buf() } else { start.join(p) };
-            if cand.is_dir() {
-                // Every error of br's chain, not only a target without a beads name (slice 90)
-                if let Err(inner) = crate::setting::follow_redirects(&cand) {
-                    return Some(brerror::with_context(b"BEADS_DIR is invalid", &inner));
-                }
-            }
-        }
-    }
-    if db_arg.is_some() || has_env {
-        return None;
-    }
-    let mut here = start.to_path_buf();
-    loop {
-        let cand_dot = here.join(".beads");
-        let cand_und = here.join("_beads");
-        let found_cand = if cand_dot.is_dir() {
-            Some(cand_dot)
-        } else if cand_und.is_dir() {
-            Some(cand_und)
-        } else {
-            None
-        };
-        if let Some(cand) = found_cand {
-            // br's discovery follows the chain from the folder it found, and ends in its error, whichever (slice 90)
-            return crate::setting::follow_redirects(&cand).err();
-        }
-        if !here.pop() {
-            return None;
-        }
-    }
-}
-
-#[unconfined]
-#[partial]
 fn yaml_check_seq_item(
     content: &[u8],
     indent: usize,
@@ -6286,62 +6169,11 @@ fn check_policy_top_line(line: &[u8], line_no: usize, policy_abs: &Path) -> Opti
     None
 }
 
-/// Diagnoses `.beads/policy.yaml` I/O, UTF-8, YAML syntax, and top-level schema errors matching `br` 0.7.6.
+/// Why the tracker's policy can't be loaded, in `br`'s words, if it can't.
 #[unconfined]
 #[partial]
 pub(crate) fn diagnose_policy_err() -> Option<BrError> {
-    diagnose_policy_err_at(&canonical_beads_dir().join("policy.yaml"))
-}
-
-/// `diagnose_policy_err` for the policy at POLICY_ABS.
-#[unconfined]
-#[partial]
-fn diagnose_policy_err_at(policy_abs: &Path) -> Option<BrError> {
-    if let Err(e) = fs::metadata(policy_abs) {
-        if e.kind() == io::ErrorKind::NotFound {
-            return None;
-        }
-    }
-    let bytes = match fs::read(policy_abs) {
-        Ok(b) => b,
-        Err(e) => return Some(brerror::io_error(format!("{e}").as_bytes())),
-    };
-    if std::str::from_utf8(&bytes).is_err() {
-        return Some(brerror::io_error(b"stream did not contain valid UTF-8"));
-    }
-    if let Some(yerr) = diagnose_yaml_bytes(&bytes) {
-        let msg = format!("failed to parse {}: {yerr}", policy_abs.display());
-        return Some(brerror::config(msg.as_bytes()));
-    }
-    // S101.9, S101.10: br's serde stops at the first fault in the order of the text. Where it stops in `workflow.required_fields` or
-    // `workflow.gates`, a key at the top that fails on a later line comes after it
-    let field_fault = crate::setup::policy_parse_fault(&bytes);
-    let fault_line = match &field_fault {
-        Some((line, _)) => *line,
-        None => bytes.len().saturating_add(2),
-    };
-    let mut line_no = 0usize;
-    for raw_line in bytes.split(|&b| b == b'\n') {
-        line_no = line_no.saturating_add(1);
-        if fault_line <= line_no {
-            break;
-        }
-        let line = match raw_line.last() {
-            Some(&b'\r') => raw_line.get(..raw_line.len().saturating_sub(1)).unwrap_or(raw_line),
-            _ => raw_line,
-        };
-        if let Some(e) = check_policy_top_line(line, line_no, policy_abs) {
-            return Some(e);
-        }
-    }
-    if let Some((_, words)) = field_fault {
-        let msg = format!("failed to parse {}: {words}", policy_abs.display());
-        return Some(brerror::config(msg.as_bytes()));
-    }
-    if let Some(e) = crate::setup::diagnose_policy_capacity_err(&bytes) {
-        return Some(e);
-    }
-    None
+    setup::policy_file(&canonical_beads_dir().join("policy.yaml")).err()
 }
 
 /// Diagnoses `--no-db` in-memory scratch DB creation errors when `TMPDIR` is missing, a non-directory, or unwritable.
@@ -6412,7 +6244,10 @@ pub(crate) fn report_auto_flush_failure(json_mode: bool, quiet: bool, jsonl: &st
         return;
     }
     let message: &[u8] = b"Mutation succeeded, but automatic JSONL export failed. Fix the export problem, run `br sync --flush-only`, then commit the updated .beads/issues.jsonl.";
-    let path = format!("{}", canonical_jsonl_path(jsonl).display());
+    let path = match crate::setting::places_here() {
+        Some(places) => format!("{}", crate::setting::as_said(&places.jsonl).display()),
+        None => format!("{}", canonical_jsonl_path(jsonl).display()),
+    };
     let mut said = if json_mode {
         let beads = format!("{}", canonical_beads_dir().display());
         let warning = brerror::object(&[
@@ -6434,6 +6269,17 @@ pub(crate) fn report_auto_flush_failure(json_mode: bool, quiet: bool, jsonl: &st
     let _ = io::stderr().write_all(&said);
 }
 
+/// Why `br`'s automatic export refuses the issues' file at JSONL before it writes: its path, or what lies there
+/// (`auto_flush_with_authority`, and `blocking_jsonl_family_write_lock_with_timeout` behind it).
+#[unconfined]
+#[partial]
+pub(crate) fn diagnose_export_path_err(jsonl: &str) -> Option<BrError> {
+    match crate::syncpath::fault(Path::new(jsonl)) {
+        Some(said) => Some(brerror::config(said.as_bytes())),
+        None => diagnose_jsonl_leaf_err(jsonl),
+    }
+}
+
 /// The error of `br`'s automatic export where the port's write of the file failed: the lock of the file's family where it
 /// wasn't taken, else the history folder's (`must not be a symlink`, `must be a directory`, or `Permission denied` where it
 /// can't be written: add_setup_mode_history_read). None where the port can't name it.
@@ -6441,7 +6287,7 @@ pub(crate) fn report_auto_flush_failure(json_mode: bool, quiet: bool, jsonl: &st
 #[partial]
 pub(crate) fn flush_write_err(jsonl: &str, is_locked: bool) -> Option<BrError> {
     if !is_locked {
-        return check_jsonl_family_lock_err(jsonl);
+        return write::held_err().or_else(|| check_jsonl_family_lock_err(jsonl));
     }
     if let Some(err) = diagnose_history_dir_err() {
         return Some(err);
@@ -6453,135 +6299,21 @@ pub(crate) fn flush_write_err(jsonl: &str, is_locked: bool) -> Option<BrError> {
     None
 }
 
-/// Parses `.beads/policy.yaml` for `workflow.capacity.scopes.session.statuses.<target>` `(key_name, soft, hard)`.
+/// The limit of a session for issues of TARGET_STATUS, `workflow.capacity.scopes.session.statuses`: its name there, soft and hard.
 #[unconfined]
 #[partial]
 fn policy_session_status_limit(target_status: &[u8]) -> Option<(String, Option<u32>, Option<u32>)> {
-    let policy_abs = canonical_beads_dir().join("policy.yaml");
-    let bytes = fs::read(&policy_abs).ok()?;
-    let target_low = lowered(write::trimmed(target_status));
-    let mut ind_wf: Option<usize> = None;
-    let mut ind_cap: Option<usize> = None;
-    let mut ind_scopes: Option<usize> = None;
-    let mut ind_sess: Option<usize> = None;
-    let mut ind_statuses: Option<usize> = None;
-    let mut matched_status: Option<(usize, String)> = None;
-    let mut soft: Option<u32> = None;
-    let mut hard: Option<u32> = None;
-    let mut found = false;
-
-    for raw_line in bytes.split(|&b| b == b'\n') {
-        let line = match raw_line.last() {
-            Some(&b'\r') => raw_line.get(..raw_line.len().saturating_sub(1)).unwrap_or(raw_line),
-            _ => raw_line,
-        };
-        let mut indent = 0usize;
-        while indent < line.len() && byte_at(line, indent) == b' ' {
-            indent = indent.saturating_add(1);
-        }
-        let content = yaml_strip_comment_bytes(line.get(indent..).unwrap_or(b""));
-        if content.is_empty() {
+    let pol = setup::load_policy().ok()?;
+    let target = lowered(write::trimmed(target_status));
+    let small = |limit: Option<u64>| limit.map(|number| u32::try_from(number).unwrap_or(u32::MAX));
+    for scope in pol.capacity.scopes.iter() {
+        if !is_same(&scope.kind, b"session") {
             continue;
         }
-        if let Some((si, _)) = &matched_status {
-            if indent <= *si {
-                break;
+        for (name, limit) in scope.statuses.iter() {
+            if is_same(&lowered(name), &target) {
+                return Some((String::from_utf8_lossy(name).into_owned(), small(limit.soft), small(limit.hard)));
             }
-        }
-        if let Some(i) = ind_statuses {
-            if indent <= i {
-                ind_statuses = None;
-            }
-        }
-        if let Some(i) = ind_sess {
-            if indent <= i {
-                ind_sess = None;
-                ind_statuses = None;
-            }
-        }
-        if let Some(i) = ind_scopes {
-            if indent <= i {
-                ind_scopes = None;
-                ind_sess = None;
-                ind_statuses = None;
-            }
-        }
-        if let Some(i) = ind_cap {
-            if indent <= i {
-                ind_cap = None;
-                ind_scopes = None;
-                ind_sess = None;
-                ind_statuses = None;
-            }
-        }
-        if let Some(i) = ind_wf {
-            if indent <= i {
-                ind_wf = None;
-                ind_cap = None;
-                ind_scopes = None;
-                ind_sess = None;
-                ind_statuses = None;
-            }
-        }
-        let Some(c) = find_yaml_colon_pos(content) else {
-            continue;
-        };
-        let key_str = unquote_yaml_key_str(content.get(..c).unwrap_or(b""));
-        let val = write::trimmed(content.get(c.saturating_add(1)..).unwrap_or(b""));
-        if ind_wf.is_none() {
-            if key_str == "workflow" {
-                ind_wf = Some(indent);
-            }
-            continue;
-        }
-        if ind_cap.is_none() {
-            if key_str == "capacity" {
-                ind_cap = Some(indent);
-            }
-            continue;
-        }
-        if ind_scopes.is_none() {
-            if key_str == "scopes" {
-                ind_scopes = Some(indent);
-            }
-            continue;
-        }
-        if ind_sess.is_none() {
-            if key_str == "session" {
-                ind_sess = Some(indent);
-            }
-            continue;
-        }
-        if ind_statuses.is_none() {
-            if key_str == "statuses" {
-                ind_statuses = Some(indent);
-            }
-            continue;
-        }
-        if matched_status.is_none() {
-            if is_same(&lowered(key_str.as_bytes()), &target_low) {
-                matched_status = Some((indent, key_str));
-                found = true;
-            }
-            continue;
-        }
-        if key_str == "hard" {
-            if let Ok(s) = std::str::from_utf8(val) {
-                if let Ok(n) = s.parse::<u32>() {
-                    hard = Some(n);
-                }
-            }
-        } else if key_str == "soft" {
-            if let Ok(s) = std::str::from_utf8(val) {
-                if let Ok(n) = s.parse::<u32>() {
-                    soft = Some(n);
-                }
-            }
-        }
-    }
-    if found {
-        if let Some((_, name)) = matched_status {
-            return Some((name, soft, hard));
         }
     }
     None
@@ -6707,218 +6439,88 @@ pub(crate) fn diagnose_routes_err() -> Option<BrError> {
     load_routes(&town.join("routes.jsonl")).err()
 }
 
+/// Why `br` refuses the path of the issues' file for a read: what `syncpath` finds where a file is there, and a link that leads nowhere
+/// where there is no database to read instead (NO_DB).
 #[unconfined]
 #[partial]
-fn diagnose_beads_jsonl_env_err(bdir_canon: &Path, start: &Path) -> Option<BrError> {
-    let raw = env::var("BEADS_JSONL").ok()?;
-    let t = raw.trim();
-    if t.is_empty() {
+pub(crate) fn diagnose_jsonl_path_err(jpath: &str, no_db: bool) -> Option<BrError> {
+    if setup::is_jsonl_dead_link(jpath) {
+        let shown = path_descriptor(&canonical_jsonl_path(jpath), "external-path");
+        return no_db.then(|| brerror::config(format!("JSONL source leaf for {shown} must not be a symlink").as_bytes()));
+    }
+    if !Path::new(jpath).exists() {
         return None;
     }
-    let p = PathBuf::from(t);
-    let full = if p.is_absolute() { p } else { start.join(p) };
-    let check_target = if let Ok(c) = fs::canonicalize(&full) {
-        c
-    } else if let Some(parent) = full.parent() {
-        fs::canonicalize(parent)
-            .unwrap_or_else(|_| parent.to_path_buf())
-            .join(full.file_name().unwrap_or_default())
-    } else {
-        full.clone()
-    };
-    if !check_target.starts_with(bdir_canon) {
-        let msg = format!(
-            "{} is outside .beads; pass --allow-external-jsonl to authorize it",
-            path_descriptor(&full, "external-path")
-        );
-        return Some(brerror::config(msg.as_bytes()));
-    }
-    None
+    crate::syncpath::fault(Path::new(jpath)).map(|said| brerror::config(said.as_bytes()))
 }
 
-/// The leaf of a read's JSONL path (slice 67). Not `diagnose_jsonl_leaf_err` above: that one is sync's JSONL authority (slice 66), and
-/// says other words.
+/// Why `br` can't read the issues' file for a command without a database: it asks then what is wrong with the path of a file that isn't
+/// there too, and goes to its folder (`capture_optional_jsonl_source`).
 #[unconfined]
 #[partial]
-fn diagnose_jsonl_path_leaf_err(bdir_canon: &Path, jpath: &str, is_plain: bool) -> Option<BrError> {
-    let abs_j = canonical_jsonl_path(jpath);
-    let sym = fs::symlink_metadata(&abs_j).ok()?;
-    if sym.file_type().is_symlink() {
-        if let Ok(canon_target) = fs::canonicalize(&abs_j) {
-            if !canon_target.starts_with(bdir_canon) {
-                let msg = format!(
-                    "Symlink '{}' points outside beads directory to '{}'",
-                    abs_j.display(),
-                    canon_target.display()
-                );
-                return Some(brerror::config(msg.as_bytes()));
-            }
-            let msg = format!("Path '{}' must be a regular file", abs_j.display());
-            return Some(brerror::config(msg.as_bytes()));
-        }
-        if is_plain {
-            let msg = format!(
-                "JSONL source leaf for {} must not be a symlink",
-                path_descriptor(&abs_j, "external-path")
-            );
-            return Some(brerror::config(msg.as_bytes()));
-        }
-    } else if !sym.file_type().is_file() {
-        let msg = format!("Path '{}' must be a regular file", abs_j.display());
-        return Some(brerror::config(msg.as_bytes()));
+pub(crate) fn diagnose_no_db_path_err() -> Option<BrError> {
+    let jsonl = crate::setting::places_here()?.jsonl.clone();
+    if let Some(said) = crate::syncpath::fault(&jsonl) {
+        return Some(brerror::config(said.as_bytes()));
     }
-    None
-}
-
-/// Diagnoses `BEADS_JSONL` external-path authorization and JSONL leaf path safety errors
-/// (`Path '...' must be a regular file`, `Symlink '...' points outside beads directory to '...'`,
-/// `JSONL source leaf for <external-path ...> must not be a symlink`).
-#[unconfined]
-#[partial]
-pub(crate) fn diagnose_jsonl_path_err(jpath: &str, start: &Path, is_plain: bool) -> Option<BrError> {
-    let bdir_canon = canonical_beads_dir();
-    if let Some(e) = diagnose_beads_jsonl_env_err(&bdir_canon, start) {
-        return Some(e);
-    }
-    diagnose_jsonl_path_leaf_err(&bdir_canon, jpath, is_plain)
+    let err = fs::canonicalize(jsonl.parent()?).err()?;
+    let shown = path_descriptor(&crate::setting::as_said(&jsonl), "external-path");
+    Some(brerror::config(format!("Could not securely traverse JSONL source {shown}: {err}").as_bytes()))
 }
 
 /// Why the settings of the tracker in `beads_dir` can't be read, if they can't (`resolve_paths`).
 #[unconfined]
 #[partial]
 pub(crate) fn setup_err(beads_dir: &Path) -> Option<BrError> {
-    match diagnose_config_files_err(beads_dir) {
-        Some(err) => Some(err),
-        None => crate::setting::metadata_names(beads_dir).err(),
+    match crate::setting::layers_of(Some(beads_dir)) {
+        Err(err) => Some(err),
+        Ok(_) => crate::setting::metadata_names(beads_dir).err(),
     }
 }
 
+/// Why `br` can't lock the database, where its folder isn't there.
 #[unconfined]
 #[partial]
-fn diagnose_config_files_err(beads_dir: &Path) -> Option<BrError> {
-    let mut cfg_paths: Vec<PathBuf> = Vec::new();
-    if let Some(home) = env::var_os("HOME") {
-        let hp = PathBuf::from(home);
-        cfg_paths.push(hp.join(".beads").join("config.yaml"));
-        let user_beads = hp.join(".config").join("beads").join("config.yaml");
-        if fs::metadata(&user_beads).is_ok() {
-            cfg_paths.push(user_beads);
-        } else {
-            cfg_paths.push(hp.join(".config").join("bd").join("config.yaml"));
-        }
-    }
-    cfg_paths.push(beads_dir.join("config.yaml"));
-    for cp in cfg_paths.iter() {
-        match fs::read(cp) {
-            Ok(bytes) => {
-                if std::str::from_utf8(&bytes).is_err() {
-                    return Some(brerror::io_error(b"stream did not contain valid UTF-8"));
-                }
-                if let Some(yerr) = diagnose_yaml_bytes(&bytes) {
-                    return Some(brerror::yaml_error(yerr.as_bytes()));
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Some(brerror::io_error(format!("{e}").as_bytes())),
-        }
-    }
-    None
+pub(crate) fn diagnose_db_parent_err() -> Option<BrError> {
+    let db = crate::setting::places_here()?.db.clone();
+    let err = fs::canonicalize(db.parent()?).err()?;
+    let shown = path_descriptor(&crate::setting::as_said(&db), "database-authority");
+    Some(brerror::config(format!("Could not canonicalize database lock authority parent for {shown}: {err}").as_bytes()))
 }
 
+/// What keeps a command from opening the tracker, in `br`'s order: the settings, `metadata.json`, the database's folder and the database
+/// itself, the path of the issues' file, and an unusable `issue_prefix`. A read without a database locks none.
 #[unconfined]
 #[partial]
-fn diagnose_db_parent_err(start: &Path) -> Option<BrError> {
-    if let Ok(cache) = env::var("BEADS_CACHE_DIR") {
-        if !cache.is_empty() {
-            let cp = PathBuf::from(&cache);
-            let abs_dir = if cp.is_absolute() {
-                cp
-            } else {
-                env::current_dir().unwrap_or_else(|_| start.to_path_buf()).join(cp)
-            };
-            if !abs_dir.is_dir() {
-                let abs_db = abs_dir.join("beads.db");
-                let msg = format!(
-                    "Could not canonicalize database lock authority parent for {}: No such file or directory (os error 2)",
-                    path_descriptor(&abs_db, "database-authority")
-                );
-                return Some(brerror::config(msg.as_bytes()));
-            }
-        }
-    }
-    if let Ok(cfg) = setup::load_config(None) {
-        if let Some(raw_db) = cfg.db_override {
-            let p = PathBuf::from(&raw_db);
-            let abs_db = if p.is_absolute() { p } else { canonical_beads_dir().join(p) };
-            if let Some(parent) = abs_db.parent() {
-                if !parent.is_dir() {
-                    let msg = format!(
-                        "Could not canonicalize database lock authority parent for {}: No such file or directory (os error 2)",
-                        path_descriptor(&abs_db, "database-authority")
-                    );
-                    return Some(brerror::config(msg.as_bytes()));
-                }
-            }
-        }
-    }
-    None
-}
-
-#[unconfined]
-#[partial]
-fn diagnose_write_db_leaf_err(has_cli_db: bool, no_db: bool) -> Option<BrError> {
-    let db_name = if has_cli_db {
-        "beads.db".to_string()
-    } else {
-        setup::database_name().unwrap_or_else(|| "beads.db".to_string())
-    };
-    let db = canonical_db_path(&db_name);
-    let Ok(meta) = fs::symlink_metadata(&db) else {
-        return None;
-    };
-    if !meta.file_type().is_symlink() && meta.file_type().is_file() {
-        return None;
-    }
-    if no_db {
-        let msg = format!(
-            "Refusing unsafe configured database leaf {}: expected a regular file, not a symlink or special file",
-            path_descriptor(&db, "database-authority")
-        );
-        return Some(brerror::config(msg.as_bytes()));
-    }
-    check_hidden_err(&db_name, true)
-}
-
-/// Centralized diagnosis for startup setup failures (`config.yaml` permissions/YAML, `metadata.json`,
-/// DB lock authority parent, non-regular `beads.db`, JSONL path safety, unusable `issue_prefix`).
-#[unconfined]
-#[partial]
-pub(crate) fn diagnose_setup_failure(
-    kind: setup::Kind,
-    start: &Path,
-    has_cli_db: bool,
-    no_db: bool,
-    check_prefix: bool,
-) -> Option<BrError> {
+pub(crate) fn diagnose_setup_failure(kind: setup::Kind, no_db: bool, check_prefix: bool) -> Option<BrError> {
     if let Some(e) = setup_err(&canonical_beads_dir()) {
         return Some(e);
     }
-    if !has_cli_db {
-        if let Some(e) = diagnose_db_parent_err(start) {
+    if kind == setup::Kind::Write || !no_db {
+        if let Some(e) = diagnose_db_parent_err() {
             return Some(e);
         }
     }
     if kind == setup::Kind::Write {
-        if let Some(e) = diagnose_write_db_leaf_err(has_cli_db, no_db) {
+        let name = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
+        if let Some(e) = diagnose_db_leaf_err(name.as_str(), no_db) {
             return Some(e);
         }
     }
-    let jpath = match setup::jsonl_path(start) {
-        Ok(p) => p,
-        Err(()) => setup::beads_path("issues.jsonl"),
+    if no_db {
+        if let Some(e) = diagnose_no_db_path_err() {
+            return Some(e);
+        }
+    }
+    let jpath = setup::issues_file();
+    let err = if no_db && kind == setup::Kind::Write && setup::is_jsonl_dead_link(&jpath) {
+        diagnose_jsonl_leaf_err(&jpath)
+    } else {
+        diagnose_jsonl_path_err(&jpath, no_db)
     };
-    if let Some(e) = diagnose_jsonl_path_err(&jpath, start, kind == setup::Kind::Plain) {
-        return Some(e);
+    if err.is_some() {
+        crate::note_empty(no_db, Path::new(&jpath));
+        return err;
     }
     if check_prefix {
         if let Some(p) = setup::unusable_prefix() {
@@ -6932,16 +6534,8 @@ pub(crate) fn diagnose_setup_failure(
 /// Reports a setup failure via `brerror::report`, falling back to `fallback`.
 #[unconfined]
 #[partial]
-pub(crate) fn report_setup_failure(
-    kind: setup::Kind,
-    start: &Path,
-    has_cli_db: bool,
-    no_db: bool,
-    check_prefix: bool,
-    fallback: &str,
-    json_mode: bool,
-) -> u8 {
-    match diagnose_setup_failure(kind, start, has_cli_db, no_db, check_prefix) {
+pub(crate) fn report_setup_failure(kind: setup::Kind, no_db: bool, check_prefix: bool, fallback: &str, json_mode: bool) -> u8 {
+    match diagnose_setup_failure(kind, no_db, check_prefix) {
         Some(e) => brerror::report(&e, json_mode, false),
         None => fail(fallback, 7),
     }
@@ -6951,26 +6545,30 @@ pub(crate) fn report_setup_failure(
 /// (`setup::route_target_err`), then the policy's, as `report_ruled_failure`.
 #[unconfined]
 #[partial]
-pub(crate) fn report_route_failure(ids: &[Vec<u8>], fallback: &str, json_mode: bool) -> u8 {
+pub(crate) fn report_route_failure(ids: &[Vec<u8>], fallback: &str, no_db: bool, json_mode: bool) -> u8 {
+    if let Some(e) = write::held_err() {
+        return brerror::report(&e, json_mode, false);
+    }
     if let Some(e) = diagnose_routes_err() {
         return brerror::report(&e, json_mode, false);
     }
     if let Some(e) = crate::setup::route_target_err(ids) {
         return brerror::report(&e, json_mode, false);
     }
-    report_ruled_failure(true, fallback, json_mode)
+    report_ruled_failure(true, fallback, no_db, json_mode)
 }
 
-/// Reports a `routes.jsonl` / `policy.yaml` failure via `brerror::report`, falling back to `fallback`.
+/// Reports a `routes.jsonl` / `policy.yaml` failure via `brerror::report`, falling back to `fallback`; what `br` finds before the policy
+/// comes first (`opening_err`).
 #[unconfined]
 #[partial]
-pub(crate) fn report_ruled_failure(by_id: bool, fallback: &str, json_mode: bool) -> u8 {
+pub(crate) fn report_ruled_failure(by_id: bool, fallback: &str, no_db: bool, json_mode: bool) -> u8 {
     if by_id {
         if let Some(e) = diagnose_routes_err() {
             return brerror::report(&e, json_mode, false);
         }
     }
-    if let Some(e) = diagnose_policy_err() {
+    if let Some(e) = crate::opening_err(no_db) {
         return brerror::report(&e, json_mode, false);
     }
     fail(fallback, 7)

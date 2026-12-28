@@ -1,15 +1,16 @@
-//! `br delete` (S29.11, S29.12, DISC-052).
+//! `br delete` (S29.11, S29.12). DISC-052: what it counts of the links between the issues it deletes for good.
 
 use crate::brerror;
+use crate::capacity::Scale;
 use crate::changing;
 use crate::line::{Key, Level, Line, More};
 use crate::{
     asked, bytes_of, err_json_mode, fail, finished, is_db_hidden, opened_br, refused, setup, store, write, Wrong,
     SET_UP_OTHERWISE, SHUT, USAGE,
 };
-use beads_rattle::deleting::Deleted;
+use beads_rattle::deleting::{self, Deleted};
 use beads_rattle::Date;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -61,6 +62,62 @@ pub(crate) fn closing_at(line: &[u8]) -> Option<(usize, usize)> {
     Some((from, date.saturating_add(size).saturating_add(1)))
 }
 
+/// Why the limits of `workflow.capacity` refuse that ACTOR deletes IDS (S99.2). `br` takes away their links, and then moves one after
+/// another to `tombstone`; it tells of no warning. What it has done before a refusal stays in its database, and the port writes nothing.
+#[unconfined]
+#[partial]
+fn limits_refusal(opened: &crate::Opened, ids: &[Vec<u8>], actor: &[u8]) -> Option<brerror::BrError> {
+    let mut scale = Scale::of(&opened.text, opened.state())?;
+    let by = crate::events::by_nobody();
+    let mut sorted = ids.to_vec();
+    sorted.sort_unstable();
+    scale.cut(&sorted);
+    for id in sorted {
+        let moves = scale.moves(&[id], b"tombstone");
+        if let Err(e) = scale.weighed(opened.state(), &moves, actor, &by, &opened.clock) {
+            return Some(e);
+        }
+        scale.settle(&moves, actor, &by);
+    }
+    None
+}
+
+/// What `delete --hard --json` prints for IDS, of which the database has DB_EVENTS. The core counts the events of the links only where
+/// any order gives the same number. `br` takes the ids in the random order of a hash set, and an id whose links went with others before
+/// it gets no event: so of three that hang together the number can be another in each run. Here it is that of their sorted order, which
+/// is one of `br`'s.
+#[unconfined]
+#[partial]
+fn hard_json(db_events: u64, is_force: bool, is_cascade: bool, ids: &[Vec<u8>], text: &[u8]) -> Result<Vec<u8>, usize> {
+    let made = beads_rattle::dbwrite::delete_hard_json(db_events, is_force, is_cascade, ids, ids, text);
+    if !matches!(made, Err(0)) {
+        return made;
+    }
+    let issues = beads_rattle::issues::kept(beads_rattle::fast::read(text)?);
+    let mut place: HashMap<&[u8], usize> = HashMap::new();
+    for (nth, id) in ids.iter().enumerate() {
+        place.insert(id.as_slice(), nth);
+    }
+    // A link goes with the first of its two ends, and only that one gets an event
+    let mut losing: HashSet<usize> = HashSet::new();
+    for issue in issues.iter() {
+        for bond in issue.bonds.iter() {
+            let ends = [place.get(issue.id.as_slice()), place.get(bond.target.as_slice())];
+            if let Some(first) = ends.iter().copied().flatten().min() {
+                losing.insert(*first);
+            }
+        }
+    }
+    let orphans = if is_force && !is_cascade { deleting::direct_deps(&issues, ids) } else { Vec::new() };
+    Ok(deleting::result_json(
+        ids,
+        deleting::total_deps_removed(&issues, ids),
+        deleting::count_labels_removed(ids, &issues),
+        db_events.saturating_add(losing.len() as u64),
+        &orphans,
+    ))
+}
+
 /// `None` if the line asks for another command.
 #[unconfined]
 #[partial]
@@ -85,11 +142,9 @@ where
         Ok(start) => start,
         Err(status) => return Some(status),
     };
-    if setup::is_unloadable_db(setup::Kind::Write, it.db.is_some(), it.derived_db, None) {
+    if setup::is_unloadable(setup::Kind::Write) {
         return Some(crate::doctordb::report_setup_failure(
             setup::Kind::Write,
-            &start,
-            it.db.is_some(),
             it.no_db,
             false,
             SET_UP_OTHERWISE,
@@ -149,12 +204,12 @@ where
     );
     let pfx_opt = Some(pfx.clone());
     let want_json = it.json || it.toon || (is_rich && (!is_hard || (is_dry && !raw_ids.is_empty())));
-    Some(
-        match delete(
+    let deleted = |is_json: bool| {
+        delete(
             &pfx_opt,
             &opened.clock,
             it.no_db,
-            want_json,
+            is_json,
             is_force,
             is_cascade,
             is_hard,
@@ -163,8 +218,21 @@ where
             &reason,
             &raw_ids,
             &opened.text,
-        ) {
+        )
+    };
+    let mut found = deleted(want_json);
+    // The core has no answer in JSON where the number of events isn't fixed (`hard_json`), but it has the file
+    if want_json && is_hard && !is_dry && !raw_ids.is_empty() && matches!(found, Err(0)) {
+        found = deleted(false);
+    }
+    Some(
+        match found {
             Ok(mut done) => {
+                if !is_dry && !is_hard {
+                    if let Some(e) = limits_refusal(&opened, &done.deleted, &actor) {
+                        return Some(brerror::report(&e, err_json, false));
+                    }
+                }
                 if let (Some(state), Some(file)) = (&opened.locks.state, &done.file) {
                     done.file = Some(with_open_tombs(state, &opened.text, file));
                 }
@@ -173,14 +241,7 @@ where
                         Some(state) => store::count_events_for(state, &done.deleted),
                         None => 0,
                     };
-                    match beads_rattle::dbwrite::delete_hard_json(
-                        db_events,
-                        is_force,
-                        is_cascade,
-                        &done.deleted,
-                        &done.deleted,
-                        &opened.text,
-                    ) {
+                    match hard_json(db_events, is_force, is_cascade, &done.deleted, &opened.text) {
                         Ok(out) => out,
                         Err(at) => return Some(refused(&opened, at, false, "error: failed to format delete --hard --json output\n")),
                     }
@@ -234,19 +295,12 @@ where
                                 Err(at) => return Some(refused(&opened, at, false, "error: failed to format delete --hard preview output\n")),
                             }
                         } else {
-                            match beads_rattle::dbwrite::delete_hard_json(
-                                0,
-                                is_force,
-                                is_cascade,
-                                &done.deleted,
-                                &done.deleted,
-                                &opened.text,
-                            ) {
+                            match hard_json(0, is_force, is_cascade, &done.deleted, &opened.text) {
                                 Ok(hj) => {
                                     let titles = crate::panels::titles_from_jsonl(done.file.as_deref().unwrap_or(&opened.text));
                                     beads_rattle::panels::delete_rich(tty.color_on, tty.width, false, &hj, &titles)
                                 }
-                                Err(at) => return Some(refused(&opened, at, false, "error: failed to format delete --hard rich output (DISC-052)\n")),
+                                Err(at) => return Some(refused(&opened, at, false, "error: failed to format delete --hard rich output\n")),
                             }
                         }
                     } else {
@@ -265,7 +319,7 @@ where
                 if is_hard && !is_dry && !done.deleted.is_empty() && !it.no_db && !it.no_flush && disk_has_wisp {
                     if !write::file_locked_at(
                         &mut opened.locks,
-                        it.lock_timeout.unwrap_or(30000),
+                        crate::EXPORT_WAIT,
                         &opened.disk,
                         opened.jsonl.as_str(),
                     ) {
@@ -355,7 +409,7 @@ where
                     &opened,
                     at,
                     wisp,
-                    "error: no such issue (or wisp), --hard --json with internal links between deleted issues (DISC-052), or \
+                    "error: no such issue (or wisp), or \
                      --no-db with a wisp\n",
                 )
             }

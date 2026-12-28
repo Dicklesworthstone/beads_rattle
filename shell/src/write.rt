@@ -3,6 +3,7 @@
 //! decides only where they go, and the goldens test it. It follows `br` 0.7.6: src/sync/history.rs, src/sync/mod.rs,
 //! src/util/mod.rs and src/cli/commands/comments.rs.
 
+use crate::brerror::{self, BrError};
 use crate::setup;
 use crate::store;
 use crate::store::merge::is_importing;
@@ -18,10 +19,11 @@ use std::env;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[unconfined]
 #[partial]
@@ -32,8 +34,7 @@ fn history_dir() -> String {
 #[unconfined]
 #[partial]
 fn default_jsonl_path() -> String {
-    let cwd = env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    setup::jsonl_path(&cwd).unwrap_or_else(|_| setup::beads_path("issues.jsonl"))
+    setup::issues_file()
 }
 
 #[unconfined]
@@ -935,12 +936,8 @@ fn authority_path(tag: &[u8], full_path: &str, form: &str) -> Option<String> {
     key.push(47);
     key.extend_from_slice(fname.as_bytes());
     let digest = String::from_utf8(sha256(&key).get(..24)?.to_vec()).ok()?;
-    if full_path.starts_with('/') {
-        let lock_path = folder.join(format!("{form}{digest}.lock"));
-        lock_path.to_str().map(|s| s.to_string())
-    } else {
-        Some(setup::beads_path(format!("{form}{digest}.lock").as_str()))
-    }
+    let beside = if p.is_absolute() { folder.as_path() } else { parent };
+    beside.join(format!("{form}{digest}.lock")).to_str().map(|s| s.to_string())
 }
 
 /// `br`'s name for the lock on a file of `.beads/` (or an absolute explicit path): SHA-256 of a tag and the file's path.
@@ -962,7 +959,7 @@ fn database_lock(name: &str) -> Option<String> {
 
 #[unconfined]
 #[partial]
-fn file_lock_for(jsonl: &str) -> Option<String> {
+pub(crate) fn file_lock_for(jsonl: &str) -> Option<String> {
     authority_path(b"beads-rust-jsonl-write-authority-v1\0", jsonl, ".br-jsonl-write-")
 }
 
@@ -999,25 +996,334 @@ fn is_opener_shut(name: &str, makes: bool) -> bool {
     crate::lease::reading(Path::new(db.as_str())).is_none()
 }
 
-/// Opens a lock's file and waits for the lock as long as `--lock-timeout` says, in milliseconds. `br` takes none on a link,
-/// a folder or a special file.
+/// The locks that this process has taken. It keeps them until it ends, as `br` keeps those of the workspace and the database: a lock
+/// goes by the open file, so that a second try in the same process would wait for itself.
+static KEPT: Mutex<Vec<File>> = Mutex::new(Vec::new());
+
+/// `br`'s error for a lock that another process held for longer than this one waits, until a command says it (`held_err`).
+static HELD: Mutex<Option<BrError>> = Mutex::new(None);
+
+/// How long `br` sleeps between two tries, in milliseconds (`WRITE_LOCK_POLL_INTERVAL`).
+const POLL: u64 = 25;
+
+/// How often `br` tries another name for the file of a waiter (`MAX_JSONL_TEMP_PATH_ATTEMPTS`).
+const NAMES: u32 = 64;
+
+/// Whether the two are the same file on the disk.
+#[unconfined]
+#[partial]
+fn is_one_file(one: &fs::Metadata, other: &fs::Metadata) -> bool {
+    one.dev() == other.dev() && one.ino() == other.ino()
+}
+
+/// Whether this process has the lock of `file` already.
+#[unconfined]
+#[partial]
+fn is_kept(file: &File) -> bool {
+    let Ok(this) = file.metadata() else {
+        return false;
+    };
+    let kept = crate::host::taken(&KEPT);
+    for one in kept.iter() {
+        if let Ok(its) = one.metadata() {
+            if is_one_file(&its, &this) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Keeps a lock that `file` has just got.
+#[unconfined]
+#[partial]
+fn keep(file: File) -> File {
+    if let Ok(copy) = file.try_clone() {
+        crate::host::taken(&KEPT).push(copy);
+    }
+    file
+}
+
+/// Why the last lock couldn't be had, if another process held it to the end.
+#[unconfined]
+#[partial]
+pub(crate) fn held_err() -> Option<BrError> {
+    crate::host::taken(&HELD).take()
+}
+
+/// Notes why a command can't have the locks that it needs, for the report that ends it.
+#[unconfined]
+#[partial]
+pub(crate) fn note_held(err: BrError) {
+    *crate::host::taken(&HELD) = Some(err);
+}
+
+/// Whether another process held the last lock to the end, and no command has said it yet.
+#[unconfined]
+#[partial]
+pub(crate) fn was_held() -> bool {
+    crate::host::taken(&HELD).is_some()
+}
+
+/// Whether ERR says that another process held a lock to the end.
+pub(crate) fn is_held_err(err: &BrError) -> bool {
+    is_same(&err.code, b"DATABASE_LOCKED")
+}
+
+/// The milliseconds that are left of WAIT since BEGUN.
+#[unconfined]
+#[partial]
+pub(crate) fn left_of(begun: Instant, wait: u64) -> u64 {
+    wait.saturating_sub(u64::try_from(begun.elapsed().as_millis()).unwrap_or(u64::MAX))
+}
+
+/// `br`'s words for what is wrong with the queue of those who wait for the workspace's lock (`workspace_waiter_error`).
+#[unconfined]
+#[partial]
+fn queue_err(at: &Path, said: &str) -> BrError {
+    brerror::config(format!("Workspace write waiter queue {}: {said}", at.display()).as_bytes())
+}
+
+/// The number in the name of a waiter's file, twenty digits, a dash, sixteen letters or digits and `.waiter`.
+fn number_of_waiter(name: &str) -> Option<u64> {
+    let (number, mark) = name.strip_suffix(".waiter")?.split_once('-')?;
+    let is_number = number.len() == 20 && number.as_bytes().iter().all(|byte| byte.is_ascii_digit());
+    let is_mark = mark.len() == 16 && mark.as_bytes().iter().all(|byte| byte.is_ascii_alphanumeric());
+    if is_number && is_mark { number.parse::<u64>().ok() } else { None }
+}
+
+/// The waiters in the folder QUEUE whose processes live, by number and name (`live_workspace_waiters`). Each has its own file there,
+/// and the lock on it as long as it lives. The file of a process that was killed stays, and counts for nothing. The queue is named
+/// as it was asked for where the folder itself is wrong, and by its real path for what is in it.
+#[unconfined]
+#[partial]
+fn waiters_in(queue: &Path) -> Result<Vec<(u64, String)>, BrError> {
+    match fs::symlink_metadata(queue) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(queue_err(queue, "expected a directory, not a symlink or special file"));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(queue_err(queue, &err.to_string())),
+    }
+    let real = fs::canonicalize(queue).unwrap_or_else(|_| queue.to_path_buf());
+    let entries = match fs::read_dir(queue) {
+        Ok(entries) => entries,
+        Err(err) => {
+            let said = format!("Failed to inspect workspace write waiter queue at {}: {err}", queue.display());
+            return Err(brerror::config(said.as_bytes()));
+        }
+    };
+    let mut live: Vec<(u64, String)> = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let Ok(name) = entry.file_name().into_string() else {
+            return Err(queue_err(&real, "non-UTF-8 waiter name"));
+        };
+        let Some(number) = number_of_waiter(name.as_str()) else {
+            return Err(queue_err(&real, "unexpected waiter entry"));
+        };
+        // One that has gone in the meantime waits no more
+        let Ok(file) = File::open(real.join(&name)) else { continue };
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => live.push((number, name)),
+            Err(fs::TryLockError::Error(err)) => return Err(queue_err(&real.join(&name), &err.to_string())),
+        }
+    }
+    Ok(live)
+}
+
+/// The place of this process in the queue: its file, which it has locked, where that lies, and its number and name.
+#[derive(Drop)]
+struct Waiter {
+    file: File,
+    place: PathBuf,
+    order: (u64, String),
+}
+
+/// Whether the file at the waiter's place is still its own.
+#[unconfined]
+#[partial]
+fn is_in_place(waiter: &Waiter) -> bool {
+    match (waiter.file.metadata(), fs::symlink_metadata(&waiter.place)) {
+        (Ok(own), Ok(there)) => is_one_file(&own, &there),
+        _ => false,
+    }
+}
+
+/// Joins the queue behind all who wait there (`WorkspaceWriteWaiter::join_until`). None where the time is up before that.
+#[unconfined]
+#[partial]
+fn joined(queue: &Path, begun: Instant, wait: u64) -> Result<Option<Waiter>, BrError> {
+    match fs::create_dir(queue) {
+        Ok(()) => {
+            let _ = fs::set_permissions(queue, Permissions::from_mode(0o700));
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(brerror::io_error(err.to_string().as_bytes())),
+    }
+    let mut last = 0u64;
+    for (number, _) in waiters_in(queue)?.iter() {
+        last = last.max(*number);
+    }
+    let Some(number) = last.checked_add(1) else {
+        return Err(queue_err(queue, "waiter sequence exhausted"));
+    };
+    let mut attempt = 0u32;
+    while attempt < NAMES {
+        let mut seed = nanos_of(now(None)).to_le_bytes().to_vec();
+        seed.extend_from_slice(&std::process::id().to_le_bytes());
+        seed.extend_from_slice(&attempt.to_le_bytes());
+        attempt = attempt.saturating_add(1);
+        let digest = String::from_utf8(sha256(&seed)).unwrap_or_default();
+        let name = format!("{number:020}-{}.waiter", digest.get(..16).unwrap_or("0000000000000000"));
+        let place = queue.join(&name);
+        let file = match OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&place) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(brerror::io_error(err.to_string().as_bytes())),
+        };
+        let waiter = Waiter { file, place, order: (number, name) };
+        // Another one may look at the file just now, and then has its lock for a moment
+        while waiter.file.try_lock().is_err() {
+            if left_of(begun, wait) == 0 {
+                left(&waiter);
+                return Ok(None);
+            }
+            thread::sleep(Duration::from_millis(left_of(begun, wait).min(POLL).max(1)));
+        }
+        return Ok(Some(waiter));
+    }
+    Err(queue_err(queue, "waiter name allocation exhausted"))
+}
+
+/// Leaves the queue. The folder stays.
+#[unconfined]
+#[partial]
+fn left(waiter: &Waiter) {
+    if is_in_place(waiter) {
+        let _ = fs::remove_file(&waiter.place);
+    }
+}
+
+/// Tries for the lock of `file` until the time is up, and with a place in the queue only while that is the first. Whether it got it.
+#[unconfined]
+#[partial]
+fn is_got(file: &File, begun: Instant, wait: u64, waiter: Option<(&Path, &Waiter)>) -> Result<bool, BrError> {
+    loop {
+        let rest = left_of(begun, wait);
+        if rest == 0 {
+            return Ok(false);
+        }
+        thread::sleep(Duration::from_millis(rest.min(POLL)));
+        if let Some((queue, waiter)) = waiter {
+            if !is_in_place(waiter) {
+                return Err(queue_err(&waiter.place, "waiter registration changed or disappeared"));
+            }
+            let is_first = match waiters_in(queue)?.iter().min() {
+                Some(first) => *first == waiter.order,
+                None => false,
+            };
+            if !is_first {
+                continue;
+            }
+        }
+        if left_of(begun, wait) == 0 {
+            return Ok(false);
+        }
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(err)) => return Err(brerror::io_error(err.to_string().as_bytes())),
+        }
+    }
+}
+
+/// Takes the lock at PATH, which `br` calls ROLE, and waits for it at most WAIT milliseconds (`open_and_lock_regular_file`). KIND is
+/// the word with which `br` hides the path of a lock that isn't the workspace's. For the workspace's lock those who wait stand in a
+/// queue, `.write-waiters.lock` beside it, and one who finds somebody there goes behind them without a try. No lock is taken on a
+/// link, a folder or a special file.
+#[unconfined]
+#[partial]
+pub(crate) fn lock_in(path: &Path, role: &str, kind: Option<&str>, wait: u64) -> Result<File, BrError> {
+    if let Some(err) = crate::doctordb::check_lock_file_err(path, role, kind, true) {
+        return Err(err);
+    }
+    let shown = match kind {
+        Some(kind) => crate::doctordb::path_descriptor(path, kind),
+        None => path.to_string_lossy().into_owned(),
+    };
+    let file = match OpenOptions::new().read(true).write(true).create(true).open(path) {
+        Ok(file) => file,
+        Err(err) => return Err(brerror::config(format!("Failed to open {role} at {shown}: {err}").as_bytes())),
+    };
+    if is_kept(&file) {
+        return Ok(file);
+    }
+    let begun = Instant::now();
+    let queue = if kind.is_none() { Some(path.with_file_name(".write-waiters.lock")) } else { None };
+    let is_crowded = match &queue {
+        Some(queue) => !waiters_in(queue)?.is_empty(),
+        None => false,
+    };
+    if !is_crowded {
+        match file.try_lock() {
+            Ok(()) => return Ok(keep(file)),
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(err)) => {
+                return Err(brerror::config(format!("Failed to acquire {role} at {shown}: {err}").as_bytes()));
+            }
+        }
+    }
+    let is_mine = if left_of(begun, wait) == 0 {
+        false
+    } else if let Some(queue) = &queue {
+        match joined(queue, begun, wait)? {
+            Some(waiter) => {
+                let got = is_got(&file, begun, wait, Some((queue.as_path(), &waiter)));
+                left(&waiter);
+                got?
+            }
+            None => false,
+        }
+    } else {
+        is_got(&file, begun, wait, None)?
+    };
+    if is_mine {
+        return Ok(keep(file));
+    }
+    let most = i64::try_from(wait).unwrap_or(i64::MAX);
+    Err(brerror::write_lock_timeout(role.as_bytes(), shown.as_bytes(), most, kind.is_none()))
+}
+
+/// Takes the lock at PATH, a name that `authority` gave or the workspace's, and waits for it at most WAIT milliseconds. Where another
+/// process holds it to the end, `held_err` says so.
 #[unconfined]
 #[partial]
 fn lock(path: &str, wait: u64) -> Option<File> {
-    if is_no_file(path) {
-        return None;
-    }
-    let file = OpenOptions::new().read(true).write(true).create(true).open(path).ok()?;
-    let mut waited = 0u64;
-    loop {
-        if file.try_lock().is_ok() {
-            return Some(file);
+    let place = Path::new(path);
+    let name = place.file_name()?.to_str()?;
+    let above = match place.parent() {
+        Some(above) if !above.as_os_str().is_empty() => above,
+        _ => Path::new("."),
+    };
+    let whole = fs::canonicalize(above).ok()?.join(name);
+    let (role, kind) = if name == ".write.lock" {
+        ("workspace write lock", None)
+    } else if name.starts_with(".br-db-write-") {
+        ("database-family write lock", Some("database-authority"))
+    } else {
+        ("JSONL-family write lock", Some("jsonl-authority"))
+    };
+    match lock_in(&whole, role, kind, wait) {
+        Ok(file) => Some(file),
+        Err(err) => {
+            if is_held_err(&err) {
+                *crate::host::taken(&HELD) = Some(err);
+            }
+            None
         }
-        if wait <= waited {
-            return None;
-        }
-        thread::sleep(Duration::from_millis(10));
-        waited = waited.saturating_add(10);
     }
 }
 
@@ -1029,15 +1335,76 @@ pub fn workspace_locked(wait: u64) -> Option<File> {
     lock(setup::beads_path(".write.lock").as_str(), wait)
 }
 
-/// Ensures `.sync.lock` can be opened (including following a dangling symlink as `br` does via `OpenOptions::create(true)`).
+/// The two locks of the writers, the workspace's and the database's, for a read that finds only now that it has to import the file.
+/// Both together wait at most WAIT milliseconds.
+#[unconfined]
+#[partial]
+pub(crate) fn takes_family(name: &str, wait: u64) -> bool {
+    let begun = Instant::now();
+    if workspace_locked(wait).is_none() {
+        return false;
+    }
+    let Some(database) = database_lock(name) else {
+        return false;
+    };
+    lock(&database, left_of(begun, wait)).is_some()
+}
+
+/// The lock of those who write the file at JSONL, for a command that makes the missing database from it.
+#[unconfined]
+#[partial]
+pub(crate) fn takes_jsonl(jsonl: &str, wait: u64) -> bool {
+    match file_lock_for(jsonl) {
+        Some(path) => lock(&path, wait).is_some(),
+        None => false,
+    }
+}
+
+/// What became of the try for `.sync.lock`.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum SyncLock {
+    Taken,
+    /// Another process has it. `br` doesn't wait then: it leaves out the import or the export that it would do by itself.
+    Held,
+    Shut,
+}
+
+/// Tries for `.sync.lock` once, as `br` does before each import and each export that it does by itself (`try_sync_lock`). It makes the
+/// file, also behind a link that leads nowhere.
+#[unconfined]
+#[partial]
+pub(crate) fn sync_lock() -> SyncLock {
+    let Ok(file) = OpenOptions::new().read(true).write(true).create(true).open(setup::beads_path(".sync.lock").as_str()) else {
+        return SyncLock::Shut;
+    };
+    if is_kept(&file) {
+        return SyncLock::Taken;
+    }
+    match file.try_lock() {
+        Ok(()) => {
+            let _kept = keep(file);
+            SyncLock::Taken
+        }
+        Err(fs::TryLockError::WouldBlock) => SyncLock::Held,
+        Err(fs::TryLockError::Error(_)) => SyncLock::Shut,
+    }
+}
+
+/// Whether another process has `.sync.lock` just now. Nothing is made for the question.
+#[unconfined]
+#[partial]
+pub(crate) fn is_sync_lock_held() -> bool {
+    let Ok(file) = File::open(setup::beads_path(".sync.lock").as_str()) else {
+        return false;
+    };
+    !is_kept(&file) && matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
+}
+
+/// Whether `.sync.lock` can be opened, whoever has it.
 #[unconfined]
 #[partial]
 pub fn open_sync_lock() -> bool {
-    let path = setup::beads_path(".sync.lock");
-    if setup::is_link(path.as_str()) && fs::metadata(path.as_str()).is_err() {
-        return OpenOptions::new().read(true).write(true).create(true).open(path.as_str()).is_ok();
-    }
-    is_open(path.as_str())
+    sync_lock() != SyncLock::Shut
 }
 
 /// Where `br` can't read its database for `sync --status` it opens it once more, to write, and fails then. The port has nothing
@@ -1790,11 +2157,18 @@ fn cut(text: &[u8]) -> (&[u8], &[u8]) {
     (text.get(..end).unwrap_or(b""), text.get(end.saturating_add(1)..).unwrap_or(b""))
 }
 
-/// The id and optional actor recorded in `.beads/last-touched` (`get_last_touched` in `br`).
+/// `last-touched` in `BEADS_CACHE_DIR`, else in the tracker's folder (`last_touched_path`).
+#[unconfined]
+#[partial]
+fn last_touched() -> PathBuf {
+    crate::setting::resolve_cache_dir(Path::new(setup::beads_dir())).join("last-touched")
+}
+
+/// The id and optional actor recorded in `last-touched` (`get_last_touched` in `br`).
 #[unconfined]
 #[partial]
 pub fn read_last_touched() -> (Vec<u8>, Option<Vec<u8>>) {
-    let Ok(text) = fs::read(setup::beads_path("last-touched").as_str()) else {
+    let Ok(text) = fs::read(last_touched()) else {
         return (Vec::new(), None);
     };
     if MOST_TOUCHED < text.len() || std::str::from_utf8(&text).is_err() {
@@ -1888,12 +2262,13 @@ pub fn take_db_lock(wait: u64) {
     }
 }
 
-/// Takes the `beads.base.jsonl` lock without writing the base file.
+/// Takes the `beads.base.jsonl` lock without writing the base file. False if another process holds it to the end.
 #[unconfined]
 #[partial]
-pub fn take_base_lock(wait: u64) {
-    if let Some(path) = base_lock() {
-        let _ = lock(&path, wait);
+pub fn take_base_lock(wait: u64) -> bool {
+    match base_lock() {
+        Some(path) => lock(&path, wait).is_some() || !was_held(),
+        None => true,
     }
 }
 
@@ -1985,17 +2360,21 @@ pub fn touch(id: &[u8], actor: Option<&[u8]>) {
         text.extend_from_slice(actor);
         text.push(10);
     }
-    if let Ok(mut file) = OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(setup::beads_path("last-touched").as_str()) {
+    let place = last_touched();
+    if let Some(folder) = place.parent() {
+        let _ = fs::create_dir_all(folder);
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&place) {
         let _ = file.write_all(&text);
     }
 }
 
-/// Removes `.beads/last-touched` if its first line names an id in `deleted` (S29.12). Errors don't count.
+/// Removes `last-touched` if its first line names an id in `deleted` (S29.12). Errors don't count.
 #[unconfined]
 #[partial]
 pub fn clear_last_touched(deleted: &[Vec<u8>]) {
-    let lt = setup::beads_path("last-touched");
-    let Ok(text) = fs::read(lt.as_str()) else {
+    let lt = last_touched();
+    let Ok(text) = fs::read(&lt) else {
         return;
     };
     if MOST_TOUCHED < text.len() || std::str::from_utf8(&text).is_err() {
@@ -2004,6 +2383,6 @@ pub fn clear_last_touched(deleted: &[Vec<u8>]) {
     let (first, _) = cut(&text);
     let id = trimmed(first);
     if id.len() != 0 && deleted.iter().any(|one| is_same(one, id)) {
-        let _ = fs::remove_file(lt.as_str());
+        let _ = fs::remove_file(&lt);
     }
 }
