@@ -472,7 +472,8 @@ def equation(name, arguments, text, case, is_agreed_refusal):
         elif eff == "toon":
             asked = f"map_ok toon (blocked {q} {listed(text)})"
         else:
-            asked = f"blocked_text {q} {str(detailed).lower()} {str(wrap).lower()} {listed(text)}"
+            width = 80 if wrap else 0  # a run without a terminal; 0: no title is cut
+            asked = f"blocked_text {q} {str(detailed).lower()} {width} {listed(text)}"
     else:
         return None
 

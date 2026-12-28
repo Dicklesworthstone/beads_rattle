@@ -144,8 +144,8 @@ def equation(name, arguments, text, case, is_agreed_refusal):
             asked = f"sift_blocked {q} {listed(text)}"
         else:
             detailed = "--detailed" in rest
-            wrap = "--wrap" in rest
-            asked = f"blocked_text 50 {str(detailed).lower()} {str(wrap).lower()} {listed(text)}"
+            width = 80 if "--wrap" in rest else 0  # a run without a terminal; 0: no title is cut
+            asked = f"blocked_text 50 {str(detailed).lower()} {width} {listed(text)}"
         if case["exit"] != 0 or is_agreed_refusal:
             return f"is_refused ({asked}) ≡ true"
         return f"{asked} ≡ Ok {listed(unpack(case['out']))}"

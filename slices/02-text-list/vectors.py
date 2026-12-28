@@ -89,7 +89,7 @@ def equation(name, arguments, text, case, is_agreed_refusal):
         now = database_second(clock_in(arguments))
         call = f"ready_text {now} {limit} {sort} {deferred} {listed(text)}"
     elif cmd == "blocked":
-        limit, detailed, wrap = "50", "false", "false"
+        limit, detailed, width = "50", "false", "0"  # 0: no title is cut
         i = 0
         while i < len(rest):
             w = rest[i]; i += 1
@@ -98,14 +98,14 @@ def equation(name, arguments, text, case, is_agreed_refusal):
             elif w == "--detailed":
                 detailed = "true"
             elif w == "--wrap":
-                wrap = "true"
+                width = "80"  # of a run without a terminal, as all of these are
             elif w == "--limit":
                 limit = rest[i]; i += 1
             elif w == "--format":
                 i += 1
             else:
                 return None
-        call = f"blocked_text {limit} {detailed} {wrap} {listed(text)}"
+        call = f"blocked_text {limit} {detailed} {width} {listed(text)}"
     elif cmd == "search":
         limit, over_too, fmt, fields, pos = "50", "false", "text", None, []
         i = 0
