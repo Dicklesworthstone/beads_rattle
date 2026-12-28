@@ -168,7 +168,8 @@ The shell's YAML reader (`setup.rt`, `write.rt`) is checked against `br`'s own p
 
 Generated files are the exception, and only their generators write them: `cases.tsv` (`cases.py`), `goldens.json`
 (`golden-capture.sh`), `beads_rattle/proofs/Vectors.antt` (`vectors.py`), `docs/SURFACE.tsv` (`surface.py`),
-`legacy/databases/databases.json` (`legacy/databases/make.py`, which has `br` make them), `legacy/yamldiff/src/main.rs`
+`legacy/databases/databases.json` (`legacy/databases/make.py`, which has `br` make them), `shell/src/markdown/tables.rt`
+(`slices/88-markdown/tables.py`, from the sources of `br`'s Markdown library), `legacy/yamldiff/src/main.rs`
 (`legacy/yamldiff/assemble.sh`, ignored by git).
 
 ### No File Proliferation
