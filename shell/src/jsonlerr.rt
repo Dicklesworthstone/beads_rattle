@@ -491,7 +491,7 @@ pub struct ConflictMarker {
 
 #[unconfined]
 #[partial]
-fn marker_kind_str(kind: MarkerKind) -> &'static str {
+pub(crate) fn marker_kind_str(kind: MarkerKind) -> &'static str {
     match kind {
         MarkerKind::Start => "Start",
         MarkerKind::Separator => "Separator",
@@ -1431,6 +1431,18 @@ impl<'a> JsonReader<'a> {
         Ok((n & 0xFFFF) as u16)
     }
 
+    /// Goes past the comma after a member of an object, up to the next one (serde's `has_next_key`).
+    #[unconfined]
+    #[partial]
+    fn next_member(&mut self) -> Result<(), SerdeErr> {
+        self.eat_char();
+        match self.parse_whitespace() {
+            Some(b'}') => Err(self.peek_err("trailing comma")),
+            Some(_) => Ok(()),
+            None => Err(self.peek_err("EOF while parsing a value")),
+        }
+    }
+
     /// Parses a JSON string assuming opening `"` was already consumed (`validate = true` rejects lone surrogates).
     #[unconfined]
     #[partial]
@@ -1441,7 +1453,11 @@ impl<'a> JsonReader<'a> {
                 return Err(self.err("EOF while parsing a string"));
             };
             if b == b'"' {
-                return Ok(String::from_utf8(out).unwrap_or_default());
+                return match String::from_utf8(out) {
+                    Ok(text) => Ok(text),
+                    Err(_) if validate => Err(self.err("invalid unicode code point")),
+                    Err(_) => Ok(String::new()),
+                };
             }
             if b == b'\\' {
                 let Some(esc) = self.next_char() else {
@@ -1848,9 +1864,13 @@ impl<'a> JsonReader<'a> {
                     return Err(self.err("recursion limit exceeded"));
                 }
                 let next_depth = remaining_depth.saturating_sub(1);
-                if self.parse_whitespace() == Some(b']') {
-                    self.eat_char();
-                    return Ok(());
+                match self.parse_whitespace() {
+                    Some(b']') => {
+                        self.eat_char();
+                        return Ok(());
+                    }
+                    Some(_) => {}
+                    None => return Err(self.peek_err("EOF while parsing a list")),
                 }
                 loop {
                     self.parse_strict_value(next_depth)?;
@@ -1904,12 +1924,7 @@ impl<'a> JsonReader<'a> {
                     }
                     self.parse_strict_value(next_depth)?;
                     match self.parse_whitespace() {
-                        Some(b',') => {
-                            self.eat_char();
-                            if self.parse_whitespace() == Some(b'}') {
-                                return Err(self.peek_err("trailing comma"));
-                            }
-                        }
+                        Some(b',') => self.next_member()?,
                         Some(b'}') => {
                             self.eat_char();
                             return Ok(());
@@ -2131,6 +2146,7 @@ fn whole_value_err(mut r: JsonReader<'_>) -> Option<Vec<u8>> {
 #[derive(Clone, Copy)]
 pub(crate) enum Form {
     Text,
+    Flag,
     /// A whole number, with the name of its type.
     Count(&'static str),
     Time,
@@ -2208,12 +2224,26 @@ const METADATA: Fields = &[
 /// A line of `routes.jsonl` (`RouteEntry`).
 const ROUTE: Fields = &[("prefix", Form::Text), ("path", Form::Text)];
 
-/// The names of the database and of the file in a `metadata.json`, where it has them, or serde's error.
+/// What a `metadata.json` says.
+#[derive(Clone, Drop)]
+pub(crate) struct Metadata {
+    pub(crate) database: Option<String>,
+    pub(crate) jsonl_export: Option<String>,
+    /// The days that a tombstone is kept.
+    pub(crate) retention: Option<u64>,
+}
+
+/// What a `metadata.json` says, or serde's error.
 #[unconfined]
 #[partial]
-pub(crate) fn metadata_in(raw: &[u8]) -> Result<(Option<String>, Option<String>), Vec<u8>> {
+pub(crate) fn metadata_in(raw: &[u8]) -> Result<Metadata, Vec<u8>> {
     let fields = read_record(raw, "struct Metadata", METADATA)?;
-    Ok((text_field(&fields, "database"), text_field(&fields, "jsonl_export")))
+    let days = fields.iter().find(|field| field.0 == "deletions_retention_days");
+    Ok(Metadata {
+        database: text_field(&fields, "database"),
+        jsonl_export: text_field(&fields, "jsonl_export"),
+        retention: days.and_then(|field| std::str::from_utf8(&field.1).ok()?.parse::<u64>().ok()),
+    })
 }
 
 /// The prefix and the path in a line of `routes.jsonl` (`RouteEntry`), or serde's error.
@@ -2222,6 +2252,41 @@ pub(crate) fn metadata_in(raw: &[u8]) -> Result<(Option<String>, Option<String>)
 pub(crate) fn route_in(raw: &[u8]) -> Result<(String, String), Vec<u8>> {
     let fields = read_record(raw, "struct RouteEntry", ROUTE)?;
     Ok((text_field(&fields, "prefix").unwrap_or_default(), text_field(&fields, "path").unwrap_or_default()))
+}
+
+/// The marker that a rebuild leaves where its new database didn't verify (`JsonlRebuildPreservationEvidence`).
+const FAILED_REBUILD: Fields = &[
+    ("outcome", Form::Text),
+    ("preservation_verified", Form::Preset(&Form::Unsaid(&Form::Flag))),
+    ("dirty_preservation_warnings", Form::Preset(&Form::List(&Form::Text))),
+    ("history_preservation_warnings", Form::Preset(&Form::List(&Form::Text))),
+];
+
+/// What a marker of a rebuild that didn't verify says.
+#[derive(Clone, Drop)]
+pub(crate) struct FailedRebuild {
+    pub(crate) outcome: String,
+    /// It says that what the old database alone held isn't known to be kept.
+    pub(crate) is_unverified: bool,
+    pub(crate) dirty: Vec<String>,
+    pub(crate) history: Vec<String>,
+}
+
+/// The marker of a rebuild that didn't verify, or serde's error.
+#[unconfined]
+#[partial]
+pub(crate) fn failed_rebuild_in(raw: &[u8]) -> Result<FailedRebuild, Vec<u8>> {
+    let fields = read_record(raw, "struct JsonlRebuildPreservationEvidence", FAILED_REBUILD)?;
+    let texts = |name: &str| match fields.iter().find(|field| field.0 == name) {
+        Some(field) => text_list(&field.1).unwrap_or_default(),
+        None => Vec::new(),
+    };
+    Ok(FailedRebuild {
+        outcome: text_field(&fields, "outcome").unwrap_or_default(),
+        is_unverified: fields.iter().any(|field| field.0 == "preservation_verified" && field.1 == b"false"),
+        dirty: texts("dirty_preservation_warnings"),
+        history: texts("history_preservation_warnings"),
+    })
 }
 
 /// The text of the field `name`, where it was read.
@@ -2286,6 +2351,7 @@ fn parse_form(r: &mut JsonReader<'_>, form: Form) -> Result<Option<Vec<u8>>, Ser
     };
     let value = match form {
         Form::Text => text_json(&r.parse_string()?),
+        Form::Flag => (if r.parse_bool()? { b"true".as_slice() } else { b"false".as_slice() }).to_vec(),
         Form::Count(kind) => parse_count(r, kind)?,
         Form::Time => {
             let shown = format_rfc3339_utc(r.parse_datetime()?);
@@ -2489,12 +2555,7 @@ fn parse_record(r: &mut JsonReader<'_>, name: &str, known: Fields) -> Result<Ent
                 None => r.ignore_value()?,
             }
             match r.parse_whitespace() {
-                Some(b',') => {
-                    r.eat_char();
-                    if r.parse_whitespace() == Some(b'}') {
-                        return Err(r.peek_err("trailing comma"));
-                    }
-                }
+                Some(b',') => r.next_member()?,
                 Some(b'}') => {
                     r.eat_char();
                     break;
@@ -2863,6 +2924,8 @@ struct ParsedIssue {
     deleted_at: Option<ParsedDate>,
     compacted_at: Option<ParsedDate>,
     ephemeral: bool,
+    pinned: bool,
+    is_template: bool,
     labels: Vec<String>,
     dependencies: Vec<ParsedDep>,
     comments: Vec<ParsedComment>,
@@ -3081,12 +3144,7 @@ fn parse_dep_struct(r: &mut JsonReader<'_>) -> Result<ParsedDep, SerdeErr> {
                 _ => r.ignore_value()?,
             }
             match r.parse_whitespace() {
-                Some(b',') => {
-                    r.eat_char();
-                    if r.parse_whitespace() == Some(b'}') {
-                        return Err(r.peek_err("trailing comma"));
-                    }
-                }
+                Some(b',') => r.next_member()?,
                 Some(b'}') => {
                     r.eat_char();
                     break;
@@ -3214,12 +3272,7 @@ fn parse_comment_struct(r: &mut JsonReader<'_>) -> Result<ParsedComment, SerdeEr
                 _ => r.ignore_value()?,
             }
             match r.parse_whitespace() {
-                Some(b',') => {
-                    r.eat_char();
-                    if r.parse_whitespace() == Some(b'}') {
-                        return Err(r.peek_err("trailing comma"));
-                    }
-                }
+                Some(b',') => r.next_member()?,
                 Some(b'}') => {
                     r.eat_char();
                     break;
@@ -3383,12 +3436,7 @@ fn parse_partial_id(line: &str) -> Result<String, SerdeErr> {
                 r.ignore_value()?;
             }
             match r.parse_whitespace() {
-                Some(b',') => {
-                    r.eat_char();
-                    if r.parse_whitespace() == Some(b'}') {
-                        return Err(r.peek_err("trailing comma"));
-                    }
-                }
+                Some(b',') => r.next_member()?,
                 Some(b'}') => {
                     r.eat_char();
                     break;
@@ -3528,8 +3576,8 @@ fn parse_issue_line(trimmed: &str) -> Result<ParsedIssue, SerdeErr> {
     let mut original_size_seen = false;
     let mut sender_seen = false;
     let mut ephemeral: Option<bool> = None;
-    let mut pinned_seen = false;
-    let mut is_template_seen = false;
+    let mut pinned: Option<bool> = None;
+    let mut is_template: Option<bool> = None;
     let mut labels: Option<Vec<String>> = None;
     let mut dependencies: Option<Vec<ParsedDep>> = None;
     let mut comments: Option<Vec<ParsedComment>> = None;
@@ -3723,14 +3771,12 @@ fn parse_issue_line(trimmed: &str) -> Result<ParsedIssue, SerdeErr> {
                     ephemeral = Some(r.parse_bool()?);
                 }
                 "pinned" => {
-                    if pinned_seen { return Err(r.err_at(key_end, "duplicate field `pinned`")); }
-                    pinned_seen = true;
-                    let _ = r.parse_bool()?;
+                    if pinned.is_some() { return Err(r.err_at(key_end, "duplicate field `pinned`")); }
+                    pinned = Some(r.parse_bool()?);
                 }
                 "is_template" => {
-                    if is_template_seen { return Err(r.err_at(key_end, "duplicate field `is_template`")); }
-                    is_template_seen = true;
-                    let _ = r.parse_bool()?;
+                    if is_template.is_some() { return Err(r.err_at(key_end, "duplicate field `is_template`")); }
+                    is_template = Some(r.parse_bool()?);
                 }
                 "labels" => {
                     if labels.is_some() { return Err(r.err_at(key_end, "duplicate field `labels`")); }
@@ -3747,12 +3793,7 @@ fn parse_issue_line(trimmed: &str) -> Result<ParsedIssue, SerdeErr> {
                 _ => r.ignore_value()?,
             }
             match r.parse_whitespace() {
-                Some(b',') => {
-                    r.eat_char();
-                    if r.parse_whitespace() == Some(b'}') {
-                        return Err(r.peek_err("trailing comma"));
-                    }
-                }
+                Some(b',') => r.next_member()?,
                 Some(b'}') => {
                     r.eat_char();
                     break;
@@ -3825,6 +3866,8 @@ fn parse_issue_line(trimmed: &str) -> Result<ParsedIssue, SerdeErr> {
         deleted_at: deleted_at.unwrap_or(None),
         compacted_at: compacted_at.unwrap_or(None),
         ephemeral: ephemeral.unwrap_or(false),
+        pinned: pinned.unwrap_or(false),
+        is_template: is_template.unwrap_or(false),
         labels: labels_v,
         dependencies: deps_v,
         comments: comments_v,
@@ -4310,6 +4353,52 @@ pub(crate) struct Unchecked {
     pub(crate) priority: u64,
 }
 
+/// What `doctor`'s look at the links wants of an issue.
+#[derive(Drop)]
+pub(crate) struct Linked {
+    pub(crate) id: String,
+    pub(crate) status: String,
+    pub(crate) kind: String,
+    pub(crate) pinned: bool,
+    pub(crate) template: bool,
+    pub(crate) ephemeral: bool,
+    /// The seconds since 1970 of `defer_until`, or 0.
+    pub(crate) defer_secs: u64,
+    /// The target and the type of each link.
+    pub(crate) bonds: Vec<(String, String)>,
+}
+
+/// The issues of each line that is one, without any check of `br`'s own (`read_jsonl_issues_for_graph`).
+#[unconfined]
+#[partial]
+pub(crate) fn linked_in(text: &str) -> Vec<Linked> {
+    let mut all = Vec::new();
+    for line in split_lines_lossless(text) {
+        let Ok(issue) = parse_issue_line(line.trim()) else {
+            continue;
+        };
+        let defer_secs = match issue.defer_until {
+            Some(at) => {
+                let days = civil_to_biased_days(at.year, at.month, at.day).saturating_sub(civil_to_biased_days(1970, 1, 1));
+                let in_day = u64::from(at.hour).wrapping_mul(3600).wrapping_add(u64::from(at.minute).wrapping_mul(60)).wrapping_add(u64::from(at.second));
+                days.wrapping_mul(86400).wrapping_add(in_day)
+            }
+            None => 0,
+        };
+        all.push(Linked {
+            id: issue.id.clone(),
+            status: issue.status.clone(),
+            kind: issue.issue_type.clone(),
+            pinned: issue.pinned,
+            template: issue.is_template,
+            ephemeral: issue.ephemeral,
+            defer_secs,
+            bonds: issue.dependencies.iter().map(|link| (link.depends_on_id.clone(), link.dep_type.clone())).collect(),
+        });
+    }
+    all
+}
+
 /// The id of the issue that a line says, or what `br` says of a line that is none, unchecked otherwise.
 #[unconfined]
 #[partial]
@@ -4345,13 +4434,13 @@ pub(crate) fn unchecked_lines(bytes: &[u8], jpath: &str) -> Result<Vec<Unchecked
 #[unconfined]
 #[partial]
 pub fn report_import_err(json_mode: bool, bytes: &[u8], is_read: bool, is_checked: bool) -> u8 {
-    let jpath = ".beads/issues.jsonl";
+    let jpath = crate::setup::issues_file();
     if is_read {
-        if let Some(err) = unchecked_err(bytes, jpath) {
+        if let Some(err) = unchecked_err(bytes, jpath.as_str()) {
             return brerror::report(&err, json_mode, false);
         }
     }
-    report_jsonl_err_mode(json_mode, jpath, bytes, is_checked, 1)
+    report_jsonl_err_mode(json_mode, jpath.as_str(), bytes, is_checked, 1)
 }
 
 /// What `br` finds in a file of issues (`JsonlIssueValidationSummary`).

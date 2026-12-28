@@ -1,0 +1,1145 @@
+//! The limits of `workflow.capacity` as `br` weighs them (S99.2; `CapacityCountEngine` and its callers in sqlite.rs): how many issues are
+//! in a status, or in a group of statuses, now and after a command's moves, and whether that is refused, warned of or neither. Every
+//! command that moves an issue asks `Scale::weighed`; `br stats` and `br coordination status` ask `Scale::stats`.
+
+use crate::brerror::{self, BrError};
+use crate::events::By;
+use crate::setup::{self, canonical, CapGroup, CapPolicy};
+use crate::store;
+use crate::write::trimmed;
+use beads_rattle::dates::{date, is_earlier};
+use beads_rattle::gitread::CapStat;
+use beads_rattle::setup_rest::{
+    cap_check_decision, cap_evidence_json, cap_session_key, cap_violation_display, cap_warning_display, CapEvidence,
+};
+use beads_rattle::text::{is_same, lowered};
+use beads_rattle::{Date, Issue};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::{self, Write as _};
+
+/// `CAPACITY_SNAPSHOT_PARTITION_LIMIT`: so many partitions of a scope are told of each limit.
+const PARTITIONS: usize = 50;
+
+/// An issue that goes to the status `to`: a new one from none.
+#[derive(Clone, Drop)]
+pub struct Move {
+    pub id: Vec<u8>,
+    pub from: Option<Vec<u8>>,
+    pub to: Vec<u8>,
+    /// Its type, where the command gives it one.
+    pub kind: Option<Vec<u8>>,
+    pub assignee: Option<Vec<u8>>,
+    pub new_assignee: Option<Vec<u8>>,
+}
+
+/// Who moves an issue, or moved it to where it is (`capacity_occupancy`).
+#[derive(Clone, Drop)]
+struct Who {
+    actor: Option<Vec<u8>>,
+    harness: Option<Vec<u8>>,
+    session: Option<Vec<u8>>,
+}
+
+impl Who {
+    #[unconfined]
+    #[partial]
+    fn of(actor: &[u8], by: &By) -> Self {
+        Self { actor: cap_session_key(actor), harness: by.harness.clone(), session: by.session.clone() }
+    }
+
+    /// The part that a scope of KIND asks for; None for a scope that doesn't ask who.
+    #[unconfined]
+    #[partial]
+    fn part(&self, kind: &[u8]) -> Option<Vec<u8>> {
+        if is_same(kind, b"actor") {
+            self.actor.clone()
+        } else if is_same(kind, b"harness") {
+            self.harness.clone()
+        } else if is_same(kind, b"session") {
+            self.session.clone()
+        } else {
+            None
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn is_acting(kind: &[u8]) -> bool {
+    is_same(kind, b"actor") || is_same(kind, b"harness") || is_same(kind, b"session")
+}
+
+/// An issue, or an id that only a link or a move names: that one has no status, and is in no limit before it is moved.
+#[derive(Clone, Drop)]
+struct Node {
+    id: Vec<u8>,
+    status: Vec<u8>,
+    kind: Vec<u8>,
+    assignee: Vec<u8>,
+    /// After the moves.
+    status_then: Vec<u8>,
+    kind_then: Vec<u8>,
+    parents: Vec<usize>,
+    children: Vec<usize>,
+}
+
+/// How many issues a limit counts.
+#[derive(Clone, Drop)]
+struct Count {
+    now: u64,
+    then: u64,
+    /// Those that aren't counted for a relative in the same limit: only where the policy counts so.
+    covered: Option<u64>,
+    exempt: Option<u64>,
+}
+
+/// A limit and where the policy has it.
+struct Limit<'a> {
+    kind: &'a [u8],
+    name: &'a [u8],
+    scope: &'a [u8],
+    key: Option<Vec<u8>>,
+    mode: &'a [u8],
+    soft: Option<u64>,
+    hard: Option<u64>,
+    path: Vec<u8>,
+}
+
+/// The tracker as the limits see it, with the moves to weigh.
+struct Book<'a> {
+    cap: &'a CapPolicy,
+    moves: &'a [Move],
+    nodes: Vec<Node>,
+    at: HashMap<Vec<u8>, usize>,
+    /// By kind of limit and its name.
+    exempt: HashMap<(Vec<u8>, Vec<u8>), HashSet<Vec<u8>>>,
+    who: HashMap<Vec<u8>, Who>,
+    /// Issues that are each other's ancestors stand together. A circle comes after all that it leads down to.
+    circles: Vec<Vec<usize>>,
+    circle_of: Vec<usize>,
+}
+
+#[unconfined]
+#[partial]
+fn at_or(list: &[usize], nth: usize, other: usize) -> usize {
+    match list.get(nth) {
+        Some(found) => *found,
+        None => other,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn put(list: &mut [usize], nth: usize, new: usize) {
+    if let Some(slot) = list.get_mut(nth) {
+        *slot = new;
+    }
+}
+
+#[unconfined]
+#[partial]
+fn add(list: &mut [usize], nth: usize) {
+    if let Some(slot) = list.get_mut(nth) {
+        *slot = slot.saturating_add(1);
+    }
+}
+
+#[unconfined]
+#[partial]
+fn is_set(list: &[bool], nth: usize) -> bool {
+    list.get(nth) == Some(&true)
+}
+
+#[unconfined]
+#[partial]
+fn set(list: &mut [bool], nth: usize) {
+    if let Some(slot) = list.get_mut(nth) {
+        *slot = true;
+    }
+}
+
+/// The nodes in circles (`condense`: Tarjan's strongly connected components), and the circle of each.
+#[unconfined]
+#[partial]
+fn circles_of(nodes: &[Node]) -> (Vec<Vec<usize>>, Vec<usize>) {
+    const NONE: usize = usize::MAX;
+    let mut found = vec![NONE; nodes.len()];
+    let mut low = vec![NONE; nodes.len()];
+    let mut circle_of = vec![NONE; nodes.len()];
+    let mut circles: Vec<Vec<usize>> = Vec::new();
+    let mut waiting: Vec<usize> = Vec::new();
+    let mut way: Vec<(usize, usize)> = Vec::new();
+    let mut next = 0usize;
+    let mut start = 0usize;
+    while start < nodes.len() {
+        if at_or(&found, start, 0) == NONE {
+            way.push((start, 0));
+        }
+        start = start.saturating_add(1);
+        while let Some((node, nth)) = way.pop() {
+            if at_or(&found, node, 0) == NONE {
+                put(&mut found, node, next);
+                put(&mut low, node, next);
+                next = next.saturating_add(1);
+                waiting.push(node);
+            }
+            let child = match nodes.get(node) {
+                Some(one) => one.children.get(nth).copied(),
+                None => None,
+            };
+            if let Some(child) = child {
+                way.push((node, nth.saturating_add(1)));
+                if at_or(&found, child, 0) == NONE {
+                    way.push((child, 0));
+                } else if at_or(&circle_of, child, 0) == NONE {
+                    let least = at_or(&low, node, 0).min(at_or(&found, child, 0));
+                    put(&mut low, node, least);
+                }
+                continue;
+            }
+            if let Some((parent, _)) = way.last().copied() {
+                let least = at_or(&low, parent, 0).min(at_or(&low, node, 0));
+                put(&mut low, parent, least);
+            }
+            if at_or(&low, node, 0) == at_or(&found, node, 0) {
+                let mut circle = Vec::new();
+                while let Some(one) = waiting.pop() {
+                    put(&mut circle_of, one, circles.len());
+                    circle.push(one);
+                    if one == node {
+                        break;
+                    }
+                }
+                circles.push(circle);
+            }
+        }
+    }
+    (circles, circle_of)
+}
+
+/// Whether STATUS is one of MEMBERS as the policy writes them (`eq_ignore_ascii_case`): so a move is weighed. What is counted goes by
+/// their canonical names.
+#[unconfined]
+#[partial]
+fn is_named(status: &[u8], members: &[Vec<u8>]) -> bool {
+    let name = lowered(status);
+    members.iter().any(|one| is_same(&name, &lowered(one)))
+}
+
+impl Move {
+    #[unconfined]
+    #[partial]
+    fn is_from(&self, members: &[Vec<u8>]) -> bool {
+        match &self.from {
+            Some(from) => is_named(from, members),
+            None => false,
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn is_entering(&self, members: &[Vec<u8>]) -> bool {
+        !self.is_from(members) && is_named(&self.to, members)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn is_leaving(&self, members: &[Vec<u8>]) -> bool {
+        self.is_from(members) && !is_named(&self.to, members)
+    }
+}
+
+/// `external:…` is no issue of this tracker (`load_local_parent_child_edges_impl`).
+#[unconfined]
+#[partial]
+fn is_elsewhere(id: &[u8]) -> bool {
+    lowered(id).starts_with(b"external:")
+}
+
+/// Whether the policy lets PROVIDER exempt from a limit (`authorizes`).
+#[unconfined]
+#[partial]
+fn is_provider(cap: &CapPolicy, provider: &[u8]) -> bool {
+    let name = lowered(trimmed(provider));
+    !name.is_empty() && cap.exemption_providers.iter().any(|one| is_same(&lowered(trimmed(one)), &name))
+}
+
+/// The exemptions that hold at NOW (`load_capacity_exemption_index`). One whose end can't be read has ended.
+#[unconfined]
+#[partial]
+fn exemptions(cap: &CapPolicy, state: Option<&store::State>, now: &Date) -> HashMap<(Vec<u8>, Vec<u8>), HashSet<Vec<u8>>> {
+    let mut found: HashMap<(Vec<u8>, Vec<u8>), HashSet<Vec<u8>>> = HashMap::new();
+    let Some(state) = state else {
+        return found;
+    };
+    if cap.exemption_providers.is_empty() || state.is_replaced {
+        return found;
+    }
+    let (all, _) = store::capacity_tables(state);
+    for one in all {
+        let is_over = match &one.expires_at {
+            Some(raw) => match date(raw) {
+                Some(end) => !is_earlier(now, &end),
+                None => true,
+            },
+            None => false,
+        };
+        if one.ended_at.is_none() && !is_over && is_provider(cap, &one.provider) {
+            found.entry((one.kind, one.name)).or_insert_with(HashSet::new).insert(one.issue_id);
+        }
+    }
+    found
+}
+
+/// Who moved each issue to where it is.
+#[unconfined]
+#[partial]
+fn movers(state: Option<&store::State>) -> HashMap<Vec<u8>, Who> {
+    let mut found: HashMap<Vec<u8>, Who> = HashMap::new();
+    let Some(state) = state else {
+        return found;
+    };
+    if state.olds.is_some() || state.is_replaced {
+        return found;
+    }
+    let Some(rows) = store::rows_of(b"capacity_occupancy", &state.tables) else {
+        return found;
+    };
+    let text = |values: &[store::Value], nth: usize| store::text_of(values, nth).map(|one| one.to_vec());
+    for row in rows.iter() {
+        if let Some(id) = text(&row.values, 0) {
+            found.insert(id, Who { actor: text(&row.values, 1), harness: text(&row.values, 3), session: text(&row.values, 4) });
+        }
+    }
+    found
+}
+
+/// The place of ID among NODES, which gets it if it hasn't it.
+#[unconfined]
+#[partial]
+fn node_of(nodes: &mut Vec<Node>, at: &mut HashMap<Vec<u8>, usize>, id: &[u8]) -> usize {
+    if let Some(found) = at.get(id) {
+        return *found;
+    }
+    let place = nodes.len();
+    at.insert(id.to_vec(), place);
+    nodes.push(Node {
+        id: id.to_vec(),
+        status: Vec::new(),
+        kind: Vec::new(),
+        assignee: Vec::new(),
+        status_then: Vec::new(),
+        kind_then: Vec::new(),
+        parents: Vec::new(),
+        children: Vec::new(),
+    });
+    place
+}
+
+#[unconfined]
+#[partial]
+fn refusal(told: &CapEvidence) -> BrError {
+    brerror::workflow_capacity_exceeded(&cap_violation_display(told), cap_evidence_json(told))
+}
+
+impl<'a> Limit<'a> {
+    #[unconfined]
+    #[partial]
+    fn told(&self, mover: &Move, count: &Count) -> CapEvidence {
+        CapEvidence {
+            issue_id: mover.id.clone(),
+            from_status: mover.from.clone(),
+            to_status: mover.to.clone(),
+            capacity_kind: self.kind.to_vec(),
+            capacity_name: self.name.to_vec(),
+            scope: self.scope.to_vec(),
+            scope_key: self.key.clone(),
+            counting_mode: self.mode.to_vec(),
+            aggregate_parents_excluded: count.covered,
+            exempt: count.exempt,
+            current: count.now,
+            prospective: count.then,
+            soft_limit: self.soft,
+            hard_limit: self.hard,
+            policy_path: self.path.clone(),
+        }
+    }
+
+    /// Refuses, warns or passes a COUNT that rises, for which MOVER is named.
+    #[unconfined]
+    #[partial]
+    fn weigh(&self, mover: Option<&Move>, count: &Count, warnings: &mut Vec<CapEvidence>) -> Result<(), BrError> {
+        let Some(mover) = mover else {
+            return Ok(());
+        };
+        let verdict = cap_check_decision(count.now, count.then, self.soft, self.hard);
+        if verdict == 2 {
+            return Err(refusal(&self.told(mover, count)));
+        }
+        if verdict == 1 {
+            warnings.push(self.told(mover, count));
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    #[partial]
+    fn stat(&self, count: &Count) -> CapStat {
+        CapStat {
+            name: self.name.to_vec(),
+            kind: self.kind.to_vec(),
+            scope: self.scope.to_vec(),
+            scope_key: self.key.clone(),
+            counted: count.now,
+            agg_excluded: count.covered,
+            exempt: count.exempt,
+            soft: self.soft,
+            hard: self.hard,
+            counting_mode: self.mode.to_vec(),
+            policy_path: self.path.clone(),
+        }
+    }
+}
+
+impl<'a> Book<'a> {
+    #[unconfined]
+    #[partial]
+    fn of(scale: &'a Scale, state: Option<&store::State>, moves: &'a [Move], now: &Date) -> Self {
+        let (cap, issues) = (&scale.cap, &scale.issues);
+        let mut who = movers(state);
+        for (id, one) in scale.who.iter() {
+            who.insert(id.clone(), one.clone());
+        }
+        let mut nodes: Vec<Node> = Vec::new();
+        let mut at: HashMap<Vec<u8>, usize> = HashMap::new();
+        for issue in issues.iter() {
+            let place = node_of(&mut nodes, &mut at, &issue.id);
+            if let Some(node) = nodes.get_mut(place) {
+                node.status = canonical(&issue.status);
+                node.kind = canonical(&issue.kind);
+                node.assignee = issue.assignee.clone();
+                node.status_then = node.status.clone();
+                node.kind_then = node.kind.clone();
+            }
+        }
+        for issue in issues.iter() {
+            for bond in issue.bonds.iter() {
+                if !is_same(&bond.kind, b"parent-child") || is_elsewhere(&issue.id) || is_elsewhere(&bond.target) {
+                    continue;
+                }
+                let child = node_of(&mut nodes, &mut at, &issue.id);
+                let parent = node_of(&mut nodes, &mut at, &bond.target);
+                if child == parent {
+                    continue;
+                }
+                if let Some(node) = nodes.get_mut(child) {
+                    node.parents.push(parent);
+                }
+                if let Some(node) = nodes.get_mut(parent) {
+                    node.children.push(child);
+                }
+            }
+        }
+        for one in moves.iter() {
+            let place = node_of(&mut nodes, &mut at, &one.id);
+            if let Some(node) = nodes.get_mut(place) {
+                node.status_then = canonical(&one.to);
+                if let Some(kind) = &one.kind {
+                    node.kind_then = canonical(kind);
+                }
+            }
+        }
+        let is_tree = is_same(&cap.counting_mode, b"leaf_work") || is_same(&cap.counting_mode, b"roots");
+        let (circles, circle_of) = if is_tree { circles_of(&nodes) } else { (Vec::new(), Vec::new()) };
+        Self { cap, moves, nodes, at, exempt: exemptions(cap, state, now), who, circles, circle_of }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn is_exempt(&self, kind: &[u8], name: &[u8], id: &[u8]) -> bool {
+        self.exempt.get(&(kind.to_vec(), canonical(name))).is_some_and(|ids| ids.contains(id))
+    }
+
+    /// The weight of an issue of KIND (`weight_for`).
+    #[unconfined]
+    #[partial]
+    fn weight(&self, id: &[u8], kind: &[u8]) -> u64 {
+        if let Some((_, weight)) = self.cap.weight_issues.iter().find(|(name, _)| is_same(name, id)) {
+            return *weight;
+        }
+        if let Some((_, weight)) = self.cap.weight_types.iter().find(|(name, _)| is_same(&lowered(trimmed(name)), &lowered(kind))) {
+            return *weight;
+        }
+        self.cap.weight_default.unwrap_or(1)
+    }
+
+    /// The weights of the issues in NAMES, and of those that are exempt (`weighted_count`).
+    #[unconfined]
+    #[partial]
+    fn weights(&self, kind: &[u8], name: &[u8], names: &HashSet<Vec<u8>>, is_then: bool) -> Result<(u64, u64), BrError> {
+        let (mut total, mut exempt) = (0u64, 0u64);
+        for node in self.nodes.iter() {
+            let (status, of) = if is_then { (&node.status_then, &node.kind_then) } else { (&node.status, &node.kind) };
+            if !names.contains(status) {
+                continue;
+            }
+            let weight = self.weight(&node.id, of);
+            if self.is_exempt(kind, name, &node.id) {
+                exempt = exempt.saturating_add(weight);
+            } else {
+                total = total.saturating_add(weight);
+            }
+        }
+        if u32::try_from(total).is_err() {
+            return Err(brerror::internal(b"workflow capacity weighted count overflowed u32"));
+        }
+        if u32::try_from(exempt).is_err() {
+            return Err(brerror::internal(b"workflow capacity exempt weight total overflowed u32"));
+        }
+        Ok((total, exempt))
+    }
+
+    /// Of the issues in NAMES those that no other covers, those that one covers, and those that are exempt (`hierarchy_count`): with
+    /// `leaf_work` a descendant in NAMES covers an issue, with `roots` an ancestor. An exempt issue still covers others.
+    #[unconfined]
+    #[partial]
+    fn by_tree(&self, kind: &[u8], name: &[u8], names: &HashSet<Vec<u8>>, is_then: bool) -> (u64, u64, u64) {
+        let count = self.circles.len();
+        let mut active = vec![0usize; count];
+        let mut spared = vec![0usize; count];
+        let mut total = 0usize;
+        for (nth, circle) in self.circles.iter().enumerate() {
+            for place in circle.iter() {
+                let Some(node) = self.nodes.get(*place) else {
+                    continue;
+                };
+                let status = if is_then { &node.status_then } else { &node.status };
+                if names.contains(status) {
+                    add(&mut active, nth);
+                    total = total.saturating_add(1);
+                    if self.is_exempt(kind, name, &node.id) {
+                        add(&mut spared, nth);
+                    }
+                }
+            }
+        }
+        let is_leaf = is_same(&self.cap.counting_mode, b"leaf_work");
+        let mut is_covered = vec![false; count];
+        let mut step = 0usize;
+        while step < count {
+            // Leaves are found from below, roots from above
+            let nth = if is_leaf { step } else { count.saturating_sub(step).saturating_sub(1) };
+            step = step.saturating_add(1);
+            let Some(circle) = self.circles.get(nth) else {
+                continue;
+            };
+            for place in circle.iter() {
+                let Some(node) = self.nodes.get(*place) else {
+                    continue;
+                };
+                for child in node.children.iter() {
+                    let other = at_or(&self.circle_of, *child, nth);
+                    if other == nth {
+                        continue;
+                    }
+                    if is_leaf && (0 < at_or(&active, other, 0) || is_set(&is_covered, other)) {
+                        set(&mut is_covered, nth);
+                    }
+                    if !is_leaf && (0 < at_or(&active, nth, 0) || is_set(&is_covered, nth)) {
+                        set(&mut is_covered, other);
+                    }
+                }
+            }
+        }
+        let (mut counted, mut exempt) = (0usize, 0usize);
+        let mut nth = 0usize;
+        while nth < count {
+            if !is_set(&is_covered, nth) {
+                let own = at_or(&spared, nth, 0);
+                exempt = exempt.saturating_add(own);
+                counted = counted.saturating_add(at_or(&active, nth, 0).saturating_sub(own));
+            }
+            nth = nth.saturating_add(1);
+        }
+        (counted as u64, total.saturating_sub(counted).saturating_sub(exempt) as u64, exempt as u64)
+    }
+
+    /// What the limit KIND NAME on MEMBERS counts in the whole tracker (`counts`).
+    #[unconfined]
+    #[partial]
+    fn count(&self, kind: &[u8], name: &[u8], members: &[Vec<u8>]) -> Result<Count, BrError> {
+        let names: HashSet<Vec<u8>> = members.iter().map(|one| canonical(one)).filter(|one| !one.is_empty()).collect();
+        let some = |number: u64| if number == 0 { None } else { Some(number) };
+        if is_same(&self.cap.counting_mode, b"weighted") {
+            let (now, _) = self.weights(kind, name, &names, false)?;
+            let (then, exempt) = self.weights(kind, name, &names, true)?;
+            return Ok(Count { now, then, covered: None, exempt: some(exempt) });
+        }
+        if !is_same(&self.cap.counting_mode, b"all") {
+            let (now, _, _) = self.by_tree(kind, name, &names, false);
+            let (then, covered, exempt) = self.by_tree(kind, name, &names, true);
+            return Ok(Count { now, then, covered: Some(covered), exempt: some(exempt) });
+        }
+        let (mut now, mut exempt) = (0u64, 0u64);
+        for node in self.nodes.iter() {
+            let is_exempt = self.is_exempt(kind, name, &node.id);
+            if !is_exempt && names.contains(&node.status) {
+                now = now.saturating_add(1);
+            }
+            if is_exempt && names.contains(&node.status_then) {
+                exempt = exempt.saturating_add(1);
+            }
+        }
+        // The moves go by the plain names, so with white space around one in the policy the two differ
+        let (mut entering, mut leaving) = (0u64, 0u64);
+        for one in self.moves.iter() {
+            if self.is_exempt(kind, name, &one.id) {
+                continue;
+            }
+            if one.is_entering(members) {
+                entering = entering.saturating_add(1);
+            } else if one.is_leaving(members) {
+                leaving = leaving.saturating_add(1);
+            }
+        }
+        let most = now.saturating_add(entering);
+        if most < leaving {
+            let said = format!("invalid prospective workflow capacity count -{}", leaving.saturating_sub(most));
+            return Err(brerror::internal(said.as_bytes()));
+        }
+        Ok(Count { now, then: most.saturating_sub(leaving), covered: None, exempt: some(exempt) })
+    }
+
+    /// The move that a rising limit is laid to: the first that enters it, or else the first (`blamed_capacity_transition`).
+    #[unconfined]
+    #[partial]
+    fn blamed(&self, members: &[Vec<u8>]) -> Option<&Move> {
+        match self.moves.iter().find(|one| one.is_entering(members)) {
+            Some(one) => Some(one),
+            None => self.moves.first(),
+        }
+    }
+
+    /// The root of an issue's tree (`root_of`): the least of the ancestors that have no parent; of a circle without one the least id.
+    #[unconfined]
+    #[partial]
+    fn root(&self, id: &[u8]) -> Vec<u8> {
+        let mut left: Vec<usize> = Vec::new();
+        if let Some(place) = self.at.get(id) {
+            left.push(*place);
+        }
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut ends: BTreeSet<Vec<u8>> = BTreeSet::new();
+        let mut met: BTreeSet<Vec<u8>> = BTreeSet::new();
+        while let Some(place) = left.pop() {
+            if !seen.insert(place) {
+                continue;
+            }
+            let Some(node) = self.nodes.get(place) else {
+                continue;
+            };
+            met.insert(node.id.clone());
+            if node.parents.is_empty() {
+                ends.insert(node.id.clone());
+            }
+            for parent in node.parents.iter() {
+                left.push(*parent);
+            }
+        }
+        match ends.into_iter().next() {
+            Some(end) => end,
+            None => met.into_iter().next().unwrap_or_else(|| id.to_vec()),
+        }
+    }
+
+    /// The partition of SCOPE that an issue is in now; None where it is in none.
+    #[unconfined]
+    #[partial]
+    fn part_of(&self, scope: &[u8], node: &Node) -> Option<Vec<u8>> {
+        if is_same(scope, b"repository") {
+            Some(Vec::new())
+        } else if is_same(scope, b"assignee") {
+            if node.assignee.is_empty() { None } else { Some(node.assignee.clone()) }
+        } else if is_same(scope, b"subtree") {
+            Some(self.root(&node.id))
+        } else {
+            match self.who.get(&node.id) {
+                Some(who) => who.part(scope),
+                None => None,
+            }
+        }
+    }
+
+    /// The issues in MEMBERS by their partitions of SCOPE, but with `only` those of that one (`scoped_capacity_population_in_tx`,
+    /// `scoped_partition_keys`).
+    #[unconfined]
+    #[partial]
+    fn parted(&self, scope: &[u8], members: &[Vec<u8>]) -> HashMap<Vec<u8>, HashSet<Vec<u8>>> {
+        let names: HashSet<Vec<u8>> = members.iter().map(|one| canonical(one)).filter(|one| !one.is_empty()).collect();
+        let mut parts: HashMap<Vec<u8>, HashSet<Vec<u8>>> = HashMap::new();
+        if is_same(scope, b"repository") && !names.is_empty() {
+            parts.insert(Vec::new(), HashSet::new());
+        }
+        for node in self.nodes.iter() {
+            if !names.contains(&node.status) {
+                continue;
+            }
+            if let Some(key) = self.part_of(scope, node) {
+                parts.entry(key).or_insert_with(HashSet::new).insert(node.id.clone());
+            }
+        }
+        parts
+    }
+
+    /// The partition of SCOPE that MOVER enters, where ACTING is the part of who moves it, or that it leaves.
+    #[unconfined]
+    #[partial]
+    fn key_of(&self, scope: &[u8], acting: Option<&[u8]>, mover: &Move, is_entering: bool) -> Option<Vec<u8>> {
+        if is_same(scope, b"repository") {
+            return Some(Vec::new());
+        }
+        if is_same(scope, b"subtree") {
+            return Some(self.root(&mover.id));
+        }
+        if is_same(scope, b"assignee") {
+            return match if is_entering { &mover.new_assignee } else { &mover.assignee } {
+                Some(name) => cap_session_key(name),
+                None => None,
+            };
+        }
+        if is_entering {
+            return acting.map(|name| name.to_vec());
+        }
+        match self.who.get(&mover.id) {
+            Some(who) => who.part(scope),
+            None => None,
+        }
+    }
+
+    /// Weighs one limit in each partition of its scope that a move enters (`enforce_one_scoped_capacity_in_tx`).
+    #[unconfined]
+    #[partial]
+    fn weigh_scoped(
+        &self,
+        limit: &mut Limit<'_>,
+        members: &[Vec<u8>],
+        acting: Option<&[u8]>,
+        warnings: &mut Vec<CapEvidence>,
+    ) -> Result<(), BrError> {
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        for one in self.moves.iter() {
+            if self.is_exempt(limit.kind, limit.name, &one.id) || !one.is_entering(members) {
+                continue;
+            }
+            if let Some(key) = self.key_of(limit.scope, acting, one, true) {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let parts = self.parted(limit.scope, members);
+        for key in keys {
+            let none = HashSet::new();
+            let there = parts.get(&key).unwrap_or(&none);
+            let exempt = there.iter().filter(|id| self.is_exempt(limit.kind, limit.name, id)).count() as u64;
+            let now = (there.len() as u64).saturating_sub(exempt);
+            let (mut entering, mut leaving) = (0u64, 0u64);
+            let mut mover: Option<&Move> = None;
+            for one in self.moves.iter() {
+                if self.is_exempt(limit.kind, limit.name, &one.id) {
+                    continue;
+                }
+                let is_key = |found: Option<Vec<u8>>| found.is_some_and(|found| is_same(&found, &key));
+                if one.is_entering(members) && is_key(self.key_of(limit.scope, acting, one, true)) {
+                    entering = entering.saturating_add(1);
+                    if mover.is_none() {
+                        mover = Some(one);
+                    }
+                } else if one.is_leaving(members) && there.contains(&one.id) && is_key(self.key_of(limit.scope, acting, one, false)) {
+                    leaving = leaving.saturating_add(1);
+                }
+            }
+            let then = now.saturating_add(entering).saturating_sub(leaving);
+            limit.key = if is_same(limit.scope, b"repository") { None } else { Some(key.clone()) };
+            let count = Count { now, then, covered: None, exempt: if exempt == 0 { None } else { Some(exempt) } };
+            limit.weigh(mover, &count, warnings)?;
+        }
+        Ok(())
+    }
+
+    /// `enforce_capacity_admission_rules_in_tx`: a move that a rule guards needs its queues below their marks after all the moves.
+    #[unconfined]
+    #[partial]
+    fn admit(&self) -> Result<(), BrError> {
+        for rule in self.cap.admission.iter() {
+            let guarded: Vec<&Move> = self.moves.iter().filter(|one| one.is_from(&rule.from) && is_named(&one.to, &rule.to)).collect();
+            if guarded.is_empty() {
+                continue;
+            }
+            for (status, mark) in rule.req_statuses.iter() {
+                self.hold(&guarded, &rule.name, b"status", status, &[status.clone()], *mark)?;
+            }
+            for (asked, mark) in rule.req_groups.iter() {
+                let Some(group) = self.cap.groups.iter().find(|one| is_same(&lowered(&one.name), &lowered(asked))) else {
+                    // The check of the policy trims the names, this look doesn't
+                    return Err(brerror::internal(&[b"validated workflow capacity group '".as_slice(), asked, b"' disappeared"].concat()));
+                };
+                self.hold(&guarded, &rule.name, b"group", &group.name, &group.statuses, *mark)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    #[partial]
+    fn hold(&self, guarded: &[&Move], rule: &[u8], kind: &[u8], name: &[u8], members: &[Vec<u8>], mark: u64) -> Result<(), BrError> {
+        let count = self.count(kind, name, members)?;
+        if count.then < mark {
+            return Ok(());
+        }
+        let Some(mover) = guarded.iter().find(|one| !one.is_leaving(members)) else {
+            return Ok(());
+        };
+        let is_group = is_same(kind, b"group");
+        let below: &[u8] = if is_group { b".require_below.groups." } else { b".require_below.statuses." };
+        let limit = Limit {
+            kind: if is_group { b"admission_group" } else { b"admission_status" },
+            name,
+            scope: b"repository",
+            key: None,
+            mode: &self.cap.counting_mode,
+            soft: None,
+            hard: Some(mark),
+            path: [b"workflow.capacity.admission.".as_slice(), rule, below, name].concat(),
+        };
+        Err(refusal(&limit.told(mover, &count)))
+    }
+
+    /// The limits of the whole tracker, each with its members: first those of a status, then those of a group.
+    #[unconfined]
+    #[partial]
+    fn limits(&self) -> Vec<(Limit<'a>, Vec<Vec<u8>>)> {
+        limits_of(&self.cap.statuses, &self.cap.groups, b"repository", &self.cap.counting_mode, b"workflow.capacity.")
+    }
+
+    /// `evaluate_workflow_capacity_batch_in_tx`.
+    #[unconfined]
+    #[partial]
+    fn weighed(&self, acting: &Who) -> Result<Vec<CapEvidence>, BrError> {
+        let mut warnings = Vec::new();
+        for (limit, members) in self.limits() {
+            let count = self.count(limit.kind, limit.name, &members)?;
+            limit.weigh(self.blamed(&members), &count, &mut warnings)?;
+        }
+        self.admit()?;
+        for scope in self.cap.scopes.iter() {
+            let part = acting.part(&scope.kind);
+            if is_acting(&scope.kind) && part.is_none() {
+                continue;
+            }
+            let before = [b"workflow.capacity.scopes.".as_slice(), &scope.kind, b"."].concat();
+            for (mut limit, members) in limits_of(&scope.statuses, &scope.groups, &scope.kind, b"all", &before) {
+                self.weigh_scoped(&mut limit, &members, part.as_deref(), &mut warnings)?;
+            }
+        }
+        Ok(warnings)
+    }
+
+    /// `capacity_snapshot`.
+    #[unconfined]
+    #[partial]
+    fn stats(&self) -> Result<Vec<CapStat>, BrError> {
+        let mut told = Vec::new();
+        for (limit, members) in self.limits() {
+            told.push(limit.stat(&self.count(limit.kind, limit.name, &members)?));
+        }
+        for scope in self.cap.scopes.iter() {
+            let before = [b"workflow.capacity.scopes.".as_slice(), &scope.kind, b"."].concat();
+            for (mut limit, members) in limits_of(&scope.statuses, &scope.groups, &scope.kind, b"all", &before) {
+                let parts = self.parted(&scope.kind, &members);
+                let keys: BTreeSet<Vec<u8>> = parts.keys().cloned().collect();
+                for key in keys.into_iter().take(PARTITIONS) {
+                    let Some(there) = parts.get(&key) else {
+                        continue;
+                    };
+                    let exempt = there.iter().filter(|id| self.is_exempt(limit.kind, limit.name, id)).count() as u64;
+                    let now = (there.len() as u64).saturating_sub(exempt);
+                    limit.key = if is_same(&scope.kind, b"repository") { None } else { Some(key) };
+                    let count = Count { now, then: now, covered: None, exempt: if exempt == 0 { None } else { Some(exempt) } };
+                    told.push(limit.stat(&count));
+                }
+            }
+        }
+        Ok(told)
+    }
+}
+
+#[unconfined]
+#[partial]
+fn limits_of<'a>(
+    statuses: &'a [(Vec<u8>, setup::CapLimit)],
+    groups: &'a [CapGroup],
+    scope: &'a [u8],
+    mode: &'a [u8],
+    before: &[u8],
+) -> Vec<(Limit<'a>, Vec<Vec<u8>>)> {
+    let mut found = Vec::new();
+    for (name, limit) in statuses.iter() {
+        let path = [before, b"statuses.".as_slice(), name].concat();
+        found.push((Limit { kind: b"status", name, scope, key: None, mode, soft: limit.soft, hard: limit.hard, path }, vec![name.clone()]));
+    }
+    for group in groups.iter() {
+        let path = [before, b"groups.".as_slice(), &group.name].concat();
+        let limit = Limit { kind: b"group", name: &group.name, scope, key: None, mode, soft: group.soft, hard: group.hard, path };
+        found.push((limit, group.statuses.clone()));
+    }
+    found
+}
+
+/// The limits of a tracker and the issues that they count.
+#[derive(Drop)]
+pub struct Scale {
+    cap: CapPolicy,
+    issues: Vec<Issue>,
+    /// Who moved each issue that this command has moved already.
+    who: HashMap<Vec<u8>, Who>,
+}
+
+/// The ephemeral issues of the database, as the rows that they are (S2.15).
+#[unconfined]
+#[partial]
+fn ephemeral(state: Option<&store::State>) -> Vec<Issue> {
+    let mut issues: Vec<Issue> = Vec::new();
+    let Some(state) = state.filter(|state| !state.is_replaced && state.olds.is_none() && !state.is_empty_db) else {
+        return issues;
+    };
+    let mut ids: HashSet<Vec<u8>> = HashSet::new();
+    for row in store::rows_of(b"issues", &state.tables).unwrap_or(&[]).iter() {
+        if let (true, Some(id)) = (crate::sqlwrite::is_wisp_row(&row.values), store::text_of(&row.values, store::ISSUE_ID)) {
+            ids.insert(id.to_vec());
+        }
+    }
+    if ids.is_empty() {
+        return issues;
+    }
+    for one in store::merge::entries_of(state, store::Use::Write).unwrap_or_default().iter() {
+        if !ids.contains(&one.id) {
+            continue;
+        }
+        // Each is read alone: a link of one to what isn't there says nothing of the others
+        let mut line: Vec<u8> = Vec::new();
+        store::merge::push_line(&mut line, one);
+        issues.extend(crate::dbread::own_issues(&store::merge::as_rows(&line)).unwrap_or_default());
+    }
+    issues
+}
+
+impl Scale {
+    /// The scale of a tracker whose issues are the lines of TEXT, and the ephemeral ones of its database that no line says: `br` counts
+    /// every row. None where nothing is limited, or where the policy or a line can't be read: the command says so itself.
+    #[unconfined]
+    #[partial]
+    pub fn of(text: &[u8], state: Option<&store::State>) -> Option<Self> {
+        let cap = setup::load_policy().ok()?.capacity;
+        if !cap.active {
+            return None;
+        }
+        let mut issues: Vec<Issue> = crate::dbread::own_issues(text)?.into_iter().filter(|issue| !issue.wisp).collect();
+        let said: HashSet<Vec<u8>> = issues.iter().map(|issue| issue.id.clone()).collect();
+        for issue in ephemeral(state) {
+            if !said.contains(&issue.id) {
+                issues.push(issue);
+            }
+        }
+        Some(Self::new(cap, issues))
+    }
+
+    #[unconfined]
+    #[partial]
+    pub fn new(cap: CapPolicy, issues: Vec<Issue>) -> Self {
+        Self { cap, issues, who: HashMap::new() }
+    }
+
+    /// The moves of the issues IDS to the status TO: none of one that is there already.
+    #[unconfined]
+    #[partial]
+    pub fn moves(&self, ids: &[Vec<u8>], to: &[u8]) -> Vec<Move> {
+        let mut found: Vec<Move> = Vec::new();
+        for id in ids.iter() {
+            let Some(issue) = self.issues.iter().find(|one| is_same(&one.id, id)) else {
+                continue;
+            };
+            if is_same(&lowered(&issue.status), &lowered(to)) || found.iter().any(|one| is_same(&one.id, id)) {
+                continue;
+            }
+            let assignee = cap_session_key(&issue.assignee);
+            found.push(Move {
+                id: issue.id.clone(),
+                from: Some(issue.status.clone()),
+                to: to.to_vec(),
+                kind: None,
+                assignee: assignee.clone(),
+                new_assignee: assignee,
+            });
+        }
+        found
+    }
+
+    /// ACTOR has made the new ISSUE. For a command that makes several, one after another.
+    #[unconfined]
+    #[partial]
+    pub fn add(&mut self, issue: Issue, actor: &[u8], by: &By) {
+        self.who.insert(issue.id.clone(), Who::of(actor, by));
+        self.issues.push(issue);
+    }
+
+    /// ACTOR has made MOVES. For a command that makes its moves one after another.
+    #[unconfined]
+    #[partial]
+    pub fn settle(&mut self, moves: &[Move], actor: &[u8], by: &By) {
+        for one in moves.iter() {
+            self.who.insert(one.id.clone(), Who::of(actor, by));
+            for issue in self.issues.iter_mut() {
+                if is_same(&issue.id, &one.id) {
+                    issue.status = one.to.clone();
+                }
+            }
+        }
+    }
+
+    /// The links from and to IDS are gone (`remove_all_dependencies`).
+    #[unconfined]
+    #[partial]
+    pub fn cut(&mut self, ids: &[Vec<u8>]) {
+        let gone: HashSet<&Vec<u8>> = ids.iter().collect();
+        for issue in self.issues.iter_mut() {
+            let is_gone = gone.contains(&issue.id);
+            let bonds = std::mem::take(&mut issue.bonds);
+            issue.bonds = bonds.into_iter().filter(|bond| !is_gone && !gone.contains(&bond.target)).collect();
+        }
+    }
+
+    /// What `br` says of MOVES by ACTOR, who works as BY says, before it writes them: its warnings, or its refusal.
+    #[unconfined]
+    #[partial]
+    pub fn weighed(
+        &self,
+        state: Option<&store::State>,
+        moves: &[Move],
+        actor: &[u8],
+        by: &By,
+        now: &Date,
+    ) -> Result<Vec<CapEvidence>, BrError> {
+        if moves.is_empty() {
+            return Ok(Vec::new());
+        }
+        Book::of(self, state, moves, now).weighed(&Who::of(actor, by))
+    }
+
+    /// How full each limit is.
+    #[unconfined]
+    #[partial]
+    pub fn stats(&self, state: Option<&store::State>, now: &Date) -> Result<Vec<CapStat>, BrError> {
+        Book::of(self, state, &[], now).stats()
+    }
+}
+
+/// How a command answers.
+#[derive(Clone, Copy)]
+pub enum How {
+    /// As JSON, also where it is to be printed as TOON.
+    Json,
+    Quiet,
+    /// In a terminal's panels, with colors or without.
+    Rich(bool),
+    Plain,
+}
+
+/// SAID, what a command says on stderr, with WARNINGS before its error.
+#[unconfined]
+#[partial]
+pub fn among(said: &[u8], warnings: &[CapEvidence]) -> Vec<u8> {
+    let mut whole = Vec::new();
+    let mut is_told = false;
+    for line in said.split_inclusive(|byte| *byte == 10) {
+        if !is_told && line.starts_with(b"Error: ") {
+            is_told = true;
+            push_told(&mut whole, warnings);
+        }
+        whole.extend_from_slice(line);
+    }
+    if !is_told {
+        push_told(&mut whole, warnings);
+    }
+    whole
+}
+
+#[unconfined]
+#[partial]
+fn push_told(whole: &mut Vec<u8>, warnings: &[CapEvidence]) {
+    for one in warnings.iter() {
+        whole.extend_from_slice(b"Warning: ");
+        whole.extend_from_slice(&cap_warning_display(one));
+        whole.push(10);
+    }
+}
+
+/// `rich` is Some to a terminal: whether it shows colors.
+pub fn how(is_json: bool, is_quiet: bool, rich: Option<bool>) -> How {
+    if is_json {
+        return How::Json;
+    }
+    if is_quiet {
+        return How::Quiet;
+    }
+    match rich {
+        Some(is_colored) => How::Rich(is_colored),
+        None => How::Plain,
+    }
+}
+
+/// OUT, a command's answer, with WARNINGS as `br` tells them: in JSON as the key `warnings` of the answer, which first becomes the key
+/// WRAP of an object if it is a list; to a terminal below it; or else on stderr.
+#[unconfined]
+#[partial]
+pub fn answer(out: Vec<u8>, warnings: &[CapEvidence], wrap: &[u8], how: How) -> Vec<u8> {
+    if warnings.is_empty() {
+        return out;
+    }
+    match how {
+        How::Quiet => out,
+        How::Plain => {
+            let mut said = Vec::new();
+            push_told(&mut said, warnings);
+            let _ = io::stderr().write_all(&said);
+            out
+        }
+        How::Rich(is_colored) => {
+            let mut whole = out;
+            for one in warnings.iter() {
+                whole.extend_from_slice(&beads_rattle::panels::rich_warning(is_colored, &cap_warning_display(one)));
+            }
+            whole
+        }
+        How::Json => {
+            let mut told = b",\"warnings\":[".to_vec();
+            for (nth, one) in warnings.iter().enumerate() {
+                if 0 < nth {
+                    told.push(44);
+                }
+                told.extend_from_slice(&cap_evidence_json(one));
+            }
+            told.extend_from_slice(b"]}");
+            let end = out.iter().position(|byte| *byte == 10).unwrap_or(out.len());
+            let line = out.get(..end).unwrap_or(b"");
+            let rest = out.get(end..).unwrap_or(b"");
+            if !wrap.is_empty() {
+                return [b"{\"".as_slice(), wrap, b"\":", line, &told, rest].concat();
+            }
+            [line.strip_suffix(b"}").unwrap_or(line), told.as_slice(), rest].concat()
+        }
+    }
+}
