@@ -1,6 +1,14 @@
 # State of the port of beads_rattle
 
-12-28 00:4x, the tree of this commit: 12ffcaf, with two changes to the core (bdr-ps9.2.7, bdr-ps9.4.1):
+12-28 01:0x. **Main doesn't build since 94a7597.** At 00:30 an automatic sweep committed, as four commits (3a19418, 08fcb36,
+c992f39, 94a7597), 30 files of the shell, the core and the lists that another session had not committed, and left out others
+that they need: `shell/src/lib.rt` (`mod capacity;`), `setup.rt` (`issues_file`, `policy_file`, `plain_capacity`), `setting.rt`
+(`settings_here`, `begun_beside`), `doctordb.rt` (`report_no_tracker`), `changing.rt` and more. The lab's join of a `git archive`
+of 2971099 (join-127): cases and spec exit 0, then `bazel build //...` exit 1, "nothing named `capacity` is in scope". A `rustc`
+build of the same tree gives 39 errors, all of that kind. The paragraph below was written for 2971099 as if its tree were 12ffcaf
+with the one change: its gates hold for that tree (12ffcaf with `fast::position_in` and the 64 KiB), not for 2971099's.
+
+12-28 00:4x, the tree of 2971099 as joined (join-126): 12ffcaf, with two changes to the core (bdr-ps9.2.7, bdr-ps9.4.1):
 
 - `dep tree` and `graph` found each dependency's target with `graph::position`, a search from the front, for every dependency
   of every issue: dependencies times issues. `fast::position_in` looks it up in the index of `fast::index_of`, with the
