@@ -110,12 +110,16 @@ field_odd_texts
 
 ### S2.6 Dates
 
-- **S2.6.1** `2026-01-02T03:04:05`, where `t` or a space may stand for `T`. The day has to be in the calendar. DISC-004: a second
-  60 and looser forms are refused. Cases: date_bad_*, date_space, date_lower, date_leap_day, date_leap_day_400, date_leap_second,
+- **S2.6.1** `2026-01-02T03:04:05`, where `t` or a space may stand for `T`. The day has to be in the calendar. A second 60 is the
+  59th with a second more in its fraction. As in `chrono`'s relaxed reading, a year may have one to four digits, or a sign and any
+  number of them, and each other number one digit or two; white space, all of Unicode's, may stand at the start and the end, before
+  each number, and before and after each `-` and `:`, but not between the day and the `T`. DISC-004: a year before 0 or after 9999 is
+  refused. Cases: date_bad_*, date_space, date_lower, date_leap_day, date_leap_day_400, date_leap_second,
   date_leap_second_fraction, date_one_digit, date_plus_year, date_space_before, date_space_zone, date_two_spaces, date_word
 - **S2.6.2** Then perhaps a dot and digits, of which nine count. Cases: date_fraction_*
-- **S2.6.3** Then `Z`, `z`, or a sign, two digits, a colon and two digits, 23:59 at most. The date is that moment in UTC, and in
-  the years 0 to 9999. Cases: date_offset_*, date_new_year_*, date_leap_back, date_leap_on, date_leap_on_29, date_common_back,
+- **S2.6.3** Then `Z`, `z`, `UTC` in any case, or a sign (`+`, `-` or U+2212), two digits, colons and white space, as many as there
+  are or none, and two digits, 23:59 at most. White space may stand before it. The date is that moment in UTC, and in the years 0
+  to 9999 (DISC-004). Cases: date_offset_*, date_new_year_*, date_leap_back, date_leap_on, date_leap_on_29, date_common_back,
   date_century_back, date_month_*, date_short_offset, date_unicode_minus, date_year_*
 - **S2.6.4** If `updated_at` is before `created_at`, `created_at` takes its place. Cases: date_updated_first, date_updated_first_by_zone
 - **S2.6.5** A closed issue or a tombstone isn't closed before it was created. Without `closed_at`, its `updated_at` counts, as
