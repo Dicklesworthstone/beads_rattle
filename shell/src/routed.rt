@@ -279,7 +279,10 @@ fn values_of(line: &Line, name: &str) -> Vec<Vec<u8>> {
 fn ids_of(line: &Line) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
     let words: Vec<Vec<u8>> = line.words.iter().map(|word| word.as_bytes().to_vec()).collect();
     match line.level {
-        Level::Update | Level::Close | Level::Reopen | Level::More(More::Defer | More::Undefer | More::Lint) => Some((words, Vec::new())),
+        // A read of one issue finds its tracker by itself (`go_to_ids`)
+        Level::Show | Level::More(More::Lint) if words.len() < 2 => None,
+        Level::Show | Level::More(More::Lint) => Some((words, Vec::new())),
+        Level::Update | Level::Close | Level::Reopen | Level::More(More::Defer | More::Undefer) => Some((words, Vec::new())),
         Level::Add | Level::Link | Level::Unlink => Some((words.into_iter().take(1).collect(), Vec::new())),
         Level::More(More::LabelAdd | More::LabelRemove) => {
             let flags = values_of(line, "--label");
@@ -300,6 +303,28 @@ fn ids_of(line: &Line) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
         }
         _ => None,
     }
+}
+
+/// Whether all ids of the read of LINE lead to other trackers. A `show` without an id is of the issue that was touched last, and without one
+/// it looks into no tracker.
+#[unconfined]
+#[partial]
+pub(crate) fn leads_away(line: &Line) -> bool {
+    let is_routed = matches!(
+        line.level,
+        Level::Show
+            | Level::Comments
+            | Level::Said
+            | Level::More(More::DepList | More::DepTree | More::LabelList | More::Graph | More::Lint | More::AuditLog)
+    );
+    let mut ids: Vec<Vec<u8>> = line.words.iter().map(|word| word.as_bytes().to_vec()).collect();
+    if ids.is_empty() && line.level == Level::Show {
+        match write::last_id(None) {
+            Some(id) => ids.push(id),
+            None => return true,
+        }
+    }
+    is_routed && !ids.is_empty() && setup::grouped_by_route(&ids).is_ok_and(|(here, groups)| groups.iter().all(|(folder, _)| *folder != here))
 }
 
 /// The course of a command that has ended with STATUS before its first share.
@@ -340,7 +365,7 @@ fn begun(line: &Line) -> Option<Course> {
 #[unconfined]
 #[partial]
 fn led(line: &Line, start: &Path, given: Vec<Vec<u8>>, labels: Vec<Vec<u8>>) -> Option<Course> {
-    let is_read = line.level == Level::More(More::Lint);
+    let is_read = matches!(line.level, Level::Show | Level::More(More::Lint));
     let is_nameless = given.is_empty();
     let mut ids = given;
     if is_nameless {
@@ -380,11 +405,24 @@ fn led(line: &Line, start: &Path, given: Vec<Vec<u8>>, labels: Vec<Vec<u8>>) -> 
     if is_nameless && named(&mut it).is_some() {
         return None;
     }
-    if !is_read {
+    // Without a database, and where it neither imports nor exports, `br` opens nothing here, and what is wrong here doesn't matter
+    // (`main.rs`: `should_preopen_storage`)
+    let is_set_up = setup::apply_config_flags(&mut it.no_db, &mut it.no_import, &mut it.no_flush, &mut it.lock_timeout).is_ok();
+    if is_read {
+        if let Err(status) = crate::opened_here(&it) {
+            return Some(ended(start, status));
+        }
+    } else if !is_set_up || !it.no_db && !it.no_import {
         it.command = Some(Command::Later);
         if let Err(status) = opened_from_br(&mut it, start, None) {
             return Some(ended(start, status));
         }
+        if let Some(status) = crate::opened_first(it.no_db) {
+            return Some(ended(start, status));
+        }
+    } else if !it.no_db && !it.no_flush {
+        // Then it passes over what goes wrong as it opens, but makes a database that is missing
+        crate::note_absent();
     }
     if let (true, Some(target)) = (is_crossing, target) {
         let said = format!(
@@ -395,10 +433,16 @@ fn led(line: &Line, start: &Path, given: Vec<Vec<u8>>, labels: Vec<Vec<u8>>) -> 
         let err = brerror::validation(b"depends_on", said.as_bytes());
         return Some(ended(start, brerror::report(&err, it.err_json, false)));
     }
+    // In words `show` has a text for each issue, and each is a share
+    let is_apart = line.level == Level::Show && !it.json && !it.toon;
     let mut shares: Vec<Share> = Vec::new();
     for (folder, group) in groups {
-        let mut share = Share { folder: if folder == here { None } else { Some(folder) }, ids: Vec::new(), places: Vec::new() };
+        let folder = if folder == here { None } else { Some(folder) };
+        let mut share = Share { folder: folder.clone(), ids: Vec::new(), places: Vec::new() };
         for (place, id) in group {
+            if is_apart && !share.ids.is_empty() {
+                shares.push(std::mem::replace(&mut share, Share { folder: folder.clone(), ids: Vec::new(), places: Vec::new() }));
+            }
             share.places.push(place);
             share.ids.push(id);
         }
@@ -543,6 +587,9 @@ pub fn told(line: &Line) -> Option<u8> {
         Ok(it) => it,
         Err(status) => return Some(status),
     };
+    if line.level == Level::Show {
+        return Some(shown(&it, &course));
+    }
     dbpath::enter(it.db.as_deref());
     let _ = setup::apply_config_flags(&mut it.no_db, &mut it.no_import, &mut it.no_flush, &mut it.lock_timeout);
     let said = if is_gathering(&course) {
@@ -570,6 +617,43 @@ pub fn told(line: &Line) -> Option<u8> {
         }
     }
     Some(0)
+}
+
+/// Prints the issues that the shares of a `show` have brought, in the order of its ids, and gives the status.
+#[unconfined]
+#[partial]
+fn shown(it: &Asked, course: &Course) -> u8 {
+    let is_json = it.json || it.toon;
+    if it.quiet && !is_json {
+        return 0;
+    }
+    let mut placed: Vec<(usize, Vec<u8>)> = Vec::new();
+    for (share, part) in course.shares.iter().zip(course.parts.iter()) {
+        let items = if is_json { items_of(&part.out) } else { vec![part.out.clone()] };
+        for (place, item) in share.places.iter().zip(items) {
+            placed.push((*place, item));
+        }
+    }
+    let items = sorted(placed);
+    let mut out: Vec<u8> = Vec::new();
+    if is_json {
+        out.extend_from_slice(&listed(&items));
+        out.push(10);
+    } else {
+        for (nth, item) in items.iter().enumerate() {
+            if 0 < nth {
+                out.push(10);
+            }
+            out.extend_from_slice(item);
+        }
+    }
+    if it.toon {
+        return crate::toon::print(&out, it.stats);
+    }
+    match io::stdout().write_all(&out) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
 }
 
 /// What the shares of a command say together.

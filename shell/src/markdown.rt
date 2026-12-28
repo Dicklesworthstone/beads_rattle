@@ -1,0 +1,3034 @@
+//! Markdown as `br` 0.7.6 reads it for `show` on a terminal: pulldown-cmark 0.13.4 with tables, strikethrough, footnotes and task
+//! lists. `events` gives what the library's iterator gives, but for what `br`'s renderer passes over (HTML, footnote references).
+//!
+//! It takes the library's steps one by one, since a text has to be drawn as `br` draws it also where the library strays from
+//! CommonMark: `firstpass.rs` (lines to blocks, with their inline marks unresolved), then `parse.rs` (marks to links, code and
+//! emphasis, one row of siblings at a time), on one tree of nodes. `scanners.rs` and `linklabel.rs` are the functions below them.
+//! Quirks kept on purpose:
+//!
+//! - The spaces before a line of an HTML block are given as text, though the line isn't.
+//! - An empty paragraph in a tight list ends the text (`Reader::told`).
+//! - Characters above U+007F count twice or more towards the 999 of a label, those below only in white space and escapes.
+//! - Of the backticks that close no code span, the first isn't kept (`Reader::code`).
+//!
+//! Places are byte offsets into the text; node 0 is no node.
+
+mod tables;
+
+use beads_rattle::edgetext::codes_of;
+use beads_rattle::json::push_spelled;
+use beads_rattle::text::contains;
+use std::collections::{BTreeMap, BTreeSet};
+use tables::{ENTITIES, FOLDS, FOLDS_TO_MORE, MARKS};
+
+/// How a column of a table is set.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Align {
+    Unsaid,
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Drop)]
+pub(crate) enum Tag {
+    Paragraph,
+    Heading(usize),
+    Quote,
+    Code,
+    /// With the first number of an ordered one.
+    List(Option<u64>),
+    Item,
+    Table(Vec<Align>),
+    Head,
+    Row,
+    Cell,
+    Emphasis,
+    Strong,
+    Strike,
+    /// With where it leads.
+    Link(Vec<u8>),
+    Image(Vec<u8>),
+    /// An HTML block or a footnote.
+    Other,
+}
+
+#[derive(Clone, Drop)]
+pub(crate) enum Event {
+    Start(Tag),
+    /// What a tag carries is empty here.
+    End(Tag),
+    Text(Vec<u8>),
+    Code(Vec<u8>),
+    SoftBreak,
+    HardBreak,
+    Rule,
+    /// The box of a task, and whether it is checked.
+    Task(bool),
+}
+
+// ---- The tree (`tree.rs`)
+
+/// `ItemBody`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Body {
+    /// How many marks follow in its run with it, and whether the run can open and close.
+    MaybeEmphasis(usize, bool, bool),
+    /// How many backticks, and whether a backslash stands before them.
+    MaybeCode(usize, bool),
+    MaybeHtml,
+    MaybeLinkOpen,
+    /// Whether it may be a reference.
+    MaybeLinkClose(bool),
+    MaybeImage,
+
+    Emphasis,
+    Strong,
+    Strike,
+    /// Its text, a place in `Reader::texts`.
+    Code(usize),
+    /// Where it leads, a place in `Reader::texts`.
+    Link(usize),
+    Image(usize),
+    FootnoteReference,
+    Task(bool),
+    /// Not told: nor are the lines of an HTML block.
+    Html,
+    /// Text that doesn't stand in the source: a place in `Reader::texts`.
+    Own(usize),
+    /// Whether its first character is escaped.
+    Text(bool),
+    SoftBreak,
+    /// Whether a backslash makes it.
+    HardBreak(bool),
+
+    Root,
+    Paragraph,
+    /// One in a tight list, not told itself.
+    TightParagraph,
+    Rule,
+    Heading(usize),
+    CodeBlock,
+    HtmlBlock,
+    Quote,
+    /// Whether it is tight, its mark and its first number.
+    List(bool, u8, u64),
+    /// Its indent.
+    Item(usize),
+    Footnote,
+    /// The columns, a place in `Reader::aligns`.
+    Table(usize),
+    Head,
+    Row,
+    Cell,
+}
+
+impl Body {
+    fn is_maybe(self) -> bool {
+        matches!(
+            self,
+            Body::MaybeEmphasis(_, _, _) | Body::MaybeCode(_, _) | Body::MaybeHtml | Body::MaybeLinkOpen | Body::MaybeLinkClose(_) | Body::MaybeImage
+        )
+    }
+
+    fn is_inline(self) -> bool {
+        self.is_maybe()
+            || matches!(
+                self,
+                Body::Emphasis
+                    | Body::Strong
+                    | Body::Strike
+                    | Body::Code(_)
+                    | Body::Link(_)
+                    | Body::Image(_)
+                    | Body::FootnoteReference
+                    | Body::Task(_)
+                    | Body::Html
+                    | Body::Own(_)
+                    | Body::Text(_)
+                    | Body::SoftBreak
+                    | Body::HardBreak(_)
+            )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Item {
+    start: usize,
+    end: usize,
+    body: Body,
+}
+
+#[derive(Clone, Copy)]
+struct Node {
+    child: usize,
+    next: usize,
+    item: Item,
+}
+
+#[derive(Drop)]
+struct Tree {
+    nodes: Vec<Node>,
+    /// The nodes on the way to the present one.
+    spine: Vec<usize>,
+    cur: usize,
+}
+
+impl Tree {
+    fn new() -> Tree {
+        Tree { nodes: vec![Node { child: 0, next: 0, item: Item { start: 0, end: 0, body: Body::Root } }], spine: Vec::new(), cur: 0 }
+    }
+
+    fn node(&self, at: usize) -> Node {
+        self.nodes.get(at).copied().unwrap_or(Node { child: 0, next: 0, item: Item { start: 0, end: 0, body: Body::Root } })
+    }
+
+    fn body(&self, at: usize) -> Body {
+        self.node(at).item.body
+    }
+
+    fn start(&self, at: usize) -> usize {
+        self.node(at).item.start
+    }
+
+    fn end(&self, at: usize) -> usize {
+        self.node(at).item.end
+    }
+
+    fn next(&self, at: usize) -> usize {
+        self.node(at).next
+    }
+
+    fn child(&self, at: usize) -> usize {
+        self.node(at).child
+    }
+
+    fn set_body(&mut self, at: usize, body: Body) {
+        if let (true, Some(node)) = (at != 0, self.nodes.get_mut(at)) {
+            node.item.body = body;
+        }
+    }
+
+    fn set_start(&mut self, at: usize, start: usize) {
+        if let (true, Some(node)) = (at != 0, self.nodes.get_mut(at)) {
+            node.item.start = start;
+        }
+    }
+
+    fn set_end(&mut self, at: usize, end: usize) {
+        if let (true, Some(node)) = (at != 0, self.nodes.get_mut(at)) {
+            node.item.end = end;
+        }
+    }
+
+    fn set_next(&mut self, at: usize, next: usize) {
+        if let (true, Some(node)) = (at != 0, self.nodes.get_mut(at)) {
+            node.next = next;
+        }
+    }
+
+    fn set_child(&mut self, at: usize, child: usize) {
+        if let (true, Some(node)) = (at != 0, self.nodes.get_mut(at)) {
+            node.child = child;
+        }
+    }
+
+    /// A new node without a place.
+    fn create(&mut self, start: usize, end: usize, body: Body) -> usize {
+        let at = self.nodes.len();
+        self.nodes.push(Node { child: 0, next: 0, item: Item { start, end, body } });
+        at
+    }
+
+    /// A new node behind the present one, which it becomes.
+    fn append(&mut self, start: usize, end: usize, body: Body) -> usize {
+        let at = self.create(start, end, body);
+        if self.cur != 0 {
+            self.set_next(self.cur, at);
+        } else {
+            self.set_child(self.parent(), at);
+        }
+        self.cur = at;
+        at
+    }
+
+    fn append_text(&mut self, start: usize, end: usize, is_escaped: bool) {
+        if start < end {
+            if self.cur != 0 && matches!(self.body(self.cur), Body::Text(_)) && self.end(self.cur) == start {
+                self.set_end(self.cur, end);
+                return;
+            }
+            let _ = self.append(start, end, Body::Text(is_escaped));
+        }
+    }
+
+    /// Goes down to the children of the present node.
+    fn push(&mut self) {
+        self.spine.push(self.cur);
+        self.cur = self.child(self.cur);
+    }
+
+    /// Goes up; 0 at the top.
+    fn pop(&mut self) -> usize {
+        match self.spine.pop() {
+            Some(at) => {
+                self.cur = at;
+                at
+            }
+            None => 0,
+        }
+    }
+
+    /// Goes up and takes the newest node away.
+    fn remove(&mut self) {
+        if let Some(at) = self.spine.pop() {
+            self.cur = at;
+            let _ = self.nodes.pop();
+            self.set_child(at, 0);
+        }
+    }
+
+    fn parent(&self) -> usize {
+        self.spine.last().copied().unwrap_or(0)
+    }
+
+    fn is_in_table(&self) -> bool {
+        for &at in self.spine.iter().rev() {
+            let body = self.body(at);
+            if matches!(body, Body::Table(_)) {
+                return true;
+            }
+            if !body.is_inline() && !matches!(body, Body::Head | Body::Row | Body::Cell) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// `scan_nodes_to_ix`: the first of the siblings from `at` on that ends behind `place`.
+    #[partial]
+    fn behind(&self, at: usize, place: usize) -> usize {
+        let mut at = at;
+        while at != 0 && self.end(at) <= place {
+            at = self.next(at);
+        }
+        at
+    }
+}
+
+// ---- Parts of a text and their characters
+
+fn rest(text: &[u8], at: usize) -> &[u8] {
+    text.get(at..).unwrap_or(&[])
+}
+
+fn head(text: &[u8], to: usize) -> &[u8] {
+    text.get(..to).unwrap_or(text)
+}
+
+fn part(text: &[u8], at: usize, to: usize) -> &[u8] {
+    rest(head(text, to), at)
+}
+
+fn has_at(text: &[u8], at: usize, byte: u8) -> bool {
+    text.get(at) == Some(&byte)
+}
+
+/// `is_ascii_whitespace`.
+fn is_white(byte: u8) -> bool {
+    matches!(byte, 9..=13 | b' ')
+}
+
+/// `is_ascii_whitespace_no_nl`.
+fn is_blank(byte: u8) -> bool {
+    matches!(byte, b'\t' | 11 | 12 | b' ')
+}
+
+fn is_mark(byte: u8) -> bool {
+    byte.is_ascii_punctuation()
+}
+
+fn is_name(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'-'
+}
+
+/// How many bytes `byte` the text starts with.
+fn count_of(text: &[u8], byte: u8) -> usize {
+    text.iter().take_while(|&&one| one == byte).count()
+}
+
+fn blanks(text: &[u8]) -> usize {
+    text.iter().take_while(|&&one| is_blank(one)).count()
+}
+
+fn last_blanks(text: &[u8]) -> usize {
+    text.iter().rev().take_while(|&&one| is_blank(one)).count()
+}
+
+fn letters(text: &[u8]) -> usize {
+    text.iter().take_while(|&&one| one.is_ascii_alphanumeric()).count()
+}
+
+/// `char::is_whitespace`.
+fn is_space(code: u32) -> bool {
+    matches!(code, 9..=13 | 32 | 0x85 | 0xa0 | 0x1680 | 0x2000..=0x200a | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000)
+}
+
+/// `is_punctuation`.
+fn is_punctuation(code: u32) -> bool {
+    if code < 128 {
+        return matches!(code, 33..=47 | 58..=64 | 91..=96 | 123..=126);
+    }
+    let at = MARKS.partition_point(|&(_, last)| last < code);
+    MARKS.get(at).is_some_and(|&(first, _)| first <= code)
+}
+
+/// The character at a place, if the text goes on there.
+fn code_at(text: &[u8], at: usize) -> Option<u32> {
+    let first = *text.get(at)?;
+    let length = if first < 0xc0 {
+        1
+    } else if first < 0xe0 {
+        2
+    } else if first < 0xf0 {
+        3
+    } else {
+        4
+    };
+    codes_of(part(text, at, at.saturating_add(length))).first().copied()
+}
+
+/// The last character of a text.
+fn last_code(text: &[u8]) -> Option<u32> {
+    let back = text.iter().rev().take_while(|&&byte| byte & 0xc0 == 0x80).count();
+    code_at(text, text.len().saturating_sub(back.saturating_add(1)))
+}
+
+/// `UniCase`: two names are the same if this is.
+fn folded(name: &[u8]) -> Vec<u8> {
+    if name.is_ascii() {
+        return name.to_ascii_lowercase();
+    }
+    let mut out = Vec::new();
+    for code in codes_of(name) {
+        let at = FOLDS_TO_MORE.partition_point(|&(from, _)| from < code);
+        if let Some(&(from, to)) = FOLDS_TO_MORE.get(at) {
+            if from == code {
+                for &one in to.iter() {
+                    push_code(&mut out, one);
+                }
+                continue;
+            }
+        }
+        let at = FOLDS.partition_point(|&(_, last, _, _)| last < code);
+        let mut one = code;
+        if let Some(&(first, _, step, to)) = FOLDS.get(at) {
+            let far = code.wrapping_sub(first);
+            if first <= code && far.checked_rem(step) == Some(0) {
+                one = to.wrapping_add(far);
+            }
+        }
+        push_code(&mut out, one);
+    }
+    out
+}
+
+fn push_code(out: &mut Vec<u8>, code: u32) {
+    if code < 2_097_152 {
+        push_spelled(out, code);
+    }
+}
+
+// ---- What a line starts with (`scanners.rs`)
+
+/// `LineStart`: a line whose indent is read by columns, since a tab reaches to the next multiple of 4.
+#[derive(Clone, Copy)]
+struct Line<'a> {
+    text: &'a [u8],
+    tab: usize,
+    ix: usize,
+    /// Of a tab that is used in part.
+    spaces: usize,
+    /// No rule starts before it.
+    no_rule: usize,
+}
+
+impl<'a> Line<'a> {
+    fn new(text: &'a [u8]) -> Line<'a> {
+        Line { text, tab: 0, ix: 0, spaces: 0, no_rule: 0 }
+    }
+
+    /// Takes up to so many spaces, and gives how many of them there weren't.
+    #[partial]
+    fn lack(&mut self, wanted: usize) -> usize {
+        let had = self.spaces.min(wanted);
+        self.spaces = self.spaces.saturating_sub(had);
+        let mut wanted = wanted.saturating_sub(had);
+        while 0 < wanted {
+            match self.text.get(self.ix) {
+                Some(&b' ') => {
+                    self.ix = self.ix.saturating_add(1);
+                    wanted = wanted.saturating_sub(1);
+                }
+                Some(&b'\t') => {
+                    let spaces = 4usize.saturating_sub(self.ix.saturating_sub(self.tab) % 4);
+                    self.ix = self.ix.saturating_add(1);
+                    self.tab = self.ix;
+                    let taken = spaces.min(wanted);
+                    wanted = wanted.saturating_sub(taken);
+                    self.spaces = spaces.saturating_sub(taken);
+                }
+                _ => break,
+            }
+        }
+        wanted
+    }
+
+    #[partial]
+    fn takes(&mut self, spaces: usize) -> bool {
+        self.lack(spaces) == 0
+    }
+
+    #[partial]
+    fn takes_upto(&mut self, spaces: usize) -> usize {
+        let lack = self.lack(spaces);
+        spaces.saturating_sub(lack)
+    }
+
+    fn takes_all(&mut self) {
+        self.spaces = 0;
+        let more = rest(self.text, self.ix).iter().take_while(|&&byte| byte == b' ' || byte == b'\t').count();
+        self.ix = self.ix.saturating_add(more);
+    }
+
+    fn is_at_end(&self) -> bool {
+        match self.text.get(self.ix) {
+            Some(&byte) => byte == b'\n' || byte == b'\r',
+            None => true,
+        }
+    }
+
+    fn takes_byte(&mut self, byte: u8) -> bool {
+        if has_at(self.text, self.ix, byte) {
+            self.ix = self.ix.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[partial]
+    fn takes_quote(&mut self) -> bool {
+        if self.takes_byte(b'>') {
+            let _ = self.takes(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The mark of a list, its number and the indent of the item's text.
+    #[partial]
+    fn takes_list_mark(&mut self, indent: usize) -> Option<(u8, u64, usize)> {
+        let save = *self;
+        let byte = self.text.get(self.ix).copied().unwrap_or(0);
+        if byte == b'-' || byte == b'+' || byte == b'*' {
+            if self.no_rule <= self.ix {
+                match rule(rest(self.text, self.ix)) {
+                    Err(place) => self.no_rule = place,
+                    Ok(_) => {
+                        *self = save;
+                        return None;
+                    }
+                }
+            }
+            self.ix = self.ix.saturating_add(1);
+            if self.takes(1) || self.is_at_end() {
+                return Some(self.list_mark(byte, 0, indent.saturating_add(2)));
+            }
+        } else if byte.is_ascii_digit() {
+            let begun = self.ix;
+            let mut ix = self.ix.saturating_add(1);
+            let mut number = u64::from(byte.wrapping_sub(b'0'));
+            while ix.saturating_sub(begun) < 10 {
+                let Some(&byte) = self.text.get(ix) else {
+                    break;
+                };
+                ix = ix.saturating_add(1);
+                if byte.is_ascii_digit() {
+                    number = number.wrapping_mul(10).wrapping_add(u64::from(byte.wrapping_sub(b'0')));
+                } else {
+                    if byte == b')' || byte == b'.' {
+                        self.ix = ix;
+                        if self.takes(1) || self.is_at_end() {
+                            return Some(self.list_mark(byte, number, indent.saturating_add(1).saturating_add(ix.saturating_sub(begun))));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        *self = save;
+        None
+    }
+
+    #[partial]
+    fn list_mark(&mut self, byte: u8, number: u64, indent: usize) -> (u8, u64, usize) {
+        let save = *self;
+        if blank_line(rest(self.text, self.ix)).is_some() {
+            return (byte, number, indent);
+        }
+        let more = self.takes_upto(4);
+        if more < 4 {
+            return (byte, number, indent.saturating_add(more));
+        }
+        *self = save;
+        (byte, number, indent)
+    }
+
+    #[partial]
+    fn takes_task(&mut self) -> Option<bool> {
+        let save = *self;
+        let _ = self.takes_upto(3);
+        if self.takes_byte(b'[') {
+            let is_checked = match self.text.get(self.ix) {
+                Some(&b'x' | &b'X') => Some(true),
+                Some(&byte) if is_blank(byte) => Some(false),
+                _ => None,
+            };
+            if is_checked.is_some() {
+                self.ix = self.ix.saturating_add(1);
+                if self.takes_byte(b']') && self.text.get(self.ix).is_some_and(|&byte| is_white(byte)) {
+                    return is_checked;
+                }
+            }
+        }
+        *self = save;
+        None
+    }
+}
+
+/// The length of the line end that a text starts with; the end of the text is one too.
+fn line_end(text: &[u8]) -> Option<usize> {
+    match text {
+        [] => Some(0),
+        [b'\n', ..] => Some(1),
+        [b'\r', b'\n', ..] => Some(2),
+        [b'\r', ..] => Some(1),
+        _ => None,
+    }
+}
+
+fn blank_line(text: &[u8]) -> Option<usize> {
+    let blank = blanks(text);
+    line_end(rest(text, blank)).map(|end| blank.saturating_add(end))
+}
+
+fn next_line(text: &[u8]) -> usize {
+    match text.iter().position(|&byte| byte == b'\n') {
+        Some(at) => at.saturating_add(1),
+        None => text.len(),
+    }
+}
+
+/// The place behind the closing fence.
+fn closing_fence(text: &[u8], fence: u8, count: usize) -> Option<usize> {
+    if text.is_empty() {
+        return Some(0);
+    }
+    let found = count_of(text, fence);
+    if found < count {
+        return None;
+    }
+    let end = found.saturating_add(count_of(rest(text, found), b' '));
+    line_end(rest(text, end)).map(|_| end)
+}
+
+/// `calc_indent`: the place of the first byte that is no indent, and the indent up to `max`.
+fn indent_of(text: &[u8], max: usize) -> (usize, usize) {
+    let mut spaces = 0usize;
+    let mut place = 0usize;
+    for (at, &byte) in text.iter().enumerate() {
+        place = at;
+        match byte {
+            b' ' => {
+                spaces = spaces.saturating_add(1);
+                if spaces == max {
+                    break;
+                }
+            }
+            b'\t' => {
+                let wider = spaces.saturating_add(4).saturating_sub(spaces % 4);
+                if max < wider {
+                    break;
+                }
+                spaces = wider;
+            }
+            _ => break,
+        }
+    }
+    (place, spaces)
+}
+
+/// `scan_hrule`: the length of a rule, or the place up to which no other can start.
+#[partial]
+fn rule(text: &[u8]) -> Result<usize, usize> {
+    let first = text.first().copied().unwrap_or(0);
+    if text.len() < 3 || !matches!(first, b'*' | b'-' | b'_') {
+        return Err(0);
+    }
+    let mut count = 0usize;
+    let mut at = 0usize;
+    while let Some(&byte) = text.get(at) {
+        if byte == b'\n' || byte == b'\r' {
+            at = at.saturating_add(line_end(rest(text, at)).unwrap_or(0));
+            break;
+        }
+        if byte == first {
+            count = count.saturating_add(1);
+        } else if byte != b' ' && byte != b'\t' {
+            return Err(at);
+        }
+        at = at.saturating_add(1);
+    }
+    if 3 <= count { Ok(at) } else { Err(at) }
+}
+
+/// `scan_atx_heading`: the level.
+fn heading(text: &[u8]) -> Option<usize> {
+    let level = count_of(text, b'#');
+    let is_apart = match text.get(level) {
+        Some(&byte) => is_white(byte),
+        None => true,
+    };
+    if is_apart && matches!(level, 1..=6) { Some(level) } else { None }
+}
+
+/// `scan_setext_heading`: the length of the line below a heading, and the level.
+fn underline(text: &[u8]) -> Option<(usize, usize)> {
+    let first = *text.first()?;
+    let level = match first {
+        b'=' => 1,
+        b'-' => 2,
+        _ => return None,
+    };
+    let length = count_of(text, first);
+    let more = blank_line(rest(text, length))?;
+    Some((length.saturating_add(more), level))
+}
+
+/// `scan_table_head`: the length of the line below a table's head, and its columns.
+fn table_line(text: &[u8]) -> Option<(usize, Vec<Align>)> {
+    let (mut at, spaces) = indent_of(text, 4);
+    if 3 < spaces || at == text.len() {
+        return None;
+    }
+    let mut columns = Vec::new();
+    let mut column = Align::Unsaid;
+    let mut is_new = true;
+    let mut has_pipe = false;
+    let mut has_dash = false;
+    let mut is_dashed = false;
+    if has_at(text, at, b'|') {
+        at = at.saturating_add(1);
+        has_pipe = true;
+    }
+    for &byte in rest(text, at) {
+        if let Some(end) = line_end(rest(text, at)) {
+            at = at.saturating_add(end);
+            break;
+        }
+        match byte {
+            b' ' => {}
+            b':' => {
+                column = match (is_new, column) {
+                    (true, Align::Unsaid) => Align::Left,
+                    (false, Align::Left) => Align::Center,
+                    (false, Align::Unsaid) => Align::Right,
+                    _ => column,
+                };
+                is_new = false;
+            }
+            b'-' => {
+                is_new = false;
+                has_dash = true;
+                is_dashed = true;
+            }
+            b'|' => {
+                is_new = true;
+                has_pipe = true;
+                columns.push(column);
+                column = Align::Unsaid;
+                if !is_dashed {
+                    return None;
+                }
+                is_dashed = false;
+            }
+            _ => return None,
+        }
+        at = at.saturating_add(1);
+    }
+    if !is_new {
+        columns.push(column);
+    }
+    if has_pipe && has_dash && at != 0 { Some((at, columns)) } else { None }
+}
+
+/// `scan_code_fence`: the length of a fence and its character.
+fn fence(text: &[u8]) -> Option<(usize, u8)> {
+    let first = *text.first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let length = count_of(text, first);
+    if length < 3 {
+        return None;
+    }
+    let after = rest(text, length);
+    if first == b'`' && head(after, next_line(after)).contains(&b'`') {
+        return None;
+    }
+    Some((length, first))
+}
+
+/// `scan_listitem`: the length of a list's mark, the mark and the number.
+fn list_mark(text: &[u8]) -> Option<(usize, u8, usize)> {
+    let first = *text.first()?;
+    let (width, mark, number) = match first {
+        b'-' | b'+' | b'*' => (1, first, 0),
+        b'0'..=b'9' => {
+            let (length, number) = decimal(text, 9);
+            let mark = *text.get(length)?;
+            if mark != b'.' && mark != b')' {
+                return None;
+            }
+            (length.saturating_add(1), mark, number)
+        }
+        _ => return None,
+    };
+    let after = rest(text, width);
+    let (mut place, indent) = indent_of(after, 5);
+    if indent == 0 {
+        let _ = line_end(after)?;
+    } else if 4 < indent {
+        place = 1;
+    }
+    if blank_line(after).is_some() {
+        place = 0;
+    }
+    Some((width.saturating_add(place), mark, number))
+}
+
+/// How many digits there are, up to a limit, and their number.
+fn decimal(text: &[u8], limit: usize) -> (usize, usize) {
+    let mut count = 0usize;
+    let mut number = 0usize;
+    for &byte in text.iter().take(limit) {
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        number = number.saturating_mul(10).saturating_add(usize::from(byte.wrapping_sub(b'0')));
+        count = count.saturating_add(1);
+    }
+    (count, number)
+}
+
+fn hexadecimal(text: &[u8], limit: usize) -> (usize, usize) {
+    let mut count = 0usize;
+    let mut number = 0usize;
+    for &byte in text.iter().take(limit) {
+        let digit = match byte {
+            b'0'..=b'9' => byte.wrapping_sub(b'0'),
+            b'a'..=b'f' => byte.wrapping_sub(b'a').wrapping_add(10),
+            b'A'..=b'F' => byte.wrapping_sub(b'A').wrapping_add(10),
+            _ => break,
+        };
+        number = number.saturating_mul(16).saturating_add(usize::from(digit));
+        count = count.saturating_add(1);
+    }
+    (count, number)
+}
+
+/// `scan_entity`: the length of the entity that a text starts with, and what it stands for.
+fn entity(text: &[u8]) -> Option<(usize, Vec<u8>)> {
+    if has_at(text, 1, b'#') {
+        let is_hexadecimal = matches!(text.get(2), Some(&b'x' | &b'X'));
+        let begun = if is_hexadecimal { 3usize } else { 2usize };
+        let digits = rest(text, begun);
+        let (count, number) = if is_hexadecimal { hexadecimal(digits, 6) } else { decimal(digits, 7) };
+        let end = begun.saturating_add(count);
+        if count == 0 || !has_at(text, end, b';') {
+            return None;
+        }
+        let code = match u32::try_from(number) {
+            Ok(code) if code != 0 && code <= 0x10ffff && !matches!(code, 0xd800..=0xdfff) => code,
+            _ => 0xfffd,
+        };
+        let mut out = Vec::new();
+        push_code(&mut out, code);
+        return Some((end.saturating_add(1), out));
+    }
+    let end = letters(rest(text, 1)).saturating_add(1);
+    if !has_at(text, end, b';') {
+        return None;
+    }
+    let name = part(text, 1, end);
+    let at = ENTITIES.partition_point(|&(other, _)| other < name);
+    match ENTITIES.get(at) {
+        Some(&(other, value)) if other == name => Some((end.saturating_add(1), value.to_vec())),
+        _ => None,
+    }
+}
+
+/// `scan_link_dest`: the length of where a link leads, and the text itself, still with its escapes.
+#[partial]
+fn target(text: &[u8]) -> Option<(usize, &[u8])> {
+    let mut at = 0usize;
+    if has_at(text, 0, b'<') {
+        at = 1;
+        while let Some(&byte) = text.get(at) {
+            match byte {
+                b'\n' | b'\r' | b'<' => return None,
+                b'>' => return Some((at.saturating_add(1), part(text, 1, at))),
+                b'\\' if text.get(at.saturating_add(1)).is_some_and(|&byte| is_mark(byte)) => at = at.saturating_add(1),
+                _ => {}
+            }
+            at = at.saturating_add(1);
+        }
+        return None;
+    }
+    let mut depth = 0usize;
+    while let Some(&byte) = text.get(at) {
+        match byte {
+            0..=32 => break,
+            b'(' => {
+                if 32 < depth {
+                    return None;
+                }
+                depth = depth.saturating_add(1);
+            }
+            b')' => {
+                if depth == 0 {
+                    break;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            b'\\' if text.get(at.saturating_add(1)).is_some_and(|&byte| is_mark(byte)) => at = at.saturating_add(1),
+            _ => {}
+        }
+        at = at.saturating_add(1);
+    }
+    if depth == 0 { Some((at, head(text, at))) } else { None }
+}
+
+/// `unescape`.
+#[partial]
+fn unescaped(text: &[u8], is_in_table: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut mark = 0usize;
+    let mut at = 0usize;
+    while at < text.len() {
+        match rest(text, at) {
+            [b'\\', b'\\', b'|', ..] if is_in_table => {
+                out.extend_from_slice(part(text, mark, at));
+                mark = at.saturating_add(2);
+                at = at.saturating_add(3);
+            }
+            [b'\\', byte, ..] if is_mark(*byte) => {
+                out.extend_from_slice(part(text, mark, at));
+                mark = at.saturating_add(1);
+                at = at.saturating_add(2);
+            }
+            [b'\r', ..] => {
+                out.extend_from_slice(part(text, mark, at));
+                at = at.saturating_add(1);
+                mark = at;
+            }
+            [b'&', ..] => match entity(rest(text, at)) {
+                Some((length, value)) => {
+                    out.extend_from_slice(part(text, mark, at));
+                    out.extend_from_slice(&value);
+                    at = at.saturating_add(length);
+                    mark = at;
+                }
+                None => at = at.saturating_add(1),
+            },
+            _ => at = at.saturating_add(1),
+        }
+    }
+    out.extend_from_slice(rest(text, mark));
+    out
+}
+
+// ---- HTML and addresses
+
+/// `HTML_TAGS`: they start a block.
+const TAGS: [&[u8]; 62] = [
+    b"address", b"article", b"aside", b"base", b"basefont", b"blockquote", b"body", b"caption", b"center", b"col", b"colgroup", b"dd", b"details",
+    b"dialog", b"dir", b"div", b"dl", b"dt", b"fieldset", b"figcaption", b"figure", b"footer", b"form", b"frame", b"frameset", b"h1", b"h2", b"h3",
+    b"h4", b"h5", b"h6", b"head", b"header", b"hr", b"html", b"iframe", b"legend", b"li", b"link", b"main", b"menu", b"menuitem", b"nav", b"noframes",
+    b"ol", b"optgroup", b"option", b"p", b"param", b"search", b"section", b"summary", b"table", b"tbody", b"td", b"tfoot", b"th", b"thead", b"title",
+    b"tr", b"track", b"ul",
+];
+
+/// `get_html_end_tag`: what ends the HTML block that starts with this behind its `<`.
+fn html_end(text: &[u8]) -> Option<&'static [u8]> {
+    let ends: [(&[u8], &'static [u8]); 4] = [(b"pre", b"</pre>"), (b"style", b"</style>"), (b"script", b"</script>"), (b"textarea", b"</textarea>")];
+    for &(begin, end) in ends.iter() {
+        if text.len() < begin.len() {
+            break;
+        }
+        if head(text, begin.len()).eq_ignore_ascii_case(begin) {
+            match text.get(begin.len()) {
+                Some(&byte) if !is_white(byte) && byte != b'>' => {}
+                _ => return Some(end),
+            }
+        }
+    }
+    if text.starts_with(b"!--") {
+        return Some(b"-->");
+    }
+    if text.starts_with(b"?") {
+        return Some(b"?>");
+    }
+    if text.starts_with(b"![CDATA[") {
+        return Some(b"]]>");
+    }
+    if has_at(text, 0, b'!') && text.get(1).is_some_and(|byte| byte.is_ascii_alphabetic()) { Some(b">") } else { None }
+}
+
+/// `starts_html_block_type_6`, behind the `<`.
+fn is_html_block(text: &[u8]) -> bool {
+    let text = if has_at(text, 0, b'/') { rest(text, 1) } else { text };
+    let length = letters(text);
+    // The library compares with bit 0x20 set, which changes no digit.
+    let name = head(text, length).to_ascii_lowercase();
+    if !TAGS.iter().any(|&tag| tag == name.as_slice()) {
+        return false;
+    }
+    let after = rest(text, length);
+    matches!(after.first(), None | Some(&b' ' | &b'\t' | &b'\r' | &b'\n' | &b'>')) || after.starts_with(b"/>")
+}
+
+/// `scan_uri`: the place behind `>`.
+#[partial]
+fn uri(text: &[u8]) -> Option<usize> {
+    if !text.first()?.is_ascii_alphabetic() {
+        return None;
+    }
+    let mut at = 1usize;
+    while let Some(&byte) = text.get(at) {
+        at = at.saturating_add(1);
+        match byte {
+            b':' => break,
+            b'.' | b'-' | b'+' => {}
+            _ if byte.is_ascii_alphanumeric() => {}
+            _ => return None,
+        }
+    }
+    if !matches!(at, 3..=33) {
+        return None;
+    }
+    while let Some(&byte) = text.get(at) {
+        at = at.saturating_add(1);
+        match byte {
+            b'>' => return Some(at),
+            0..=32 | b'<' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `scan_email`: the place behind `>`.
+#[partial]
+fn email(text: &[u8]) -> Option<usize> {
+    let mut at = 0usize;
+    while let Some(&byte) = text.get(at) {
+        at = at.saturating_add(1);
+        match byte {
+            _ if byte.is_ascii_alphanumeric() => {}
+            b'.' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'/' | b'=' | b'?' | b'^' | b'_' | b'`' | b'{' | b'|' | b'}' | b'~' | b'-' => {}
+            b'@' if 1 < at => break,
+            _ => return None,
+        }
+    }
+    loop {
+        let label = rest(text, at);
+        let length = label.iter().take_while(|&&byte| is_name(byte)).count();
+        if length == 0 || 63 < length || has_at(label, 0, b'-') || has_at(label, length.saturating_sub(1), b'-') {
+            return None;
+        }
+        at = at.saturating_add(length);
+        if !has_at(text, at, b'.') {
+            break;
+        }
+        at = at.saturating_add(1);
+    }
+    if has_at(text, at, b'>') { Some(at.saturating_add(1)) } else { None }
+}
+
+// ---- The first pass: blocks
+
+/// `TableParseMode`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// The line may be the head of a table.
+    Scan,
+    /// The line is a row of one.
+    Active,
+    Disabled,
+}
+
+/// What a line break in a label or a tag asks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Breaks {
+    /// There may be none.
+    Never,
+    /// The marks of the containers are skipped.
+    Skip,
+    /// So, but the block may end there.
+    Ends,
+}
+
+/// An open run of emphasis marks (`InlineEl`).
+#[derive(Clone, Copy)]
+struct Run {
+    start: usize,
+    count: usize,
+    run: usize,
+    byte: u8,
+    /// Whether it can both open and close.
+    is_both: bool,
+}
+
+/// `InlineStack`. The bounds below which nothing matches: `_` and `*` that can't both open and close, `*` by the length of the run
+/// modulo 3, `~`, `_` by the length modulo 3.
+#[derive(Drop)]
+struct Runs {
+    open: Vec<Run>,
+    bounds: Vec<usize>,
+}
+
+impl Runs {
+    fn bound(&self, at: usize) -> usize {
+        self.bounds.get(at).copied().unwrap_or(0)
+    }
+
+    fn set_bound(&mut self, at: usize, bound: usize) {
+        if let Some(one) = self.bounds.get_mut(at) {
+            *one = bound;
+        }
+    }
+
+    fn lowest(&self, byte: u8, run: usize, is_both: bool) -> usize {
+        let (by_length, alone) = match byte {
+            b'_' => ((run % 3).saturating_add(6), 0),
+            b'*' => ((run % 3).saturating_add(2), 1),
+            _ => return self.bound(5),
+        };
+        if is_both { self.bound(by_length) } else { self.bound(by_length).min(self.bound(alone)) }
+    }
+
+    fn note(&mut self, byte: u8, run: usize, is_both: bool, bound: usize) {
+        match byte {
+            b'_' if is_both => self.set_bound((run % 3).saturating_add(6), bound),
+            b'_' => self.set_bound(0, bound),
+            b'*' => {
+                self.set_bound((run % 3).saturating_add(2), bound);
+                if !is_both {
+                    self.set_bound(1, bound);
+                }
+            }
+            _ => self.set_bound(5, bound),
+        }
+    }
+
+    /// The run that this one closes. Those behind it are text.
+    #[partial]
+    fn matching(&mut self, tree: &mut Tree, byte: u8, run: usize, is_both: bool) -> Option<Run> {
+        let low = self.lowest(byte, run, is_both).min(self.open.len());
+        let mut at = self.open.len();
+        while low < at {
+            at = at.saturating_sub(1);
+            let Some(&other) = self.open.get(at) else {
+                break;
+            };
+            let is_other = other.byte != byte || byte == b'~' && run != other.run;
+            if is_other || (is_both || other.is_both) && run.saturating_add(other.run) % 3 == 0 && run % 3 != 0 {
+                continue;
+            }
+            for one in self.open.iter().skip(at.saturating_add(1)) {
+                as_text(tree, one);
+            }
+            self.open.truncate(at);
+            for bound in self.bounds.iter_mut() {
+                *bound = (*bound).min(at);
+            }
+            return Some(other);
+        }
+        let all = self.open.len();
+        self.note(byte, run, is_both, all);
+        None
+    }
+
+    fn push(&mut self, run: Run) {
+        if run.byte == b'~' {
+            let bound = self.bound(5).min(self.open.len());
+            self.set_bound(5, bound);
+        }
+        self.open.push(run);
+    }
+
+    fn close(&mut self, tree: &mut Tree) {
+        for one in self.open.iter() {
+            as_text(tree, one);
+        }
+        self.open.clear();
+        self.bounds = vec![0; 9];
+    }
+}
+
+fn as_text(tree: &mut Tree, run: &Run) {
+    for more in 0..run.count {
+        tree.set_body(run.start.saturating_add(more), Body::Text(false));
+    }
+}
+
+/// A `[` or `![` that may still become a link (`LinkStackEl`).
+#[derive(Clone, Copy)]
+struct Opening {
+    node: usize,
+    is_image: bool,
+    /// No link may stand in a link.
+    is_disabled: bool,
+}
+
+/// The backticks behind an opening one that didn't match it (`CodeDelims`), by their number, each with how many are used up.
+#[derive(Drop)]
+struct Ticks {
+    places: BTreeMap<usize, (Vec<usize>, usize)>,
+    is_begun: bool,
+}
+
+/// How far the ends of unclosed HTML were looked for already (`HtmlScanGuard`).
+#[derive(Clone, Copy)]
+struct Guard {
+    data: usize,
+    processing: usize,
+    declaration: usize,
+    comment: usize,
+}
+
+#[derive(Drop)]
+struct Reader<'a> {
+    text: &'a [u8],
+    tree: Tree,
+    begun_item: Option<usize>,
+    is_after_blank: bool,
+    /// Where the names of links lead, and how long their titles are.
+    names: BTreeMap<Vec<u8>, (Vec<u8>, usize)>,
+    footnotes: BTreeSet<Vec<u8>>,
+    texts: Vec<Vec<u8>>,
+    aligns: Vec<Vec<Align>>,
+    empty_cells: usize,
+
+    runs: Runs,
+    openings: Vec<Opening>,
+    ticks: Ticks,
+    guard: Guard,
+    /// How many bytes names may still add.
+    left: usize,
+}
+
+/// `scan_containers`: how many of the open containers go on in this line. It is put behind their marks.
+#[partial]
+fn containers(tree: &Tree, line: &mut Line<'_>) -> usize {
+    let mut count = 0usize;
+    for &at in tree.spine.iter() {
+        let save = *line;
+        let goes_on = match tree.body(at) {
+            Body::Quote => {
+                let _ = line.takes(3);
+                line.takes_quote()
+            }
+            Body::Item(indent) => line.takes(indent) || line.is_at_end(),
+            Body::Footnote => line.takes(4) || line.is_at_end(),
+            _ => true,
+        };
+        if !goes_on {
+            *line = save;
+            break;
+        }
+        count = count.saturating_add(1);
+    }
+    count
+}
+
+/// `count_header_cols`.
+fn columns_of(text: &[u8], pipes: usize, start: usize, last_pipe: usize) -> usize {
+    let start = start.saturating_add(blanks(rest(text, start)));
+    let pipes = if has_at(text, start, b'|') { pipes.saturating_sub(1) } else { pipes };
+    if blank_line(rest(text, last_pipe.saturating_add(1))).is_some() { pipes } else { pipes.saturating_add(1) }
+}
+
+/// `delim_run_can_open`: whether the run of marks at a place of a line can open emphasis.
+fn can_open(text: &[u8], start: usize, at: usize, count: usize, mode: Mode) -> bool {
+    let Some(next) = code_at(text, at.saturating_add(count)) else {
+        return false;
+    };
+    if is_space(next) {
+        return false;
+    }
+    let before = part(text, start, at);
+    let Some(last) = last_code(before) else {
+        return true;
+    };
+    if mode == Mode::Active {
+        if before.ends_with(b"|") && !before.ends_with(b"\\|") {
+            return true;
+        }
+        if next == 124 {
+            return false;
+        }
+    }
+    let is_tilde = has_at(text, at, b'~');
+    if has_at(text, at, b'*') && !is_punctuation(next) || is_tilde && 1 < count || is_tilde && last == 126 && !is_punctuation(next) {
+        return true;
+    }
+    is_space(last) || is_punctuation(last)
+}
+
+/// `delim_run_can_close`.
+fn can_close(text: &[u8], start: usize, at: usize, count: usize, mode: Mode) -> bool {
+    let before = part(text, start, at);
+    let Some(last) = last_code(before) else {
+        return false;
+    };
+    if is_space(last) {
+        return false;
+    }
+    let Some(next) = code_at(text, at.saturating_add(count)) else {
+        return true;
+    };
+    if mode == Mode::Active {
+        if before.ends_with(b"|") && !before.ends_with(b"\\|") {
+            return false;
+        }
+        if next == 124 {
+            return true;
+        }
+    }
+    let is_tilde = has_at(text, at, b'~');
+    if (has_at(text, at, b'*') || is_tilde && 1 < count) && !is_punctuation(last) || is_tilde && last == 126 {
+        return true;
+    }
+    is_space(next) || is_punctuation(next)
+}
+
+impl<'a> Reader<'a> {
+    fn new(text: &'a [u8]) -> Reader<'a> {
+        Reader {
+            text,
+            tree: Tree::new(),
+            begun_item: None,
+            is_after_blank: false,
+            names: BTreeMap::new(),
+            footnotes: BTreeSet::new(),
+            texts: Vec::new(),
+            aligns: Vec::new(),
+            empty_cells: 0,
+            runs: Runs { open: Vec::new(), bounds: vec![0; 9] },
+            openings: Vec::new(),
+            ticks: Ticks { places: BTreeMap::new(), is_begun: false },
+            guard: Guard { data: 0, processing: 0, declaration: 0, comment: 0 },
+            left: text.len().max(100_000),
+        }
+    }
+
+    fn kept(&mut self, text: Vec<u8>) -> usize {
+        let at = self.texts.len();
+        self.texts.push(text);
+        at
+    }
+
+    /// A line behind the marks of its containers, and how many of them go on.
+    #[partial]
+    fn line_at(&self, at: usize) -> (Line<'a>, usize) {
+        let mut line = Line::new(rest(self.text, at));
+        let count = containers(&self.tree, &mut line);
+        (line, count)
+    }
+
+    fn depth(&self) -> usize {
+        self.tree.spine.len()
+    }
+
+    /// `pop`.
+    #[partial]
+    fn pop(&mut self, end: usize) {
+        let at = self.tree.pop();
+        self.tree.set_end(at, end);
+        if let Body::List(true, _, _) = self.tree.body(at) {
+            let mut item = self.tree.child(at);
+            while item != 0 {
+                let mut node = self.tree.child(item);
+                while node != 0 {
+                    if self.tree.body(node) == Body::Paragraph {
+                        self.tree.set_body(node, Body::TightParagraph);
+                    }
+                    node = self.tree.next(node);
+                }
+                item = self.tree.next(item);
+            }
+            self.begun_item = None;
+        }
+    }
+
+    #[partial]
+    fn finish_empty_item(&mut self) {
+        if let Some(begun) = self.begun_item {
+            if self.is_after_blank && matches!(self.tree.body(self.tree.parent()), Body::Item(_)) {
+                self.pop(begun);
+            }
+        }
+        self.begun_item = None;
+    }
+
+    #[partial]
+    fn finish_list(&mut self, at: usize) {
+        self.finish_empty_item();
+        if matches!(self.tree.body(self.tree.parent()), Body::List(_, _, _)) {
+            self.pop(at);
+        }
+        if self.is_after_blank {
+            if let Some(&node) = self.tree.spine.iter().rev().nth(1) {
+                if let Body::List(_, mark, number) = self.tree.body(node) {
+                    self.tree.set_body(node, Body::List(false, mark, number));
+                }
+            }
+            self.is_after_blank = false;
+        }
+    }
+
+    #[partial]
+    fn continue_list(&mut self, start: usize, mark: u8, number: u64) {
+        self.finish_empty_item();
+        if 0 < self.depth() {
+            let node = self.tree.parent();
+            if let Body::List(_, other, first) = self.tree.body(node) {
+                if other == mark {
+                    if self.is_after_blank {
+                        self.tree.set_body(node, Body::List(false, other, first));
+                        self.is_after_blank = false;
+                    }
+                    return;
+                }
+            }
+            self.finish_list(start);
+        }
+        let _ = self.tree.append(start, 0, Body::List(true, mark, number));
+        self.tree.push();
+        self.is_after_blank = false;
+    }
+
+    #[partial]
+    fn blocks(&mut self) {
+        let mut at = 0usize;
+        while at < self.text.len() {
+            at = self.block(at);
+        }
+        while 0 < self.depth() {
+            self.pop(at);
+        }
+        self.tree.cur = if 1 < self.tree.nodes.len() { 1 } else { 0 };
+        self.tree.spine.clear();
+    }
+
+    /// `parse_block`: reads the block that starts in the line at a place, and gives the place behind it.
+    #[partial]
+    fn block(&mut self, start: usize) -> usize {
+        let text = self.text;
+        let mut start = start;
+        let (mut line, count) = self.line_at(start);
+        for _ in count..self.depth() {
+            self.pop(start);
+        }
+        loop {
+            let save = line;
+            let outer = line.takes_upto(4);
+            if 4 <= outer {
+                line = save;
+                break;
+            }
+            let place = start.saturating_add(line.ix);
+            if let Some(length) = self.footnote(place) {
+                start = place.saturating_add(length);
+                line = Line::new(rest(text, start));
+                continue;
+            }
+            if let Some((mark, number, indent)) = line.takes_list_mark(outer) {
+                let behind = start.saturating_add(line.ix);
+                let begun = place.saturating_sub(outer);
+                self.continue_list(begun, mark, number);
+                let _ = self.tree.append(begun, behind, Body::Item(indent));
+                self.tree.push();
+                if let Some(more) = blank_line(rest(text, behind)) {
+                    let next = behind.saturating_add(more);
+                    self.begun_item = Some(next);
+                    return next;
+                }
+                if let Some(is_checked) = line.takes_task() {
+                    let end = start.saturating_add(line.ix);
+                    if let Some(more) = blank_line(rest(text, end)) {
+                        let _ = self.tree.append(behind, end, Body::Task(is_checked));
+                        let next = end.saturating_add(more);
+                        self.begun_item = Some(next);
+                        return next;
+                    }
+                    line.takes_all();
+                    let at = start.saturating_add(line.ix);
+                    return self.paragraph(at, Some(Item { start: behind, end, body: Body::Task(is_checked) }));
+                }
+            } else if line.takes_quote() {
+                self.finish_list(start);
+                let _ = self.tree.append(place, 0, Body::Quote);
+                self.tree.push();
+            } else {
+                line = save;
+                break;
+            }
+        }
+
+        let at = start.saturating_add(line.ix);
+        if let Some(more) = blank_line(rest(text, at)) {
+            let node = self.tree.parent();
+            match self.tree.body(node) {
+                Body::Quote => {}
+                Body::Item(_) if self.begun_item.is_some() => {
+                    self.is_after_blank = true;
+                    self.tree.set_body(node, Body::Item(0));
+                }
+                _ => self.is_after_blank = true,
+            }
+            return at.saturating_add(more);
+        }
+
+        let space = line.spaces;
+        let indent = line.takes_upto(4);
+        if indent == 4 {
+            self.finish_list(start);
+            let space = line.spaces;
+            return self.indented_code(start.saturating_add(line.ix), space);
+        }
+
+        let at = start.saturating_add(line.ix);
+        let here = rest(text, at);
+        if has_at(here, 0, b'<') {
+            if let Some(end) = html_end(rest(here, 1)) {
+                self.finish_list(start);
+                return self.html(at, Some(end), space.max(indent));
+            }
+            if is_html_block(rest(here, 1)) || self.tag(here, Breaks::Never).is_some_and(|length| blank_line(rest(here, length)).is_some()) {
+                self.finish_list(start);
+                return self.html(at, None, space.max(indent));
+            }
+        }
+        if let Ok(length) = rule(here) {
+            self.finish_list(start);
+            let end = at.saturating_add(length);
+            let _ = self.tree.append(at, end, Body::Rule);
+            return end;
+        }
+        if let Some(level) = heading(here) {
+            self.finish_list(start);
+            return self.heading(at, level);
+        }
+        if let Some((length, byte)) = fence(here) {
+            self.finish_list(start);
+            return self.fenced_code(at, indent, byte, length);
+        }
+        while let Some((length, name, to, title)) = self.definition(start.saturating_add(line.ix)) {
+            if !self.names.contains_key(&name) {
+                let _ = self.names.insert(name, (to, title));
+            }
+            let mut at = start.saturating_add(line.ix).saturating_add(length);
+            match blank_line(rest(text, at)) {
+                Some(more) => at = at.saturating_add(more),
+                None => {
+                    self.finish_list(start);
+                    return at;
+                }
+            }
+            let (mut next, count) = self.line_at(at);
+            if !next.takes(4) && self.is_interrupted(at.saturating_add(next.ix), count) {
+                self.finish_list(start);
+                return at;
+            }
+            next.takes_all();
+            line = next;
+            start = at;
+        }
+        self.paragraph(start.saturating_add(line.ix), None)
+    }
+
+    /// `scan_paragraph_interrupt`: whether what stands here ends a paragraph. `count` containers go on.
+    #[partial]
+    fn is_interrupted(&self, at: usize, count: usize) -> bool {
+        let here = rest(self.text, at);
+        if self.is_interrupted_by_all_but_tables(here, count == self.depth()) {
+            return true;
+        }
+        if !has_at(here, 0, b'|') {
+            return false;
+        }
+        let mut pipes = 0usize;
+        let mut next = 0usize;
+        let mut is_escaped = false;
+        let mut last_pipe = 0usize;
+        for (place, &byte) in here.iter().enumerate() {
+            match byte {
+                b'\\' => {
+                    is_escaped = true;
+                    continue;
+                }
+                b'|' if !is_escaped => {
+                    pipes = pipes.saturating_add(1);
+                    last_pipe = place;
+                }
+                b'\r' | b'\n' => {
+                    next = place.saturating_add(line_end(rest(here, place)).unwrap_or(0));
+                    break;
+                }
+                _ => {}
+            }
+            is_escaped = false;
+        }
+        if next == 0 {
+            return false;
+        }
+        let (line, count) = self.line_at(at.saturating_add(next));
+        if count != self.depth() {
+            return false;
+        }
+        match table_line(rest(line.text, line.ix)) {
+            Some((_, columns)) => columns.len() == columns_of(here, pipes, 0, last_pipe),
+            None => false,
+        }
+    }
+
+    /// `scan_paragraph_interrupt_no_table`.
+    #[partial]
+    fn is_interrupted_by_all_but_tables(&self, here: &[u8], is_whole: bool) -> bool {
+        if line_end(here).is_some() || rule(here).is_ok() || heading(here).is_some() || fence(here).is_some() || has_at(here, 0, b'>') {
+            return true;
+        }
+        if let Some((length, mark, number)) = list_mark(here) {
+            if !is_whole
+                || self.tree.is_in_table()
+                || (matches!(mark, b'*' | b'-' | b'+') || number == 1) && blank_line(rest(here, length)).is_none()
+            {
+                return true;
+            }
+        }
+        if has_at(here, 0, b'<') && (html_end(rest(here, 1)).is_some() || is_html_block(rest(here, 1))) {
+            return true;
+        }
+        here.starts_with(b"[^")
+            && match self.label(rest(here, 2), Breaks::Never) {
+                Some((length, _)) => has_at(here, length.saturating_add(2), b':'),
+                None => false,
+            }
+    }
+
+    /// `parse_paragraph`, which may turn out to be a table or a heading.
+    #[partial]
+    fn paragraph(&mut self, start: usize, task: Option<Item>) -> usize {
+        self.finish_list(start);
+        let node = self.tree.append(start, 0, Body::Paragraph);
+        self.tree.push();
+        if let Some(item) = task {
+            let _ = self.tree.append(item.start, item.end, item.body);
+        }
+        let mut at = start;
+        loop {
+            let (next, brk) = self.line(at, if at == start { Mode::Scan } else { Mode::Disabled });
+            if let Some(Item { body: Body::Table(columns), .. }) = brk {
+                self.tree.set_body(node, Body::Table(columns));
+                self.tree.set_child(node, 0);
+                let _ = self.tree.pop();
+                self.tree.push();
+                let count = self.aligns.get(columns).map_or(0, Vec::len);
+                if let Some(end) = self.table(count, at, next) {
+                    return end;
+                }
+            }
+            at = next;
+            let (mut line, count) = self.line_at(at);
+            // A backslash at the end of the last line is text after all.
+            let backslash = match brk {
+                Some(Item { start, body: Body::HardBreak(true), .. }) if has_at(self.text, start, b'\\') => Some(start),
+                _ => None,
+            };
+            if !line.takes(4) {
+                let place = at.saturating_add(line.ix);
+                if count == self.depth() {
+                    if let Some(end) = self.underlined(place, node, backslash.is_some()) {
+                        if let Some(place) = backslash {
+                            self.tree.append_text(place, place.saturating_add(1), false);
+                        }
+                        self.pop(end);
+                        return end;
+                    }
+                }
+                if self.is_interrupted(place, count) {
+                    if let Some(place) = backslash {
+                        self.tree.append_text(place, place.saturating_add(1), false);
+                    }
+                    break;
+                }
+            }
+            line.takes_all();
+            if line.is_at_end() {
+                if let Some(place) = backslash {
+                    self.tree.append_text(place, place.saturating_add(1), false);
+                }
+                break;
+            }
+            at = next.saturating_add(line.ix);
+            if let Some(item) = brk {
+                let _ = self.tree.append(item.start, item.end, item.body);
+            }
+        }
+        self.pop(at);
+        at
+    }
+
+    /// `parse_setext_heading`.
+    fn underlined(&mut self, at: usize, node: usize, is_more: bool) -> Option<usize> {
+        let (length, level) = underline(rest(self.text, at))?;
+        let last = self.tree.cur;
+        if last != 0 && !is_more {
+            let end = self.tree.end(last);
+            let white = last_blanks(part(self.text, self.tree.start(self.tree.parent()), end));
+            self.tree.set_end(last, end.saturating_sub(white));
+        }
+        self.tree.set_body(node, Body::Heading(level));
+        Some(at.saturating_add(length))
+    }
+
+    /// `parse_table`.
+    #[partial]
+    fn table(&mut self, count: usize, start: usize, body: usize) -> Option<usize> {
+        self.empty_cells = 0;
+        let (_, top) = self.row(start, count)?;
+        self.tree.set_body(top, Body::Head);
+        let mut at = body;
+        loop {
+            let (mut line, going) = self.line_at(at);
+            if going != self.depth() {
+                break;
+            }
+            line.takes_all();
+            let place = at.saturating_add(line.ix);
+            if self.is_interrupted_by_all_but_tables(rest(self.text, place), true) {
+                break;
+            }
+            match self.row(place, count) {
+                Some((next, _)) => at = next,
+                None => break,
+            }
+        }
+        self.pop(at);
+        Some(at)
+    }
+
+    /// `parse_table_row_inner`: the place behind a row, and its node.
+    #[partial]
+    fn row(&mut self, start: usize, count: usize) -> Option<(usize, usize)> {
+        let text = self.text;
+        let mut at = start;
+        let mut cells = 0usize;
+        let mut last_cell = 0usize;
+        let before = self.tree.cur;
+        let row = self.tree.append(at, 0, Body::Row);
+        self.tree.push();
+        loop {
+            if has_at(text, at, b'|') {
+                at = at.saturating_add(1);
+            }
+            let begun = at;
+            at = at.saturating_add(blanks(rest(text, at)));
+            if let Some(end) = line_end(rest(text, at)) {
+                at = at.saturating_add(end);
+                break;
+            }
+            let cell = self.tree.append(begun, at, Body::Cell);
+            self.tree.push();
+            let (next, _) = self.line(at, Mode::Active);
+            self.tree.set_end(cell, next);
+            let _ = self.tree.pop();
+            at = next;
+            cells = cells.saturating_add(1);
+            if cells == count {
+                last_cell = cell;
+            }
+        }
+        if before != 0 && cells == 0 {
+            self.pop(at);
+            self.tree.set_next(before, 0);
+            return None;
+        }
+        for _ in cells..count {
+            if 262_144 <= self.empty_cells {
+                return None;
+            }
+            self.empty_cells = self.empty_cells.saturating_add(1);
+            let _ = self.tree.append(at, at, Body::Cell);
+        }
+        // Cells beyond the head's are left out.
+        self.tree.set_next(last_cell, 0);
+        self.pop(at);
+        Some((at, row))
+    }
+
+    /// `parse_line`: puts the text and the marks of a line into the tree. Gives the place behind it, and what kind of break ends it,
+    /// if one does.
+    #[partial]
+    fn line(&mut self, start: usize, mode: Mode) -> (usize, Option<Item>) {
+        let text = self.text;
+        let mut pipes = 0usize;
+        let mut last_pipe = start;
+        // Where the text begins that isn't in the tree yet, and whether its first character is escaped.
+        let mut begun = start;
+        let mut is_escaped = false;
+        let mut at = start;
+        while let Some(&byte) = text.get(at) {
+            let next = at.saturating_add(1);
+            // How many bytes behind this one are read with it.
+            let mut more = 0usize;
+            match byte {
+                b'\n' | b'\r' => {
+                    if mode == Mode::Active {
+                        break;
+                    }
+                    let end = at.saturating_add(line_end(rest(text, at)).unwrap_or(1));
+                    let backslashes = head(text, at).iter().rev().take_while(|&&byte| byte == b'\\').count();
+                    if backslashes % 2 == 1 && end < text.len() {
+                        let place = at.saturating_sub(1);
+                        self.tree.append_text(begun, place, is_escaped);
+                        return (end, Some(Item { start: place, end, body: Body::HardBreak(true) }));
+                    }
+                    if mode == Mode::Scan && 0 < pipes {
+                        let (line, count) = self.line_at(end);
+                        if count == self.depth() {
+                            if let Some((length, columns)) = table_line(rest(line.text, line.ix)) {
+                                if columns.len() == columns_of(text, pipes, start, last_pipe) {
+                                    let behind = end.saturating_add(line.ix).saturating_add(length);
+                                    let place = self.aligns.len();
+                                    self.aligns.push(columns);
+                                    return (behind, Some(Item { start: at, end: behind, body: Body::Table(place) }));
+                                }
+                            }
+                        }
+                    }
+                    let white = last_blanks(head(text, at));
+                    self.tree.append_text(begun, at.saturating_sub(white), is_escaped);
+                    if 2 <= white {
+                        return (end, Some(Item { start: at.saturating_sub(white), end, body: Body::HardBreak(false) }));
+                    }
+                    return (end, Some(Item { start: at, end, body: Body::SoftBreak }));
+                }
+                b'\\' => {
+                    if text.get(next).is_some_and(|&byte| is_mark(byte)) {
+                        self.tree.append_text(begun, at, is_escaped);
+                        if has_at(text, next, b'`') {
+                            let count = count_of(rest(text, next), b'`');
+                            let behind = next.saturating_add(count);
+                            let _ = self.tree.append(next, behind, Body::MaybeCode(count, true));
+                            begun = behind;
+                            is_escaped = false;
+                            more = count;
+                        } else if has_at(text, next, b'|') && mode == Mode::Active {
+                            begun = next;
+                            is_escaped = false;
+                            more = 1;
+                        } else if rest(text, next).starts_with(b"\\|") && mode == Mode::Active {
+                            begun = next.saturating_add(1);
+                            is_escaped = true;
+                            more = 2;
+                        } else {
+                            begun = next;
+                            is_escaped = true;
+                            more = 1;
+                        }
+                    }
+                }
+                b'*' | b'_' | b'~' => {
+                    let count = count_of(rest(text, at), byte);
+                    let opens = can_open(text, start, at, count, mode);
+                    let closes = can_close(text, start, at, count, mode);
+                    if (opens || closes) && (byte != b'~' || count <= 2) {
+                        self.tree.append_text(begun, at, is_escaped);
+                        is_escaped = false;
+                        for one in 0..count {
+                            let place = at.saturating_add(one);
+                            let _ = self.tree.append(place, place.saturating_add(1), Body::MaybeEmphasis(count.saturating_sub(one), opens, closes));
+                        }
+                        begun = at.saturating_add(count);
+                    }
+                    more = count.saturating_sub(1);
+                }
+                b'`' => {
+                    self.tree.append_text(begun, at, is_escaped);
+                    is_escaped = false;
+                    let count = count_of(rest(text, at), b'`');
+                    begun = at.saturating_add(count);
+                    let _ = self.tree.append(at, begun, Body::MaybeCode(count, false));
+                    more = count.saturating_sub(1);
+                }
+                b'<' if !has_at(text, next, b'\\') => {
+                    self.tree.append_text(begun, at, is_escaped);
+                    is_escaped = false;
+                    let _ = self.tree.append(at, next, Body::MaybeHtml);
+                    begun = next;
+                }
+                b'!' if has_at(text, next, b'[') => {
+                    self.tree.append_text(begun, at, is_escaped);
+                    is_escaped = false;
+                    begun = next.saturating_add(1);
+                    let _ = self.tree.append(at, begun, Body::MaybeImage);
+                    more = 1;
+                }
+                b'[' | b']' => {
+                    self.tree.append_text(begun, at, is_escaped);
+                    is_escaped = false;
+                    let _ = self.tree.append(at, next, if byte == b'[' { Body::MaybeLinkOpen } else { Body::MaybeLinkClose(true) });
+                    begun = next;
+                }
+                b'&' => {
+                    if let Some((length, value)) = entity(rest(text, at)) {
+                        self.tree.append_text(begun, at, is_escaped);
+                        is_escaped = false;
+                        begun = at.saturating_add(length);
+                        let own = self.kept(value);
+                        let _ = self.tree.append(at, begun, Body::Own(own));
+                        more = length.saturating_sub(1);
+                    }
+                }
+                b'|' if !head(text, at).ends_with(b"\\") => {
+                    if mode == Mode::Active {
+                        break;
+                    }
+                    last_pipe = at;
+                    pipes = pipes.saturating_add(1);
+                }
+                _ => {}
+            }
+            at = next.saturating_add(more);
+        }
+        let white = last_blanks(part(text, begun, at));
+        self.tree.append_text(begun, at.saturating_sub(white), is_escaped);
+        (at, None)
+    }
+
+    /// `parse_html_block_type_1_to_5`, where the block ends behind a line with `end`, and `parse_html_block_type_6_or_7`, where it
+    /// ends before an empty line. Of its lines only the spaces before them are kept.
+    #[partial]
+    fn html(&mut self, start: usize, end: Option<&'static [u8]>, space: usize) -> usize {
+        let text = self.text;
+        let _ = self.tree.append(start, 0, Body::HtmlBlock);
+        self.tree.push();
+        let mut space = space;
+        let mut at = start;
+        let last;
+        loop {
+            let begun = at;
+            at = at.saturating_add(next_line(rest(text, at)));
+            self.append_spaces(space, begun);
+            let (line, count) = self.line_at(at);
+            let is_done = match end {
+                Some(end) => contains(end, part(text, begun, at)),
+                None => line.is_at_end(),
+            };
+            if count < self.depth() || is_done {
+                last = at;
+                break;
+            }
+            let next = at.saturating_add(line.ix);
+            if next == text.len() || end.is_none() && blank_line(rest(text, next)).is_some() {
+                last = next;
+                break;
+            }
+            at = next;
+            space = line.spaces;
+        }
+        self.pop(last);
+        at
+    }
+
+    fn append_spaces(&mut self, count: usize, at: usize) {
+        if 0 < count {
+            let own = self.kept(vec![b' '; count]);
+            let _ = self.tree.append(at, at, Body::Own(own));
+        }
+    }
+
+    /// `append_code_text`.
+    fn append_code(&mut self, space: usize, start: usize, end: usize) {
+        self.append_spaces(space, start);
+        if head(self.text, end).ends_with(b"\r\n") {
+            self.tree.append_text(start, end.saturating_sub(2), false);
+            self.tree.append_text(end.saturating_sub(1), end, false);
+        } else {
+            self.tree.append_text(start, end, false);
+        }
+    }
+
+    /// `parse_indented_code_block`.
+    #[partial]
+    fn indented_code(&mut self, start: usize, space: usize) -> usize {
+        let text = self.text;
+        let _ = self.tree.append(start, 0, Body::CodeBlock);
+        self.tree.push();
+        // The lines that hold more than white space end here.
+        let mut last = 0usize;
+        let mut last_end = 0usize;
+        self.is_after_blank = false;
+        let mut space = space;
+        let mut at = start;
+        loop {
+            let begun = at;
+            at = at.saturating_add(next_line(rest(text, at)));
+            self.append_code(space, begun, at);
+            if !self.is_after_blank {
+                last = self.tree.cur;
+                last_end = at;
+            }
+            let (mut line, count) = self.line_at(at);
+            if count < self.depth() || !(line.takes(4) || line.is_at_end()) {
+                break;
+            }
+            let next = at.saturating_add(line.ix);
+            if next == text.len() {
+                break;
+            }
+            at = next;
+            space = line.spaces;
+            self.is_after_blank = blank_line(rest(text, at)).is_some();
+        }
+        self.tree.set_next(last, 0);
+        self.tree.set_end(last, last_end);
+        self.pop(last_end);
+        at
+    }
+
+    /// `parse_fenced_code_block`.
+    #[partial]
+    fn fenced_code(&mut self, start: usize, indent: usize, byte: u8, count: usize) -> usize {
+        let text = self.text;
+        let mut at = start.saturating_add(count);
+        at = at.saturating_add(blanks(rest(text, at)));
+        at = at.saturating_add(next_line(rest(text, at)));
+        let _ = self.tree.append(start, 0, Body::CodeBlock);
+        self.tree.push();
+        loop {
+            let (mut line, going) = self.line_at(at);
+            if going < self.depth() {
+                self.pop(at);
+                return at;
+            }
+            let _ = line.takes(indent);
+            let mut close = line;
+            if !close.takes(4usize.saturating_sub(indent)) {
+                let place = at.saturating_add(close.ix);
+                if let Some(length) = closing_fence(rest(text, place), byte, count) {
+                    at = place.saturating_add(length);
+                    self.pop(at);
+                    return at.saturating_add(blank_line(rest(text, at)).unwrap_or(0));
+                }
+            }
+            at = at.saturating_add(line.ix);
+            let next = at.saturating_add(next_line(rest(text, at)));
+            self.append_code(line.spaces, at, next);
+            at = next;
+        }
+    }
+
+    /// `parse_atx_heading`.
+    #[partial]
+    fn heading(&mut self, start: usize, level: usize) -> usize {
+        let text = self.text;
+        let node = self.tree.append(start, 0, Body::Heading(level));
+        let mut at = start.saturating_add(level);
+        if let Some(end) = line_end(rest(text, at)) {
+            at = at.saturating_add(end);
+            self.tree.set_end(node, at);
+            return at;
+        }
+        at = at.saturating_add(blanks(rest(text, at)));
+        let begun = at;
+        self.tree.push();
+        let (end, brk) = self.line(at, Mode::Disabled);
+        if let Some(Item { start, end, body: Body::HardBreak(true) }) = brk {
+            self.tree.append_text(start, end, false);
+        }
+        self.tree.set_end(node, end);
+        let last = self.tree.cur;
+        if last != 0 {
+            // The number signs at the end, if a space stands before them, and white space are left out.
+            let words = part(text, begun, end);
+            let mut limit = match words.iter().rposition(|&byte| !matches!(byte, b'\n' | b'\r' | b' ')) {
+                Some(place) => place.saturating_add(1),
+                None => 0,
+            };
+            match head(words, limit).iter().rposition(|&byte| byte != b'#') {
+                Some(place) => {
+                    let closer = place.saturating_add(1);
+                    let spaces = head(words, closer).iter().rev().take_while(|&&byte| byte == b' ').count();
+                    if 0 < spaces {
+                        limit = closer.saturating_sub(spaces);
+                    }
+                }
+                None => limit = 0,
+            }
+            self.tree.set_end(last, begun.saturating_add(limit));
+            if limit == 0 {
+                self.tree.remove();
+                return end;
+            }
+        }
+        let _ = self.tree.pop();
+        end
+    }
+
+    /// `parse_footnote`: the length of the name of a footnote, if one starts here.
+    #[partial]
+    fn footnote(&mut self, start: usize) -> Option<usize> {
+        let here = rest(self.text, start);
+        if !here.starts_with(b"[^") {
+            return None;
+        }
+        let (length, name) = self.label(rest(here, 2), Breaks::Never)?;
+        let end = length.saturating_add(2);
+        if !has_at(here, end, b':') {
+            return None;
+        }
+        let end = end.saturating_add(1);
+        self.finish_list(start);
+        if self.tree.body(self.tree.parent()) == Body::Footnote {
+            self.pop(start);
+        }
+        let _ = self.footnotes.insert(folded(&name));
+        let _ = self.tree.append(start, 0, Body::Footnote);
+        self.tree.push();
+        Some(end.saturating_add(blanks(rest(here, end))))
+    }
+
+    /// `parse_refdef_total` and `scan_refdef`: the length of the definition of a link's name, the name, where it leads and how long
+    /// the title is.
+    #[partial]
+    fn definition(&self, start: usize) -> Option<(usize, Vec<u8>, Vec<u8>, usize)> {
+        let text = self.text;
+        if !has_at(text, start, b'[') {
+            return None;
+        }
+        let begun = start.saturating_add(1);
+        let (length, name) = self.label(rest(text, begun), Breaks::Ends)?;
+        let colon = begun.saturating_add(length);
+        if !has_at(text, colon, b':') {
+            return None;
+        }
+        let name = folded(&name);
+        let is_in_table = self.tree.is_in_table();
+        let (at, _) = self.definition_space(colon.saturating_add(1))?;
+        let (length, to) = target(rest(text, at))?;
+        if length == 0 {
+            return None;
+        }
+        let to = unescaped(to, is_in_table);
+        let end = at.saturating_add(length);
+        let Some((at, mut lines)) = self.definition_space(end) else {
+            return Some((end.saturating_sub(start), name, to, 0));
+        };
+        if end == text.len() {
+            lines = lines.saturating_add(1);
+        }
+        if at == end && lines == 0 {
+            return None;
+        }
+        if lines <= 1 {
+            if let Some((length, title)) = self.definition_title(at) {
+                let behind = at.saturating_add(length);
+                if blank_line(rest(text, behind)).is_some() {
+                    return Some((behind.saturating_sub(start), name, to, unescaped(&title, is_in_table).len()));
+                }
+            }
+        }
+        if 0 < lines { Some((end.saturating_sub(start), name, to, 0)) } else { None }
+    }
+
+    /// `scan_refdef_space`: the place behind white space with at most one line break, and how many there are.
+    #[partial]
+    fn definition_space(&self, start: usize) -> Option<(usize, usize)> {
+        let text = self.text;
+        let mut at = start;
+        let mut lines = 0usize;
+        loop {
+            at = at.saturating_add(blanks(rest(text, at)));
+            let Some(end) = line_end(rest(text, at)) else {
+                return Some((at, lines));
+            };
+            at = at.saturating_add(end);
+            lines = lines.saturating_add(1);
+            if 1 < lines {
+                return None;
+            }
+            at = at.saturating_add(self.continued(at)?);
+        }
+    }
+
+    /// The length of the containers' marks before a line, unless the paragraph ends there.
+    #[partial]
+    fn continued(&self, at: usize) -> Option<usize> {
+        let (mut line, count) = self.line_at(at);
+        if !line.takes(4) {
+            let place = at.saturating_add(line.ix);
+            if self.is_interrupted(place, count) || underline(rest(self.text, place)).is_some() {
+                return None;
+            }
+        }
+        Some(line.ix)
+    }
+
+    /// `scan_refdef_title`: the length of a title with its marks, and the title.
+    #[partial]
+    fn definition_title(&self, start: usize) -> Option<(usize, Vec<u8>)> {
+        let text = self.text;
+        let close = match text.get(start) {
+            Some(&byte @ (b'\'' | b'"')) => byte,
+            Some(&b'(') => b')',
+            _ => return None,
+        };
+        let mut out = Vec::new();
+        let mut at = start.saturating_add(1);
+        let mut begun = at;
+        while let Some(&byte) = text.get(at) {
+            match byte {
+                b'(' if close == b')' => return None,
+                b'\n' | b'\r' => {
+                    out.extend_from_slice(part(text, begun, at));
+                    out.push(b'\n');
+                    at = at.saturating_add(line_end(rest(text, at)).unwrap_or(1));
+                    let (mut line, count) = self.line_at(at);
+                    if !line.takes(4) {
+                        let place = at.saturating_add(line.ix);
+                        if self.is_interrupted(place, count) || underline(rest(text, place)).is_some() {
+                            return None;
+                        }
+                    }
+                    line.takes_all();
+                    at = at.saturating_add(line.ix);
+                    begun = at;
+                    if blank_line(rest(text, at)).is_some() {
+                        return None;
+                    }
+                }
+                b'\\' => {
+                    at = at.saturating_add(1);
+                    if text.get(at).is_some_and(|&byte| byte != b'\r' && byte != b'\n') {
+                        at = at.saturating_add(1);
+                    }
+                }
+                _ if byte == close => {
+                    out.extend_from_slice(part(text, begun, at));
+                    return Some((at.saturating_add(1).saturating_sub(start), out));
+                }
+                _ => at = at.saturating_add(1),
+            }
+        }
+        None
+    }
+
+    /// `scan_link_label_rest`: the length of a label up to behind its `]`, and the label. `here` lies behind its `[` in the text.
+    #[partial]
+    fn label(&self, here: &[u8], breaks: Breaks) -> Option<(usize, Vec<u8>)> {
+        let is_in_table = self.tree.is_in_table();
+        let mut out = Vec::new();
+        let mut mark = 0usize;
+        let mut is_empty = true;
+        let mut count = 0usize;
+        let mut at = 0usize;
+        loop {
+            if 1000 <= count {
+                return None;
+            }
+            let next = at.saturating_add(1);
+            match *here.get(at)? {
+                b'[' => return None,
+                b']' => break,
+                b'|' if is_in_table && head(here, at).ends_with(b"\\") => {
+                    out.extend_from_slice(part(here, mark, at.saturating_sub(1)));
+                    out.push(b'|');
+                    at = next;
+                    is_empty = false;
+                    mark = at;
+                }
+                b'\\' if is_in_table && has_at(here, next, b'|') => {
+                    out.extend_from_slice(part(here, mark, at));
+                    out.push(b'|');
+                    at = next.saturating_add(1);
+                    count = count.saturating_add(1);
+                    is_empty = false;
+                    mark = at;
+                }
+                b'\\' if here.len() <= next => return None,
+                b'\\' if here.get(next).is_some_and(|&byte| is_mark(byte)) => {
+                    at = next.saturating_add(1);
+                    count = count.saturating_add(2);
+                    is_empty = false;
+                }
+                byte if is_white(byte) => {
+                    let begun = at;
+                    let mut whites = 0usize;
+                    let mut lines = 0usize;
+                    while here.get(at).is_some_and(|&byte| is_white(byte)) {
+                        if let Some(end) = line_end(rest(here, at)) {
+                            lines = lines.saturating_add(1);
+                            if 1 < lines {
+                                return None;
+                            }
+                            at = at.saturating_add(end);
+                            at = at.saturating_add(self.broken(rest(here, at), breaks)?);
+                            whites = whites.saturating_add(2);
+                        } else {
+                            whites = whites.saturating_add(if has_at(here, at, b' ') { 1 } else { 2 });
+                            at = at.saturating_add(1);
+                        }
+                    }
+                    if 1 < whites {
+                        out.extend_from_slice(part(here, mark, begun));
+                        out.push(b' ');
+                        mark = at;
+                        count = count.saturating_add(at.saturating_sub(begun));
+                    } else {
+                        count = count.saturating_add(1);
+                    }
+                }
+                byte => {
+                    is_empty = false;
+                    at = next;
+                    if 128 <= byte {
+                        count = count.saturating_add(1);
+                    }
+                }
+            }
+        }
+        if is_empty {
+            return None;
+        }
+        out.extend_from_slice(part(here, mark, at));
+        let end = out.iter().rposition(|&byte| !matches!(byte, b' ' | b'\r' | b'\n' | b'\t')).map_or(0, |place| place.saturating_add(1));
+        let begun = out.iter().position(|&byte| !matches!(byte, b' ' | b'\r' | b'\n' | b'\t')).unwrap_or(0);
+        Some((at.saturating_add(1), part(&out, begun, end).to_vec()))
+    }
+
+    /// The length of the containers' marks before the line `here`, which goes on in a label or a tag.
+    #[partial]
+    fn broken(&self, here: &[u8], breaks: Breaks) -> Option<usize> {
+        if breaks == Breaks::Never {
+            return None;
+        }
+        let mut line = Line::new(here);
+        let count = containers(&self.tree, &mut line);
+        if breaks == Breaks::Skip || line.takes(4) {
+            return Some(line.ix);
+        }
+        let after = rest(here, line.ix);
+        // `here` reaches to the end of the text: so does a definition's.
+        let place = self.text.len().saturating_sub(after.len());
+        if self.is_interrupted(place, count) || count == self.depth() && underline(after).is_some() {
+            None
+        } else {
+            Some(line.ix)
+        }
+    }
+
+    // ---- HTML in a line
+
+    /// `scan_html_block_inner`: the length of the tag that a text starts with.
+    #[partial]
+    fn tag(&self, here: &[u8], breaks: Breaks) -> Option<usize> {
+        let is_closing = has_at(here, 1, b'/');
+        let begun = if is_closing { 2usize } else { 1usize };
+        if !here.get(begun).is_some_and(|byte| byte.is_ascii_alphabetic()) {
+            return None;
+        }
+        let mut at = begun.saturating_add(rest(here, begun).iter().take_while(|&&byte| is_name(byte)).count());
+        if !is_closing {
+            loop {
+                let before = at;
+                loop {
+                    at = at.saturating_add(blanks(rest(here, at)));
+                    let Some(end) = line_end(rest(here, at)) else {
+                        break;
+                    };
+                    if end == 0 {
+                        return None;
+                    }
+                    at = at.saturating_add(end);
+                    at = at.saturating_add(self.broken(rest(here, at), breaks)?);
+                }
+                if matches!(here.get(at), Some(&b'/' | &b'>')) {
+                    break;
+                }
+                if before == at {
+                    return None;
+                }
+                at = self.attribute(here, at, breaks)?;
+            }
+        }
+        at = at.saturating_add(blanks(rest(here, at)));
+        if !is_closing && has_at(here, at, b'/') {
+            at = at.saturating_add(1);
+        }
+        if has_at(here, at, b'>') { Some(at.saturating_add(1)) } else { None }
+    }
+
+    /// `scan_attribute`: the place behind an attribute.
+    #[partial]
+    fn attribute(&self, here: &[u8], start: usize, breaks: Breaks) -> Option<usize> {
+        let first = *here.get(start)?;
+        if !first.is_ascii_alphabetic() && first != b'_' && first != b':' {
+            return None;
+        }
+        let name = rest(here, start).iter().take_while(|&&byte| is_name(byte) || matches!(byte, b'_' | b'.' | b':')).count();
+        let behind = start.saturating_add(name);
+        let at = self.attribute_space(here, behind, breaks)?;
+        if !has_at(here, at, b'=') {
+            return Some(behind);
+        }
+        let mut at = self.attribute_space(here, at.saturating_add(1), breaks)?;
+        match *here.get(at)? {
+            quote @ (b'"' | b'\'') => {
+                at = at.saturating_add(1);
+                while let Some(&byte) = here.get(at) {
+                    if byte == quote {
+                        return Some(at.saturating_add(1));
+                    }
+                    if let Some(end) = line_end(rest(here, at)) {
+                        at = at.saturating_add(end);
+                        at = at.saturating_add(self.broken(rest(here, at), breaks)?);
+                    } else {
+                        at = at.saturating_add(1);
+                    }
+                }
+                None
+            }
+            b' ' | b'=' | b'>' | b'<' | b'`' | b'\n' | b'\r' => None,
+            _ => {
+                let length = rest(here, at)
+                    .iter()
+                    .take_while(|&&byte| !matches!(byte, b'\'' | b'"' | b' ' | b'=' | b'>' | b'<' | b'`' | b'\n' | b'\r'))
+                    .count();
+                Some(at.saturating_add(length))
+            }
+        }
+    }
+
+    #[partial]
+    fn attribute_space(&self, here: &[u8], start: usize, breaks: Breaks) -> Option<usize> {
+        let mut at = start;
+        while here.get(at).is_some_and(|&byte| is_white(byte)) {
+            if let Some(end) = line_end(rest(here, at)) {
+                at = at.saturating_add(end);
+                at = at.saturating_add(self.broken(rest(here, at), breaks)?);
+            } else {
+                at = at.saturating_add(1);
+            }
+        }
+        Some(at)
+    }
+
+    /// `scan_inline_html`: the place behind the HTML whose `<` stands before `at`. `here` is the text up to the end of the block.
+    #[partial]
+    fn inline_html(&mut self, here: &[u8], at: usize) -> Option<usize> {
+        match *here.get(at)? {
+            b'!' => self.declared_html(here, at.saturating_add(1)),
+            b'?' => {
+                let mut at = at.saturating_add(1);
+                if at <= self.guard.processing {
+                    return None;
+                }
+                while let Some(more) = rest(here, at).iter().position(|&byte| byte == b'?') {
+                    at = at.saturating_add(more).saturating_add(1);
+                    if has_at(here, at, b'>') {
+                        return Some(at.saturating_add(1));
+                    }
+                }
+                self.guard.processing = at;
+                None
+            }
+            _ => {
+                let begun = at.saturating_sub(1);
+                self.tag(rest(here, begun), Breaks::Skip).map(|length| begun.saturating_add(length))
+            }
+        }
+    }
+
+    /// `scan_inline_html_comment`: a comment, `<![CDATA[..]]>` or a declaration.
+    #[partial]
+    fn declared_html(&mut self, here: &[u8], start: usize) -> Option<usize> {
+        let first = *here.get(start)?;
+        let mut at = start.saturating_add(1);
+        if first == b'-' && self.guard.comment < at {
+            if !has_at(here, at, b'-') {
+                return None;
+            }
+            at = start;
+            while let Some(more) = rest(here, at).iter().position(|&byte| byte == b'-') {
+                at = at.saturating_add(more).saturating_add(1);
+                self.guard.comment = at;
+                if rest(here, at).starts_with(b"->") {
+                    return Some(at.saturating_add(2));
+                }
+            }
+            None
+        } else if first == b'[' && rest(here, at).starts_with(b"CDATA[") && self.guard.data < at {
+            at = at.saturating_add(6);
+            at = match rest(here, at).iter().position(|&byte| byte == b']') {
+                Some(more) => at.saturating_add(more),
+                None => here.len(),
+            };
+            let closing = count_of(rest(here, at), b']');
+            at = at.saturating_add(closing);
+            if closing == 0 || !has_at(here, at, b'>') {
+                self.guard.data = at;
+                None
+            } else {
+                Some(at.saturating_add(1))
+            }
+        } else if first.is_ascii_alphabetic() && self.guard.declaration < at {
+            match rest(here, at).iter().position(|&byte| byte == b'>') {
+                Some(more) => Some(at.saturating_add(more).saturating_add(1)),
+                None => {
+                    self.guard.declaration = here.len();
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    }
+
+    // ---- The second pass: marks to links, code and emphasis (`parse.rs`)
+
+    /// `handle_inline`: resolves the marks from the present node on, among its siblings.
+    #[partial]
+    fn inline(&mut self) {
+        self.links();
+        self.emphasis();
+    }
+
+    /// `handle_inline_pass1`.
+    #[partial]
+    fn links(&mut self) {
+        let here = head(self.text, self.tree.end(self.tree.parent()));
+        let mut prev = 0usize;
+        let mut cur = self.tree.cur;
+        while cur != 0 {
+            match self.tree.body(cur) {
+                Body::MaybeHtml => {
+                    let next = self.tree.next(cur);
+                    self.tree.set_body(cur, Body::Text(false));
+                    if next != 0 {
+                        let place = self.tree.start(next);
+                        let address = rest(here, place);
+                        let (end, body) = if let Some(length) = uri(address).or_else(|| email(address)) {
+                            let end = place.saturating_add(length);
+                            let to = self.kept(part(here, place, end.saturating_sub(1)).to_vec());
+                            let inner = self.tree.create(self.tree.start(cur).saturating_add(1), end.saturating_sub(1), Body::Text(false));
+                            self.tree.set_child(cur, inner);
+                            (end, Body::Link(to))
+                        } else if let Some(end) = self.inline_html(here, place) {
+                            (end, Body::Html)
+                        } else {
+                            (0, Body::Root)
+                        };
+                        if end != 0 {
+                            let node = self.tree.behind(next, end);
+                            self.tree.set_body(cur, body);
+                            self.tree.set_end(cur, end);
+                            self.tree.set_next(cur, node);
+                            self.tree.set_start(node, self.tree.start(node).max(end));
+                            prev = cur;
+                            cur = node;
+                            continue;
+                        }
+                    }
+                }
+                Body::MaybeCode(count, is_escaped) => self.code(cur, count, is_escaped),
+                Body::MaybeLinkOpen => {
+                    self.tree.set_body(cur, Body::Text(false));
+                    self.openings.push(Opening { node: cur, is_image: false, is_disabled: false });
+                }
+                Body::MaybeImage => {
+                    self.tree.set_body(cur, Body::Text(false));
+                    self.openings.push(Opening { node: cur, is_image: true, is_disabled: false });
+                }
+                Body::MaybeLinkClose(is_reference) => {
+                    self.tree.set_body(cur, Body::Text(false));
+                    if let Some(opening) = self.openings.pop() {
+                        let is_in_link = matches!(self.tree.body(self.tree.parent()), Body::Link(_));
+                        if !(opening.is_disabled || !opening.is_image && is_in_link) {
+                            let (at, is_told) = self.link(here, cur, prev, opening, is_reference);
+                            if is_told {
+                                // A reference to a footnote: what follows it comes next.
+                                prev = at;
+                                cur = self.tree.next(at);
+                                continue;
+                            }
+                            cur = at;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            prev = cur;
+            cur = self.tree.next(cur);
+        }
+        self.openings.clear();
+        self.forget_ticks();
+    }
+
+    fn forget_ticks(&mut self) {
+        self.ticks.places.clear();
+        self.ticks.is_begun = false;
+    }
+
+    /// The `]` at `cur`, and the `[` or `![` that it closes: a link, an image, a reference to a footnote, or text. Gives the node to go
+    /// on behind, and whether it is a footnote's.
+    #[partial]
+    fn link(&mut self, here: &[u8], cur: usize, prev: usize, opening: Opening, is_reference: bool) -> (usize, bool) {
+        let next = self.tree.next(cur);
+        let open = opening.node;
+        if let Some((end, to)) = self.inline_target(here, self.tree.end(cur), next) {
+            let node = self.tree.behind(next, end);
+            self.tree.set_next(prev, 0);
+            let to = self.kept(to);
+            self.tree.set_body(open, if opening.is_image { Body::Image(to) } else { Body::Link(to) });
+            self.tree.set_child(open, self.tree.next(open));
+            self.tree.set_next(open, node);
+            self.tree.set_end(open, end);
+            self.tree.set_start(node, self.tree.start(node).max(end));
+            if !opening.is_image {
+                self.disable();
+            }
+            return (open, false);
+        }
+
+        // `scan_reference`: `[text][name]`, `[name][]` or `[name]`.
+        let start = self.tree.start(next);
+        let mut behind = next;
+        let mut named = None;
+        if next != 0 && rest(here, start).starts_with(b"[]") {
+            if !is_reference {
+                return (cur, false);
+            }
+            behind = self.tree.next(self.tree.next(next));
+        } else {
+            let found = if next == 0 { None } else { self.link_label(rest(here, start)) };
+            match found {
+                Some((length, false, name)) => {
+                    let end = start.saturating_add(length);
+                    let close = self.tree.behind(next, end.saturating_sub(1));
+                    if close == 0 {
+                        return (cur, false);
+                    }
+                    self.tree.set_body(close, Body::MaybeLinkClose(false));
+                    behind = self.tree.next(close);
+                    named = Some((end, false, name));
+                }
+                _ if !is_reference => return (cur, false),
+                _ => {}
+            }
+        }
+        if named.is_none() {
+            let begun = self.tree.end(open).saturating_sub(1);
+            let end = self.tree.end(cur);
+            let found = self.link_label(part(self.text, begun, end));
+            named = found.filter(|&(length, _, _)| begun.saturating_add(length) == end).map(|(_, is_note, name)| (end, is_note, name));
+        }
+        let Some((end, is_note, name)) = named else {
+            return (cur, false);
+        };
+        let name = folded(&name);
+        if is_note {
+            if !self.footnotes.contains(&name) {
+                return (cur, false);
+            }
+            let place = self.tree.start(open).saturating_add(1);
+            let note = if opening.is_image {
+                let own = self.kept(b"!".to_vec());
+                self.tree.set_next(open, cur);
+                self.tree.set_child(open, 0);
+                self.tree.set_body(open, Body::Own(own));
+                self.tree.set_start(cur, place);
+                self.tree.set_end(open, place);
+                cur
+            } else {
+                open
+            };
+            self.tree.set_next(note, next);
+            self.tree.set_child(note, 0);
+            self.tree.set_body(note, Body::FootnoteReference);
+            self.tree.set_end(note, end);
+            self.openings.clear();
+            return (note, true);
+        }
+        if self.left == 0 {
+            return (cur, false);
+        }
+        let Some((to, title)) = self.names.get(&name).cloned() else {
+            return (cur, false);
+        };
+        self.left = self.left.saturating_sub(to.len().saturating_add(title));
+        let to = self.kept(to);
+        self.tree.set_body(open, if opening.is_image { Body::Image(to) } else { Body::Link(to) });
+        let inner = self.tree.next(open);
+        self.tree.set_next(open, behind);
+        if inner != cur {
+            self.tree.set_child(open, inner);
+            self.tree.set_next(prev, 0);
+        }
+        self.tree.set_end(open, end);
+        if !opening.is_image {
+            self.disable();
+        }
+        (open, false)
+    }
+
+    /// No link may stand around another one.
+    fn disable(&mut self) {
+        for opening in self.openings.iter_mut() {
+            if !opening.is_image {
+                opening.is_disabled = true;
+            }
+        }
+    }
+
+    /// `scan_link_label`: the length of a label in brackets, whether it is a footnote's, and the label.
+    #[partial]
+    fn link_label(&self, here: &[u8]) -> Option<(usize, bool, Vec<u8>)> {
+        if here.len() < 2 || !has_at(here, 0, b'[') {
+            return None;
+        }
+        if has_at(here, 1, b'^') && !has_at(here, 2, b']') {
+            if let Some((length, name)) = self.label(rest(here, 2), Breaks::Never) {
+                return Some((length.saturating_add(2), true, name));
+            }
+        }
+        let (length, name) = self.label(rest(here, 1), Breaks::Skip)?;
+        Some((length.saturating_add(1), false, name))
+    }
+
+    /// `scan_inline_link`: the place behind `(target "title")`, and the target.
+    #[partial]
+    fn inline_target(&self, here: &[u8], start: usize, node: usize) -> Option<(usize, Vec<u8>)> {
+        if !has_at(here, start, b'(') {
+            return None;
+        }
+        let mut at = self.link_space(here, start.saturating_add(1));
+        let (length, to) = target(rest(here, at))?;
+        let to = unescaped(to, self.tree.is_in_table());
+        at = self.link_space(here, at.saturating_add(length));
+        if let Some(end) = self.link_title(here, at, node) {
+            at = self.link_space(here, end);
+        }
+        if has_at(here, at, b')') { Some((at.saturating_add(1), to)) } else { None }
+    }
+
+    #[partial]
+    fn link_space(&self, here: &[u8], start: usize) -> usize {
+        let mut at = start.saturating_add(blanks(rest(here, start)));
+        if let Some(end) = line_end(rest(here, at)) {
+            at = at.saturating_add(end);
+            at = at.saturating_add(self.broken(rest(here, at), Breaks::Skip).unwrap_or(0));
+        }
+        at.saturating_add(blanks(rest(here, at)))
+    }
+
+    /// `scan_link_title`: the place behind a title in its marks.
+    #[partial]
+    fn link_title(&self, here: &[u8], start: usize, node: usize) -> Option<usize> {
+        let open = *here.get(start)?;
+        let close = match open {
+            b'\'' | b'"' => open,
+            b'(' => b')',
+            _ => return None,
+        };
+        let mut at = start.saturating_add(1);
+        while let Some(&byte) = here.get(at) {
+            let next = at.saturating_add(1);
+            if byte == close {
+                return Some(next);
+            }
+            if byte == open {
+                return None;
+            }
+            if byte == b'\n' || byte == b'\r' {
+                let line = self.tree.behind(node, next);
+                if line != 0 && at < self.tree.start(line) {
+                    at = self.tree.start(line);
+                    continue;
+                }
+            }
+            if byte == b'&' {
+                if let Some((length, _)) = entity(rest(here, at)) {
+                    at = at.saturating_add(length);
+                    continue;
+                }
+            }
+            if byte == b'\\' {
+                if self.tree.is_in_table() && rest(here, next).starts_with(b"\\|") {
+                    at = at.saturating_add(2);
+                }
+                if here.get(at.saturating_add(1)).is_some_and(|&byte| is_mark(byte)) {
+                    at = at.saturating_add(1);
+                }
+            }
+            at = at.saturating_add(1);
+        }
+        None
+    }
+
+    /// The backticks at `cur`: a code span if as many follow somewhere, else text.
+    #[partial]
+    fn code(&mut self, cur: usize, count: usize, is_escaped: bool) {
+        let count = if is_escaped { count.saturating_sub(1) } else { count };
+        let mut close = 0usize;
+        if count == 0 {
+            self.tree.set_body(cur, Body::Text(false));
+            return;
+        }
+        if !self.ticks.places.is_empty() {
+            if let Some((places, used)) = self.ticks.places.get_mut(&count) {
+                while let Some(&place) = places.get(*used) {
+                    *used = used.saturating_add(1);
+                    if cur < place {
+                        close = place;
+                        break;
+                    }
+                }
+            }
+        } else {
+            let mut at = self.tree.next(cur);
+            while at != 0 {
+                if let Body::MaybeCode(other, _) = self.tree.body(at) {
+                    if other == count {
+                        close = at;
+                        self.forget_ticks();
+                        break;
+                    }
+                    if self.ticks.is_begun {
+                        self.ticks.places.entry(other).or_insert((Vec::new(), 0)).0.push(at);
+                    } else {
+                        self.ticks.is_begun = true;
+                    }
+                }
+                at = self.tree.next(at);
+            }
+        }
+        if close == 0 {
+            self.tree.set_body(cur, Body::Text(false));
+        } else {
+            self.make_code(cur, close, is_escaped);
+        }
+    }
+
+    /// `make_code_span`.
+    #[partial]
+    fn make_code(&mut self, open: usize, close: usize, is_escaped: bool) {
+        let is_in_table = self.tree.is_in_table();
+        let words = part(self.text, self.tree.end(open), self.tree.start(close));
+        let mut out = Vec::new();
+        let mut at = 0usize;
+        while let Some(&byte) = words.get(at) {
+            let next = at.saturating_add(1);
+            if byte == b'\r' || byte == b'\n' {
+                out.push(b' ');
+                at = next.saturating_add(self.broken(rest(words, next), Breaks::Skip).unwrap_or(0));
+            } else if byte == b'\\' && is_in_table && has_at(words, next, b'|') {
+                out.push(b'|');
+                at = next.saturating_add(1);
+            } else {
+                out.push(byte);
+                at = next;
+            }
+        }
+        if out.starts_with(b" ") && out.ends_with(b" ") && out.iter().any(|&byte| byte != b' ') {
+            out = part(&out, 1, out.len().saturating_sub(1)).to_vec();
+        }
+        let own = self.kept(out);
+        if is_escaped {
+            let place = self.tree.start(open).saturating_add(1);
+            self.tree.set_body(open, Body::Text(true));
+            self.tree.set_end(open, place);
+            self.tree.set_next(open, close);
+            self.tree.set_body(close, Body::Code(own));
+            self.tree.set_start(close, place);
+        } else {
+            self.tree.set_body(open, Body::Code(own));
+            self.tree.set_end(open, self.tree.end(close));
+            self.tree.set_next(open, self.tree.next(close));
+        }
+    }
+
+    /// `handle_emphasis_and_hard_break`.
+    #[partial]
+    fn emphasis(&mut self) {
+        let mut prev = 0usize;
+        let mut cur = self.tree.cur;
+        while cur != 0 {
+            let Body::MaybeEmphasis(run, opens, closes) = self.tree.body(cur) else {
+                if self.tree.body(cur) == Body::HardBreak(true) && self.tree.next(cur) == 0 {
+                    let own = self.kept(b"\\".to_vec());
+                    self.tree.set_body(cur, Body::Own(own));
+                }
+                prev = cur;
+                cur = self.tree.next(cur);
+                continue;
+            };
+            let byte = self.text.get(self.tree.start(cur)).copied().unwrap_or(0);
+            let is_both = opens && closes;
+            let mut count = run;
+            while closes && 0 < count {
+                let Some(other) = self.runs.matching(&mut self.tree, byte, run, is_both) else {
+                    break;
+                };
+                self.tree.set_next(prev, 0);
+                let taken = count.min(other.count);
+                let mut end = cur.saturating_sub(1);
+                let mut start = other.start.saturating_add(other.count);
+                let low = start.saturating_sub(taken);
+                while low < start {
+                    let step = if low.saturating_add(1) < start { 2usize } else { 1usize };
+                    let body = if byte == b'~' {
+                        Body::Strike
+                    } else if step == 2 {
+                        Body::Strong
+                    } else {
+                        Body::Emphasis
+                    };
+                    let root = start.saturating_sub(step);
+                    end = end.saturating_add(step);
+                    self.tree.set_body(root, body);
+                    self.tree.set_end(root, self.tree.end(end));
+                    self.tree.set_child(root, start);
+                    self.tree.set_next(root, 0);
+                    start = root;
+                }
+                prev = low;
+                let next = self.tree.next(cur.saturating_add(taken).saturating_sub(1));
+                self.tree.set_next(low, next);
+                cur = next;
+                if taken < other.count {
+                    self.runs.push(Run { count: other.count.saturating_sub(taken), ..other });
+                }
+                count = count.saturating_sub(taken);
+            }
+            if 0 < count && cur != 0 {
+                let one = Run { start: cur, count, run, byte, is_both };
+                if opens {
+                    self.runs.push(one);
+                } else {
+                    as_text(&mut self.tree, &one);
+                }
+                prev = cur.saturating_add(count).saturating_sub(1);
+                cur = self.tree.next(prev);
+            }
+        }
+        self.runs.close(&mut self.tree);
+    }
+
+    // ---- The events
+
+    /// The tag of a node that has children, with what it carries if `is_start`.
+    fn tag_of(&self, body: Body, is_start: bool) -> Option<Tag> {
+        let to = |own: usize| if is_start { self.texts.get(own).cloned().unwrap_or(Vec::new()) } else { Vec::new() };
+        Some(match body {
+            Body::Paragraph => Tag::Paragraph,
+            Body::Heading(level) => Tag::Heading(level),
+            Body::Quote => Tag::Quote,
+            Body::CodeBlock => Tag::Code,
+            Body::List(_, mark, first) => Tag::List(if mark == b'.' || mark == b')' { Some(first) } else { None }),
+            Body::Item(_) => Tag::Item,
+            Body::Table(columns) => Tag::Table(if is_start { self.aligns.get(columns).cloned().unwrap_or(Vec::new()) } else { Vec::new() }),
+            Body::Head => Tag::Head,
+            Body::Row => Tag::Row,
+            Body::Cell => Tag::Cell,
+            Body::Emphasis => Tag::Emphasis,
+            Body::Strong => Tag::Strong,
+            Body::Strike => Tag::Strike,
+            Body::Link(own) => Tag::Link(to(own)),
+            Body::Image(own) => Tag::Image(to(own)),
+            Body::HtmlBlock | Body::Footnote => Tag::Other,
+            _ => return None,
+        })
+    }
+
+    /// `Parser::next`, to the end.
+    #[partial]
+    fn told(&mut self) -> Vec<Event> {
+        let mut out = Vec::new();
+        loop {
+            if self.tree.cur == 0 {
+                let at = self.tree.pop();
+                if at == 0 {
+                    break;
+                }
+                self.tree.cur = self.tree.next(at);
+                if let Some(tag) = self.tag_of(self.tree.body(at), false) {
+                    out.push(Event::End(tag));
+                }
+                continue;
+            }
+            if self.tree.body(self.tree.cur) == Body::TightParagraph {
+                self.tree.push();
+                if self.tree.cur == 0 {
+                    // The library's iterator ends here.
+                    break;
+                }
+            }
+            if self.tree.body(self.tree.cur).is_maybe() {
+                self.inline();
+            }
+            let node = self.tree.node(self.tree.cur);
+            if let Some(tag) = self.tag_of(node.item.body, true) {
+                out.push(Event::Start(tag));
+                self.tree.push();
+                continue;
+            }
+            match node.item.body {
+                Body::Text(_) => out.push(Event::Text(part(self.text, node.item.start, node.item.end).to_vec())),
+                Body::Own(own) => out.push(Event::Text(self.texts.get(own).cloned().unwrap_or(Vec::new()))),
+                Body::Code(own) => out.push(Event::Code(self.texts.get(own).cloned().unwrap_or(Vec::new()))),
+                Body::SoftBreak => out.push(Event::SoftBreak),
+                Body::HardBreak(_) => out.push(Event::HardBreak),
+                Body::Rule => out.push(Event::Rule),
+                Body::Task(is_checked) => out.push(Event::Task(is_checked)),
+                _ => {}
+            }
+            self.tree.cur = node.next;
+        }
+        out
+    }
+}
+
+/// The events of a text.
+#[partial]
+pub(crate) fn events(text: &[u8]) -> Vec<Event> {
+    let mut reader = Reader::new(text);
+    reader.blocks();
+    reader.told()
+}
