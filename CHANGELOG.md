@@ -5,6 +5,18 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Databases, snapshots and policies: the lab's work merged (2026-12-28)
+
+`bazel build //...` exit 0. 467 new cases. conform fails 8 of them, the port refusing where `br` answers (bdr-ps9.2.8), beside
+main's 20 (`docs/STATE.md`).
+
+- The `status` that `br` writes beside its database, tables of other kinds beside its own, and `sync --status` and
+  `sync --flush-only` as it answers them.
+- The private snapshot that `br` reads beside a WAL without `-shm`, its checks, and an unmarked database with pages that nothing
+  uses, refused where `br` refuses it.
+- Cases of `policy.yaml`: the types that `br` gives its values, and a key given twice.
+- An empty `source_repo` or `agent_context` on a line fails the import, as in `br`.
+
 ### Main builds again (2026-12-28)
 
 `bazel build //...` exit 0 on main for the first time since an automatic commit at 00:30. conform still has 17 failures and

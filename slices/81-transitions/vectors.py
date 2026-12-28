@@ -37,7 +37,11 @@ def _s81_policy(text):
         if line.startswith("    "):
             if part == "transitions":
                 key, _, value = line.strip().partition(":")
-                graph[key.strip()] = _s81_flow(value)
+                key = key.strip()
+                # `"open"` and `open` are one key (12-26: trans_dupkey_quoted); the cases quote no key with an escape in it
+                if len(key) >= 2 and key[0] == key[-1] and key[0] in "\"'":
+                    key = key[1:-1]
+                graph[key] = _s81_flow(value)
             elif part == "class_transitions":
                 rule = dict(word.split(":", 1) for word in [w for w in line.strip()[2:].strip()[1:-1].split(",")])
                 classes.append({k.strip(): (v.strip()[1:-1] if v.strip()[:1] == "'" else v.strip()) for k, v in rule.items()})

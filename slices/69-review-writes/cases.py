@@ -512,3 +512,37 @@ case("revwr_cls_cond_waits_unblock", _S69_COND_WAITS, ["close", "a-1", "--sugges
 case("revwr_cls_reason_hyphen", _S69_ONE, ["close", "a-1", "-r", "- dashed reason", "--transition-comment", "- dashed cmt", "--json"])
 case("revwr_cls_multi_empty_reason_json", _S69_TWO, ["close", "a-1", "a-2", "-r", "", "--json"])
 case("revwr_cls_multi_empty_reason_text", _S69_TWO, ["close", "a-1", "a-2", "-r", ""])
+# S89.1 (12-26): a wisp isn't there for `comments list`, by name or as `ephemeral`, with --no-db too, where `show --no-db` finds it
+# (random reads seed 601, case 970)
+_S69_WISP_CMT = jsonl(
+    issue("a-1", title="Real"),
+    issue("a-wisp-2", comments=[comment("a-wisp-2", id=1, author="a", text="y", created_at=T)]),
+    issue("a-3", ephemeral=True, comments=[comment("a-3", id=2, author="a", text="y", created_at=T)]),
+)
+case("revwr_cmt_list_wisp_name_nodb", _S69_WISP_CMT, ["comments", "list", "a-wisp-2", "--no-db", "--json"])
+case("revwr_cmt_list_wisp_name_nodb_text", _S69_WISP_CMT, ["comments", "list", "a-wisp-2", "--no-db"])
+case("revwr_cmt_list_wisp_eph_nodb", _S69_WISP_CMT, ["comments", "list", "a-3", "--no-db", "--json"])
+case("revwr_cmt_list_wisp_name", _S69_WISP_CMT, ["comments", "list", "a-wisp-2", "--json"])
+case("revwr_show_wisp_name_nodb", _S69_WISP_CMT, ["show", "a-wisp-2", "--no-db", "--json"])
+# 12-26 (S89.1): a wisp (by name, or `ephemeral: true`) isn't there for `dep list`, `dep tree` and `graph` either, also with --no-db,
+# where br says ISSUE_NOT_FOUND (probe_wisp_ids; the port had refused); a whole id and a part of one, JSON and text
+_S69_WISP_DEP = jsonl(
+    issue("a-1", title="Real", dependencies=[dep("a-1", "a-wisp-2")]),
+    issue("a-wisp-2", title="Wisp"),
+    issue("a-3", title="Ephemeral", ephemeral=True),
+)
+case("revwr_dep_list_wisp_name_nodb", _S69_WISP_DEP, ["dep", "list", "a-wisp-2", "--no-db", "--json"])
+case("revwr_dep_list_wisp_name_nodb_text", _S69_WISP_DEP, ["dep", "list", "a-wisp-2", "--no-db"])
+case("revwr_dep_list_wisp_eph_nodb", _S69_WISP_DEP, ["dep", "list", "a-3", "--no-db", "--json"])
+case("revwr_dep_list_wisp_part_nodb", _S69_WISP_DEP, ["dep", "list", "wisp-2", "--no-db", "--json"])
+case("revwr_dep_list_wisp_name", _S69_WISP_DEP, ["dep", "list", "a-wisp-2", "--json"])
+case("revwr_dep_list_real_nodb", _S69_WISP_DEP, ["dep", "list", "a-1", "--no-db", "--json"])
+case("revwr_dep_tree_wisp_name_nodb", _S69_WISP_DEP, ["dep", "tree", "a-wisp-2", "--no-db", "--json"])
+case("revwr_dep_tree_wisp_name_nodb_text", _S69_WISP_DEP, ["dep", "tree", "a-wisp-2", "--no-db"])
+case("revwr_dep_tree_wisp_eph_nodb", _S69_WISP_DEP, ["dep", "tree", "a-3", "--no-db", "--json"])
+case("revwr_dep_tree_wisp_part_nodb", _S69_WISP_DEP, ["dep", "tree", "wisp-2", "--no-db", "--json"])
+case("revwr_dep_tree_real_nodb", _S69_WISP_DEP, ["dep", "tree", "a-1", "--no-db", "--json"])
+case("revwr_graph_wisp_name_nodb", _S69_WISP_DEP, ["graph", "a-wisp-2", "--no-db", "--json"])
+case("revwr_graph_wisp_name_nodb_text", _S69_WISP_DEP, ["graph", "a-wisp-2", "--no-db"])
+case("revwr_graph_wisp_eph_nodb", _S69_WISP_DEP, ["graph", "a-3", "--no-db", "--json"])
+case("revwr_graph_wisp_name", _S69_WISP_DEP, ["graph", "a-wisp-2", "--json"])

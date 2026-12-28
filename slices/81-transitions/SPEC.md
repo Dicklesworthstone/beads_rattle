@@ -30,9 +30,17 @@ by `update.rs` before the write and by storage's preflight of every status chang
   parses it (lowercase, `inprogress` as `in_progress`, blanks kept).
   Cases: trans_loose_*, trans_stat_*, trans_both_*, trans_emptymap_*
 - **S100.4** The graph's keys are taken in byte order, as `br`'s map holds them, so of two keys alike but for case (`Open`, `open`)
-  the first in byte order counts; a key written twice keeps its later list. Targets are compared in ASCII only, so `RËVIEW` is not
-  `rëview` as a target, though it is as a key.
-  Cases: trans_case_*, trans_empty_*, trans_twinkeys_*, trans_uni_*, trans_dupkey_*
+  the first in byte order counts; a key written twice keeps its later list, quoted or not (`open`, `"open"`), and with other keys
+  between them. A key that isn't text (`1`, `true`, `~`, `1.5`, `0x1`) is the status written so. A field of `br`'s own written twice,
+  `strict` or `workflow`, fails the load at the second, after the faults before it: "duplicate field `F`", after the path of its
+  mapping (`workflow: `) and with the place where that mapping begins, which serde_norway leaves out at the start of the text. A key
+  of the policy that `br` doesn't know is skipped, twice or not, for `br` reads the file as its struct before it reads it as a
+  `Value`, and only the struct fails the load. That `Value` refuses any key twice, so beside one `br` warns of no unknown key. The
+  duplicate is found at the second key, after the values before it, so a fault in them comes first (`strict: maybe` and `strict`
+  again: "invalid type"); the port names the duplicate only where it reads all the text before it, and refuses otherwise. Targets are compared in ASCII only, so `RËVIEW` is not `rëview` as a target, though it is
+  as a key. The port reads the two, a key twice and a key that isn't text, in block form alone, and refuses them in a flow map
+  (12-26; before, it refused both).
+  Cases: trans_case_*, trans_empty_*, trans_twinkeys_*, trans_uni_*, trans_dupkey_*, trans_textkey_*
 - **S100.5** `class_transitions` (rules of `issue_type`, `from`, `to`) add edges for an issue whose type, after the change (`--type`),
   is the rule's, compared with FROM, TO and the type in Unicode lowercase, where the graph refuses; the targets of the type's rules
   from FROM are added to the reason's list, each once. At load, for every command, a rule is refused where `transitions` is empty,
@@ -53,3 +61,16 @@ by `update.rs` before the write and by storage's preflight of every status chang
   an empty side of it, or under `strict` with `statuses` a status that isn't declared. The port refuses a move that one guards
   (DISC-025), since it doesn't evaluate them, and every write under `required_fields` that `br` refuses.
   Cases: trans_req_*, trans_gate_*
+- **S100.8** `close_policy.attribution` is `br`'s `Attribution`: `tier`, `off` (the default) or `capture` as written, and `fields`,
+  a list of text. Another tier (`none`, `Capture`, `require`) fails the load ("close_policy.attribution.tier: unknown variant ...")
+  and so every command that reads the policy. Under `capture` a close records who closed it (events.rt). Where the tier, or
+  `fields`, is one word on its key's line, plain or quoted, or `~` or `null`, in block maps, the port says what `br` says, at the
+  value's line and column (a quote's): "unknown variant `WORD`, expected `off` or `capture`", also for `~` and `null`, whose text the
+  enum takes; for `fields` "invalid type: unit value, expected a sequence" (`~`, `null`) or "invalid type: string \"WORD\", expected
+  a sequence". Likewise `workflow.strict` as a plain word that isn't a boolean, or any word in quotes, also `"true"`: "invalid type:
+  string \"WORD\", expected a boolean". `strict: ~` loads. Where a key on the way is written twice, serde reads the first, and the
+  fault in the text before the second key comes first; where that text reads, serde says "duplicate field" at the second key
+  (S100.4), also inside `attribution`: "close_policy.attribution: duplicate field `tier`" at the place where its mapping begins
+  (`trans_attr_tier_good_then_bad`). Another key inside `attribution` serde skips, also written twice (`trans_attr_unknown_twice`).
+  The port refuses the policy for the other forms of these faults, such as several words, since it doesn't find their words (12-26).
+  Cases: trans_attr_*, trans_strict_*

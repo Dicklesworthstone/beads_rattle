@@ -934,3 +934,56 @@ case("review_cap_create_hard_limit_fail",
      bundle(**{"issues.jsonl": ONE,
                "policy.yaml": "workflow:\n  statuses: [open, in_progress]\n  capacity:\n    statuses:\n      open:\n        hard: 1\n"}),
      ["@bundle", "create", "Second", "--json"])
+
+# ============================================================================
+# 12-26 (S73.1): numbers that br's reader writes otherwise than the core did (legacy/yamldiff): a sign before a radix, `-0`,
+# `.NaN`, a float that ryu shortens or writes with an exponent, an integer past 128 bits (a float), a signed radix integer of
+# 65 to 128 bits (a failure); and a `...` marker before any document, which br's reader fails on
+# ============================================================================
+_R52_ADD = ["@bundle", "comments", "add", "a-1", "hi", "--json"]
+for _n52, _v52 in (
+    ("neg_hex", "-0x10"), ("plus_hex", "+0x1f"), ("neg_oct", "-0o17"), ("plus_bin", "+0b101"), ("neg_zero", "-0"),
+    ("neg_hex_64_min", "-0x8000000000000000"), ("nan_mixed", ".NaN"), ("nan_upper", ".NAN"), ("inf_mixed", ".Inf"),
+    ("neg_inf_upper", "-.INF"), ("plus_inf", "+.inf"), ("long_float", "18446744073709551616.5"),
+    ("many_digits", "0.1000000000000000055511151231257827"), ("exp_20", "1e20"), ("exp_neg_7", "1e-7"),
+    ("exp_underflow", "1e-400"), ("exp_300", "1.5e300"), ("past_128", "1701411834604692317316873037158841057297"),
+    ("neg_past_128", "-1701411834604692317316873037158841057297"), ("big_int_dot", "12345678901234567890.0"),
+    ("seventeen", "0.30000000000000004"), ("sixteen_digits", "1234567890123456.7"), ("neg_float_zero", "-0.0"),
+):
+    case(f"review_yaml_num_{_n52}_actor", bundle(**{"issues.jsonl": ONE, "config.yaml": f"actor: {_v52}\n"}), _R52_ADD)
+for _n52, _v52 in (
+    ("neg_hex_65", "-0x8000000000000001"), ("plus_hex_65", "+0x10000000000000000"),
+    ("neg_bin_65", "-0b1" + "0" * 64), ("plus_oct_65", "+0o2000000000000000000000"),
+):
+    case(f"review_yaml_num_{_n52}_fail", configured(f"x: {_v52}\n"), ["@bundle", *LIST])
+for _n52, _v52 in (("plus_hex", "+0x1f"), ("nan", ".NaN"), ("exp_20", "1e20"), ("neg_zero", "-0")):
+    case(f"review_yaml_num_prefix_{_n52}", bundle(**{"issues.jsonl": ONE, "config.yaml": f"issue_prefix: {_v52}\n"}),
+         ["@bundle", "create", "New", "--json"])
+for _n52, _t52 in (
+    ("first", "...\n"), ("after_comment", "# c\n...\nissue_prefix: zz\n"), ("with_comment", "... # c\n"),
+    ("after_start", "---\n...\n"), ("after_content", "issue_prefix: zz\n...\n"), ("then_doc", "---\n...\nissue_prefix: zz\n"),
+    ("between", "issue_prefix: zz\n...\nx: 1\n"), ("four_dots", "....\n"),
+):
+    case(f"review_yaml_docend_{_n52}", bundle(**{"issues.jsonl": ONE, "config.yaml": _t52}), ["@bundle", *LIST])
+# 12-26 (S73.1): folding as libyaml folds (a more-indented line keeps its breaks, an empty line replaces the break), a quote in a
+# plain scalar is a character and ` #` after it a comment, and `---` twice is two documents (legacy/yamldiff at 20,000)
+for _n52, _t52 in (
+    ("fold_more_indented", "actor: >\n  a\n   b\n  c\n"), ("fold_blank_line", "actor: >\n  a\n\n  b\n"),
+    ("fold_two_blank_lines", "actor: >\n  a\n\n\n  b\n"), ("fold_spaced_blank", "actor: >\n  a\n   \n  b\n"),
+    ("fold_more_then_blank", "actor: >\n  a\n    b\n\n  c\n"), ("literal_more_indented", "actor: |\n  a\n   b\n"),
+    ("plain_quote_comment", "actor:\n  name:' \"a #b\"\n"), ("plain_quote_after_word", "actor: x \"a #b\"\n"),
+    ("plain_quote_after_dash", "actor: x - \"a #b\"\n"), ("quoted_after_blanks", "actor:   \"a #b\"\n"),
+):
+    case(f"review_yaml_{_n52}_actor", bundle(**{"issues.jsonl": ONE, "config.yaml": _t52}), _R52_ADD)
+for _n52, _t52 in (
+    ("twice", "---\n---\n"), ("twice_comment", "---\n--- # doc\n"), ("comment", "--- # doc\nissue_prefix: zz\n"),
+):
+    case(f"review_yaml_docstart_{_n52}", bundle(**{"issues.jsonl": ONE, "config.yaml": _t52}), ["@bundle", *LIST])
+# 12-26 (S73.1): more of the documents' rules: extra `...` after the end are skipped, a `---` after a node is a second document, and
+# the place of the error on a later line
+for _n52, _t52 in (
+    ("ends_twice", "issue_prefix: zz\n...\n...\n"), ("start_after_node", "issue_prefix: zz\n---\n"),
+    ("blank_first", "\n...\n"), ("end_start_end", "---\n...\n---\n"), ("end_then_comment", "issue_prefix: zz\n... # c\n# d\n"),
+    ("end_then_text", "issue_prefix: zz\n... x\n"),
+):
+    case(f"review_yaml_docend_{_n52}", bundle(**{"issues.jsonl": ONE, "config.yaml": _t52}), ["@bundle", *LIST])

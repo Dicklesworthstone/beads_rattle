@@ -214,12 +214,45 @@ _S82_FIELD = {
     # a key that isn't text: br's serde keeps it in the map as "1", the port's reader leaves it out (before 12-25 the port wrote)
     "int_key": _S82_RF + "    1: [signoff]\n",
     "int_key_good": _S82_RF + "    1: [transition_comment]\n",
+    # 12-26: other keys that aren't text, and a key twice (br's map keeps the later value: which of the two is checked?)
+    "true_key_good": _S82_RF + "    true: [transition_comment]\n",
+    "null_key_good": _S82_RF + "    ~: [transition_comment]\n",
+    "float_key_good": _S82_RF + "    1.5: [transition_comment]\n",
+    "int_key_after": _S82_RF + "    closed: [transition_comment]\n    7: [transition_comment]\n",
+    "dup_bad_first": _S82_RF + "    closed: [signoff]\n    closed: [transition_comment]\n",
+    "dup_bad_later": _S82_RF + "    closed: [transition_comment]\n    closed: [signoff]\n",
 }
 for _n, _p in _S82_FIELD.items():
     _s82("field_" + _n, _p, ["update", "a-1", "--title", "New title", "--json"])
 _s82("field_text", _S82_FIELD["flow_second"], ["update", "a-1", "--title", "New title"])
 _s82("field_close", _S82_FIELD["flow_second"], ["close", "a-1", "--json"])
 _s82("field_list", _S82_FIELD["flow_second"], ["list", "--json"])
+# 12-26: a key twice where the close checks it: which of the two lists, and which of two gates, does br require?
+_s82("field_dup_close", _S82_RF + "    closed: [acceptance_criteria]\n    closed: [transition_comment]\n", ["close", "a-1", "--json"])
+_s82("gate_dup_close", "workflow:\n  gates:\n    closed:\n      require_all: [ci_green]\n    closed:\n      require_all: [security_review]\n",
+     ["close", "a-1", "--json"])
+# each with one list that lets the close through and one that doesn't, in both orders (a-4 has no acceptance criteria)
+_S82_DUP_AC, _S82_DUP_NONE = "    closed: [acceptance_criteria]\n", "    closed: []\n"
+_s82("field_dup_close_ac_later", _S82_RF + _S82_DUP_NONE + _S82_DUP_AC, ["close", "a-4", "--reason", "Finished the work", "--json"])
+_s82("field_dup_close_ac_first", _S82_RF + _S82_DUP_AC + _S82_DUP_NONE, ["close", "a-4", "--reason", "Finished the work", "--json"])
+_S82_DUP_CI, _S82_DUP_FREE = "    closed:\n      require_all: [ci_green]\n", "    closed:\n      require_all: []\n"
+_s82("gate_dup_strict_ci_later", "workflow:\n  strict: true\n  gates:\n" + _S82_DUP_FREE + _S82_DUP_CI, ["close", "a-1", "--json"])
+_s82("gate_dup_strict_ci_first", "workflow:\n  strict: true\n  gates:\n" + _S82_DUP_CI + _S82_DUP_FREE, ["close", "a-1", "--json"])
+_s82("gate_strict_ci", "workflow:\n  strict: true\n  gates:\n" + _S82_DUP_CI, ["close", "a-1", "--json"])
+_s82("gate_strict_free", "workflow:\n  strict: true\n  gates:\n" + _S82_DUP_FREE, ["close", "a-1", "--json"])
+# An empty list there is an error of br's (`validate_required_fields`), so the pair above decides nothing, and a bare `closed` isn't
+# a move under `gates`, so neither does the pair of gates. Two lists that aren't empty, on a-6, whose criteria are checked; and two
+# rules of the move a-4 makes
+_S82_DUP_TC = "    closed: [transition_comment]\n"
+_s82("field_dup_close_tc_then_ac", _S82_RF + _S82_DUP_TC + _S82_DUP_AC, ["close", "a-6", "--json"])
+_s82("field_dup_close_ac_then_tc", _S82_RF + _S82_DUP_AC + _S82_DUP_TC, ["close", "a-6", "--json"])
+_S82_ARROW_CI = "    \"in_progress -> closed\":\n      require_all: [ci_green]\n"
+_S82_ARROW_FREE = "    \"in_progress -> closed\":\n      require_all: []\n"
+_S82_GS = "workflow:\n  strict: true\n  gates:\n"
+_s82("gate_arrow_ci", _S82_GS + _S82_ARROW_CI, ["close", "a-4", "--json"])
+_s82("gate_arrow_free", _S82_GS + _S82_ARROW_FREE, ["close", "a-4", "--json"])
+_s82("gate_dup_arrow_ci_later", _S82_GS + _S82_ARROW_FREE + _S82_ARROW_CI, ["close", "a-4", "--json"])
+_s82("gate_dup_arrow_ci_first", _S82_GS + _S82_ARROW_CI + _S82_ARROW_FREE, ["close", "a-4", "--json"])
 _s82("field_show", _S82_FIELD["flow_second"], ["show", "a-1", "--json"])
 
 # S101.10: what br's serde makes of a gate spec of `workflow.gates` as written (probes of 12-25): a quoted value against a plain

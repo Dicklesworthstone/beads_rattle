@@ -4,6 +4,9 @@ HEAD = """
 from Prim.Native.Nat use ℕ
 from Rattle.beads_rattle.specs.Dates use date, or_no_date
 from Rattle.beads_rattle.specs.Importing use export_answer, export_file, import_current, import_nodb, reconcile_dry_run, reconcile_seeds
+from Rattle.beads_rattle.specs.Listing use list
+from Rattle.beads_rattle.specs.SetupMore use show_no_db
+from Rattle.beads_rattle.specs.Show use show
 from RattleGenerated.Prelude use Err, None, Ok, Result, Some
 from std.Bool use Bool, false, true
 from std.List use [], ◌∷◌
@@ -135,6 +138,16 @@ def equation(name, arguments, text, case, is_agreed_refusal):
     is_quiet = "-q" in words or "--quiet" in words
     out_bytes, _, files_json = unpack(case["out"]).partition(NEXT)
 
+    # 0. S32.10: `list` and `show` beside a line with an empty source_repo or agent_context, as the base's reads are (vectors.py
+    # `call`): a wisp's isn't checked, another's fails the import
+    if name.startswith("fetched_wisp_empty_") and words[0] in ("list", "show"):
+        if len(text) > LIMIT:
+            return None
+        answer = f"{call(words, at=clock_in(arguments))} {listed(text)}"
+        if case["exit"] == 0:
+            return f"{answer} ≡ Ok {listed(unpack(case['out']))}"
+        return f"is_refused ({answer}) ≡ true"
+
     # 1. --import-only current shortcut & missing JSONL
     if name.startswith(("fetched_imp_current", "fetched_imp_missing_", "fetched_imp_nodb_missing_")):
         return f"import_current {str(is_json).lower()} {str(is_quiet).lower()} ≡ {listed(out_bytes)}"
@@ -151,8 +164,8 @@ def equation(name, arguments, text, case, is_agreed_refusal):
         is_rebuild = "--rebuild" in words
         orph, _ = option(words, "--orphans")
         orph_term = "None" if orph is None else f"(Some {listed(orph.encode())})"
-        call = f"import_nodb {str(is_json).lower()} {str(is_quiet).lower()} {str(is_force).lower()} {str(is_rebuild).lower()} {listed(b'zz')} {orph_term} {listed(jsonl_bytes)}"
-        return f"{call} ≡ Ok {listed(out_bytes)}" if case["exit"] == 0 else f"is_refused ({call}) ≡ true"
+        made = f"import_nodb {str(is_json).lower()} {str(is_quiet).lower()} {str(is_force).lower()} {str(is_rebuild).lower()} {listed(b'zz')} {orph_term} {listed(jsonl_bytes)}"
+        return f"{made} ≡ Ok {listed(out_bytes)}" if case["exit"] == 0 else f"is_refused ({made}) ≡ true"
 
     # 3. --reconcile --dry-run
     if name.startswith("fetched_rec_"):
@@ -177,8 +190,8 @@ def equation(name, arguments, text, case, is_agreed_refusal):
             rows, events, hash_matches = info
             from_file = False
         if case["exit"] != 0:
-            call = f"reconcile_dry_run {str(is_quiet).lower()} {events} {str(hash_matches).lower()} {str(from_file).lower()} {_known_rows_antt(rows)} [] {listed(jsonl_bytes)}"
-            return f"is_refused ({call}) ≡ true"
+            made = f"reconcile_dry_run {str(is_quiet).lower()} {events} {str(hash_matches).lower()} {str(from_file).lower()} {_known_rows_antt(rows)} [] {listed(jsonl_bytes)}"
+            return f"is_refused ({made}) ≡ true"
         seeds, hashes = _seeds_and_hashes(jsonl_bytes)
         seeds_antt = "[ " + ", ".join(listed(s) for s in seeds) + " ]" if seeds else "[]"
         hashes_antt = "[ " + ", ".join(listed(h) for h in hashes) + " ]" if hashes else "[]"

@@ -347,3 +347,5 @@ case("docw_msu_wrong_db_path_json", db_bundle("clean", ONE, extra={
         "database_path": "/other/.beads/beads.db",
     }),
 }), ["@bundle", "doctor", "migrate-schema", "undo", "r1", "--dry-run", "--json"])
+# 12-26 (merge_check seed 63 pair 438): the audit reads each line as br's `Issue`, and 2026 has no 29 February
+case("docw_heal_v12_bad_day_dry_json", db_bundle("version_12", '{"id":"a-1","title":"x","created_at":"2026-01-02T03:04:05Z","updated_at":"2026-02-29T03:04:05Z"}\n'), ["@bundle", "doctor", "migrate-schema", "heal", "--dry-run", "--json"])

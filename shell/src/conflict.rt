@@ -247,6 +247,101 @@ fn wrap_pending_inspection(no_db: bool, inner: &str) -> BrError {
     brerror::sync_conflict(msg.as_bytes())
 }
 
+/// The folder of one of `br`'s private snapshots: the name that `tempfile` gives, `.tmp` and 6 letters or digits, in the folder
+/// for temporary files. `serial` tells apart those of one run.
+#[unconfined]
+#[partial]
+fn snapshot_dir(serial: u64) -> String {
+    let at = write::now(None);
+    let mut seed = u64::from(at.nanos)
+        ^ at.seconds.wrapping_shl(20)
+        ^ u64::from(std::process::id()).wrapping_shl(40)
+        ^ serial.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let letters: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut name = String::from(".tmp");
+    for _ in 0..6 {
+        seed ^= seed.wrapping_shl(13);
+        seed ^= seed.wrapping_shr(7);
+        seed ^= seed.wrapping_shl(17);
+        name.push(char::from(letters.get((seed % 62) as usize).copied().unwrap_or(65)));
+    }
+    env::temp_dir().join(name).display().to_string()
+}
+
+/// The line of `br`'s engine where its one-time pass repaired the snapshot in `dir` (fsqlite's `migration_repair_message`), with
+/// the time that the port took to tell, in tenths of a second.
+fn repair_line(dir: &str, tenths: u64) -> String {
+    format!(
+        "fsqlite: applied migration repairs (took {}.{}s). Original DB preserved at {dir}/snapshot.db.pre-migration-bak\n",
+        tenths / 10,
+        tenths % 10
+    )
+}
+
+/// `br`'s refusal of a private snapshot of the database `name` that one of its checks refuses (`store::snapshot_damage`), with what its
+/// engine printed before: for a write with `--no-db`, which reads one snapshot, `(stderr, error)`. `None` where its checks
+/// pass, and where the snapshot of a schema older than 19 isn't changed: there `br`'s open refuses it as busy before its
+/// integrity check (S40.8).
+#[unconfined]
+#[partial]
+pub(crate) fn snapshot_refusal(name: &str, header_user_ver: u32) -> Option<(String, String)> {
+    let started = write::now(None);
+    let found = store::snapshot_damage(name)?;
+    let dir = snapshot_dir(0);
+    let line = if found.is_pass { repair_line(&dir, tenths_since(started)) } else { String::new() };
+    match found.changed {
+        Some(end) => Some((line, format!("Sync conflict: Private recovery changed database payload {dir}/snapshot.db{end}"))),
+        None if header_user_ver >= 19 => Some((line, "Sync conflict: Private WAL snapshot failed integrity validation".to_string())),
+        None => None,
+    }
+}
+
+/// As `snapshot_refusal`, for `sync --status` and a read with `--no-auto-import --no-auto-flush`, which read five snapshots: the
+/// first for a pending merge, whose refusal is the warning `sync_merge_pending_unknown`, and four more as they open the database,
+/// the last one's the error. `(first, before, after, last)`: what the engine printed before the warning, and after it.
+#[unconfined]
+#[partial]
+pub(crate) fn snapshot_read_refusal(name: &str, header_user_ver: u32) -> Option<(BrError, String, String, BrError)> {
+    let started = write::now(None);
+    let found = store::snapshot_damage(name)?;
+    let tenths = tenths_since(started);
+    let mut dirs: Vec<String> = Vec::new();
+    let mut serial = 0u64;
+    while serial < 5 {
+        dirs.push(snapshot_dir(serial));
+        serial = serial.wrapping_add(1);
+    }
+    let said = |dir: &str| -> Option<BrError> {
+        match found.changed {
+            Some(end) => {
+                Some(brerror::sync_conflict(format!("Private recovery changed database payload {dir}/snapshot.db{end}").as_bytes()))
+            }
+            None if header_user_ver >= 19 => Some(brerror::sync_conflict(b"Private WAL snapshot failed integrity validation")),
+            None => None,
+        }
+    };
+    let (first_dir, last_dir) = (dirs.first()?.clone(), dirs.last()?.clone());
+    let (first, last) = (said(&first_dir)?, said(&last_dir)?);
+    let (mut before, mut after) = (String::new(), String::new());
+    if found.is_pass {
+        before = repair_line(&first_dir, tenths);
+        for dir in dirs.iter().skip(1) {
+            after.push_str(&repair_line(dir, tenths));
+        }
+    }
+    Some((first, before, after, last))
+}
+
+/// Tenths of a second since `started`, by the clock.
+#[unconfined]
+#[partial]
+fn tenths_since(started: write::Moment) -> u64 {
+    let now = write::now(None);
+    let nanos = |at: write::Moment| u128::from(at.seconds).saturating_mul(1_000_000_000).saturating_add(u128::from(at.nanos));
+    let took = nanos(now).saturating_sub(nanos(started));
+    u64::try_from(took.saturating_add(50_000_000) / 100_000_000).unwrap_or(0)
+}
+
 #[unconfined]
 #[partial]
 fn auto_recovery_refused(db_path: &Path, warning_line: &str) -> BrError {
@@ -936,7 +1031,7 @@ fn diagnose_write_wal_shm(
 #[partial]
 fn diagnose_write_valid_wal(
     db_path: &Path,
-    _name: &str,
+    name: &str,
     head: &[u8],
     no_db: bool,
     wf: &WalPreflight,
@@ -959,11 +1054,29 @@ fn diagnose_write_valid_wal(
         }
     }
     if shm == ShmKind::Absent && *wal_len >= 32 {
+        // `br` inspects a private snapshot of the WAL then, which the admission of its engine's namespace refuses only where both
+        // of the namespace's files are there; without either, as beside a tracker of an older `br`, the write goes on (S40.8, 12-27)
+        // and the snapshot of an older schema it doesn't read, so that the engine refuses the live database, whose index only
+        // a writable open makes (12-27: a database of C SQLite with user_version 7, without and with a checkpoint)
         if no_db {
-            let inner = format!("Database error: unable to open database file: '{}'", db_path.display());
-            return Some(wrap_pending_inspection(true, &inner));
-        }
-        if *wal_len > 32 && header_user_ver == 19 {
+            let mut is_admitted = false;
+            for end in ["-fsqlite-ns-gate", "-fsqlite-ns-use"] {
+                is_admitted = is_admitted || fs::symlink_metadata(sidecar_of(db_path, end)).is_err();
+            }
+            if !is_admitted {
+                let inner = format!("Database error: unable to open database file: '{}'", db_path.display());
+                return Some(wrap_pending_inspection(true, &inner));
+            }
+            // The snapshot's checks come before the open that is busy for an older schema (12-27: a real tracker of schema 7)
+            if let Some((said, inner)) = snapshot_refusal(name, header_user_ver) {
+                let _ = io::stderr().write_all(said.as_bytes());
+                return Some(wrap_pending_inspection(true, &inner));
+            }
+            if header_user_ver < 19 {
+                let inner = format!("Database error: database is busy (recovery in progress). {WAL_RECOVERY_REMEDIATION}");
+                return Some(wrap_pending_inspection(true, &inner));
+            }
+        } else if *wal_len > 32 && header_user_ver == 19 {
             return Some(brerror::sync_conflict(ENGINE_RECOVERY_REFUSED_MSG.as_bytes()));
         }
     }

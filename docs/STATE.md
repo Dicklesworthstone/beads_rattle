@@ -1,5 +1,38 @@
 # State of the port of beads_rattle
 
+12-28 15:xx. **The lab's work since join-115, merged onto main** (fded09a). 467 new cases with their goldens, 173 new error
+goldens and 298 new warning goldens, all captured by the tools, and the code that answers them:
+
+- Beside a database: the `status` that `br` writes (`dbwrite_status_*`, 128 cases), tables of other kinds beside `br`'s
+  (`dbwrite_tabled_*`), the private snapshot that `br` reads beside a WAL without `-shm` and the checks that it runs on it
+  (S40.8, S40.9; `damaged_snapshot_*`), an unmarked database whose pages aren't all used (bdr-ps9.2.11: `store.rt` accounts for
+  every page as `br`'s engine does, and refuses where it does; `damaged_unindexed_*`), `sync --status` and `sync --flush-only`
+  (S42.2), the reads that `br` answers from the file beside an older schema (S42.9), and rows whose status is a word that `br`'s
+  import makes `closed` (S39.11, `dbread_worded_*`).
+- Cases of `policy.yaml`: the types that `br` gives its values, and a key given twice (`review_yaml_*`, `trans_dupkey_*`,
+  `trans_attr_*`).
+- The core: an empty `source_repo` or `agent_context` on a line fails the import as in `br`, and a wisp's isn't checked (S32.10).
+- `doctor`: a read that fails, a folder where a file should be, and the file healed beside a database.
+
+Main's side was kept wherever both changed one thing: its `setup.rt` and `yaml.rt` replace the lab's reader of `policy.yaml` and
+its refusal of a prefix that `br` picks by chance, so those are dropped. The lab's join of the merged tree (join-136), against the
+tree's own goldens and the captures of the new cases:
+
+```
+build:               bazel build //...  exit 0
+conform:             26,565 passed, 7 refused as agreed, 25 failed, of the 26,597 cases of this cases.tsv
+errors:              7,957 cases, 7,921 the same, answered_differ 3: FAIL; 68 vary in br's runs, the port fits 16
+warnings:            18,556 cases, 18,554 the same, 2 differ: FAIL; 9 vary in br's runs
+```
+
+The committed tree is join-136's, file for file, but for these notes, the comments of `differences.tsv` (the cases step writes
+its own), `macos/as_rust.py`, and a tool of the lab's that stays out (`legacy/yamldiff/closure.py`). `cases.tsv`, the three
+goldens files and the `Vectors*.antt` equations are the ones that its cases step wrote. The failures, by the full lists of a run
+of the same checks on join-136's proved program: main's 20 of the paragraph below, and 8 of the 15 `dbread_worded_*` cases in
+conform (2 of them also in warnings). There the port refuses with status 7 where `br` answers: a status such as `done` that `br`
+wrote itself. The port refuses rather than answering wrong, and DISC-022, still open, describes it. It is bdr-ps9.2.8's to answer
+them.
+
 12-28 14:3x. **Main builds again.** The sweep of 13:00 (a81c493, e73b79f) committed `mod capacity;` and the files that the
 paragraphs below found missing, and main still didn't build. The lab's joins of e73b79f found five faults, one stage at a time
 (join-130 to join-134); `rustc` builds of the same tree saw none of them:

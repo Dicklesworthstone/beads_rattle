@@ -313,3 +313,25 @@ case("fetched_migrate_quiet", stored("settled", None), ["@bundle", *S32_MIGRATE,
 case("fetched_additive_alone", bundle(**{"issues.jsonl": ONE}), ["@bundle", *S32_ADDITIVE])
 case("fetched_additive_nodb", bundle(**{"issues.jsonl": ONE}), ["@bundle", *S32_ADDITIVE, "--no-db"])
 case("fetched_additive_apply_no_db", bundle(**{"issues.jsonl": ONE}), ["@bundle", *S32_ADDITIVE, "--apply", "--expect-plan-sha256", S32_SHA])
+
+# ---- S32.10: a wisp's empty source_repo or agent_context, which br's import never checks (12-26: compare_random, writes, seed
+# 602, case 1064, where the port refused a line that br read)
+S32_WISP_CTX = ONE + jsonl(issue("b-9", ephemeral=True, agent_context=""))
+S32_WISP_REPO = ONE + jsonl(issue("b-9", ephemeral=True, source_repo=""))
+S32_NAMED_WISP_CTX = ONE + jsonl(issue("a-wisp-3", agent_context=""))
+S32_PLAIN_CTX = ONE + jsonl(issue("b-9", agent_context=""))
+S32_PLAIN_REPO = ONE + jsonl(issue("b-9", source_repo=""))
+for name, text, args in (
+    ("ctx_list", S32_WISP_CTX, ["list", "--json"]),
+    ("ctx_close", S32_WISP_CTX, ["close", "a-1", "--json"]),
+    ("ctx_nodb", S32_WISP_CTX, ["list", "--json", "--no-db"]),
+    ("ctx_show", S32_WISP_CTX, ["show", "b-9", "--json"]),
+    ("ctx_import", S32_WISP_CTX, [*S32_IMPORT, "--json"]),
+    ("repo_list", S32_WISP_REPO, ["list", "--json"]),
+    ("repo_update", S32_WISP_REPO, ["update", "a-1", "--priority", "1", "--json"]),
+    ("named_ctx_list", S32_NAMED_WISP_CTX, ["list", "--json"]),
+    ("plain_ctx_list", S32_PLAIN_CTX, ["list", "--json"]),
+    ("plain_ctx_import", S32_PLAIN_CTX, [*S32_IMPORT, "--json"]),
+    ("plain_repo_list", S32_PLAIN_REPO, ["list", "--json"]),
+):
+    case(f"fetched_wisp_empty_{name}", text, args)

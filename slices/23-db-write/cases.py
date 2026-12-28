@@ -313,3 +313,57 @@ case("dbwrite_doc_heal_clean_text", stored("clean", ONE), ["@bundle", "doctor", 
 case("dbwrite_doc_heal_clean_json", stored("clean", ONE), ["@bundle", "doctor", "migrate-schema", "heal", "--json"])
 case("dbwrite_doc_heal_v12_dry", stored("version_12", None), ["@bundle", "doctor", "migrate-schema", "heal", "--dry-run"])
 case("dbwrite_doc_heal_v12_live", stored("version_12", None), ["@bundle", "doctor", "migrate-schema", "heal"])
+
+# 12-27 (S42.2): beside a database on schema 0, in its header and as read, `sync --status` and `--reconcile --dry-run` warn and read
+# issues.jsonl as with --no-db, so the database's rows count for nothing: a file whose a-1 has another creation date, which an
+# import into the database would refuse as an ID collision, is healthy (store_check on a real tracker)
+_S23_AGED_OTHER = jsonl(issue("a-1", created_at="2026-01-02T03:04:05.123456Z"))
+case("dbwrite_status_aged_0_json", stored("version_0", None), ["@bundle", "sync", "--status", "--json"])
+case("dbwrite_status_aged_0_text", stored("version_0", None), ["@bundle", "sync", "--status"])
+case("dbwrite_status_aged_0_dirty_json", stored("version_0_dirty", None), ["@bundle", "sync", "--status", "--json"])
+case("dbwrite_status_aged_0_other_json", stored("version_0", _S23_AGED_OTHER), ["@bundle", "sync", "--status", "--json"])
+case("dbwrite_status_aged_0_other_text", stored("version_0", _S23_AGED_OTHER), ["@bundle", "sync", "--status"])
+case("dbwrite_status_aged_12_other_json", stored("version_12", _S23_AGED_OTHER), ["@bundle", "sync", "--status", "--json"])
+# (`sync --reconcile --dry-run --json` there prints the file's path in the oracle's folder, which changes from run to run: no case)
+# and beside each other database on schema 0 that DISC-022's cases made, also those whose schema or indexes the port's reader
+# refuses: with --no-db nothing of it is read (the real tracker's database was one of these)
+for _s23_kind in sorted(k for k in DATABASES if k.startswith(("version_0_index_", "version_0_schema_")) or k in ("version_0_viewed", "version_0_indexed")):
+    case(f"dbwrite_status_aged_{_s23_kind[len('version_'):]}_other_json", stored(_s23_kind, _S23_AGED_OTHER), ["@bundle", "sync", "--status", "--json"])
+# and on schema 18, which br also never upgrades from a read: the port read the database's dirty rows there
+for _s23_kind in ("version_12_dirty", "version_12_in_wal", "version_18", "version_18_dirty", "version_18_in_wal", "version_20", "version_20_dirty"):
+    case(f"dbwrite_status_aged_{_s23_kind[len('version_'):]}_json", stored(_s23_kind, None), ["@bundle", "sync", "--status", "--json"])
+    case(f"dbwrite_status_aged_{_s23_kind[len('version_'):]}_other_json", stored(_s23_kind, _S23_AGED_OTHER), ["@bundle", "sync", "--status", "--json"])
+case("dbwrite_status_aged_18_dirty_text", stored("version_18_dirty", None), ["@bundle", "sync", "--status"])
+# and beside each database on schema 12 of DISC-022's cases with rows that the port's reader refuses, where it read the rows
+# after the warning and compared them with the file, as on the real tracker
+for _s23_kind in sorted(k for k in DATABASES if k.startswith("old_")):
+    case(f"dbwrite_status_aged_{_s23_kind}_other_json", stored(_s23_kind, _S23_AGED_OTHER), ["@bundle", "sync", "--status", "--json"])
+    case(f"dbwrite_status_aged_{_s23_kind}_json", stored(_s23_kind, None), ["@bundle", "sync", "--status", "--json"])
+# and beside a database on schema 0 with a table that no br made: br's engine reads its schema, and br warns and reads the
+# file; the port's reader of older schemas doesn't know the table, and read the rows another way after the warning
+for _s23_name, _s23_text in (("", None), ("_other", _S23_AGED_OTHER)):
+    case(f"dbwrite_status_aged_0_tabled{_s23_name}_json", stored("version_0_tabled", _s23_text), ["@bundle", "sync", "--status", "--json"])
+    case(f"dbwrite_status_aged_0_tabled{_s23_name}_text", stored("version_0_tabled", _s23_text), ["@bundle", "sync", "--status"])
+
+# 12-27 (S42.9): each read that br may answer from the file beside a database on an older schema (`supports_read_only_fast_open`),
+# beside one with a table that no br made: as it starts, br upgrades the schema where its audit allows, and else warns and reads
+# issues.jsonl as with --no-db; with --no-auto-import --no-auto-flush it never upgrades, and warns
+_S23_READS = {
+    "list": ["list", "--json"], "show": ["show", "a-1", "--json"], "ready": ["ready", "--json"], "blocked": ["blocked", "--json"],
+    "count": ["count", "--json"], "stale": ["stale", "--json"], "stats": ["stats", "--json"], "status": ["status", "--json"],
+    "lint": ["lint", "--json"], "changelog": ["changelog", "--json"], "graph": ["graph", "a-1", "--json"],
+    "orphans": ["orphans", "--json"], "comments": ["comments", "a-1", "--json"], "epic_status": ["epic", "status", "--json"],
+    "dep_list": ["dep", "list", "a-1", "--json"], "label_list": ["label", "list", "a-1", "--json"],
+    "query_list": ["query", "list", "--json"], "search": ["search", "a", "--json"], "list_text": ["list"],
+    "recon_dry": ["sync", "--reconcile", "--dry-run"],
+}
+for _s23_name, _s23_words in _S23_READS.items():
+    case(f"dbwrite_tabled_{_s23_name}", stored("version_0_tabled", None), ["@bundle", *_s23_words])
+    case(f"dbwrite_tabled_{_s23_name}_fixed", stored("version_0_tabled", None), ["@bundle", *_s23_words, "--no-auto-import", "--no-auto-flush"])
+# 12-27: the oracle runs `br` with --no-db where the first word is `ready` or `blocked` (legacy/oracle.py, WITHOUT_DATABASE), so the
+# four of those above compare the port with `br --no-db`, which never reads the database, and the warnings gate fails on them: there
+# `br` with its database heals, as the port does. With an option before the command `br` keeps its database, as in db_ready_version_*
+for _s23_name in ("ready", "blocked"):
+    case(f"dbwrite_tabled_{_s23_name}_db", stored("version_0_tabled", None), ["@bundle", "--json", _s23_name])
+    case(f"dbwrite_tabled_{_s23_name}_db_fixed", stored("version_0_tabled", None),
+         ["@bundle", "--json", _s23_name, "--no-auto-import", "--no-auto-flush"])

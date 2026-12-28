@@ -126,6 +126,9 @@ And one that has imported issues of every kind and got comments of its own, besi
     elsewhere     `br list` on an issue with a link into another project
     hashed        `br list` on an issue with each field that `content_hash` covers, by which an import finds an issue under another id
     hashed_otherwise  the same with another text in that column
+And some whose row of a-1 has a word that `br`'s import makes `closed`, which `br` keeps where it writes it itself:
+    worded_WORD   `br list` on a-1 and an a-2 that it blocks, then `br update a-1 --status WORD`, for done, complete,
+                  completed, finished and resolved. The file is the one that `br` wrote with it (bdr-ps9.2.8)
 And some for the table of closings, `close_metadata`:
     closed        `br close a-1` without a policy, which leaves no row there, beside a template that isn't pinned
     policed       the same under a policy that it meets: a row that passed by none, without gates
@@ -143,9 +146,12 @@ And with another version of the schema, by its number alone (`user_version`):
     version_20    a later one
     version_0_viewed   a view more, as old databases have it
     version_0_indexed  an index more that no `br` made
+    version_0_tabled   a table more that no `br` made, which its engine reads, and the port's reader of older schemas doesn't know
     version_0_index_X  the same with another text or type: on two columns, or one that `br`'s engine can't read
     version_0_schema_X  rows that don't fit each other, or do so in another form: see FITTING
     version_12_in_wal, version_18_in_wal, version_20_in_wal  the number in the WAL alone, and 19 in the header, where `br` looks first
+    freed_wal_big  freed as it is stored, then 600 rows of `metadata` written and deleted by SQLite, each in a commit of its own, left
+                  in the WAL: 2,400 frames, of two pages, where its engine's one-time pass checkpoints what it repairs (S40.9)
     old_X         version 12 on two issues with a label, a link and a comment, and one value more that `br` can read, or can't, or one
                   row that has lost its issue, or no table of the changes that wait: see CHANGES_OF_OLD
 And two issues in a database without the three rows of rich_older, where the import before a write finds the second as it is stored, or doesn't:
@@ -498,6 +504,12 @@ def main():
         clean(place)
         br_in(place, "comments", "add", "a-1", "hi")
 
+    def worded(word):
+        def steps(place):
+            clean(place)
+            br_in(place, "update", "a-1", "--status", word)
+        return steps
+
     def renumbered(place):
         clean(place)
         rewrite(place, line("A-1", T, comments=[said(7)]))
@@ -593,6 +605,32 @@ def main():
                     f.write(data)
         return steps
 
+    def stored_then(kind, pairs):
+        """The files of a KIND that databases.json holds, as they are, then PAIRS rows of `metadata` written and deleted by SQLite,
+        each in a commit of its own, and left in the WAL as in_wal leaves them. No `br`: it doesn't write the same bytes twice."""
+        def steps(place):
+            beads = os.path.join(place, ".beads")
+            for name, data in out[kind].items():
+                with open(os.path.join(beads, name), "wb") as f:
+                    f.write(gzip.decompress(base64.b64decode(data[3:])))
+            paths = [os.path.join(beads, "beads.db" + end) for end in ("", "-wal", "-shm")]
+            db = sqlite3.connect(paths[0])
+            db.execute("pragma wal_autocheckpoint = 0")
+            for _ in range(pairs):
+                db.execute("insert into metadata values ('more', 'x')")
+                db.commit()
+                db.execute("delete from metadata where key = 'more'")
+                db.commit()
+            files = []
+            for path in paths:
+                with open(path, "rb") as f:
+                    files.append(f.read())
+            db.close()
+            for path, data in zip(paths, files):
+                with open(path, "wb") as f:
+                    f.write(data)
+        return steps
+
     # Each kind: the file to start from, the steps, and, if the cases take the file from here, the metadata.json, or "".
     kinds = {"clean": (line("A-1", T), clean, None), "dirty": (line("A-1", T), dirty, None),
              "newer": (line("DB", LATER), clean, None), "kept": (line("DB", LATER), kept, None),
@@ -635,6 +673,9 @@ def main():
              "paired": (line("A-1", T) + line("A-2", T, id="a-2", dependencies=[
                  link("a-2", "a-1", "blocks"), link("a-2", "a-1", "blocks", created_at=LATER, created_by="y"),
                  link("a-2", "a-1", "blocks", created_at=LATER, created_by="z")]), clean, ""),
+             **{f"worded_{word}": (line("A-1", T) + line("A-2", T, id="a-2", dependencies=[link("a-2", "a-1", "blocks")]),
+                                   worded(word), "")
+                for word in ("done", "complete", "completed", "finished", "resolved")},
              "closed": (line("A-1", T) + line("A-2", T, id="a-2", is_template=True), closed, ""),
              "below": (line("A-1", T, original_size=-1, compaction_level=-129) + line("A-2", T, id="a-2", original_size=-32768, compaction_level=-32769)
                        + line("A-3", T, id="a-3", original_size=-(1 << 31), compaction_level=-(1 << 31) + 1), clean, ""),
@@ -654,6 +695,7 @@ def main():
                 for name, orders in CHANGES_OF_OLD.items()},
              "version_0_viewed": (line("A-1", T), changed(clean, (VIEW, "pragma user_version = 0")), ""),
              "version_0_indexed": (line("A-1", T), changed(clean, ("create index more on issues(title)", "pragma user_version = 0")), ""),
+             "version_0_tabled": (line("A-1", T), changed(clean, ("create table more(x)", "pragma user_version = 0")), ""),
              **{f"version_0_index_{name}": (line("A-1", T), changed(clean, (
                  "create index more on issues(title)", "pragma writable_schema = on", f"update sqlite_master set {change} where name = 'more'",
                  "pragma user_version = 0")), "") for name, change in {
@@ -674,6 +716,7 @@ def main():
              **{f"version_0_schema_{name}": (line("A-1", T), changed(clean, (
                  "pragma writable_schema = on", *orders, "pragma user_version = 0")), "") for name, orders in FITTING.items()},
              **{f"version_{number}_in_wal": (line("A-1", T), in_wal(clean, f"pragma user_version = {number}"), "") for number in (12, 18, 20)},
+             "freed_wal_big": (line("A-1", T), stored_then("freed", 600), ""),
              "wide_older": (WIDE, changed(clean, (OLDER,)), ""), "loose_older": (LOOSE, changed(clean, (OLDER,)), ""),
              **{f"nobody{name}": (line("A-1", T) + line("A-2", T, id="a-2", dependencies=[link("a-2", "a-404", "blocks")]), steps, "")
                 for name, steps in (("", clean), ("_unimported", changed(clean, CHANGES["unimported"])))},

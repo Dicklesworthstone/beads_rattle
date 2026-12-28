@@ -21,3 +21,8 @@ Beside `--status` and no-op `--flush-only` (S15), `br sync` validates all eight 
   Cases: fetched_ff_*
 - **S32.9** Other `sync` modes (`--merge`, `--witness`, `--migrate-source-repo-path`, `--reconcile-additive`): after mode-argument validation (S32.1), refused with status 7 under DISC-060 (or matching `br`'s exit-7 error when `br` itself fails).
   Cases: fetched_merge_*, fetched_witness_*, fetched_migrate_*, fetched_additive_*
+- **S32.10** An empty `source_repo` or `agent_context` on a line of `issues.jsonl` fails `br`'s import, which checks each row against
+  its line, for the row holds none ("Import semantic verification failed: … (differing fields: agent_context)"): `list`, `close`
+  and `sync --import-only` alike. A wisp (`ephemeral: true`, or `-wisp-` in its id) isn't imported, so its own is never checked and
+  the tracker is read, with `--no-db` too. A row of `br`'s database is checked as before (`is_issue_db`).
+  Cases: fetched_wisp_empty_*

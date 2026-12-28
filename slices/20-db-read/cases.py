@@ -79,3 +79,33 @@ case("dbread_bypassed_odd_add", stored("bypassed_odd", None), ["@bundle", "comme
 case("dbread_loose_older_backup_only", stored("loose_older", None), ["@bundle", "comments", "add", "a-1", "hi", "--json"])
 case("dbread_lone_link_add", stored("lone", jsonl(issue("a-1"), issue("a-2"))), ["@bundle", "dep", "add", "a-1", "a-2", "--json"])
 case("dbread_lived_dirty_reopen", stored("lived_dirty", None), ["@bundle", "reopen", "a-4", "--json"])
+
+# S39.10 (12-26, merge_check seed 63 pair 438): the audit of an older database reads each line as br's `Issue`, so a day that the year
+# lacks refuses the file, before a read and in a write
+_DAY = jsonl(issue("a-1", updated_at="2026-02-29T03:04:05Z"))
+case("dbread_aged_day_list", stored("version_12", _DAY), ["@bundle", *LIST])
+case("dbread_aged_day_add", stored("version_12", _DAY), ["@bundle", "comments", "add", "a-1", "hi", "--json"])
+case("dbread_aged_day_v0_show", stored("version_0_dirty", _DAY), ["@bundle", "show", "a-1", "--json"])
+# S39.7 (pair 224): a comment's id below 0, as the file writes it, where `show` answers from the file
+_BELOW = jsonl(issue("a-1", comments=[comment("a-1", id=-1), comment("a-1", id=3, text="b")]))
+case("dbread_old_show_comment_below_zero", stored("version_0_dirty", _BELOW), ["@bundle", "show", "a-1", "--json"])
+case("dbread_old_show_comment_below_zero_v12", stored("version_12", _BELOW), ["@bundle", "show", "a-1", "--json"])
+case("dbread_old_show_comment_below_zero_no_db", stored("version_0_dirty", _BELOW), ["@bundle", "show", "a-1", "--json", "--no-db"])
+
+# S39.11 (bdr-ps9.2.8): a row whose status is a word that br's import makes closed, which br keeps where it writes it itself
+# (`update --status done`), and the file that br wrote with it. br answers from the row, a status of its own that blocks a-2
+case("dbread_worded_done_list", stored("worded_done", None), ["@bundle", "list", "--json"])
+case("dbread_worded_done_show", stored("worded_done", None), ["@bundle", "show", "a-1", "--json"])
+case("dbread_worded_done_list_no_db", stored("worded_done", None), ["@bundle", "list", "--json", "--no-db"])
+case("dbread_worded_done_update_no_db", stored("worded_done", None), ["@bundle", "update", "a-1", "--title", "B", "--json", "--no-db"])
+case("dbread_worded_done_flush", stored("worded_done", None), ["@bundle", "sync", "--flush-only", "--json"])
+case("dbread_worded_done_count", stored("worded_done", None), ["@bundle", "count", "--by-status", "--json"])
+case("dbread_worded_done_ready", stored("worded_done", None), ["@bundle", "ready", "--json"])
+case("dbread_worded_done_update", stored("worded_done", None), ["@bundle", "update", "a-1", "--title", "B", "--json"])
+case("dbread_worded_done_close", stored("worded_done", None), ["@bundle", "close", "a-1", "--json"])
+case("dbread_worded_done_reopen", stored("worded_done", None), ["@bundle", "reopen", "a-1", "--json"])
+case("dbread_worded_done_update_other", stored("worded_done", None), ["@bundle", "update", "a-2", "--title", "C", "--json"])
+case("dbread_worded_resolved_update", stored("worded_resolved", None), ["@bundle", "update", "a-1", "--title", "B", "--json"])
+case("dbread_worded_complete_close", stored("worded_complete", None), ["@bundle", "close", "a-2", "--json"])
+case("dbread_worded_completed_reopen", stored("worded_completed", None), ["@bundle", "reopen", "a-1", "--json"])
+case("dbread_worded_finished_blocked", stored("worded_finished", None), ["@bundle", "blocked", "--json"])

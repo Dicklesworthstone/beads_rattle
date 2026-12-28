@@ -3967,6 +3967,7 @@ pub(crate) fn diagnose_jsonl_heal_parse_err(bytes: &[u8]) -> Option<String> {
         if trimmed.is_empty() {
             continue;
         }
+        // each line as br's `Issue`, by serde's rules (seed 63 pair 438: a 29 February of 2026)
         match crate::jsonlerr::id_of_line(trimmed) {
             Err(e) => return Some(format!("line {line_num}: {e}")),
             Ok(id) => {
@@ -4624,7 +4625,8 @@ pub(crate) fn classify_write_failure(name: &str, jsonl: &str, no_db: bool, is_fl
     None
 }
 
-/// Classifies a read-only command's DB/lock/schema failure into `(pending_merge_warning, raw_stderr_prefix, final_error)`.
+/// Classifies a read-only command's DB/lock/schema failure into `(pending_merge_warning, raw_stderr, final_error)`, where
+/// `raw_stderr` is what `br` prints before the warning, and after it.
 #[unconfined]
 #[partial]
 pub(crate) fn classify_read_failure(
@@ -4633,7 +4635,7 @@ pub(crate) fn classify_read_failure(
     no_db: bool,
     is_fixed: bool,
     is_sync_status: bool,
-) -> (Option<BrError>, Option<String>, Option<BrError>) {
+) -> (Option<BrError>, Option<(String, String)>, Option<BrError>) {
     if let Some(err) = write::held_err() {
         return (None, None, Some(err));
     }
@@ -4681,7 +4683,7 @@ pub(crate) fn classify_read_failure(
             return (None, None, Some(err));
         }
         if let Some((raw, err)) = check_unmakeable_err(name, has_file, false) {
-            return (None, raw, Some(err));
+            return (None, raw.map(|after| (String::new(), after)), Some(err));
         }
         if store::is_folder_shut(setup::beads_dir()) {
             return (None, None, Some(brerror::io_error(b"Permission denied (os error 13)")));
@@ -4782,6 +4784,14 @@ pub(crate) fn classify_read_failure(
         let e = brerror::database(schema_err.as_bytes());
         return (Some(e.clone()), None, Some(e));
     }
+    // A private snapshot that the engine's pass changes, or that br's integrity check refuses (store::snapshot_damage): before
+    // the open that is busy for an older schema (12-27: a real tracker of schema 7)
+    if is_fixed || is_sync_status {
+        let version = store::main_header_version(name).unwrap_or(19);
+        if let Some((first, before, after, last)) = crate::conflict::snapshot_read_refusal(name, version) {
+            return (Some(first), Some((before, after)), Some(last));
+        }
+    }
     if store::is_shm_busy_recovery(name, true, false) {
         let e = brerror::database_busy_recovery();
         let main_v = store::main_header_version(name).unwrap_or(19);
@@ -4794,7 +4804,7 @@ pub(crate) fn classify_read_failure(
         };
         return (warn, None, Some(e));
     }
-    if (is_fixed || is_sync_status) && store::is_unindexed(name) {
+    if (is_fixed || is_sync_status) && store::is_unindexed_shut(name) {
         let e = brerror::database(format!("unable to open database file: '{}'", db.display()).as_bytes());
         return (Some(e.clone()), None, Some(e));
     }
@@ -4877,12 +4887,15 @@ pub(crate) fn report_show_read_failure(
     match err {
         Some(e) => {
             let e = if no_db { e } else { transition_refused_rebuild(name, jsonl, write::now(None), e) };
+            let (before, after) = match raw_err {
+                Some(pair) => pair,
+                None => (String::new(), String::new()),
+            };
+            let _ = io::stderr().write_all(before.as_bytes());
             if let Some(w) = warn {
                 emit_pending_merge_warning(&w, json_mode);
             }
-            if let Some(raw) = raw_err {
-                let _ = io::stderr().write_all(raw.as_bytes());
-            }
+            let _ = io::stderr().write_all(after.as_bytes());
             brerror::report(&e, json_mode, false)
         }
         None => {
@@ -5047,7 +5060,8 @@ fn meets_damage(name: &str, cause: &BrError, label: &str) -> bool {
     let Some(said) = cause.message.strip_prefix(b"Database error: ".as_slice()) else {
         return false;
     };
-    if said.starts_with(b"WAL file is corrupt") {
+    // Met as the write opens the family, as a WAL is: a member that is a folder
+    if said.starts_with(b"WAL file is corrupt") || said == b"I/O error: Is a directory (os error 21)".as_slice() {
         return true;
     }
     let mark = b"failed to parse B-tree page ";
@@ -5345,6 +5359,12 @@ fn is_recoverable_damage(cause: &BrError) -> bool {
     let Some(said) = cause.message.strip_prefix(b"Database error: ".as_slice()) else {
         return false;
     };
+    // A member of the database's family that is a folder where the engine expects a file: br 0.7.6's
+    // `should_attempt_jsonl_recovery` (config/mod.rs) takes `FrankenError::Io` of `IsADirectory` too, as structural damage that
+    // a rebuild from the file repairs (add_db_settled_{cert,head}_folder: the port ended with 2 and the bare error)
+    if said == b"I/O error: Is a directory (os error 21)".as_slice() {
+        return true;
+    }
     let low = lowered(said);
     let words: [&[u8]; 3] = [b"database disk image is malformed", b"malformed database disk image", b"missing from index"];
     said.starts_with(b"WAL file is corrupt") || words.iter().any(|w| low.windows(w.len()).any(|at| at == *w))
@@ -5544,7 +5564,12 @@ pub(crate) fn report_read_failure_ex(
     now: Option<write::Moment>,
     show_ids: Option<&[Vec<u8>]>,
 ) -> u8 {
-    if !no_db {
+    // `sync --status` opens the database before it looks at the file, and fails there first where br can't open it: its schema, its
+    // engine. No golden of it names a collision (12-27: 26 cases beside such a database and a file whose issue is another than the
+    // row of its id, dbwrite_status_aged_*_other_json, where the port named the collision)
+    let early = if is_sync_status && !no_db { Some(classify_read_failure(name, jsonl, no_db, is_fixed, is_sync_status)) } else { None };
+    let is_refused_early = matches!(&early, Some((_, _, Some(_))));
+    if !no_db && !is_refused_early {
         let db = canonical_db_path(name);
         let db_exists = store::is_there(name);
         let allow_conflict = if !db_exists {
@@ -5579,16 +5604,22 @@ pub(crate) fn report_read_failure_ex(
             }
         }
     }
-    let (warn, raw_err, err) = classify_read_failure(name, jsonl, no_db, is_fixed, is_sync_status);
+    let (warn, raw_err, err) = match early {
+        Some(found) => found,
+        None => classify_read_failure(name, jsonl, no_db, is_fixed, is_sync_status),
+    };
     match err {
         Some(e) => {
             let e = if no_db { e } else { transition_refused_rebuild(name, jsonl, write::now(now), e) };
+            let (before, after) = match raw_err {
+                Some(pair) => pair,
+                None => (String::new(), String::new()),
+            };
+            let _ = io::stderr().write_all(before.as_bytes());
             if let Some(w) = warn {
                 emit_pending_merge_warning(&w, json_mode);
             }
-            if let Some(raw) = raw_err {
-                let _ = io::stderr().write_all(raw.as_bytes());
-            }
+            let _ = io::stderr().write_all(after.as_bytes());
             brerror::report(&e, json_mode, false)
         }
         None => {

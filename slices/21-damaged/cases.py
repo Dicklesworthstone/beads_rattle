@@ -152,3 +152,55 @@ case("damaged_page_dirty_both_status_json", _dmg_bundle(_DMG_DIRTY, _DMG_DIRTY_O
 _dmg_merging = {k: v for k, v in DATABASES["merging"].items() if k != "issues.jsonl"}
 _dmg_merging_own = DATABASES["merging"].get("issues.jsonl", ONE)
 case("damaged_page_merging_meta_nodb_add_json", _dmg_bundle(_dmg_merging, _dmg_merging_own, **{MAIN: patched(_dmg_merging[MAIN], (42 * 4096, b"\xff"))}), ["@bundle", "comments", "add", "a-1", "hi", "--no-db", "--json"])
+# ---- S40.8: a WAL with frames and no index (-shm), beside a tracker without its engine's namespace files, as an older `br` left it. The
+# read-only opens of `br` (`sync --status`, a read with `--no-auto-import --no-auto-flush`) read a private snapshot of the WAL, which
+# its engine refuses only where both namespace files are there (`damaged_shm_gone_status_json`). 12-27: store_check on a real tracker,
+# then these files left out in turn; `ready` comes after an option, which the oracle reads without `--no-db`
+_DMG_NS = ("beads.db-fsqlite-ns-gate", "beads.db-fsqlite-ns-use")
+# (`old_aged`: on schema 12, whose snapshot `br` doesn't read, so that the engine refuses the live database: busy, S40.8)
+_DMG_OLD = (*_DMG_NS, CERT, "beads.db.fsqlite-migration-state")
+for _dmg_left, _dmg_base, _dmg_gone in (("old", _DMG_CLEAN, _DMG_OLD), ("no_gate", _DMG_CLEAN, _DMG_NS[:1]), ("no_use", _DMG_CLEAN, _DMG_NS[1:]),
+                                        ("old_aged", {k: v for k, v in aged("clean", 12).items() if k != "issues.jsonl"}, _DMG_OLD)):
+    _dmg_files = _dmg_bundle(_dmg_base, _DMG_CLEAN_OWN, **{SHM: ...}, **{_dmg_name: ... for _dmg_name in _dmg_gone})
+    _dmg_all = [("status", ["sync", "--status", "--json"]), ("list", ["list", "--json", "--no-auto-import", "--no-auto-flush"]),
+                ("add_no_db", ["comments", "add", "a-1", "hi", "--no-db", "--json"])]
+    if _dmg_left == "old":
+        _dmg_all += [("show", ["show", "a-1", "--json", "--no-auto-import", "--no-auto-flush"]),
+                     ("ready", ["--json", "ready", "--no-auto-import", "--no-auto-flush"]),
+                     ("count", ["count", "--json", "--no-auto-import", "--no-auto-flush"]),
+                     ("search", ["search", "A", "--json", "--no-auto-import", "--no-auto-flush"]),
+                     ("gates", ["gate", "list", "--json", "--no-auto-import", "--no-auto-flush"]),
+                     ("list_text", ["list", "--no-auto-import", "--no-auto-flush"]), ("status_text", ["sync", "--status"]),
+                     ("list_plain", ["list", "--json"])]
+    for _dmg_what, _dmg_words in _dmg_all:
+        case(f"damaged_unindexed_{_dmg_left}_{_dmg_what}", _dmg_files, ["@bundle", *_dmg_words])
+# ---- S40.9: the checks of br's private snapshot (S40.8), on the freed kind beside a WAL of its header alone (settled's), without -shm,
+# the namespace files and the certificates: its engine's one-time pass where the marker isn't there, then br's integrity check. Pages
+# that nothing takes (no list of free pages in the header), a count above the list's length, one below it; beside br's own marker
+# too. 12-27 (bdr-ps9.2.11): one real tracker, and made databases with frames in their WAL
+_DMG_SNAP = {k: v for k, v in (_DMG_FREED | {WAL: DATABASES["settled"][WAL]}).items()
+             if k not in (*_DMG_NS, CERT, HEAD, "beads.db.fsqlite-migration-state")}
+_DMG_MARK = DATABASES["freed"]["beads.db.fsqlite-migration-state"]
+# _big: a WAL of 2,400 frames (freed_wal_big), where the engine checkpoints its repair of pages that nothing takes, so that the
+# refusal names the copy itself, and not its repair of the count (fsqlite 0.4.10: `repair_freelist` commits in the pager alone)
+_DMG_BIG = {k: v for k, v in DATABASES["freed_wal_big"].items()
+            if k not in ("issues.jsonl", SHM, *_DMG_NS, CERT, HEAD, "beads.db.fsqlite-migration-state")}
+for _dmg_kind, _dmg_base, _dmg_change, _dmg_marked in (
+        ("whole", _DMG_SNAP, None, False), ("orphaned", _DMG_SNAP, (32, bytes(8)), False),
+        ("counted", _DMG_SNAP, (36, bytes([0, 0, 0, 8])), False), ("fewer", _DMG_SNAP, (36, bytes([0, 0, 0, 6])), False),
+        ("orphaned_marked", _DMG_SNAP, (32, bytes(8)), True), ("fewer_marked", _DMG_SNAP, (36, bytes([0, 0, 0, 6])), True),
+        ("orphaned_big", _DMG_BIG, (32, bytes(8)), False), ("counted_big", _DMG_BIG, (36, bytes([0, 0, 0, 8])), False)):
+    _dmg_main = patched(_dmg_base[MAIN], _dmg_change) if _dmg_change else _dmg_base[MAIN]
+    _dmg_over = {MAIN: _dmg_main} | ({"beads.db.fsqlite-migration-state": _DMG_MARK} if _dmg_marked else {})
+    _dmg_files = _dmg_bundle(_dmg_base, _DMG_FREED_OWN, **_dmg_over)
+    for _dmg_what, _dmg_words in (("status", ["sync", "--status", "--json"]), ("status_text", ["sync", "--status"]),
+                                  ("list", ["list", "--json", "--no-auto-import", "--no-auto-flush"]),
+                                  ("add_no_db", ["comments", "add", "a-1", "hi", "--no-db", "--json"])):
+        case(f"damaged_snapshot_{_dmg_kind}_{_dmg_what}", _dmg_files, ["@bundle", *_dmg_words])
+# The marker as its engine reads it: a version of 0, a field missing, or no JSON, where the pass runs as without one
+for _dmg_kind, _dmg_mark in (("zero", '{\n  "last_upgrade_version": 0,\n  "last_run_at": 1790000000,\n  "repairs_applied": []\n}'),
+                             ("partial", '{\n  "last_upgrade_version": 1,\n  "last_run_at": 1790000000\n}'),
+                             ("torn", '{\n  "last_upgrade_version": 1,\n')):
+    case(f"damaged_snapshot_orphaned_marker_{_dmg_kind}_status",
+         _dmg_bundle(_DMG_SNAP, _DMG_FREED_OWN, **{MAIN: patched(_DMG_SNAP[MAIN], (32, bytes(8))), "beads.db.fsqlite-migration-state": _dmg_mark}),
+         ["@bundle", "sync", "--status", "--json"])

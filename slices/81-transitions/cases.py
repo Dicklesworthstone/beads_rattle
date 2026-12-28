@@ -150,6 +150,30 @@ _s81("uni_to_upper", _S81_UNIPOL, ["update", "a-2", "--status", "R\u00cbVIEW", "
 _s81("emptymap_upd", _S81_EMPTYMAP, ["update", "a-1", "--status", "blocked", "--json"])
 _s81("dupkey_upd", "workflow:\n  strict: true\n  transitions:\n    open: [in_progress]\n    open: [blocked]\n",
      ["update", "a-1", "--status", "blocked", "--json"])
+# 12-26: a key twice in a map of br's (a BTreeMap, which keeps the later value), against one in a struct of br's (serde's
+# `duplicate field`); and keys that aren't text in a map, which br's serde reads as the text they are written in
+_S81_DUP = "workflow:\n  strict: true\n  transitions:\n    open: [in_progress]\n    open: [blocked]\n"
+_s81("dupkey_first", _S81_DUP, ["update", "a-1", "--status", "in_progress", "--json"])
+_s81("dupkey_three", _S81_DUP + "    open: [deferred]\n", ["update", "a-1", "--status", "deferred", "--json"])
+_s81("dupkey_three_mid", _S81_DUP + "    open: [deferred]\n", ["update", "a-1", "--status", "blocked", "--json"])
+_s81("dupkey_quoted", "workflow:\n  strict: true\n  transitions:\n    open: [in_progress]\n    \"open\": [blocked]\n",
+     ["update", "a-1", "--status", "blocked", "--json"])
+_s81("dupkey_other_between", "workflow:\n  strict: true\n  transitions:\n    open: [in_progress]\n    in_progress: [open]\n"
+     "    open: [blocked]\n", ["update", "a-1", "--status", "blocked", "--json"])
+_s81("dupkey_strict", "workflow:\n  strict: true\n  strict: true\n  transitions:\n    open: [in_progress]\n",
+     ["update", "a-1", "--status", "in_progress", "--json"])
+_s81("dupkey_workflow", "workflow:\n  strict: true\nworkflow:\n  strict: false\n", ["update", "a-1", "--status", "blocked", "--json"])
+_s81("dupkey_list", _S81_DUP, ["list", "--json"])
+for _n, _k in (("int", "1"), ("true", "true"), ("null", "~"), ("float", "1.5"), ("hex", "0x1")):
+    _s81("textkey_" + _n, "workflow:\n  strict: true\n  transitions:\n    open: [in_progress]\n    %s: [open]\n" % _k,
+         ["update", "a-1", "--status", "in_progress", "--json"])
+# where the key decides: alone, it makes the graph one that isn't empty, so that `open` has no move; and beside a key that br
+# doesn't know, of which br warns only where its second reading of the file into serde's own tree doesn't fail on a key twice
+_s81("textkey_only", "workflow:\n  strict: true\n  transitions:\n    1: [open]\n", ["update", "a-1", "--status", "in_progress", "--json"])
+_s81("dupkey_unknown", "workflow:\n  strict: true\n  bogus: 1\n" + _S81_DUP[len("workflow:\n  strict: true\n"):],
+     ["update", "a-1", "--status", "blocked", "--json"])
+_s81("textkey_unknown", "workflow:\n  strict: true\n  bogus: 1\n  transitions:\n    open: [in_progress]\n    1: [open]\n",
+     ["update", "a-1", "--status", "in_progress", "--json"])
 _s81("class_loose", _S81_CLASS.replace("strict: true", "strict: false"), ["update", "a-1", "--status", "blocked", "--json"])
 _s81("route_loose", _S81_ROUTE.replace("strict: true", "strict: false"), ["create", "New", "--json"])
 # class_transitions
@@ -243,3 +267,58 @@ _s81("stat_upd_upper_ok", _S81_STAT, ["update", "a-1", "--status", "IN_PROGRESS"
 _s81("stat_upd_space", _S81_STAT, ["update", "a-1", "--status", " in_progress", "--json"])
 _s81("stat_upd_space_after", _S81_STAT, ["update", "a-1", "--status", "in_progress ", "--json"])
 _s81("stat_upd_uni", "workflow:\n  strict: true\n  statuses: [open, R\u00cbVIEW]\n", ["update", "a-1", "--status", "r\u00ebview", "--json"])
+# 12-26 (S81): br reads policy.yaml as its struct, where a key it doesn't know is skipped, twice or not, and one of its own fields
+# twice is "duplicate field" with the place where the mapping begins (none at the start of the text)
+_s81("dupkey_unknown_top", "x: 1\nx: 2\nworkflow:\n  strict: true\n  transitions:\n    open: [in_progress]\n",
+     ["update", "a-1", "--status", "blocked", "--json"])
+_s81("dupkey_unknown_inner", "workflow:\n  strict: true\n  y: 1\n  y: 2\n  transitions:\n    open: [in_progress]\n",
+     ["update", "a-1", "--status", "blocked", "--json"])
+_s81("dupkey_top_after_comment", "# rules\nallow_bypass: true\nallow_bypass: false\n", ["update", "a-1", "--status", "blocked", "--json"])
+_s81("dupkey_top_after_start", "---\nworkflow:\n  strict: true\nworkflow:\n  strict: true\n", ["list", "--json"])
+_s81("dupkey_close_policy", "close_policy:\n  attribution:\n    tier: none\n  attribution:\n    tier: none\n", ["list", "--json"])
+_s81("dupkey_strict_after_bad", "workflow:\n  strict: maybe\n  strict: true\n", ["list", "--json"])
+_s81("dupkey_quoted_field", "workflow:\n  strict: true\n  'strict': true\n", ["list", "--json"])
+_s81("dupkey_then_doc", "workflow:\n  strict: true\n...\nworkflow:\n  strict: true\n", ["list", "--json"])
+# 12-26 (S81): a key twice that br's struct skips, at the top, in `close_policy`, and beside one it warns of where the file
+# has no key twice; a field twice whose second value is wrong (the duplicate comes before the value)
+_s81("dupkey_unknown_top_list", "x: 1\nx: 2\n", ["list", "--json"])
+_s81("dupkey_unknown_close", "close_policy:\n  zz: 1\n  zz: 2\n", ["list", "--json"])
+_s81("dupkey_unknown_warn", "x: 1\nx: 2\nworkflow:\n  zz: 3\n", ["list", "--json"])
+_s81("dupkey_unknown_warn_one", "x: 1\nworkflow:\n  zz: 3\n", ["list", "--json"])
+_s81("dupkey_strict_then_bad", "workflow:\n  strict: true\n  strict: maybe\n", ["list", "--json"])
+_s81("dupkey_close_good_then_dup", "close_policy:\n  attribution:\n    tier: off\n  attribution:\n    tier: capture\n", ["list", "--json"])
+# 12-26 (S100.8): `close_policy.attribution`, br's `Attribution`: a tier of `off` or `capture`, and `fields` a list of text; br
+# refuses to load another tier, and the port refuses the policy where br may
+_s81("attr_tier_capture", "close_policy:\n  attribution:\n    tier: capture\n", ["list", "--json"])
+_s81("attr_tier_off_fields", "close_policy:\n  attribution:\n    tier: off\n    fields: [agent_name, model]\n", ["list", "--json"])
+_s81("attr_tier_none", "close_policy:\n  attribution:\n    tier: none\n", ["list", "--json"])
+_s81("attr_tier_upper", "close_policy:\n  attribution:\n    tier: Capture\n", ["list", "--json"])
+_s81("attr_tier_require", "close_policy:\n  attribution:\n    tier: require\n", ["close", "a-1", "--json"])
+_s81("attr_tier_null", "close_policy:\n  attribution:\n    tier: ~\n", ["list", "--json"])
+_s81("attr_fields_null", "close_policy:\n  attribution:\n    fields: ~\n", ["list", "--json"])
+_s81("attr_fields_text", "close_policy:\n  attribution:\n    fields: agent_name\n", ["list", "--json"])
+_s81("attr_empty", "close_policy:\n  attribution:\n", ["list", "--json"])
+# 12-26 (S100.8, S100.4): br's words where its serde stops at `attribution.tier`, `attribution.fields` or `workflow.strict` written as
+# a plain word or `~` (the port names the fault there); a comment after it, a document's start; and forms the port still refuses
+_s81("attr_tier_comment", "close_policy:\n  attribution:\n    tier: none # not a tier\n", ["list", "--json"])
+_s81("attr_tier_doc_start", "---\nclose_policy:\n  attribution:\n    tier: none\n", ["list", "--json"])
+_s81("attr_tier_quoted", "close_policy:\n  attribution:\n    tier: \"none\"\n", ["list", "--json"])
+_s81("attr_tier_text", "close_policy:\n  attribution:\n    tier: none\n", ["list"])
+_s81("attr_fields_null_word", "close_policy:\n  attribution:\n    fields: null\n", ["list", "--json"])
+_s81("attr_after_workflow", "workflow:\n  strict: false\nclose_policy:\n  attribution:\n    tier: none\n", ["list", "--json"])
+_s81("strict_word", "workflow:\n  strict: maybe\n", ["list", "--json"])
+_s81("strict_yes", "workflow:\n  strict: yes\n", ["list", "--json"])
+_s81("strict_word_close", "workflow:\n  strict: maybe\n", ["close", "a-1", "--json"])
+_s81("attr_tier_null_word", "close_policy:\n  attribution:\n    tier: null\n", ["list", "--json"])
+_s81("attr_tier_single_quoted", "close_policy:\n  attribution:\n    tier: 'none'\n", ["list", "--json"])
+_s81("attr_tier_good_then_bad", "close_policy:\n  attribution:\n    tier: off\n    tier: none\n", ["list", "--json"])
+_s81("attr_fields_quoted", "close_policy:\n  attribution:\n    fields: \"agent_name\"\n", ["list", "--json"])
+_s81("strict_quoted", "workflow:\n  strict: \"maybe\"\n", ["list", "--json"])
+_s81("strict_quoted_true", "workflow:\n  strict: \"true\"\n", ["list", "--json"])
+_s81("strict_good_then_bad", "workflow:\n  strict: true\n  strict: maybe\n", ["list", "--json"])
+# a key serde skips, written twice before the fault: the text's walk keeps both (12-26)
+_s81("strict_after_unknown_twice", "bogus: 1\nbogus: 2\nworkflow:\n  strict: maybe\n", ["list", "--json"])
+_s81("strict_after_inner_unknown_twice", "workflow:\n  bogus: 1\n  bogus: 2\n  strict: maybe\n", ["list", "--json"])
+# a key twice inside `attribution`: br's field, and one that serde may skip (12-26)
+_s81("attr_fields_twice", "close_policy:\n  attribution:\n    fields: [agent_name]\n    fields: [harness]\n", ["list", "--json"])
+_s81("attr_unknown_twice", "close_policy:\n  attribution:\n    bogus: 1\n    bogus: 2\n    tier: capture\n", ["list", "--json"])

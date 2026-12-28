@@ -37,7 +37,8 @@ guards (DISC-025).
   ASCII, and its priority among those listed, where given), each once. A named gate needs a reported pass: `transition 'FROM' ->
   'TO' requires gate 'NAME' to pass for ID, but no provider has reported a pass. Record a result with ...`; `min_reviewers: N`
   above 0 needs N reviewers. Without `strict` no gate is checked. Gates come after the fields in the list. Where the database holds
-  results of gates for the issue, the port refuses the move (DISC-025): it doesn't weigh them against the issue's revision.
+  results of gates for the issue, the port refuses the move (DISC-025): it doesn't weigh them against the issue's revision. A key
+  written twice keeps its later rule, as `br`'s map does, though both are read; a key that is no move, such as `closed`, is no gate.
   Cases: viol_gate_*, viol_both_*
 - **S101.6** One requirement that fails is said alone: `Policy violation for ID: MESSAGE`. Several are `N workflow requirement(s)
   failed:` with a line `- MESSAGE` each. The JSON error has each one's gate, message and detail. Several issues are checked in order,
@@ -66,7 +67,11 @@ guards (DISC-025).
   starting with '!'`. A value that is no list is `invalid type: string "TEXT"` (`boolean `true``, `integer `5``, `unit value` for
   `~`, `map`) `, expected a sequence`. L and C are those of the node's first character, C counted in characters. The port says
   them for a block map under `workflow`, each value a list on one line, a block list, or a node on its line or the next; for a
-  map or list in flow form above the rule, and an empty value (which `br` takes as an empty list), it still refuses.
+  map or list in flow form above the rule, and an empty value (which `br` takes as an empty list), it still refuses. A key written
+  twice keeps its later list, where both lists are read: a fault in the first fails the load. A key that isn't text (`1`, `true`,
+  `~`, `1.5`) is the status written so; a fault under a key that is an integer is named with the key as written
+  (`workflow.required_fields.1[0]: unknown variant `signoff`, …`, `viol_field_int_key`, 12-27); in a map with another such key
+  the port says no words of a fault, and refuses there (12-26).
   Cases: viol_field_*, trans_req_bad_field
 - **S101.10** A gate spec is a gate's name, or a map. `br` reads only text as a name. So a plain number, a boolean, `~`, an empty
   item or a list fails its untagged spec, as `data did not match any variant of untagged enum Raw`; a quoted `"5"` is the name `5`.

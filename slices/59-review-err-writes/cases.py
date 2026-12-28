@@ -381,3 +381,21 @@ case("reverr_lbl_add_exceeds_64_json", _LBL_64, ["label", "add", "a-1", "l64", "
 case("reverr_lbl_rename_bad_old_human", ONE, ["label", "rename", "bad old", "ok"])
 case("reverr_lbl_rename_bad_new_json", ONE, ["label", "rename", "ok", "bad new", "--json"])
 case("reverr_lbl_rename_wisp_nodb_env_toon", _LBL_WISP, ["@TOON_DEFAULT_FORMAT=toon", "label", "rename", "old", "new", "--no-db"])
+
+# S79.9: br's startup imports a file that its database hasn't seen before `close` or `update` looks at its words, so an
+# import that fails says so first (merge_check seed 64, pair 130: the port named --suggest-next).
+_S59_DUP_CMT = stored("clean", jsonl(
+    issue("a-1", comments=[comment("a-1", id=1, author="bob", text="one", created_at=T),
+                           comment("a-1", id=1, author="bob", text="two", created_at=T)]),
+    issue("a-2"),
+))
+case("reverr_close_suggest_multi_vs_import_fault", _S59_DUP_CMT, ["@bundle", "close", "a-1", "a-2", "--suggest-next", "--json"])
+case("reverr_close_suggest_multi_vs_import_fault_text", _S59_DUP_CMT, ["@bundle", "close", "a-1", "a-2", "--suggest-next"])
+case("reverr_close_bypass_vs_import_fault", _S59_DUP_CMT, ["@bundle", "close", "a-1", "--bypass-policy", "--json"])
+case("reverr_close_suggest_multi_vs_import_fault_no_import", _S59_DUP_CMT,
+     ["@bundle", "close", "a-1", "a-2", "--suggest-next", "--no-auto-import", "--json"])
+case("reverr_close_suggest_multi_vs_import_fault_no_db", _S59_DUP_CMT, ["@bundle", "close", "a-1", "a-2", "--suggest-next", "--no-db", "--json"])
+case("reverr_update_closed_vs_import_fault", _S59_DUP_CMT, ["@bundle", "update", "a-1", "--status", "closed", "--json"])
+case("reverr_update_unchanged_multi_vs_import_fault", _S59_DUP_CMT, ["@bundle", "update", "a-1", "a-2", "--if-unchanged", T, "--json"])
+case("reverr_close_suggest_multi_vs_import_fine", stored("clean", jsonl(issue("a-1"), issue("a-2"))),
+     ["@bundle", "close", "a-1", "a-2", "--suggest-next", "--json"])

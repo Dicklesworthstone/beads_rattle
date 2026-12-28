@@ -26,6 +26,7 @@ use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::sync::Mutex;
 use std::thread;
 
 // ---- Where `br` fails to open its database, or to make it (S13.7)
@@ -343,6 +344,12 @@ pub fn opened(name: &str, no_db: bool, is_flush: bool) -> Opened {
     };
     let text = text.unwrap_or(Vec::new());
     let index = index.as_deref();
+    // br's private snapshot of a WAL without its index, which a --no-db write inspects and which its namespace refuses beside
+    // both of its files (S40.8, add_db_shm_gone_no_db); another write opens the engine, which makes the index again
+    // (sync_flush_state_settled_index_gone); the reads that may read the snapshot refuse before (`is_unindexed_shut`)
+    if no_db && index.is_none() && is_unindexed_shut(name) {
+        return Opened::Shut;
+    }
     let Some(read) = frames_for(index, &text, no_db, no_db, no_db) else {
         return Opened::Shut;
     };
@@ -463,6 +470,161 @@ pub fn is_unindexed(name: &str) -> bool {
         Err(_) => 0,
     };
     32 <= wal && fs::symlink_metadata(format!("{main}-shm").as_str()).is_err()
+}
+
+/// Whether a read-only open of `br` (`sync --status`, a read with `--no-auto-import --no-auto-flush`) can't read the database
+/// `name`, where `is_unindexed` holds: it reads a private snapshot of the WAL then (`missing_read_only_wal_index`), which the
+/// admission of its engine's namespace refuses (`unable to open database file`) where both namespace files are there. Without
+/// either one, as beside a tracker of an older `br`, it reads the snapshot (12-27: the clean kind's files without `-shm`,
+/// and without each file in turn; the trackers of `damaged_unindexed_*`).
+#[unconfined]
+#[partial]
+pub fn is_unindexed_shut(name: &str) -> bool {
+    let main = db_file(name);
+    if !is_unindexed(name) {
+        return false;
+    }
+    for end in ["-fsqlite-ns-gate", "-fsqlite-ns-use"] {
+        if fs::symlink_metadata(format!("{main}{end}").as_str()).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `{main}.fsqlite-migration-state` says that the engine's one-time pass is done (fsqlite 0.4.10, `read_migration_marker`):
+/// a JSON object with `last_upgrade_version`, at least 1, and `last_run_at`, each a number without a sign or a fraction, and
+/// `repairs_applied`, an array of texts, each key once. Other keys don't matter.
+#[unconfined]
+#[partial]
+fn is_marked(main: &str) -> bool {
+    let Ok(text) = fs::read(format!("{main}.fsqlite-migration-state").as_str()) else {
+        return false;
+    };
+    let Some(tokens) = beads_rattle::json::scan(&text) else {
+        return false;
+    };
+    if !beads_rattle::json::first_is(123, &tokens) {
+        return false;
+    }
+    let Some(parts) = beads_rattle::json::split(tokens) else {
+        return false;
+    };
+    let (mut version, mut run, mut repairs) = (None, false, false);
+    for part in parts.iter() {
+        let key = part.key.as_slice();
+        let value = part.value.as_slice();
+        if key == b"last_upgrade_version" {
+            let Some(number) = whole_number(value, u64::from(u32::MAX)) else {
+                return false;
+            };
+            if version.is_some() {
+                return false;
+            }
+            version = Some(number);
+        } else if key == b"last_run_at" {
+            if run || whole_number(value, u64::MAX).is_none() {
+                return false;
+            }
+            run = true;
+        } else if key == b"repairs_applied" {
+            if repairs || !is_texts(value) {
+                return false;
+            }
+            repairs = true;
+        }
+    }
+    run && repairs && version.is_some_and(|number| number >= 1)
+}
+
+/// The number that `value` is, if it is one without a sign, a fraction or an exponent, up to `most`.
+fn whole_number(value: &[beads_rattle::Token], most: u64) -> Option<u64> {
+    let [beads_rattle::Token::Number(digits)] = value else {
+        return None;
+    };
+    let mut out = 0u64;
+    for &digit in digits.iter() {
+        if digit < 48 || digit > 57 {
+            return None;
+        }
+        out = out.checked_mul(10)?.checked_add(u64::from(digit.wrapping_sub(48)))?;
+    }
+    if digits.is_empty() || out > most {
+        return None;
+    }
+    Some(out)
+}
+
+/// Whether `value` is an array of texts.
+fn is_texts(value: &[beads_rattle::Token]) -> bool {
+    let (Some(beads_rattle::Token::Mark(91)), Some(beads_rattle::Token::Mark(93))) = (value.first(), value.last()) else {
+        return false;
+    };
+    let inner = value.get(1..value.len().saturating_sub(1)).unwrap_or(&[]);
+    let mut i = 0usize;
+    for token in inner.iter() {
+        let is_right = if i % 2 == 0 {
+            matches!(token, beads_rattle::Token::Text(_))
+        } else {
+            matches!(token, beads_rattle::Token::Mark(44))
+        };
+        if !is_right {
+            return false;
+        }
+        i = i.wrapping_add(1);
+    }
+    inner.is_empty() || i % 2 == 1
+}
+
+/// What `br` meets where it reads a private snapshot of the database `name` (S40.8: a WAL of 32 bytes or more without `-shm`,
+/// where its engine's namespace admits it), from two checks of its (`storage/sqlite.rs`, the open of a private recovery copy):
+/// - its engine's one-time pass (`is_pass`), where the copy of `.fsqlite-migration-state` that the snapshot takes isn't done and
+///   `FRANKENSQLITE_SKIP_MIGRATION` isn't 1. Beside pages that nothing takes, or a count of free pages above the list's, it
+///   repairs the copy, and `br`'s witness of the copy refuses: `changed` names the file that differs, the WAL, or the database
+///   where the engine checkpointed the repair of pages that nothing takes (its adaptive target is 750 to 1,500 frames by its
+///   load: 1,000 here); its repair of the count it never checkpoints. Beside a count below the list's it changes nothing, and
+///   prints its line all the same.
+/// - its integrity check of the copy, which refuses all three.
+/// `None` where neither refuses (12-27: made databases of each kind, beside a marker and without; one real tracker).
+#[derive(Drop)]
+pub(crate) struct Repaired {
+    pub(crate) is_pass: bool,
+    pub(crate) changed: Option<&'static str>,
+}
+
+#[unconfined]
+#[partial]
+pub(crate) fn snapshot_damage(name: &str) -> Option<Repaired> {
+    if !is_unindexed(name) || is_unindexed_shut(name) {
+        return None;
+    }
+    let main = db_file(name);
+    let (Some(Some(bytes)), Some(Some(wal))) = (contents(main.as_str()), contents(format!("{main}-wal").as_str())) else {
+        return None;
+    };
+    let read = frames_for(None, &wal, false, true, true)?;
+    let found = accounted(&pages(&bytes, &wal, &read.frames)?)?;
+    if found.orphans == 0 && found.listed == found.counted {
+        return None;
+    }
+    let is_skipped = match env::var("FRANKENSQLITE_SKIP_MIGRATION") {
+        Ok(value) => value == "1",
+        Err(_) => false,
+    };
+    let is_pass = !is_skipped && !is_marked(main.as_str());
+    // Two repairs of the pass: the pages that nothing takes, whose commit checkpoints a long WAL, then the list of free pages,
+    // whose commit doesn't (fsqlite 0.4.10: `repair_orphaned_pages` writes in `with_pager_write_txn`, which runs
+    // `maybe_run_adaptive_autocheckpoint` after it, and `repair_freelist` commits in the pager alone; damaged_snapshot_counted_big_*)
+    let changed = if !is_pass {
+        None
+    } else if found.orphans > 0 {
+        Some(if read.frames.places.len() >= 1000 { "" } else { "-wal" })
+    } else if found.counted > found.listed {
+        Some("-wal")
+    } else {
+        None
+    };
+    Some(Repaired { is_pass, changed })
 }
 
 /// Whether a database that is gone has left what `br` doesn't put aside: changes in its WAL, or a journal.
@@ -809,6 +971,18 @@ fn frames_for(index: Option<&[u8]>, wal: &[u8], no_db: bool, read_only: bool, ca
         return None;
     }
     let Some(index) = index else {
+        // No index beside frames: a read-only open of `br` reads a private snapshot of them (`missing_read_only_wal_index`),
+        // and so does the inspection of a write with `--no-db`, where its caller hasn't refused for the namespace
+        // (`is_unindexed_shut`, conflict.rt)
+        if can_recover_private && HEADER < wal.len() {
+            return private_wal_frames(wal, size, big, sum);
+        }
+        // A WAL of its header alone has no frame to read, and that write inspects a private snapshot of it all the same: br
+        // answers there beside no namespace files, and `opened` refuses beside both (12-27: damaged_snapshot_whole_add_no_db and
+        // the settled kind's database and WAL alone, where the port refused)
+        if wal.len() == HEADER && no_db && can_recover_private {
+            return Some(ReadFrames { frames: Frames { places, count: 0, size }, ignored_wal: false, private_wal: true });
+        }
         return if wal.len() == HEADER && !no_db { Some(plain_frames(places, 0, size)) } else { None };
     };
     if can_recover_private && is_stale_index(index, wal, size, big) {
@@ -1207,7 +1381,7 @@ pub(crate) const COMMENT_DATE: usize = 4;
 /// number is taken gets the next one of the table's counter (`insert_comment_for_import`), and so does each new comment
 /// (`add_comment`). So `held` has all that `br` prints or writes of its rows, `said` each comment, with its number, in their
 /// order, and `counter` the greatest number that the table of comments ever gave (`sqlite_sequence`), or 0.
-#[derive(Drop)]
+#[derive(Clone, Drop)]
 pub struct State {
     /// That it holds what the file doesn't: a row of `dirty_issues`, or `needs_flush`. Then `br` imports no file.
     pub is_newer: bool,
@@ -1380,7 +1554,7 @@ pub(crate) fn date_written(text: &[u8]) -> Vec<u8> {
 /// What `br` stores of a tracker beside its comments, each a list in order: `issues` as `br` prints them (S5.5), without
 /// their labels, and without the path for a write, since the export leaves it out; `labels`, each behind its issue;
 /// `links`, as `push_link` puts them; and `closes`, only for a write: the fields of a policy that a closing passed by.
-#[derive(Drop)]
+#[derive(Clone, Drop)]
 struct Held {
     issues: Vec<Vec<u8>>,
     labels: Vec<Vec<u8>>,
@@ -1491,6 +1665,24 @@ pub(crate) fn date_shown(text: &[u8]) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+/// `issue_shown` of each row, in order. Beside a large database that takes a while, so up to `threads` share it, each from a
+/// thousand rows on.
+fn rows_shown(rows: &[Row], with_path: bool, threads: usize) -> Vec<Option<Vec<u8>>> {
+    if threads < 2 || rows.len() < 2000 {
+        let mut out: Vec<Option<Vec<u8>>> = Vec::new();
+        for Row { values, .. } in rows.iter() {
+            out.push(issue_shown(values, with_path));
+        }
+        return out;
+    }
+    let half = rows.len() / 2;
+    let (front, back) = (rows.get(..half).unwrap_or(&[]), rows.get(half..).unwrap_or(&[]));
+    let (mut out, mut others) =
+        thread::join(move || rows_shown(front, with_path, threads / 2), move || rows_shown(back, with_path, threads / 2));
+    out.append(&mut others);
+    out
 }
 
 /// A row of `issues` as `Held` has it. `None` for a value of a type that `br` doesn't write in its column. A row that is
@@ -1718,7 +1910,8 @@ fn pages(main: &[u8], wal: &[u8], frames: &Frames) -> Option<Pages> {
             *slot = data.saturating_add(1);
         }
     }
-    let mut image: Vec<u8> = Vec::new();
+    // Each page adds `size` bytes: room made once spares a large database half a dozen copies of what is there so far
+    let mut image: Vec<u8> = Vec::with_capacity(count.saturating_mul(size));
     let mut number = 1usize;
     while number <= count {
         let slot = match latest.get(number) {
@@ -1814,7 +2007,8 @@ fn record(data: &[u8]) -> Option<Vec<Value>> {
         return None;
     }
     let size = size as usize;
-    let mut kinds: Vec<u64> = Vec::new();
+    // Each serial type takes a byte at least, and each has a value: so both have their room before the first
+    let mut kinds: Vec<u64> = Vec::with_capacity(size.saturating_sub(at));
     while at < size {
         let (kind, next) = varint(data, at)?;
         kinds.push(kind);
@@ -1823,7 +2017,7 @@ fn record(data: &[u8]) -> Option<Vec<Value>> {
     if at != size {
         return None;
     }
-    let mut values: Vec<Value> = Vec::new();
+    let mut values: Vec<Value> = Vec::with_capacity(kinds.len());
     for &kind in kinds.iter() {
         let width: usize = match kind {
             0 | 8 | 9 => 0,
@@ -2043,11 +2237,15 @@ fn whole_schema(pages: &Pages, used: &mut Vec<bool>) -> Option<(Vec<Row>, Vec<us
 
 /// Walks a table B-tree, recording its exact `TableTree` structure for `fsqlite-btree-0.4.10` `table_seek`,
 /// and optionally tolerating out-of-order rowids or interior separators (`ordered = false`).
+/// The rows of a table, whether their numbers come in order, and with `keep` its tree. Without `keep` the tree has no node, and
+/// every read that may fail is still made: `table_tree_again` makes the tree where one is needed (bdr-ps9.4.1: to keep a copy of
+/// every row took a third of the reading of a large database, where only a damaged one needs it).
 fn whole_table_tree(
     pages: &Pages,
     root: usize,
     used: &mut Vec<bool>,
     allow_unordered: bool,
+    keep: bool,
 ) -> Option<(Vec<Row>, bool, crate::damaged_rest::TableTree)> {
     let mut out: Vec<Row> = Vec::new();
     let mut nodes: HashMap<usize, crate::damaged_rest::TableNode> = HashMap::new();
@@ -2101,11 +2299,15 @@ fn whole_table_tree(
                     let at = two(place, start.saturating_add(k.saturating_mul(2)))?;
                     let left_child = four(place, at)? as usize;
                     let (sep, _) = varint(place, at.saturating_add(4))?;
-                    int_cells.push((left_child, sep));
+                    if keep {
+                        int_cells.push((left_child, sep));
+                    }
                     k = k.wrapping_add(1);
                 }
                 let right_child = four(place, head.saturating_add(8))? as usize;
-                nodes.insert(number, crate::damaged_rest::TableNode::Interior { cells: int_cells, right_child });
+                if keep {
+                    nodes.insert(number, crate::damaged_rest::TableNode::Interior { cells: int_cells, right_child });
+                }
             }
         }
         let (mut i, end) = if kind == 0x0d { (0, cells) } else { (child.saturating_sub(1), child) };
@@ -2126,7 +2328,9 @@ fn whole_table_tree(
                 }
                 least = row_num.saturating_add(1);
                 let vals = record(&payload(pages, place, next, first as usize, false)?)?;
-                leaf_cells.push((row_num, vals.clone()));
+                if keep {
+                    leaf_cells.push((row_num, vals.clone()));
+                }
                 out.push(Row { number: row_num, values: vals });
             } else if root != 1 {
                 if first.saturating_add(1) < least {
@@ -2139,7 +2343,7 @@ fn whole_table_tree(
             }
             i = i.wrapping_add(1);
         }
-        if kind == 0x0d {
+        if kind == 0x0d && keep {
             nodes.insert(number, crate::damaged_rest::TableNode::Leaf { cells: leaf_cells });
         }
         if kind == 0x05 {
@@ -2153,6 +2357,18 @@ fn whole_table_tree(
         }
     }
     Some((out, ordered, crate::damaged_rest::TableTree { root, nodes }))
+}
+
+/// The tree of a table that `whole_table_tree` read without `keep`, read again. The walk is the same: of what it was given, only
+/// the marks of pages that other trees took can make it fail, and here there are none, so where the first one went through,
+/// this one does, with the same nodes.
+fn table_tree_again(pages: &Pages, root: usize, allow_unordered: bool) -> Option<crate::damaged_rest::TableTree> {
+    let mut used: Vec<bool> = Vec::new();
+    while used.len() <= pages.count {
+        used.push(false);
+    }
+    let (_, _, tree) = whole_table_tree(pages, root, &mut used, allow_unordered, true)?;
+    Some(tree)
 }
 
 /// Walks an index B-tree, recording its exact `IndexTree` structure for `index_seek_prefix`.
@@ -2270,11 +2486,7 @@ pub(crate) fn push_key(key: &mut Vec<u8>, value: Option<&Value>) -> bool {
         Some(Value::Null) | None => key.push(0),
         Some(Value::Number(number)) => {
             key.push(1);
-            let mut eight: Vec<u8> = Vec::new();
-            push_eight(&mut eight, *number);
-            while let Some(one) = eight.pop() {
-                key.push(one);
-            }
+            key.extend_from_slice(&number.to_be_bytes());
         }
         Some(Value::Text(text)) => {
             key.push(2);
@@ -2344,8 +2556,9 @@ fn is_index_of(entries: &[Row], rows: &[Row], columns: &[usize], takes: Takes) -
         return false;
     }
     let mut at = 0usize;
+    let mut key: Vec<u8> = Vec::new();
     for entry in entries.iter() {
-        let mut key: Vec<u8> = Vec::new();
+        key.clear();
         for value in entry.values.iter() {
             if !push_key(&mut key, Some(value)) {
                 return false;
@@ -2357,6 +2570,39 @@ fn is_index_of(entries: &[Row], rows: &[Row], columns: &[usize], takes: Takes) -
         at = at.wrapping_add(1);
     }
     true
+}
+
+/// An index of `INDEXES` that `state_of` read, with what decides whether it may be wrong.
+#[derive(Drop)]
+struct IndexRead {
+    required: bool,
+    track_add_import: bool,
+    track_dep: bool,
+    root: usize,
+    found: Option<Vec<Row>>,
+    tree: Option<crate::damaged_rest::IndexTree>,
+}
+
+/// `is_index_of` of each index of a batch that was read, where its table was too; false for the others. On threads: beside a
+/// large database each takes a while, and a `count` asks of all 55 (bdr-ps9.4.1).
+fn indexes_right(batch: &[(&str, &str, &[usize], Takes)], reads: &[Option<IndexRead>], tables: &[Table]) -> Vec<bool> {
+    if batch.len() < 2 || reads.len() < 2 {
+        let mut out: Vec<bool> = Vec::new();
+        for (&(_, table, columns, takes), read) in batch.iter().zip(reads.iter()) {
+            out.push(match (read, rows_of(table.as_bytes(), tables)) {
+                (Some(IndexRead { found: Some(entries), .. }), Some(rows)) => is_index_of(entries, rows, columns, takes),
+                _ => false,
+            });
+        }
+        return out;
+    }
+    let half = batch.len() / 2;
+    let (front, back) = (batch.get(..half).unwrap_or(&[]), batch.get(half..).unwrap_or(&[]));
+    let (read_front, read_back) = (reads.get(..half).unwrap_or(&[]), reads.get(half..).unwrap_or(&[]));
+    let (mut out, mut others) =
+        thread::join(move || indexes_right(front, read_front, tables), move || indexes_right(back, read_back, tables));
+    out.append(&mut others);
+    out
 }
 
 /// A table that was read whole.
@@ -2406,6 +2652,163 @@ fn free_list(pages: &Pages) -> Option<Vec<usize>> {
         next = four(trunk, 0)? as usize;
     }
     Some(out)
+}
+
+/// What the integrity check of `br`'s engine (fsqlite 0.4.10: `validate_page_ownership_in_txn`, `repair_orphaned_pages`,
+/// `normalize_freelist`) counts of a database's pages: those from 2 to the count of its header, but the lock-byte page, that no
+/// tree of its schema takes with its overflow pages and that aren't on the list of free pages (`orphans`; none beside
+/// auto-vacuum, whose pointer maps it doesn't count), the pages on that list, and how many its header says.
+#[derive(Drop)]
+struct Accounted {
+    orphans: usize,
+    listed: usize,
+    counted: usize,
+}
+
+/// Marks in `used` the pages of the tree at `root`, with the overflow pages of its cells. `None` where a page can't be read, is
+/// of no kind of a tree, or is taken twice: other checks of the port's refuse such a database.
+fn owned(pages: &Pages, root: usize, used: &mut Vec<bool>) -> Option<()> {
+    let mut stack: Vec<usize> = Vec::new();
+    stack.push(root);
+    while let Some(number) = stack.pop() {
+        let slot = used.get_mut(number)?;
+        if *slot {
+            return None;
+        }
+        *slot = true;
+        let place = page(pages, number)?;
+        let head: usize = if number == 1 { 100 } else { 0 };
+        let (is_leaf, is_index) = match byte(place, head) {
+            0x0d => (true, false),
+            0x05 => (false, false),
+            0x0a => (true, true),
+            0x02 => (false, true),
+            _ => return None,
+        };
+        let start = head.saturating_add(if is_leaf { 8 } else { 12 });
+        let cells = two(place, head.saturating_add(3))?;
+        if !is_leaf {
+            stack.push(four(place, head.saturating_add(8))? as usize);
+        }
+        let mut i = 0usize;
+        while i < cells {
+            let mut at = two(place, start.saturating_add(i.saturating_mul(2)))?;
+            i = i.wrapping_add(1);
+            if !is_leaf {
+                stack.push(four(place, at)? as usize);
+                at = at.saturating_add(4);
+                // A cell of a table's inner page has a number, and no payload.
+                if !is_index {
+                    continue;
+                }
+            }
+            let (total, next) = varint(place, at)?;
+            at = next;
+            if !is_index {
+                at = varint(place, at)?.1;
+            }
+            owned_overflow(pages, place, at, total as usize, is_index, used)?;
+        }
+    }
+    Some(())
+}
+
+/// Marks the overflow pages of a payload of `total` bytes at `at` in `place`, as `payload` reads them.
+fn owned_overflow(pages: &Pages, place: &[u8], at: usize, total: usize, is_index: bool, used: &mut Vec<bool>) -> Option<()> {
+    let usable = pages.usable;
+    let most = if is_index { less(less(usable, 12)?.saturating_mul(64) / 255, 23)? } else { less(usable, 35)? };
+    let room = less(usable, 4)?;
+    if total <= most || room == 0 {
+        return Some(());
+    }
+    let least = less(less(usable, 12)?.saturating_mul(32) / 255, 23)?;
+    let more = least.saturating_add(less(total, least)? % room);
+    let local = if more <= most { more } else { least };
+    let mut next = four(place, at.saturating_add(local))? as usize;
+    let mut left = less(total, local)?;
+    while left > 0 {
+        let slot = used.get_mut(next)?;
+        if *slot {
+            return None;
+        }
+        *slot = true;
+        left = left.saturating_sub(room);
+        next = four(page(pages, next)?, 0)? as usize;
+    }
+    Some(())
+}
+
+/// `Accounted` of `pages`, or `None` where its schema, a tree or the list of free pages can't be read.
+fn accounted(pages: &Pages) -> Option<Accounted> {
+    let first = page(pages, 1)?;
+    let mut scratch: Vec<bool> = Vec::new();
+    while scratch.len() <= pages.count {
+        scratch.push(false);
+    }
+    let mut used = scratch.clone();
+    let (schema, _) = whole_schema(pages, &mut scratch)?;
+    owned(pages, 1, &mut used)?;
+    for row in schema.iter() {
+        if let Some(Value::Number(root)) = row.values.get(3) {
+            if *root > 0 {
+                owned(pages, *root as usize, &mut used)?;
+            }
+        }
+    }
+    // The engine's list: from the first trunk on, as long as each is in the database and new; each page once, not page 1,
+    // nothing past the end, not the lock-byte page (`normalize_freelist`).
+    let reserved = (1usize << 30).checked_div(pages.size)?.wrapping_add(1);
+    let mut listed = 0usize;
+    let most = less(pages.usable / 4, 2)?;
+    let mut on_list: Vec<bool> = Vec::new();
+    while on_list.len() <= pages.count {
+        on_list.push(false);
+    }
+    let mut trunks: Vec<usize> = Vec::new();
+    let mut trunk = four(first, 32)? as usize;
+    while 2 <= trunk && trunk <= pages.count && !trunks.iter().any(|one| *one == trunk) {
+        trunks.push(trunk);
+        let place = page(pages, trunk)?;
+        let count = four(place, 4)? as usize;
+        if count > most {
+            return None;
+        }
+        let mut numbers: Vec<usize> = Vec::new();
+        numbers.push(trunk);
+        let mut i = 0usize;
+        while i < count {
+            numbers.push(four(place, i.saturating_mul(4).saturating_add(8))? as usize);
+            i = i.wrapping_add(1);
+        }
+        for &number in numbers.iter() {
+            if number < 2 || number > pages.count || number == reserved || on_list.get(number).copied().unwrap_or(true) {
+                continue;
+            }
+            // A page of a tree that is on the list too: damage of another kind
+            if used.get(number).copied().unwrap_or(true) {
+                return None;
+            }
+            if let (Some(free), Some(taken)) = (on_list.get_mut(number), used.get_mut(number)) {
+                *free = true;
+                *taken = true;
+            }
+            listed = listed.wrapping_add(1);
+        }
+        trunk = four(place, 0)? as usize;
+    }
+    let count = four(first, 28)? as usize;
+    let total = if four(first, 24) == four(first, 92) && count > 0 { count.min(pages.count) } else { pages.count };
+    let mut orphans = 0usize;
+    if four(first, 52)? == 0 {
+        let mut number = 2usize;
+        while number <= total {
+            if number != reserved && !used.get(number).copied().unwrap_or(true) {
+                orphans = orphans.wrapping_add(1);
+            }
+            number = number.wrapping_add(1);
+        }
+    }
+    Some(Accounted { orphans, listed, counted: four(first, 36)? as usize })
 }
 
 /// Keeps the value of a key of `metadata`. False if the key came before, or its value isn't a text.
@@ -2629,7 +3032,7 @@ fn guest_of(pages: &Pages, values: &[Value], used: &mut Vec<bool>) -> Guest {
     let rows = if is_index {
         whole(pages, root, true, used)
     } else {
-        whole_table_tree(pages, root, used, true).map(|(rows, _, _)| rows)
+        whole_table_tree(pages, root, used, true, false).map(|(rows, _, _)| rows)
     };
     guest.is_lost = rows.is_none();
     guest.tree = rows.map(|rows| (is_index, rows));
@@ -3001,6 +3404,11 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
     let read_only = !is_write_use(how);
     let can_recover_private = is_without(how) || how == Use::Status || (is_fixed && read_only && how != Use::Schema);
     let frames = frames_for(index, wal, no_db, read_only, can_recover_private)?;
+    // a private snapshot of an older schema, beside no index, `br` doesn't read, and its engine refuses the live database (S40.8,
+    // damaged_unindexed_old_aged_*): as before, where nothing reads it
+    if frames.private_wal && index.is_none() && four(main, 60).is_some_and(|v| v < SCHEMA) {
+        return None;
+    }
     if !frames.private_wal
         && !frames.ignored_wal
         && !is_without(how)
@@ -3010,6 +3418,15 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
         return None;
     }
     let pages = pages(main, wal, &frames.frames)?;
+    // The checks of br's private snapshot refuse pages that nothing takes, and a count of free pages other than the list's: it
+    // refuses as `snapshot_damage` says (doctordb's and conflict's reports)
+    if index.is_none() && can_recover_private && HEADER <= wal.len() {
+        if let Some(found) = accounted(&pages) {
+            if found.orphans > 0 || found.listed != found.counted {
+                return None;
+            }
+        }
+    }
     let first = page(&pages, 1)?;
     if page_size(first)? != pages.size {
         return None;
@@ -3043,12 +3460,13 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
     let check_all = frames.private_wal || how == Use::Read || how == Use::Write;
     let mut tables: Vec<Table> = Vec::new();
     let (schema, schema_pages) = whole_schema(&pages, &mut used)?;
-    let mut issues_tree: Option<crate::damaged_rest::TableTree> = None;
+    // The roots of the tables whose trees a damaged database needs, with how they were read (`table_tree_again`)
+    let mut issues_tree: Option<(usize, bool)> = None;
     let mut issues_ordered = true;
-    let mut deps_tree: Option<crate::damaged_rest::TableTree> = None;
+    let mut deps_tree: Option<(usize, bool)> = None;
     let mut deps_ordered = true;
-    let mut labels_tree: Option<crate::damaged_rest::TableTree> = None;
-    let mut meta_tree: Option<crate::damaged_rest::TableTree> = None;
+    let mut labels_tree: Option<usize> = None;
+    let mut meta_tree: Option<usize> = None;
     let mut labels_aliases_schema = false;
     let (mut is_odd, mut is_healed) = (false, false);
     for row in schema.iter() {
@@ -3131,8 +3549,8 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
         let mut probe = used.clone();
         if name == b"issues" || name == b"dependencies" {
             let allow_unordered = !frames.private_wal && !matches!(how, Use::SyncImport);
-            match whole_table_tree(&pages, root, &mut probe, allow_unordered) {
-                Some((rows, ordered, tree)) => {
+            match whole_table_tree(&pages, root, &mut probe, allow_unordered, false) {
+                Some((rows, ordered, _)) => {
                     used = probe;
                     if !ordered && layout.is_some() {
                         return None;
@@ -3140,10 +3558,10 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
                     let rows = with_columns(&layout, rows)?;
                     if name == b"issues" {
                         issues_ordered = ordered;
-                        issues_tree = Some(tree);
+                        issues_tree = Some((root, allow_unordered));
                     } else {
                         deps_ordered = ordered;
-                        deps_tree = Some(tree);
+                        deps_tree = Some((root, allow_unordered));
                     }
                     tables.push(Table { name: name.to_vec(), rows });
                 }
@@ -3154,16 +3572,16 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
                 }
             }
         } else if name == b"labels" || name == b"metadata" {
-            match whole_table_tree(&pages, root, &mut probe, false) {
-                Some((rows, _, tree)) => {
+            match whole_table_tree(&pages, root, &mut probe, false, false) {
+                Some((rows, _, _)) => {
                     used = probe;
                     let rows = with_columns(&layout, rows)?;
                     // The ways around a damaged index read the tree with `br`'s own places
                     if layout.is_none() {
                         if name == b"labels" {
-                            labels_tree = Some(tree);
+                            labels_tree = Some(root);
                         } else {
-                            meta_tree = Some(tree);
+                            meta_tree = Some(root);
                         }
                     }
                     tables.push(Table { name: name.to_vec(), rows });
@@ -3293,38 +3711,62 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
     let mut deps_idx_issue_entries: Option<Vec<Row>> = None;
     let mut has_bad_add_import_idx = false;
     let mut has_bad_dep_idx = false;
-    for &(name, table, columns, takes) in INDEXES.iter() {
-        let required = check_all || needs_index(how, name, table);
-        let track_add_import = how == Use::Add && (name == "sqlite_autoindex_issues_1" || name == "idx_issues_status");
-        let track_dep =
-            (how == Use::Add || how == Use::Import) && (name == "sqlite_autoindex_dependencies_1" || name == "idx_dependencies_issue");
-        let track_dirty = name == "sqlite_autoindex_dirty_issues_1"
-            && !is_write_use(how)
-            && !matches!(how, Use::Schema | Use::Without | Use::FlushWithout | Use::FlushMeta);
-        let track_issues_seek = !issues_ordered && name == "sqlite_autoindex_issues_1";
-        let track_deps_seek = !deps_ordered && is_write_use(how) && name == "idx_dependencies_issue";
-        let track_alias_lbl = labels_aliases_schema && name == "sqlite_autoindex_labels_1";
-        if !required && !track_add_import && !track_dep && !track_dirty && !track_issues_seek && !track_deps_seek && !track_alias_lbl
-            || missing.contains(&name)
-        {
-            continue;
-        }
-        let root = root_of(name.as_bytes(), &names, &roots)?;
-        let mut probe = used.clone();
-        let (found, idx_tree_opt) = if name == "idx_metadata_key" || name == "sqlite_autoindex_labels_1" {
-            match whole_index_tree(&pages, root, &mut probe) {
-                Some((entries, tree)) => (Some(entries), Some(tree)),
-                None => (None, None),
+    // Each index is read in order, since each takes pages that the next may not. Whether its entries are its table's, which
+    // takes most of the time beside a large database, is asked of 8 at once (`indexes_right`), and then each goes on in order.
+    // Where one of them ends the reading with `None`, the reads after it were for nothing: they change only `used`.
+    let mut batch: Vec<(Option<IndexRead>, bool)> = Vec::new();
+    for (k, &(name, table, columns, takes)) in INDEXES.iter().enumerate() {
+        if k % 8 == 0 {
+            let part = INDEXES.get(k..k.saturating_add(8).min(INDEXES.len())).unwrap_or(&[]);
+            let mut reads: Vec<Option<IndexRead>> = Vec::new();
+            for &(name, table, _, _) in part.iter() {
+                let required = check_all || needs_index(how, name, table);
+                let track_add_import = how == Use::Add && (name == "sqlite_autoindex_issues_1" || name == "idx_issues_status");
+                let track_dep = (how == Use::Add || how == Use::Import)
+                    && (name == "sqlite_autoindex_dependencies_1" || name == "idx_dependencies_issue");
+                let track_dirty = name == "sqlite_autoindex_dirty_issues_1"
+                    && !is_write_use(how)
+                    && !matches!(how, Use::Schema | Use::Without | Use::FlushWithout | Use::FlushMeta);
+                let track_issues_seek = !issues_ordered && name == "sqlite_autoindex_issues_1";
+                let track_deps_seek = !deps_ordered && is_write_use(how) && name == "idx_dependencies_issue";
+                let track_alias_lbl = labels_aliases_schema && name == "sqlite_autoindex_labels_1";
+                if !required && !track_add_import && !track_dep && !track_dirty && !track_issues_seek && !track_deps_seek && !track_alias_lbl
+                    || missing.contains(&name)
+                {
+                    reads.push(None);
+                    continue;
+                }
+                let root = root_of(name.as_bytes(), &names, &roots)?;
+                let mut probe = used.clone();
+                let (found, tree) = if name == "idx_metadata_key" || name == "sqlite_autoindex_labels_1" {
+                    match whole_index_tree(&pages, root, &mut probe) {
+                        Some((entries, tree)) => (Some(entries), Some(tree)),
+                        None => (None, None),
+                    }
+                } else {
+                    (whole(&pages, root, true, &mut probe), None)
+                };
+                if found.is_some() {
+                    used = probe;
+                }
+                reads.push(Some(IndexRead { required, track_add_import, track_dep, root, found, tree }));
             }
-        } else {
-            (whole(&pages, root, true, &mut probe), None)
-        };
-        if found.is_some() {
-            used = probe;
+            let rights = indexes_right(part, &reads, &tables);
+            for pair in reads.into_iter().zip(rights.into_iter()) {
+                batch.push(pair);
+            }
+            batch.reverse();
         }
+        // One for each index of the batch: none is left over
+        let Some((read, right)) = batch.pop() else {
+            return None;
+        };
+        let Some(IndexRead { required, track_add_import, track_dep, root, found, tree: idx_tree_opt }) = read else {
+            continue;
+        };
         let table_rows = rows_of(table.as_bytes(), &tables);
         let (mut is_right, is_late) = match (&found, table_rows) {
-            (Some(entries), Some(rows)) => (is_index_of(entries, rows, columns, takes), true),
+            (Some(_), Some(_)) => (right, true),
             (Some(_), None) => (true, true),
             (None, _) => (false, is_one_of(Some(name.as_bytes()), &LATE)),
         };
@@ -3421,8 +3863,9 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
             }
         }
     }
-    if let (Some(idx_tree), Some(tbl_tree)) = (&meta_idx_override, &meta_tree) {
-        let rows = crate::damaged_rest::metadata_rows_via_index(idx_tree, tbl_tree)?;
+    if let (Some(idx_tree), Some(root)) = (&meta_idx_override, meta_tree) {
+        let tbl_tree = table_tree_again(&pages, root, false)?;
+        let rows = crate::damaged_rest::metadata_rows_via_index(idx_tree, &tbl_tree)?;
         replace_table(&mut tables, b"metadata", rows);
     }
     // metadata: key, value. `br` asks for the value of a key, and two rows of one key would leave it to the order.
@@ -3497,12 +3940,14 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
     let mut all_issue_ids: Vec<Vec<u8>> = Vec::new();
     let mut issues_seek: Option<crate::damaged_rest::IssuesSeek> = None;
     if let Some(issue_rows) = rows_of(b"issues", &tables) {
-        for Row { values, .. } in issue_rows.iter() {
-            held.issues.push(issue_shown(values, !is_write_use(how))?);
+        // Each row is shown by itself, on threads (`rows_shown`); then in order, so that the first that fails is the first
+        for (Row { values, .. }, shown) in issue_rows.iter().zip(rows_shown(issue_rows, !is_write_use(how), 32).into_iter()) {
+            held.issues.push(shown?);
             all_issue_ids.push(text_of(values, ISSUE_ID)?.to_vec());
         }
         if !issues_ordered {
-            let tree = issues_tree?;
+            let (root, allow_unordered) = issues_tree?;
+            let tree = table_tree_again(&pages, root, allow_unordered)?;
             let mut id_to_rowid: HashMap<Vec<u8>, u64> = HashMap::new();
             if let Some(entries) = &issues_idx_entries {
                 for Row { values, .. } in entries.iter() {
@@ -3576,7 +4021,7 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
                 labels_override = Some(ov);
             }
             Use::Ready | Use::Search | Use::SearchText | Use::ListFiltered | Use::ListTextLabel => {
-                let ov = crate::damaged_rest::labels_via_index_scan(&entries, labels_tree.as_ref()?)?;
+                let ov = crate::damaged_rest::labels_via_index_scan(&entries, &table_tree_again(&pages, labels_tree?, false)?)?;
                 let synth = crate::damaged_rest::dedup_label_rows(&ov);
                 for Row { values, .. } in synth.iter() {
                     held.labels.push(pair_of(text_of(values, 0)?, text_of(values, 1)?));
@@ -3586,7 +4031,11 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
                 labels_override = Some(ov);
             }
             Use::Show => {
-                let ov = crate::damaged_rest::labels_for_show(labels_idx_tree.as_ref()?, labels_tree.as_ref()?, &all_issue_ids)?;
+                let ov = crate::damaged_rest::labels_for_show(
+                    labels_idx_tree.as_ref()?,
+                    &table_tree_again(&pages, labels_tree?, false)?,
+                    &all_issue_ids,
+                )?;
                 let synth = crate::damaged_rest::dedup_label_rows(&ov);
                 for Row { values, .. } in synth.iter() {
                     held.labels.push(pair_of(text_of(values, 0)?, text_of(values, 1)?));
@@ -3596,7 +4045,7 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
                 labels_override = Some(ov);
             }
             Use::Add | Use::Write => {
-                let synth = crate::damaged_rest::labels_for_export(&entries, labels_tree.as_ref()?)?;
+                let synth = crate::damaged_rest::labels_for_export(&entries, &table_tree_again(&pages, labels_tree?, false)?)?;
                 for Row { values, .. } in synth.iter() {
                     held.labels.push(pair_of(text_of(values, 0)?, text_of(values, 1)?));
                 }
@@ -3618,7 +4067,9 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
     }
     // dependencies, in the order of their rows (on writes with out-of-order rowids, filter via `idx_dependencies_issue` seek).
     if !deps_ordered && is_write_use(how) {
-        let seek_rows = crate::damaged_rest::deps_via_index_seek(deps_idx_issue_entries.as_deref()?, deps_tree.as_ref()?)?;
+        let entries = deps_idx_issue_entries.as_deref()?;
+        let (root, allow_unordered) = deps_tree?;
+        let seek_rows = crate::damaged_rest::deps_via_index_seek(entries, &table_tree_again(&pages, root, allow_unordered)?)?;
         replace_table(&mut tables, b"dependencies", seek_rows);
     }
     let mut has_links = false;
@@ -3987,7 +4438,7 @@ fn told_with(file: &[u8], how: Use, keep_wisps: bool, allow_early_close: bool) -
         before = before.saturating_add(issue.numbers.len());
     }
     let mut at = 0usize;
-    for mut one in lines_told(&places, &given, how, keep_wisps, 8) {
+    for mut one in lines_told(&places, &given, how, keep_wisps, 32) {
         let Some(issue) = all.get(at) else {
             return None;
         };
@@ -4390,8 +4841,56 @@ pub fn facts(name: &str, how: Use) -> Option<State> {
 #[unconfined]
 #[partial]
 pub fn facts_fixed(name: &str, how: Use, is_fixed: bool) -> Option<State> {
-    let family = family_now(name)?;
-    state_of(&family.main, &family.wal, family.index.as_deref(), how, is_fixed)
+    let (state, _) = facts_lent(name, how, is_fixed)?;
+    Some(state)
+}
+
+/// Like `facts_fixed`, with the number of the facts that the state was made of: a caller that leaves the state as it is may
+/// give it back with that number (`give_back`), for the next to ask of the same bytes.
+#[unconfined]
+#[partial]
+pub fn facts_lent(name: &str, how: Use, is_fixed: bool) -> Option<(State, u64)> {
+    let Family { main, wal, index } = family_now(name)?;
+    let mut serial = 0u64;
+    if let Some(known) = host::taken(&LAST_FACTS).as_mut() {
+        if known.how == how && known.is_fixed == is_fixed && known.main == main && known.wal == wal && known.index == index {
+            if let Some(state) = known.state.take() {
+                return Some((state, known.serial));
+            }
+        }
+        serial = known.serial.wrapping_add(1);
+    }
+    let state = state_of(&main, &wal, index.as_deref(), how, is_fixed)?;
+    *host::taken(&LAST_FACTS) = Some(Facts { main, wal, index, how, is_fixed, serial, state: None });
+    Some((state, serial))
+}
+
+/// Keeps a state that `facts_lent` gave for the next to ask of the same facts, where they are still the last ones. Only for a
+/// state that its caller didn't change.
+pub fn give_back(state: State, serial: u64) {
+    if let Some(known) = host::taken(&LAST_FACTS).as_mut() {
+        if known.serial == serial && known.state.is_none() {
+            known.state = Some(state);
+        }
+    }
+}
+
+/// The bytes that `state_of` was given last in this process, and the state that it made of them where a caller gave that back.
+/// It reads nothing else (it isn't `#[unconfined]`, and reaches no `static`), so where the same bytes come again for the same
+/// use, its answer is the same. `show --json` asks `dbmade::try_read_from_db`, which declines, and gives the state back, then
+/// `dbpath::source_named_for`, each time a tenth of the command (12-27, bdr-ps9.4.1). To keep a copy of each state instead
+/// took a fifth of a `comments` that asks once.
+static LAST_FACTS: Mutex<Option<Facts>> = Mutex::new(None);
+
+#[derive(Drop)]
+struct Facts {
+    main: Vec<u8>,
+    wal: Vec<u8>,
+    index: Option<Vec<u8>>,
+    how: Use,
+    is_fixed: bool,
+    serial: u64,
+    state: Option<State>,
 }
 
 /// A database as it is on the disk at one moment: its file, its WAL and the index of that.
@@ -4584,7 +5083,12 @@ pub(crate) fn merged(main: &Path) -> Option<Vec<u8>> {
 
 /// Notes whether the file is the one of the last import or export. To hash a large file takes a while, so it is done once.
 pub fn compare(state: &mut State, file: &[u8]) {
-    state.is_unseen = state.hash != Some(file_hash(file));
+    compare_hashed(state, file_hash(file));
+}
+
+/// `compare`, with the file's hash made already (`file_hash`).
+pub fn compare_hashed(state: &mut State, hash: Vec<u8>) {
+    state.is_unseen = state.hash != Some(hash);
 }
 
 /// Whether `br`'s database may hold what the file doesn't. Then a read answers from the rows (`merge::source`), and a write is
