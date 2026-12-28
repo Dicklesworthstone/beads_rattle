@@ -5,6 +5,19 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### A status like `done` that `br` wrote itself (2026-12-28)
+
+Proved at d94a9b7 (`bazel build` exit 0), where conform fails the same 17 cases as before it, and tested on 322f74f with `rustc`,
+where it makes 25 cases pass and fails none. Rattle doesn't build 322f74f itself (5 goals of `panels.rt`), so nothing is proved there.
+
+- Beside `br`'s database, where it doesn't import the file, a status such as `done`, `resolved` or `finished` that `br` wrote itself
+  stays what it is, as in `br`: `update` keeps it, `reopen` passes over the issue as already done, `close` closes it, and `count`
+  counts it under its own word. The port wrote `closed` in `update`, and reopened the issue.
+- `ready` and `blocked` refuse where `br` with its database would answer otherwise than the `br --no-db` of the goldens: where an
+  issue waits for such an issue, where one waits itself (`blocked`), and beside a table of who waits that `br` doesn't believe
+  (DISC-022, 4 cases).
+- Three databases more that `br` made, and 47 cases.
+
 ### What a terminal shows: its own width, `br`'s wrapping, and Markdown (2026-12-28)
 
 Tested on macOS, where conform fails the same 58 cases as before it, all explained in `docs/STATE.md`. **Not built by Rattle yet**,

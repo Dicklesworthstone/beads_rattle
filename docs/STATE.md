@@ -1,5 +1,41 @@
 # State of the port of beads_rattle
 
+12-28 16:4x. **bdr-ps9.2.8: a status like `done` that `br` wrote itself, beside its database** (S39.11). Where `br` doesn't import
+the file, it answers from its row and keeps the word: `done` doesn't end an issue, and it holds others up. The port read it as
+`closed`, and 4 of its writes stored `closed` (24341a7's note below said 8 refusals; d94a9b7 corrected it). Now the core's
+`status_in` reads a row's status as `br` reads its own (`row_status_of`: small letters, `inprogress` as `in_progress`, no other word
+changed), and a write's plan marks such lines as rows (`store::merge::as_worded_rows`). `ready` and `blocked` are `br`'s with
+`--no-db` in the goldens (`WITHOUT_DATABASE` of `legacy/oracle.py`), whose import reads the word as `closed`. `br` with its database
+answers otherwise where an issue waits for such an issue, where such an issue waits itself (`blocked`), and beside a table of who
+waits that it doesn't believe: measured with a copy of the oracle without that rule. There the port refuses: 4 cases, agreed under
+DISC-022 in `differences-base.tsv`, as `db_ready_link` is (not in `legacy/without_database.tsv`, which is for 11 other cases).
+
+Three databases more that `br` made (`legacy/databases/make.py`: `worded_alone`, `worded_waiting`, `worded_stale`; the old kinds
+unchanged, byte for byte) and 47 new cases: 29 `dbread_worded_*` (each of the five words now with `list`, `show`, `count`, `update`,
+`close` and `reopen`), and 18 that the generators of other slices make of every database (`add_db_worded_*_missing`,
+`sync_*_db_worded_*`). Nine planted bugs in `shell-bugs.toml`, each built by `rustc` and run on the `dbread_worded_*` cases, all
+caught, each by the case that it names. They found three parts of the first try that nothing needed (a second marking of what the
+core wrote, the removal of that mark from the file's lines, and a forced plan, which such a write takes already). Those are gone.
+
+Proved at d94a9b7, and tested on 322f74f, which Rattle doesn't build (5 goals of `panels.rt`, in code that this change doesn't
+reach: `panels.rt` doesn't use `issues`). `rustc` below is the code without its contracts, as `as_rust.py` writes it: a trial.
+
+```
+join-142, d94a9b7 with this change:      check-spec 17,710 admitted; bazel build //... exit 0
+  its program, 26,644 cases (join-143):  conform 26,616 pass, 11 refused as agreed, 17 fail; errors 3 answered otherwise; warnings 18,554, all the same
+join-144, 322f74f with this change:      check-spec 17,725 admitted; bazel build fails in 5 goals of panels.rt (322f74f's own)
+rustc, 322f74f with this change:         26,721 cases: conform 26,693 / 11 / 17; errors 0 answered otherwise; warnings 18,630, all the same
+rustc, 322f74f alone, the same cases:    conform 26,668 / 11 / 42; errors 0 answered otherwise; warnings 2 answered otherwise
+```
+
+The 17 are main's: 6 `cfg_path` cases (a settings file outside the tree, on the host that captured them) and the 11 of
+`legacy/without_database.tsv`, which the other session's uncommitted gate answers. The 3 errors at d94a9b7 are answered in 322f74f.
+The 25 more of 322f74f alone are all `dbread_worded_*`, and nothing fails with this change that passes without it. `cases.tsv`,
+`goldens.json` and `Vectors.antt` are join-144's. Its capture asked 2 old cases again, `linted_vcs_runtime_conflict_jsonl` and
+`revdoc_vcs_rt_conflict_jsonl`: `golden-capture.sh` keeps the checksum of an argument that names a file in the port's folder, and
+their `.beads/issues.jsonl` is this tracker's own, which 322f74f changed. Their exit, stdout and stderr are the same; only that
+checksum is new. `ubs` on `make.py` and `cases.py`: 1 critical and 1 warning, both on lines that this change doesn't touch.
+
 12-28 16:xx. **Slice 88-markdown, and what a terminal shows** (the commits after f4db143). Tested on macOS, **not built by
 Rattle or checked by `antt` yet**: the Linux host is reserved for another project's release. New or changed since join-136:
 

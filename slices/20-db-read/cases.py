@@ -109,3 +109,21 @@ case("dbread_worded_resolved_update", stored("worded_resolved", None), ["@bundle
 case("dbread_worded_complete_close", stored("worded_complete", None), ["@bundle", "close", "a-2", "--json"])
 case("dbread_worded_completed_reopen", stored("worded_completed", None), ["@bundle", "reopen", "a-1", "--json"])
 case("dbread_worded_finished_blocked", stored("worded_finished", None), ["@bundle", "blocked", "--json"])
+# The other four words, each for every command but `ready`, whose rule doesn't depend on the word (the cases above and below)
+for word in ("complete", "completed", "finished", "resolved"):
+    for name, words in (("list", ["list", "--json"]), ("show", ["show", "a-1", "--json"]), ("count", ["count", "--by-status", "--json"]),
+                        ("update", ["update", "a-1", "--title", "B", "--json"]), ("close", ["close", "a-1", "--json"]),
+                        ("reopen", ["reopen", "a-1", "--json"])):
+        if f"dbread_worded_{word}_{name}" not in ("dbread_worded_resolved_update", "dbread_worded_completed_reopen", "dbread_worded_complete_close"):
+            case(f"dbread_worded_{word}_{name}", stored(f"worded_{word}", None), ["@bundle", *words])
+# A done a-1 that nobody waits for: a write still keeps its word, and `ready` and `blocked` answer, as `br` does with and without --no-db
+case("dbread_worded_alone_update", stored("worded_alone", None), ["@bundle", "update", "a-1", "--title", "B", "--json"])
+case("dbread_worded_alone_close", stored("worded_alone", None), ["@bundle", "close", "a-1", "--json"])
+case("dbread_worded_alone_reopen", stored("worded_alone", None), ["@bundle", "reopen", "a-1", "--json"])
+case("dbread_worded_alone_ready", stored("worded_alone", None), ["@bundle", "ready", "--json"])
+case("dbread_worded_alone_blocked", stored("worded_alone", None), ["@bundle", "blocked", "--json"])
+# A done a-1 that waits for a-2: `br` with its database still finds it blocked, and with --no-db it is closed
+case("dbread_worded_waiting_ready", stored("worded_waiting", None), ["@bundle", "ready", "--json"])
+case("dbread_worded_waiting_blocked", stored("worded_waiting", None), ["@bundle", "blocked", "--json"])
+# worded_done with a stale table of who waits, which `br` works out anew from its rows, where done still holds a-2 up
+case("dbread_worded_stale_ready", stored("worded_stale", None), ["@bundle", "ready", "--json"])

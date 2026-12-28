@@ -600,8 +600,9 @@ spec in AnTT has none of them, and only the goldens test them.
       db_*_lived_later_fractions, db_*_lived_older_moved, db_*_lived_counted, db_*_lived_far_over, db_*_lived_sequence_low_new*
     - **S13.3.10.4** What the port refuses, and `br` doesn't. A line that meets a row of another id: by its `external_ref`, or, if it has
       no row, by its `content_hash`, the SHA-256 of 32 of the issue's values, each behind its length. Rows that `br` would print otherwise
-      than the port reads a file that says the same, as with a value of DISC-007 or DISC-014, a wisp (S2.14), or a status like
-      `done` that `br` wrote itself, which its import makes `closed` (S39.11, also for a write). A table of
+      than the port reads a file that says the same, as with a value of DISC-007 or DISC-014, or a wisp (S2.14). (A status like
+      `done` that `br` wrote itself, which its import makes `closed`, is answered since 12-28, but by `ready` and `blocked` where
+      who waits names it: S39.11.) A table of
       S13.3.5 that says otherwise than S4, where it counts. And everything beside a merge that has begun, or a changed schema that `br`
       hasn't checked. Cases: db_*_passing_*, db_*_elsewhere_gone, db_*_lived_displaced, db_*_lived_ref_*, db_*_lived_same_content*,
       db_show_hashed_*, db_*_lived_external, db_*_lived_far_most, db_*_lived_passing_*

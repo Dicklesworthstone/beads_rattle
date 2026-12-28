@@ -129,6 +129,9 @@ And one that has imported issues of every kind and got comments of its own, besi
 And some whose row of a-1 has a word that `br`'s import makes `closed`, which `br` keeps where it writes it itself:
     worded_WORD   `br list` on a-1 and an a-2 that it blocks, then `br update a-1 --status WORD`, for done, complete,
                   completed, finished and resolved. The file is the one that `br` wrote with it (bdr-ps9.2.8)
+    worded_alone  `br list` on a-1 alone, then `br update a-1 --status done`: no row of who waits names it
+    worded_waiting  `br list` on a-1 and an a-2 that blocks it, then `br update a-1 --status done`: a-1 is the one that waits
+    worded_stale  worded_done, with the table of who waits marked as stale: `br` works it out anew from the rows
 And some for the table of closings, `close_metadata`:
     closed        `br close a-1` without a policy, which leaves no row there, beside a template that isn't pinned
     policed       the same under a policy that it meets: a row that passed by none, without gates
@@ -676,6 +679,10 @@ def main():
              **{f"worded_{word}": (line("A-1", T) + line("A-2", T, id="a-2", dependencies=[link("a-2", "a-1", "blocks")]),
                                    worded(word), "")
                 for word in ("done", "complete", "completed", "finished", "resolved")},
+             "worded_alone": (line("A-1", T), worded("done"), ""),
+             "worded_waiting": (line("A-1", T, dependencies=[link("a-1", "a-2", "blocks")]) + line("A-2", T, id="a-2"), worded("done"), ""),
+             "worded_stale": (line("A-1", T) + line("A-2", T, id="a-2", dependencies=[link("a-2", "a-1", "blocks")]),
+                              changed(worded("done"), ("update metadata set value = 'stale' where key = 'blocked_cache_state'",)), ""),
              "closed": (line("A-1", T) + line("A-2", T, id="a-2", is_template=True), closed, ""),
              "below": (line("A-1", T, original_size=-1, compaction_level=-129) + line("A-2", T, id="a-2", original_size=-32768, compaction_level=-32769)
                        + line("A-3", T, id="a-3", original_size=-(1 << 31), compaction_level=-(1 << 31) + 1), clean, ""),
