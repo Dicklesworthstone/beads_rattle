@@ -15,6 +15,21 @@ The aged run's 79: 77 on the one tracker of DISC-022 and 2 searches with `--form
 are DISC-017's. The run used the `aged_check.py` and `corpus_check.py` that come in with this paragraph: their DISC-017 check also
 runs `br`'s query on the file's records where `br` warns that it reads the file instead of its database.
 
+`store_check.py`, 12-27 20:2x, on 5 of the 151 real databases: a full run keeps copies of about 23 GB, and the pool has 15 GB free.
+With the `store_check.py` that comes in with this paragraph, 3e7f0db's proved program (join-122) answers 7 questions otherwise,
+all on one tracker beside a WAL without its `-shm`: 6 writes with `--no-db`, where `br` says `Sync conflict: Private recovery
+changed database payload …` and the port `Database error: unable to open database file` (status 6 both), and one `sync --status`,
+where the port says `database is busy (recovery in progress)` (status 2 against `br`'s 6). It also refuses 2 `sync --status` that
+`br` answers. The lab's tree of join-123 answers all of them as `br` (exit 0); its change to `shell/src/conflict.rt` is the fix,
+and it waits with the rest of that tree.
+
+The check itself. Main's version counted as READER WRONG each answer where the port answers and the rule of S13.3.9 says refuse:
+26 lines on these 5 trackers, in each of which the port's answer is `br`'s byte for byte. S39.6 and S42.9 have the port answer
+there, so the rule is out of date there, not the port. It lists such lines apart now, and a READER WRONG needs an answer that
+differs from `br`'s. It also masks the random name of `br`'s private snapshot (`/tmp/.tmp` and 6 letters, `/snapshot.db`), which
+differs between two runs of `br` itself, sorts the ids of DISC-303, and asks the file where `br` says that it reads the file:
+there a search that it had called RULE WRONG is DISC-017's.
+
 What fails: in conform, 6 `setting_cfg_path_*` and `envfmt_cfg_path_toon`, from a user config file of the build host's own (not
 the port's), and `revdoc_fix_bad_cfg_json` and `revdoc_fix_bad_meta_json`, which the port now answers where DISC-069 agreed a
 refusal (the second byte for byte as `br`; the first differs in the YAML error of `metadata`). The errors gate's 226: the oracle

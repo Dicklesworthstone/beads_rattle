@@ -6,8 +6,9 @@
 BR and CLOCK as for legacy/oracle.py. CORPUS names a file that lists the trackers' issues.jsonl, one on a line, as for
 corpus_check.py. For each tracker with a database, what `br` reads of it (the database with the files of its engine,
 issues.jsonl, config.yaml and metadata.json) is copied into WORK, a new empty folder. The copies stay where something is
-wrong, and the others go once their tracker is done, as all of them together take 20 GB. The trackers are only read, and one
-whose files changed while they were copied is counted apart. Then, on the copies, with an empty home folder:
+wrong, with what each write asked and what came back beside its copy, and the others go once their tracker is done, as all of
+them together take 20 GB. The trackers are only read, and one whose files changed while they were copied is counted apart.
+Then, on the copies, with an empty home folder:
 
 - the port's decision against the rule of S13.3, for each command, with what real SQLite reads of the same copy as its input:
   where they differ, the reader is wrong. The rule asks SQLite whether the database is whole, and compares its tables, columns
@@ -48,14 +49,20 @@ import tempfile
 AHEAD = b"database here may hold"  # the port's refusal of DISC-022
 SETUP = b"would read something here that the port doesn't"  # of DISC-020
 SHUT = b"br can't open or make its database here"  # S13.7
-# The ids that `sync --flush-only` refuses for, which br collects in a HashSet: their order is new in each run (DISC-303)
-ABSENT = re.compile(rb"(absent from the database: )(.*?)(\. Run)")
 # With a fraction, as a real clock has one (most of legacy/oracle.py's cases have none), and after every date of a real tracker, since
 # nothing can change before it was made: with an earlier clock both refused two of three questions that write.
 NOW = "1800000000.123456789"
 SCHEMA, WITNESS = 19, "schema-19.contract-v19-typed-dependencies-exact-ddl-version-domain-cookie-fenced.cookie-"  # store.rt
 MIGRATED = 13  # below this `br` makes a new database from the file, or reads the file (S13.3.9)
 LIMIT = int(os.environ.get("LIMIT", "1800"))
+# The ids that `sync --flush-only` refuses for, which br collects in a HashSet: their order is new in each run (DISC-303), as in
+# merge_check.py. An id may have dots (a child's), so the list goes to ". Run" (12-27: 786 of 802 such ids on a real tracker)
+ABSENT = re.compile(rb"(absent from the database: )(.+?)(\. Run)")
+
+
+def absent_sorted(out):
+    """OUT with each list of ids absent from the database sorted, as no order of br's is the one."""
+    return ABSENT.sub(lambda m: m.group(1) + b", ".join(sorted(m.group(2).split(b", "))) + m.group(3), out)
 
 
 class Stopped(Exception):
@@ -460,14 +467,10 @@ def some_ids(jsonl):
 
 
 def anywhere(place, text):
-    """This text as it would be in any other folder: `create` writes the folder's name and its path."""
-    return text.replace(b'"source_repo":' + json.dumps(os.path.basename(place)).encode(), b'"source_repo":"<name>"').replace(
-        place.encode(), b"<folder>")
-
-
-def absent_sorted(out):
-    """OUT with each list of ids absent from the database sorted, as no order of br's is the one."""
-    return ABSENT.sub(lambda m: m.group(1) + b", ".join(sorted(m.group(2).split(b", "))) + m.group(3), out)
+    """This text as it would be in any other folder: `create` writes the folder's name and its path. And the random name of br's
+    private snapshot, which a refusal names, and which differs from run to run of br too (S40.9; 12-27, 7 answers on one tracker)."""
+    return re.sub(rb"(/\.tmp)[A-Za-z0-9]{6}(/snapshot\.db)", rb"\1<random>\2", text.replace(
+        b'"source_repo":' + json.dumps(os.path.basename(place)).encode(), b'"source_repo":"<name>"').replace(place.encode(), b"<folder>"))
 
 
 def left(place):
@@ -503,6 +506,13 @@ def written(folder, place, br, port, env, clock):
         copy = copied(folder, os.path.join(place, f"{who}-{what.replace(' ', '-')}"))
         command, more = ([br], {"LD_PRELOAD": clock, "FIXED_CLOCK": NOW}) if who == "br" else ([port, "--now", NOW], {})
         status, out, errors = run([*command, *ask[what], "--json"], copy, env | more)
+        # Beside the copy, which stays only where something is wrong: what was asked, and what came back. It holds the tracker's words, so
+        # it isn't printed. 12-27: on one tracker 7 such answers of br differed in each run of the whole check, and in none of three alone
+        with open(copy + ".asked", "wb") as f:
+            f.write(b" ".join(word.encode() for word in [*ask[what], "--json"]) + f"\nexit {status}\n".encode())
+        for end, text in ((".out", out), (".err", errors)):
+            with open(copy + end, "wb") as f:
+                f.write(text)
         return (status, anywhere(copy, out), errors), left(copy)
 
     # Side by side, since `br` takes minutes for each on the largest trackers.
@@ -517,7 +527,11 @@ def written(folder, place, br, port, env, clock):
         elif mine[0] is None:
             found.append((f"{what}: UNCLEAR: the port was stopped", True))
         elif mine[0] != 7:
-            wrong = theirs[0] != mine[0] or absent_sorted(mine[1]) != absent_sorted(theirs[1]) or my_files[0] != their_files[0]
+            wrong = theirs[0] != mine[0] or mine[1] != theirs[1] or my_files[0] != their_files[0]
+            if wrong and theirs[0] == mine[0] and my_files[0] == their_files[0] and absent_sorted(mine[1]) == absent_sorted(theirs[1]):
+                # 12-27: three real trackers, where `sync --flush-only` named the same ids in another order
+                found.append((f"{what}: port answers, as br does but for the order of br's HashSet (DISC-303)", False))
+                continue
             found.append((f"{what}: port answers, " + (f"WRONG: br ends with {theirs[0]}" if theirs[0] != mine[0]
                           else "WRONG: br differs" if wrong else "as br does"), wrong))
         elif theirs[0] == 0:
@@ -593,8 +607,11 @@ def main():
             db = sqlite3.connect(f"file:{place}/.beads/beads.db?mode=ro", uri=True)
             version = db.execute("pragma user_version").fetchone()[0]
             db.close()
-            # Below that version `br` answered from the file, and so its query has to be asked of what it makes of the file.
-            if version < MIGRATED and imported(place, place + "-imported"):
+            # Below that version `br` answered from the file, and so its query has to be asked of what it makes of the file. So too
+            # where `br` said that it reads the file instead, beside an older schema whose upgrade its audit refused (12-27: a real
+            # tracker on schema 16 with issues only in its database, where this asked the database, and DISC-017 went unseen)
+            reads_file = version < MIGRATED or b"reads issues.jsonl directly instead" in theirs[2]
+            if reads_file and imported(place, place + "-imported"):
                 place += "-imported"
             else:
                 reopened()
@@ -685,7 +702,11 @@ def main():
                 if other:
                     found.append(other)
                     if rule[how] not in ("answer", "unsure", "unclear"):
-                        found.append((f"{words[0]}: READER WRONG: port answers, rule says {rule[how]}", True))
+                        # The rule is S13.3.9's as it was written, before S39.6 and S42.9 had the port answer beside schemas 13 to 18
+                        # and where br reads the file instead: where the port's answer is br's, the rule is out of date there, and
+                        # not the port (12-27: 54 of 55 such lines on join-99's real trackers; the 55th differed from br, DISC-017)
+                        found.append((f"{words[0]}: READER WRONG: port answers, rule says {rule[how]}", True) if other[1] else
+                                     (f"{words[0]}: port answers as br does, where the rule of S13.3.9 says {rule[how]}", False))
                 elif AHEAD in one[2]:
                     found.append((f"{words[0]}: port refuses, " + {
                         "answer": "where the rule answers", "unsure": "where the rule is unsure", "unclear": "where the rule is unclear"}.get(
@@ -695,7 +716,8 @@ def main():
         for what, is_wrong in writes:
             found.append((what, is_wrong))
             if what.startswith("a write: port answers") and rule["write"] not in ("answer", "unclear"):
-                found.append((f"a write: READER WRONG: port answers, rule says {rule['write']}", True))
+                found.append((f"a write: READER WRONG: port answers, rule says {rule['write']}", True) if is_wrong else
+                             (f"a write: port answers as br does, where the rule of S13.3.9 says {rule['write']}", False))
             elif what.startswith("a write: port refuses, br answers") and rule["write"] == "answer":
                 found.append(("a write: port refuses where the rule answers", False))
         for how, why in rule.items():
