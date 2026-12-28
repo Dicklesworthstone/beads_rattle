@@ -5,6 +5,15 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Writes read the file without checking each issue against all before it (2026-12-28)
+
+`bazel build //...` exit 0, and conform, errors and warnings as on the tree before (`docs/STATE.md`).
+
+- The shell read the file at 37 places with the core's `issues::read`, which checks each new issue against all before it: n²/2
+  comparisons for each read. They take `fast::read` now, which keeps the ids in a set, under the same contract. Each write reads
+  so at least once. On 10,000 issues a write took 5 to 13% less. At 100,000, four of five writes hadn't ended after 15 minutes
+  before, where `br` took 10 s (bdr-ps9.2.7). The change hasn't been timed there yet.
+
 ### `ready` and `blocked` without a walk through all issues for each link (2026-12-27)
 
 `bazel build //...` exit 0, and conform, errors and warnings as on the tree before (`docs/STATE.md`).

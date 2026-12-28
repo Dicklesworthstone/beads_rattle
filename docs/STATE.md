@@ -1,6 +1,26 @@
 # State of the port of beads_rattle
 
-12-27 23:1x, the tree of this commit: 991a3f2, with `ready` and `blocked` taking the core's indexed `fast::all_links` in the three
+12-28 00:1x, the tree of this commit: e115aba, with the shell's 37 calls of the core's `issues::read` taking `fast::read`, under
+the same `ensures` (`twin.read 1 [] [] text.now`, `specs.Issues` in both). `issues::read` checks each issue against all before
+it, a loop (n²/2 comparisons for each read of the file); `fast::read` keeps the ids in a set. A write calls it at least once
+(`meant_ids`), `create --file` and the markdown import several times (bdr-ps9.2.7). The lab's join of a `git archive` of it
+against join-124's goldens (join-125):
+
+```
+build:               bazel build //...  exit 0
+conform:             26,113 passed, 9 refused as agreed, 8 failed, of the 26,130 cases of this cases.tsv
+errors:              7,784 cases, 7,740 the same, answered_differ 0: PASS; 68 vary in br's runs, the port fits 16
+warnings:            18,258 cases, 18,250 the same, 8 differ
+```
+
+Each number is join-124's, with the same 23 unclear names in conform and the same 8 warnings (the `db_*_aged_damaged` of below).
+
+The time, by `rustc` builds of the lab's tree with and without the change (opt-level 3), each write on a copy of its own, on
+10,000 issues with 50,000 links and 200,000 comments beside `br`'s database: `update --status in_progress` 38.4 s before, 33.4
+after; `comments add` 27.2 and 25.8; `close --force` 36.7 and 33.7; `update --priority` 13.0 and 12.4; the same status and
+lines in each. That is maintenance, not a win: `br` hasn't run beside the new program, and took 0.5 to 4 s there.
+
+12-27 23:1x, the tree of e115aba: 991a3f2, with `ready` and `blocked` taking the core's indexed `fast::all_links` in the three
 modules that still took `graph::all_links`, which looks each link's target up through all issues (`edge_misc.rt`'s
 `local_blockers`, which a read beside `br`'s database calls, and the pages of `setup_more.rt` and `sifting.rt`; bdr-ps9.2.7). The
 two carry the same `ensures`. 991a3f2's code has a918dd2's cold work too (`shell/src/yaml.rt`, the change of
