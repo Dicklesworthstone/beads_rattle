@@ -1,5 +1,22 @@
 # State of the port of beads_rattle
 
+12-27 19:1x, the tree of 3e7f0db itself (main at 18:39: the refactor of 17:31, the store and doctor commits of 17:48, and the three
+fixes of 7da77c0, 4b9b8b0 and 3e7f0db), by the lab's join of a `git archive` of it against the lab's goldens (join-122):
+
+```
+build:               bazel build //...  exit 0
+conform:             26,113 passed, 9 refused as agreed, 8 failed, of the 26,130 cases of this cases.tsv
+errors:              7,784 cases, 7,514 the same, answered_differ 226
+warnings:            18,258 cases, 18,250 the same, 8 differ
+```
+
+What fails: in conform, 6 `setting_cfg_path_*` and `envfmt_cfg_path_toon`, from a user config file of the build host's own (not
+the port's), and `revdoc_fix_bad_cfg_json` and `revdoc_fix_bad_meta_json`, which the port now answers where DISC-069 agreed a
+refusal (the second byte for byte as `br`; the first differs in the YAML error of `metadata`). The errors gate's 226: the oracle
+gives `br` `--no-db` for `ready` and `blocked` and the port not (`legacy/oracle.py`, `WITHOUT_DATABASE`). With the port given the same
+flag, a lab trial had errors PASS, 0 answered differ; the change would need a `--repin`. The warnings' 8: db_{blocked,count,list,
+list_later,ready,search,show,stats}_aged_damaged, from the doctor commit's reader (bdr-ps9.2.9 has the cause and a tested fix).
+
 12-27 18:0x, the spec alone on the tree of this commit (the commits of 17:31 that record the shell's refactor, and two fixes): `antt`
 refused it, since `beads_rattle/src/lib.rt` has `lost` in `Edge` and `Bond` and `ephemeral` in `Issue`, and `alone/types.antt` had
 not, and `specs/Examining.antt` wrote `none` for `None` in `repair_report`. With both fixed:
