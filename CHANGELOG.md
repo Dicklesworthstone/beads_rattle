@@ -5,6 +5,17 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### `dep tree` and `graph` through the index; a thread for each 64 KiB of a read (2026-12-28)
+
+`bazel build //...` exit 0, and conform, errors and warnings as on the tree before (`docs/STATE.md`).
+
+- `dep tree` and `graph` looked each dependency's target up by going through all issues. They use the index now
+  (`fast::position_in`, with the contract of `graph::position` and a proof of its own). On 10,000 issues `dep tree` took 3.4 s
+  where it took 5.2, as long as `list`.
+- A read of the file starts a thread for each 64 KiB, not each 1 MiB, up to 32, as the lab's tree did since 12-27.
+- Still quadratic or worse on large trackers, each needing a new proof: `graph`'s strongly connected components, `epic status`,
+  `blocked --detailed` (bdr-ps9.2.7).
+
 ### Writes read the file without checking each issue against all before it (2026-12-28)
 
 `bazel build //...` exit 0, and conform, errors and warnings as on the tree before (`docs/STATE.md`).

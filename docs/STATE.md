@@ -1,6 +1,38 @@
 # State of the port of beads_rattle
 
-12-28 00:1x, the tree of this commit: e115aba, with the shell's 37 calls of the core's `issues::read` taking `fast::read`, under
+12-28 00:4x, the tree of this commit: 12ffcaf, with two changes to the core (bdr-ps9.2.7, bdr-ps9.4.1):
+
+- `dep tree` and `graph` found each dependency's target with `graph::position`, a search from the front, for every dependency
+  of every issue: dependencies times issues. `fast::position_in` looks it up in the index of `fast::index_of`, with the
+  `ensures` of `position` and its own answer, `fast-position_in-returns` (the lookup of `fast::links`, with `place-position`).
+  `tree.rt`'s `add_down_neighbors`, `push_blocking_arcs_of` and `push_active_bonds_arcs` take it, and their callers build
+  the index once.
+- A read gives a thread each 64 KiB of the file, where it gave each 1 MiB: at 1 MiB a file of 10,000 issues (3 to 10 MB)
+  got 3 to 10 threads of 64. The lab's tree has had this since 12-27, and main hadn't. No contract names the number.
+
+The lab's join of a `git archive` of it against join-125's goldens (join-126):
+
+```
+build:               bazel build //...  exit 0
+conform:             26,113 passed, 9 refused as agreed, 8 failed, of the 26,130 cases of this cases.tsv
+errors:              7,784 cases, 7,740 the same, answered_differ 0: PASS; 68 vary in br's runs, the port fits 16
+warnings:            18,258 cases, 18,250 the same, 8 differ
+```
+
+Each number is join-125's, with the same 23 unclear names and the same 8 warnings. The time on 10,000 issues with 50,000 links
+and 200,000 comments beside `br`'s database, each command twice in turns, while the host ran at a load of 55 to 69 on 64
+processors. The proved programs of join-125 and join-126: `dep tree --json` 4.4 to 5.5 s before, 3.2 to 4.2 after. `list`, `show`,
+`ready` and `count` moved within the noise: the same program differed by up to a second between rounds, in either direction. By
+`rustc` builds of the lab's tree with and without the index (opt-level 3): `dep tree` 5.2 s before, 3.4 after, as long as
+`list`; `graph ISSUE` 11.5 and 9.7; `graph --all` 11.0 and 9.5. Outputs were the same in every pair. That is maintenance, not a
+win. The shell's `fast::read` of 12ffcaf, timed at 100,000 issues the same way: `update --status in_progress` 720.7 s before and
+434.0 after, the same output, and the same file but for the write's own time (`br` took 10.4 s in the large check).
+
+What is still quadratic or worse, by callgrind at 3,000 and 10,000 issues (each function's own instructions): `graph`'s
+`scc_reps` runs two passes to a fixed point over all arcs for each issue (43% of `graph ISSUE` at 10,000); `epic status`
+counts each epic's children through all issues (25%); `blocked --detailed` 9%; `stats` 2%. Each needs a new proof.
+
+12-28 00:1x, the tree of 12ffcaf: e115aba, with the shell's 37 calls of the core's `issues::read` taking `fast::read`, under
 the same `ensures` (`twin.read 1 [] [] text.now`, `specs.Issues` in both). `issues::read` checks each issue against all before
 it, a loop (n²/2 comparisons for each read of the file); `fast::read` keeps the ids in a set. A write calls it at least once
 (`meant_ids`), `create --file` and the markdown import several times (bdr-ps9.2.7). The lab's join of a `git archive` of it
