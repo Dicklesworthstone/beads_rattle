@@ -1,5 +1,6 @@
 //! Shared TTY / rich-output detection and helpers for slice 32 (`32-tty-panels`).
 
+use crate::markdown::{Align, Event, Tag};
 use crate::write;
 use beads_rattle::answer::push_number;
 use beads_rattle::edgetext::{codes_of, single_char_width, uni_lower};
@@ -7,7 +8,7 @@ use beads_rattle::fast;
 use beads_rattle::fields::{find, number_in, text_in};
 use beads_rattle::issues::is_terminal;
 use beads_rattle::json::{parts_of, push_spelled, scan};
-use beads_rattle::panels::{ConfigRow, format_config_value};
+use beads_rattle::panels::{ConfigRow, Seg, Style, WrapChar, format_config_value, panel_top_border, wrap_cuts};
 use beads_rattle::setting::{self, ConfigLayer};
 use beads_rattle::tasks::trimmed;
 use beads_rattle::text::{all_within, behind, contains, front, is_same, lowered, natural, white_at, within};
@@ -26,29 +27,33 @@ pub struct TtyInfo {
     pub width: u64,
 }
 
-/// Terminal width for Rich output (`rich_rust-0.2.3/src/terminal.rs::get_terminal_width`):
-/// reads PTY dimensions (80 cols on the oracle PTY) and ignores `$COLUMNS`.
+/// The width of plain lists and trees (`format::text::terminal_width`): `$COLUMNS`, else what the terminal says, unless that is 0,
+/// else 80.
 #[unconfined]
 #[partial]
 pub fn term_width() -> u64 {
-    match env::var("COLUMNS") {
-        Ok(raw) => beads_rattle::oenv::parse_columns_terminal(raw.as_bytes()).unwrap_or(80) as u64,
-        Err(_) => 80,
+    let given = match env::var("COLUMNS") {
+        Ok(raw) => beads_rattle::oenv::parse_columns_terminal(raw.as_bytes()),
+        Err(_) => None,
+    };
+    match given {
+        Some(columns) => columns as u64,
+        None => crate::host::columns().filter(|columns| 0 < *columns).unwrap_or(80),
     }
 }
 
-/// Width used by `OutputContext::width()` / `rich_rust::terminal::get_terminal_width()`:
-/// reads `crossterm::terminal::size()` (`TIOCGWINSZ`, 80 on the standard 24x80 PTY) and ignores `COLUMNS`.
+/// The width of panels and tables (`OutputContext::width`, `get_terminal_width` of rich_rust 0.2.3): what the terminal says, also 0,
+/// else 80. It ignores `$COLUMNS`.
+#[unconfined]
+#[partial]
 pub fn rich_width() -> u64 {
-    80
+    crate::host::columns().unwrap_or(80)
 }
 
 /// Standard `OutputContext` rich detection (`src/output/context.rs`):
 /// - `is_rich = !no_color && stdout.is_terminal() && NO_COLOR empty/unset && TERM != "dumb" (ASCII CI)`
 /// - `color_on = is_rich && TERM != "unknown" (ASCII CI)`
-/// - `width = 80`: `rich_rust::Console::width()` reads PTY `TIOCGWINSZ` (80 cols) rather than `COLUMNS`;
-///   plain-TTY formatters (`format::text::terminal_width`) use `term_width()` (`COLUMNS` first).
-/// Rich panels/tables use PTY width (`rich_rust::Console::width()`, 80 in oracle), ignoring `$COLUMNS`.
+/// - `width`: that of the panels, `rich_width`. Nobody asks for it where nothing is rich.
 #[unconfined]
 #[partial]
 pub fn tty_info(no_color: bool) -> TtyInfo {
@@ -71,7 +76,7 @@ pub fn tty_info(no_color: bool) -> TtyInfo {
             is_unknown = true;
         }
     }
-    TtyInfo { is_rich: true, color_on: !is_unknown, width }
+    TtyInfo { is_rich: true, color_on: !is_unknown, width: rich_width() }
 }
 
 /// Whether `display.color` (or `display-color` / `BD_DISPLAY_COLOR`) is explicitly set to false.
@@ -1004,28 +1009,20 @@ fn md_truncate_segs(limit: u64, segs: &[MdSeg]) -> Vec<MdSeg> {
 
 fn md_adjust_line(segs: &[MdSeg], width: u64) -> Vec<MdSeg> {
     let w = md_line_cell_width(segs);
+    if width < w {
+        // A line that is cut before a character two cells wide stays one cell short, as in the core's `adjust_line`
+        return md_truncate_segs(width, segs);
+    }
+    // A line that just fits keeps all its pieces, also those without any width behind the last cell
+    let mut out = segs.to_vec();
     if w < width {
-        let mut out = segs.to_vec();
         let mut sp = Vec::new();
         for _ in 0..width.saturating_sub(w) {
             sp.push(32);
         }
         out.push(MdSeg { text: sp, style: MdStyle::none(), span_id: 0 });
-        out
-    } else if w == width {
-        segs.to_vec()
-    } else {
-        let mut out = md_truncate_segs(width, segs);
-        let tw = md_line_cell_width(&out);
-        if tw < width {
-            let mut sp = Vec::new();
-            for _ in 0..width.saturating_sub(tw) {
-                sp.push(32);
-            }
-            out.push(MdSeg { text: sp, style: MdStyle::none(), span_id: 0 });
-        }
-        out
     }
+    out
 }
 
 fn md_split_segs_lines(segs: &[MdSeg]) -> Vec<MdLine> {
@@ -1131,39 +1128,6 @@ fn md_wchars_to_line(wcs: &[MdWChar]) -> MdLine {
     MdLine { segs }
 }
 
-fn md_wchars_width(wcs: &[MdWChar]) -> u64 {
-    let mut acc = 0u64;
-    for wc in wcs.iter() {
-        acc = acc.saturating_add(wc.w);
-    }
-    acc
-}
-
-#[partial]
-fn md_find_wrap_cut(width: u64, wcs: &[MdWChar]) -> usize {
-    let mut idx = 0usize;
-    let mut cur = 0u64;
-    let mut last_ws = 0usize;
-    for wc in wcs.iter() {
-        let next = cur.saturating_add(wc.w);
-        if width < next {
-            if wc.is_ws {
-                return idx;
-            }
-            if 1 < last_ws && last_ws.saturating_sub(1) < idx {
-                return last_ws;
-            }
-            return idx;
-        }
-        idx = idx.wrapping_add(1);
-        cur = next;
-        if wc.is_ws && wc.cp != 10 {
-            last_ws = idx;
-        }
-    }
-    idx
-}
-
 #[partial]
 fn md_wrap_one_line(width: u64, line: &MdLine) -> Vec<MdLine> {
     if width == 0 {
@@ -1173,29 +1137,15 @@ fn md_wrap_one_line(width: u64, line: &MdLine) -> Vec<MdLine> {
     if md_line_cell_width(&exp) <= width {
         return vec![MdLine { segs: exp }];
     }
-    let all_wcs = md_segs_to_wchars(&exp);
-    let mut left = all_wcs.as_slice();
-    let mut out: Vec<MdLine> = Vec::new();
-    while !left.is_empty() {
-        if md_wchars_width(left) <= width {
-            out.push(md_wchars_to_line(left));
-            break;
-        }
-        let cut = md_find_wrap_cut(width, left);
-        let take_n = if cut == 0 { 1 } else { cut };
-        out.push(md_wchars_to_line(left.get(..take_n).unwrap_or(&[])));
-        let mut next = left.get(take_n..).unwrap_or(&[]);
-        while let Some(first) = next.first() {
-            if first.is_ws {
-                next = next.get(1..).unwrap_or(&[]);
-            } else {
-                break;
-            }
-        }
-        left = next;
+    let all = md_segs_to_wchars(&exp);
+    // Where the lines break is the core's to say: only the widths and the spaces count for it
+    let mut plain = Vec::new();
+    for wc in all.iter() {
+        plain.push(WrapChar { cp: wc.cp, w: wc.w, style: Style { attrs: 0, fg: 0 }, is_ws: wc.is_ws, is_first: false });
     }
-    if out.is_empty() {
-        out.push(MdLine { segs: Vec::new() });
+    let mut out: Vec<MdLine> = Vec::new();
+    for cut in wrap_cuts(width, &plain) {
+        out.push(md_wchars_to_line(all.get(cut.first..cut.past).unwrap_or(&[])));
     }
     out
 }
@@ -1296,6 +1246,21 @@ struct MdEmitter {
     blockquote_prefix_pending: bool,
     blockquote_first_para: bool,
     max_width: u64,
+    /// The text of the code block that is open.
+    code: Option<Vec<u8>>,
+    /// Whether the last image's style lies on the stack: an image in another's text takes the mark away from both.
+    has_image_style: bool,
+    table: Option<MdTable>,
+}
+
+/// A table whose rows are collected until its end.
+#[derive(Drop)]
+struct MdTable {
+    aligns: Vec<Align>,
+    head: Vec<Vec<u8>>,
+    rows: Vec<Vec<Vec<u8>>>,
+    row: Vec<Vec<u8>>,
+    cell: Vec<u8>,
 }
 
 impl MdEmitter {
@@ -1312,7 +1277,193 @@ impl MdEmitter {
             blockquote_prefix_pending: false,
             blockquote_first_para: false,
             max_width,
+            code: None,
+            has_image_style: false,
+            table: None,
         }
+    }
+    /// One round of the loop in `Markdown::render`.
+    #[partial]
+    fn take(&mut self, event: Event) {
+        match event {
+            Event::Start(tag) => self.start(tag),
+            Event::End(tag) => self.end(tag),
+            Event::Text(text) => {
+                if let Some(table) = self.table.as_mut() {
+                    table.cell.extend(text.iter().map(|&byte| if byte == 10 { 32 } else { byte }));
+                } else if let Some(code) = self.code.as_mut() {
+                    code.extend_from_slice(&text);
+                } else {
+                    self.emit_text(&text);
+                }
+            }
+            Event::Code(code) => match self.table.as_mut() {
+                Some(table) => {
+                    table.cell.push(96);
+                    table.cell.extend_from_slice(&code);
+                    table.cell.push(96);
+                }
+                None => self.emit_inline_code(&code),
+            },
+            Event::SoftBreak => match self.table.as_mut() {
+                Some(table) => table.cell.push(32),
+                None => self.emit_soft_break(),
+            },
+            Event::HardBreak => match self.table.as_mut() {
+                Some(table) => table.cell.push(32),
+                None => self.emit_hard_break(),
+            },
+            Event::Rule => self.emit_rule(),
+            Event::Task(is_checked) => self.emit_task_marker(is_checked),
+        }
+    }
+    #[partial]
+    fn start(&mut self, tag: Tag) {
+        match tag {
+            Tag::Heading(level) => self.start_heading(level),
+            Tag::Paragraph => self.start_paragraph(),
+            Tag::Emphasis => self.style_stack.push(MdStyle::of(4, 0, 0)),
+            Tag::Strong => self.style_stack.push(MdStyle::of(1, 0, 0)),
+            Tag::Strike => self.style_stack.push(MdStyle::of(16, 0, 0)),
+            Tag::Code => self.code = Some(Vec::new()),
+            Tag::Link(to) => self.style_stack.push(MdStyle { attrs: 8, fg: 34, bg: 0, link: Some(to) }),
+            Tag::Image(to) => {
+                self.ensure_prefixes();
+                self.push_raw(b"\xf0\x9f\x8c\x86 ".to_vec(), MdStyle::none());
+                self.style_stack.push(MdStyle { attrs: 0, fg: 0, bg: 0, link: Some(to) });
+                self.has_image_style = true;
+            }
+            Tag::Quote => self.start_blockquote(),
+            Tag::List(first) => self.start_list(first.map(|number| number as usize)),
+            Tag::Item => self.start_item(),
+            Tag::Table(aligns) => {
+                if !self.segs.is_empty() {
+                    self.push_raw(b"\n".to_vec(), MdStyle::none());
+                }
+                self.table = Some(MdTable { aligns, head: Vec::new(), rows: Vec::new(), row: Vec::new(), cell: Vec::new() });
+            }
+            Tag::Head | Tag::Row => {
+                if let Some(table) = self.table.as_mut() {
+                    table.row = Vec::new();
+                }
+            }
+            Tag::Cell => {
+                if let Some(table) = self.table.as_mut() {
+                    table.cell = Vec::new();
+                }
+            }
+            Tag::Other => {}
+        }
+    }
+    #[partial]
+    fn end(&mut self, tag: Tag) {
+        match tag {
+            Tag::Heading(_) => self.end_heading(),
+            Tag::Emphasis | Tag::Strong | Tag::Strike | Tag::Link(_) => {
+                let _ = self.style_stack.pop();
+            }
+            Tag::Code => {
+                if let Some(code) = self.code.take() {
+                    self.emit_code_block(&code);
+                }
+            }
+            Tag::Image(_) => {
+                if self.has_image_style {
+                    let _ = self.style_stack.pop();
+                }
+                self.has_image_style = false;
+            }
+            Tag::Quote => self.end_blockquote(),
+            Tag::List(_) => self.end_list(),
+            Tag::Item => self.end_item(),
+            Tag::Table(_) => {
+                if let Some(table) = self.table.take() {
+                    self.emit_table(&table);
+                }
+            }
+            Tag::Head => {
+                if let Some(table) = self.table.as_mut() {
+                    table.head = std::mem::take(&mut table.row);
+                }
+            }
+            Tag::Row => {
+                if let Some(table) = self.table.as_mut() {
+                    let row = std::mem::take(&mut table.row);
+                    table.rows.push(row);
+                }
+            }
+            Tag::Cell => {
+                if let Some(table) = self.table.as_mut() {
+                    let cell = std::mem::take(&mut table.cell);
+                    table.row.push(cell);
+                }
+            }
+            Tag::Paragraph | Tag::Other => {}
+        }
+    }
+    /// `render_table`.
+    #[partial]
+    fn emit_table(&mut self, table: &MdTable) {
+        if table.head.is_empty() {
+            return;
+        }
+        let mut widths: Vec<u64> = table.head.iter().map(|cell| md_cell_width(cell).max(3)).collect();
+        for row in table.rows.iter() {
+            for (width, cell) in widths.iter_mut().zip(row.iter()) {
+                *width = (*width).max(md_cell_width(cell));
+            }
+        }
+        self.emit_table_border(&widths, b"\xe2\x94\x8c", b"\xe2\x94\xac", b"\xe2\x94\x90");
+        self.emit_table_row(&widths, &table.aligns, &table.head, &MdStyle::of(1, 97, 0));
+        self.emit_table_border(&widths, b"\xe2\x94\x9c", b"\xe2\x94\xbc", b"\xe2\x94\xa4");
+        for row in table.rows.iter() {
+            self.emit_table_row(&widths, &table.aligns, row, &MdStyle::none());
+        }
+        self.emit_table_border(&widths, b"\xe2\x94\x94", b"\xe2\x94\xb4", b"\xe2\x94\x98");
+    }
+    #[partial]
+    fn emit_table_border(&mut self, widths: &[u64], left: &[u8], middle: &[u8], right: &[u8]) {
+        let style = MdStyle::of(0, 90, 0);
+        self.push_raw(left.to_vec(), style.clone());
+        for (at, &width) in widths.iter().enumerate() {
+            if 0 < at {
+                self.push_raw(middle.to_vec(), style.clone());
+            }
+            let mut bar = Vec::new();
+            for _ in 0..width.saturating_add(2) {
+                bar.extend_from_slice(b"\xe2\x94\x80");
+            }
+            self.push_raw(bar, style.clone());
+        }
+        self.push_raw(right.to_vec(), style);
+        self.push_raw(b"\n".to_vec(), MdStyle::none());
+    }
+    #[partial]
+    fn emit_table_row(&mut self, widths: &[u64], aligns: &[Align], cells: &[Vec<u8>], style: &MdStyle) {
+        let bar = MdStyle::of(0, 90, 0);
+        self.push_raw(b"\xe2\x94\x82".to_vec(), bar.clone());
+        for (at, &width) in widths.iter().enumerate() {
+            let cell = cells.get(at).map_or(b"".as_slice(), Vec::as_slice);
+            let room = width.saturating_sub(md_cell_width(cell));
+            let before = match aligns.get(at) {
+                Some(Align::Right) => room,
+                Some(Align::Center) => room >> 1u32,
+                _ => 0,
+            };
+            let mut text = Vec::new();
+            for _ in 0..before {
+                text.push(32);
+            }
+            text.extend_from_slice(cell);
+            for _ in before..room {
+                text.push(32);
+            }
+            self.push_raw(b" ".to_vec(), MdStyle::none());
+            self.push_raw(text, style.clone());
+            self.push_raw(b" ".to_vec(), MdStyle::none());
+            self.push_raw(b"\xe2\x94\x82".to_vec(), bar.clone());
+        }
+        self.push_raw(b"\n".to_vec(), MdStyle::none());
     }
     fn alloc_span(&mut self) -> usize {
         let id = self.next_span;
@@ -1417,7 +1568,7 @@ impl MdEmitter {
                 }
                 *first = false;
             }
-        } else if !self.segs.is_empty() {
+        } else if !self.segs.is_empty() && self.table.is_none() {
             let mut need_nl = false;
             let mut in_item = false;
             if let Some(first) = self.list_item_first_para.last_mut() {
@@ -1437,16 +1588,21 @@ impl MdEmitter {
             }
         }
     }
-    fn emit_code_block(&mut self, body_lines: &[Vec<u8>]) {
+    fn emit_code_block(&mut self, code: &[u8]) {
         if !self.segs.is_empty() {
             self.push_raw(b"\n".to_vec(), MdStyle::none());
         }
         self.style_stack.push(MdStyle::of(0, 37, 100));
         let st = self.combined_style();
-        for l in body_lines.iter() {
+        // `str::lines`.
+        for line in code.split_inclusive(|&byte| byte == 10) {
             self.ensure_prefixes();
             let mut txt = b"  ".to_vec();
-            txt.extend_from_slice(l);
+            let line = match line.strip_suffix(b"\n") {
+                Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+                None => line,
+            };
+            txt.extend_from_slice(line);
             self.push_raw(txt, st.clone());
             self.push_raw(b"\n".to_vec(), MdStyle::none());
             if self.in_blockquote {
@@ -1535,909 +1691,28 @@ impl MdEmitter {
         }
     }
     fn finish(mut self) -> Vec<MdSeg> {
-        // Mirror `pad_segments_to_width`: if the last emitted line is non-empty, ensure a trailing `\n`.
-        let mut last_non_nl = false;
-        for s in self.segs.iter() {
-            for &b in s.text.iter() {
-                if b == 10 {
-                    last_non_nl = false;
-                } else {
-                    last_non_nl = true;
-                }
+        // `pad_segments_to_width`: a last line that is wider than nothing gets its line end. The spaces to the width go again.
+        let mut width = 0u64;
+        for seg in self.segs.iter() {
+            match seg.text.iter().rposition(|&byte| byte == 10) {
+                Some(at) => width = md_cell_width(seg.text.get(at.saturating_add(1)..).unwrap_or(&[])),
+                None => width = width.saturating_add(md_cell_width(&seg.text)),
             }
         }
-        if last_non_nl {
+        if 0 < width {
             self.push_raw(b"\n".to_vec(), MdStyle::none());
         }
         self.segs
     }
 }
 
-fn is_ascii_punct(b: u8) -> bool {
-    within(33, 47, b) || within(58, 64, b) || within(91, 96, b) || within(123, 126, b)
-}
-
-fn is_md_ws(b: u8) -> bool {
-    b == 32 || b == 9 || b == 10 || b == 13
-}
-
-#[partial]
-fn find_closing_backticks(s: &[u8], start: usize, n: usize) -> Option<usize> {
-    let mut i = start;
-    while i < s.len() {
-        if s.get(i) == Some(&96) {
-            let mut k = 0usize;
-            while s.get(i.saturating_add(k)) == Some(&96) {
-                k = k.saturating_add(1);
-            }
-            if k == n {
-                return Some(i);
-            }
-            i = i.saturating_add(k);
-        } else {
-            i = i.saturating_add(1);
-        }
-    }
-    None
-}
-
-fn is_ascii_alnum_byte(b: u8) -> bool {
-    within(48, 57, b) || within(65, 90, b) || within(97, 122, b)
-}
-
-fn is_non_ws_byte_at(s: &[u8], i: usize) -> bool {
-    match s.get(i) {
-        Some(&c) => !is_md_ws(c),
-        None => false,
-    }
-}
-
-#[partial]
-fn find_closing_delim(s: &[u8], start: usize, pat: &[u8], single_not_double: bool) -> Option<usize> {
-    if s.len() < pat.len() {
-        return None;
-    }
-    let max_i = s.len().saturating_sub(pat.len());
-    let mut i = start;
-    while i <= max_i {
-        let b = b_at(s, i);
-        if b == 92 && i.saturating_add(1) < s.len() && is_ascii_punct(b_at(s, i.saturating_add(1))) {
-            i = i.saturating_add(2);
-            continue;
-        }
-        if b == 96 {
-            let mut k = 0usize;
-            while s.get(i.saturating_add(k)) == Some(&96) {
-                k = k.saturating_add(1);
-            }
-            if let Some(end) = find_closing_backticks(s, i.saturating_add(k), k) {
-                i = end.saturating_add(k);
-                continue;
-            }
-            i = i.saturating_add(k);
-            continue;
-        }
-        let end_i = i.saturating_add(pat.len());
-        if s.get(i..end_i) == Some(pat) {
-            let prev_is_ws = i == 0 || is_md_ws(s.get(i.saturating_sub(1)).copied().unwrap_or(32));
-            let prev_is_same = 0 < i && s.get(i.saturating_sub(1)) == pat.first();
-            let next_is_same = s.get(end_i) == pat.first();
-            if !prev_is_ws && !(single_not_double && (prev_is_same || next_is_same)) {
-                if pat.first() == Some(&95) {
-                    if let Some(&nc) = s.get(end_i) {
-                        if is_ascii_alnum_byte(nc) {
-                            if i == max_i {
-                                break;
-                            }
-                            i = i.saturating_add(1);
-                            continue;
-                        }
-                    }
-                }
-                return Some(i);
-            }
-        }
-        if i == max_i {
-            break;
-        }
-        i = i.saturating_add(1);
-    }
-    None
-}
-
-#[partial]
-fn parse_link_at(s: &[u8], start: usize) -> Option<(usize, usize, Vec<u8>, usize)> {
-    let mut i = start.saturating_add(1);
-    let mut depth = 1usize;
-    while i < s.len() {
-        let b = b_at(s, i);
-        if b == 92 && i.saturating_add(1) < s.len() && is_ascii_punct(b_at(s, i.saturating_add(1))) {
-            i = i.saturating_add(2);
-            continue;
-        }
-        if b == 96 {
-            let mut k = 0usize;
-            while s.get(i.saturating_add(k)) == Some(&96) {
-                k = k.saturating_add(1);
-            }
-            if let Some(end) = find_closing_backticks(s, i.saturating_add(k), k) {
-                i = end.saturating_add(k);
-                continue;
-            }
-            i = i.saturating_add(k);
-            continue;
-        }
-        if b == 91 {
-            depth = depth.saturating_add(1);
-        } else if b == 93 {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                break;
-            }
-        }
-        i = i.saturating_add(1);
-    }
-    if depth != 0 || s.get(i.saturating_add(1)) != Some(&40) {
-        return None;
-    }
-    let text_end = i;
-    let mut j = i.saturating_add(2);
-    while j < s.len() && (s.get(j) == Some(&32) || s.get(j) == Some(&9)) {
-        j = j.saturating_add(1);
-    }
-    let mut url = Vec::new();
-    if s.get(j) == Some(&60) {
-        j = j.saturating_add(1);
-        while j < s.len() && s.get(j) != Some(&62) && s.get(j) != Some(&10) {
-            url.push(b_at(s, j));
-            j = j.saturating_add(1);
-        }
-        if s.get(j) != Some(&62) {
-            return None;
-        }
-        j = j.saturating_add(1);
-    } else {
-        let mut pdepth = 0usize;
-        while j < s.len() {
-            let b = b_at(s, j);
-            if b == 92 && j.saturating_add(1) < s.len() && is_ascii_punct(b_at(s, j.saturating_add(1))) {
-                url.push(b_at(s, j.saturating_add(1)));
-                j = j.saturating_add(2);
-                continue;
-            }
-            if b == 40 {
-                pdepth = pdepth.saturating_add(1);
-                url.push(b);
-            } else if b == 41 {
-                if pdepth == 0 {
-                    break;
-                }
-                pdepth = pdepth.saturating_sub(1);
-                url.push(b);
-            } else if is_md_ws(b) {
-                break;
-            } else {
-                url.push(b);
-            }
-            j = j.saturating_add(1);
-        }
-    }
-    while j < s.len() && is_md_ws(b_at(s, j)) {
-        j = j.saturating_add(1);
-    }
-    if s.get(j) == Some(&34) || s.get(j) == Some(&39) {
-        let q = b_at(s, j);
-        j = j.saturating_add(1);
-        while j < s.len() && b_at(s, j) != q {
-            if b_at(s, j) == 92 && j.saturating_add(1) < s.len() {
-                j = j.saturating_add(2);
-            } else {
-                j = j.saturating_add(1);
-            }
-        }
-        if s.get(j) != Some(&q) {
-            return None;
-        }
-        j = j.saturating_add(1);
-        while j < s.len() && is_md_ws(b_at(s, j)) {
-            j = j.saturating_add(1);
-        }
-    }
-    if s.get(j) != Some(&41) {
-        return None;
-    }
-    Some((start.saturating_add(1), text_end, url, j.saturating_add(1)))
-}
-
-fn has_non_space_byte(s: &[u8]) -> bool {
-    for &c in s.iter() {
-        if c != 32 {
-            return true;
-        }
-    }
-    false
-}
-
-#[partial]
-fn parse_md_inlines(s: &[u8], em: &mut MdEmitter, depth: usize) {
-    if depth > 24 {
-        em.emit_text(s);
-        return;
-    }
-    let mut i = 0usize;
-    let mut buf: Vec<u8> = Vec::new();
-    while i < s.len() {
-        let b = b_at(s, i);
-        if b == 10 {
-            let mut trailing_spaces = 0usize;
-            while trailing_spaces < buf.len()
-                && buf.get(buf.len().saturating_sub(1).saturating_sub(trailing_spaces)) == Some(&32)
-            {
-                trailing_spaces = trailing_spaces.saturating_add(1);
-            }
-            let hard = trailing_spaces >= 2 || buf.last() == Some(&92);
-            if buf.last() == Some(&92) && trailing_spaces == 0 {
-                let _ = buf.pop();
-            } else {
-                for _ in 0..trailing_spaces {
-                    let _ = buf.pop();
-                }
-            }
-            if !buf.is_empty() {
-                em.emit_text(&buf);
-                buf.clear();
-            }
-            if hard {
-                em.emit_hard_break();
-            } else {
-                em.emit_soft_break();
-            }
-            i = i.saturating_add(1);
-            while i < s.len() && (b_at(s, i) == 32 || b_at(s, i) == 9) {
-                i = i.saturating_add(1);
-            }
-            continue;
-        }
-        if b == 92 && i.saturating_add(1) < s.len() && is_ascii_punct(b_at(s, i.saturating_add(1))) {
-            buf.push(b_at(s, i.saturating_add(1)));
-            i = i.saturating_add(2);
-            continue;
-        }
-        if b == 96 {
-            let mut k = 0usize;
-            while s.get(i.saturating_add(k)) == Some(&96) {
-                k = k.saturating_add(1);
-            }
-            if let Some(end) = find_closing_backticks(s, i.saturating_add(k), k) {
-                if !buf.is_empty() {
-                    em.emit_text(&buf);
-                    buf.clear();
-                }
-                let raw = s.get(i.saturating_add(k)..end).unwrap_or(b"");
-                let mut code = Vec::with_capacity(raw.len());
-                for &cb in raw.iter() {
-                    code.push(if cb == 10 { 32 } else { cb });
-                }
-                if code.len() >= 2
-                    && code.first() == Some(&32)
-                    && code.last() == Some(&32)
-                    && has_non_space_byte(&code)
-                {
-                    code = code.get(1..code.len().saturating_sub(1)).unwrap_or(b"").to_vec();
-                }
-                em.emit_inline_code(&code);
-                i = end.saturating_add(k);
-                continue;
-            }
-            for _ in 0..k {
-                buf.push(96);
-            }
-            i = i.saturating_add(k);
-            continue;
-        }
-        if b == 33 && s.get(i.saturating_add(1)) == Some(&91) {
-            if let Some((tstart, tend, url, after)) = parse_link_at(s, i.saturating_add(1)) {
-                if !buf.is_empty() {
-                    em.emit_text(&buf);
-                    buf.clear();
-                }
-                em.ensure_prefixes();
-                em.push_raw(b"\xf0\x9f\x8c\x86 ".to_vec(), MdStyle::none());
-                let mut lst = MdStyle::none();
-                lst.link = Some(url);
-                em.style_stack.push(lst);
-                parse_md_inlines(s.get(tstart..tend).unwrap_or(b""), em, depth.saturating_add(1));
-                let _ = em.style_stack.pop();
-                i = after;
-                continue;
-            }
-        }
-        if b == 91 {
-            if let Some((tstart, tend, url, after)) = parse_link_at(s, i) {
-                if !buf.is_empty() {
-                    em.emit_text(&buf);
-                    buf.clear();
-                }
-                let mut lst = MdStyle::of(8, 34, 0);
-                lst.link = Some(url);
-                em.style_stack.push(lst);
-                parse_md_inlines(s.get(tstart..tend).unwrap_or(b""), em, depth.saturating_add(1));
-                let _ = em.style_stack.pop();
-                i = after;
-                continue;
-            }
-        }
-        if b == 126 && s.get(i.saturating_add(1)) == Some(&126) && is_non_ws_byte_at(s, i.saturating_add(2)) {
-            if let Some(end) = find_closing_delim(s, i.saturating_add(2), b"~~", false) {
-                if !buf.is_empty() {
-                    em.emit_text(&buf);
-                    buf.clear();
-                }
-                em.style_stack.push(MdStyle::of(16, 0, 0));
-                parse_md_inlines(s.get(i.saturating_add(2)..end).unwrap_or(b""), em, depth.saturating_add(1));
-                let _ = em.style_stack.pop();
-                i = end.saturating_add(2);
-                continue;
-            }
-        }
-        let prev_ok_under = i == 0 || !is_ascii_alnum_byte(b_at(s, i.saturating_sub(1)));
-        if (b == 42 || b == 95)
-            && s.get(i.saturating_add(1)) == Some(&b)
-            && s.get(i.saturating_add(2)) == Some(&b)
-            && is_non_ws_byte_at(s, i.saturating_add(3))
-            && (b == 42 || prev_ok_under)
-        {
-            let pat = [b, b, b];
-            if let Some(end) = find_closing_delim(s, i.saturating_add(3), &pat, false) {
-                if !buf.is_empty() {
-                    em.emit_text(&buf);
-                    buf.clear();
-                }
-                em.style_stack.push(MdStyle::of(4, 0, 0));
-                em.style_stack.push(MdStyle::of(1, 0, 0));
-                parse_md_inlines(s.get(i.saturating_add(3)..end).unwrap_or(b""), em, depth.saturating_add(1));
-                let _ = em.style_stack.pop();
-                let _ = em.style_stack.pop();
-                i = end.saturating_add(3);
-                continue;
-            }
-        }
-        if (b == 42 || b == 95)
-            && s.get(i.saturating_add(1)) == Some(&b)
-            && is_non_ws_byte_at(s, i.saturating_add(2))
-            && (b == 42 || prev_ok_under)
-        {
-            let pat = [b, b];
-            if let Some(end) = find_closing_delim(s, i.saturating_add(2), &pat, false) {
-                if !buf.is_empty() {
-                    em.emit_text(&buf);
-                    buf.clear();
-                }
-                em.style_stack.push(MdStyle::of(1, 0, 0));
-                parse_md_inlines(s.get(i.saturating_add(2)..end).unwrap_or(b""), em, depth.saturating_add(1));
-                let _ = em.style_stack.pop();
-                i = end.saturating_add(2);
-                continue;
-            }
-        }
-        if (b == 42 || b == 95)
-            && is_non_ws_byte_at(s, i.saturating_add(1))
-            && s.get(i.saturating_add(1)) != Some(&b)
-            && (b == 42 || prev_ok_under)
-        {
-            let pat = [b];
-            if let Some(end) = find_closing_delim(s, i.saturating_add(1), &pat, true) {
-                if !buf.is_empty() {
-                    em.emit_text(&buf);
-                    buf.clear();
-                }
-                em.style_stack.push(MdStyle::of(4, 0, 0));
-                parse_md_inlines(s.get(i.saturating_add(1)..end).unwrap_or(b""), em, depth.saturating_add(1));
-                let _ = em.style_stack.pop();
-                i = end.saturating_add(1);
-                continue;
-            }
-        }
-        buf.push(b);
-        i = i.saturating_add(1);
-    }
-    if !buf.is_empty() {
-        em.emit_text(&buf);
-    }
-}
-
-#[partial]
-fn leading_indent(line: &[u8]) -> (usize, usize) {
-    let mut col = 0usize;
-    let mut i = 0usize;
-    while i < line.len() {
-        let ch = b_at(line, i);
-        if ch == 32 {
-            col = col.saturating_add(1);
-            i = i.saturating_add(1);
-        } else if ch == 9 {
-            col = col.saturating_add(4usize.saturating_sub(col % 4));
-            i = i.saturating_add(1);
-        } else {
-            break;
-        }
-    }
-    (col, i)
-}
-
-#[partial]
-fn strip_indent_cols(line: &[u8], max_cols: usize) -> Vec<u8> {
-    let mut col = 0usize;
-    let mut i = 0usize;
-    while i < line.len() && col < max_cols {
-        let ch = b_at(line, i);
-        if ch == 32 {
-            col = col.saturating_add(1);
-            i = i.saturating_add(1);
-        } else if ch == 9 {
-            let adv = 4usize.saturating_sub(col % 4);
-            if col.saturating_add(adv) <= max_cols {
-                col = col.saturating_add(adv);
-                i = i.saturating_add(1);
-            } else {
-                let mut out = Vec::new();
-                let rem_sp = col.saturating_add(adv).saturating_sub(max_cols);
-                for _ in 0..rem_sp {
-                    out.push(32);
-                }
-                out.extend_from_slice(line.get(i.saturating_add(1)..).unwrap_or(b""));
-                return out;
-            }
-        } else {
-            break;
-        }
-    }
-    line.get(i..).unwrap_or(b"").to_vec()
-}
-
-fn is_blank_md_line(line: &[u8]) -> bool {
-    for &b in line.iter() {
-        if b != 32 && b != 9 && b != 13 {
-            return false;
-        }
-    }
-    true
-}
-
-#[partial]
-fn parse_thematic_break(line: &[u8]) -> bool {
-    let (ind, start) = leading_indent(line);
-    if ind > 3 {
-        return false;
-    }
-    let rest = line.get(start..).unwrap_or(b"");
-    let Some(&ch) = rest.first() else {
-        return false;
-    };
-    if ch != 45 && ch != 42 && ch != 95 {
-        return false;
-    }
-    let mut count = 0usize;
-    for &b in rest.iter() {
-        if b == ch {
-            count = count.saturating_add(1);
-        } else if b != 32 && b != 9 && b != 13 {
-            return false;
-        }
-    }
-    count >= 3
-}
-
-#[partial]
-fn parse_atx_heading(line: &[u8]) -> Option<(usize, Vec<u8>)> {
-    let (ind, start) = leading_indent(line);
-    if ind > 3 {
-        return None;
-    }
-    let rest = line.get(start..).unwrap_or(b"");
-    let mut level = 0usize;
-    while rest.get(level) == Some(&35) {
-        level = level.saturating_add(1);
-    }
-    if level == 0 || level > 6 {
-        return None;
-    }
-    let after = rest.get(level..).unwrap_or(b"");
-    if !after.is_empty() && b_at(after, 0) != 32 && b_at(after, 0) != 9 {
-        return None;
-    }
-    let mut content = trimmed(after);
-    let mut end = content.len();
-    while 0 < end && b_at(&content, end.saturating_sub(1)) == 35 {
-        end = end.saturating_sub(1);
-    }
-    if end < content.len()
-        && (end == 0 || b_at(&content, end.saturating_sub(1)) == 32 || b_at(&content, end.saturating_sub(1)) == 9)
-    {
-        content = trimmed(content.get(..end).unwrap_or(b""));
-    }
-    Some((level, content))
-}
-
-#[partial]
-fn parse_fence_open(line: &[u8]) -> Option<(usize, u8, usize)> {
-    let (ind, start) = leading_indent(line);
-    if ind > 3 {
-        return None;
-    }
-    let rest = line.get(start..).unwrap_or(b"");
-    let Some(&ch) = rest.first() else {
-        return None;
-    };
-    if ch != 96 && ch != 126 {
-        return None;
-    }
-    let mut flen = 0usize;
-    while rest.get(flen) == Some(&ch) {
-        flen = flen.saturating_add(1);
-    }
-    if flen < 3 {
-        return None;
-    }
-    let info = rest.get(flen..).unwrap_or(b"");
-    if ch == 96 && contains(b"`", info) {
-        return None;
-    }
-    Some((ind, ch, flen))
-}
-
-#[partial]
-fn is_fence_close(line: &[u8], fence_char: u8, min_len: usize) -> bool {
-    let (ind, start) = leading_indent(line);
-    if ind > 3 {
-        return false;
-    }
-    let rest = line.get(start..).unwrap_or(b"");
-    let mut k = 0usize;
-    while rest.get(k) == Some(&fence_char) {
-        k = k.saturating_add(1);
-    }
-    if k < min_len {
-        return false;
-    }
-    is_blank_md_line(rest.get(k..).unwrap_or(b""))
-}
-
-#[derive(Clone, Copy, PartialEq)]
-struct ListMarker {
-    indent: usize,
-    content_col: usize,
-    ordered: bool,
-    start_num: usize,
-    delim: u8,
-    body_byte: usize,
-}
-
-#[partial]
-fn parse_list_marker(line: &[u8]) -> Option<ListMarker> {
-    let (ind, start) = leading_indent(line);
-    if ind > 3 {
-        return None;
-    }
-    let rest = line.get(start..).unwrap_or(b"");
-    let &first = rest.first()?;
-    if first == 45 || first == 42 || first == 43 {
-        let after = rest.get(1..).unwrap_or(b"");
-        if after.is_empty() {
-            return Some(ListMarker {
-                indent: ind,
-                content_col: ind.saturating_add(2),
-                ordered: false,
-                start_num: 1,
-                delim: first,
-                body_byte: start.saturating_add(1),
-            });
-        }
-        if b_at(after, 0) != 32 && b_at(after, 0) != 9 {
-            return None;
-        }
-        let mut sp = 0usize;
-        while sp < after.len() && b_at(after, sp) == 32 {
-            sp = sp.saturating_add(1);
-        }
-        let sp_use = if sp >= 5 || sp == after.len() { 1 } else if sp < 1 { 1 } else { sp };
-        let sp_clamped = if after.len() < sp_use { after.len() } else { sp_use };
-        return Some(ListMarker {
-            indent: ind,
-            content_col: ind.saturating_add(1).saturating_add(sp_use),
-            ordered: false,
-            start_num: 1,
-            delim: first,
-            body_byte: start.saturating_add(1).saturating_add(sp_clamped),
-        });
-    }
-    if within(48, 57, first) {
-        let mut d = 0usize;
-        while d < rest.len() && within(48, 57, b_at(rest, d)) && d < 9 {
-            d = d.saturating_add(1);
-        }
-        let delim = *rest.get(d)?;
-        if delim != 46 && delim != 41 {
-            return None;
-        }
-        let after = rest.get(d.saturating_add(1)..).unwrap_or(b"");
-        if !after.is_empty() && b_at(after, 0) != 32 && b_at(after, 0) != 9 {
-            return None;
-        }
-        let num = natural(rest.get(..d).unwrap_or(b"")) as usize;
-        let mut sp = 0usize;
-        while sp < after.len() && b_at(after, sp) == 32 {
-            sp = sp.saturating_add(1);
-        }
-        let sp_use = if after.is_empty() || sp >= 5 || sp == after.len() { 1 } else if sp < 1 { 1 } else { sp };
-        let sp_clamped = if after.len() < sp_use { after.len() } else { sp_use };
-        return Some(ListMarker {
-            indent: ind,
-            content_col: ind.saturating_add(d).saturating_add(1).saturating_add(sp_use),
-            ordered: true,
-            start_num: num,
-            delim,
-            body_byte: start.saturating_add(d).saturating_add(1).saturating_add(sp_clamped),
-        });
-    }
-    None
-}
-
-#[partial]
-fn parse_blockquote_line(line: &[u8]) -> Option<Vec<u8>> {
-    let (ind, start) = leading_indent(line);
-    if ind > 3 {
-        return None;
-    }
-    if line.get(start) != Some(&62) {
-        return None;
-    }
-    let after = line.get(start.saturating_add(1)..).unwrap_or(b"");
-    if after.first() == Some(&32) {
-        Some(after.get(1..).unwrap_or(b"").to_vec())
-    } else {
-        Some(after.to_vec())
-    }
-}
-
-#[partial]
-fn strip_task_prefix(line: &[u8]) -> Option<(bool, Vec<u8>)> {
-    if line.len() >= 4
-        && b_at(line, 0) == 91
-        && b_at(line, 2) == 93
-        && (b_at(line, 3) == 32 || b_at(line, 3) == 9)
-    {
-        let mid = b_at(line, 1);
-        if mid == 32 {
-            return Some((false, line.get(4..).unwrap_or(b"").to_vec()));
-        }
-        if mid == 120 || mid == 88 {
-            return Some((true, line.get(4..).unwrap_or(b"").to_vec()));
-        }
-    }
-    None
-}
-
-fn line_at_ref(lines: &[Vec<u8>], i: usize) -> &[u8] {
-    match lines.get(i) {
-        Some(l) => l.as_slice(),
-        None => b"",
-    }
-}
-
-#[partial]
-fn parse_md_blocks(lines: &[Vec<u8>], em: &mut MdEmitter, in_list_item: bool, depth: usize) {
-    if depth > 24 {
-        for l in lines.iter() {
-            em.start_paragraph();
-            parse_md_inlines(l, em, 0);
-        }
-        return;
-    }
-    let mut i = 0usize;
-    let mut item_task_checked = false;
-    while i < lines.len() {
-        let line = line_at_ref(lines, i);
-        if is_blank_md_line(line) {
-            i = i.saturating_add(1);
-            continue;
-        }
-        let (ind, _) = leading_indent(line);
-        if ind >= 4 {
-            let mut code_lines: Vec<Vec<u8>> = Vec::new();
-            while i < lines.len() {
-                let cur = line_at_ref(lines, i);
-                if is_blank_md_line(cur) {
-                    code_lines.push(Vec::new());
-                    i = i.saturating_add(1);
-                } else if leading_indent(cur).0 >= 4 {
-                    code_lines.push(strip_indent_cols(cur, 4));
-                    i = i.saturating_add(1);
-                } else {
-                    break;
-                }
-            }
-            while let Some(last) = code_lines.last() {
-                if last.is_empty() {
-                    let _ = code_lines.pop();
-                } else {
-                    break;
-                }
-            }
-            em.emit_code_block(&code_lines);
-            continue;
-        }
-        if let Some((f_ind, f_ch, f_len)) = parse_fence_open(line) {
-            i = i.saturating_add(1);
-            let mut code_lines: Vec<Vec<u8>> = Vec::new();
-            while i < lines.len() {
-                let cur = line_at_ref(lines, i);
-                if is_fence_close(cur, f_ch, f_len) {
-                    i = i.saturating_add(1);
-                    break;
-                }
-                code_lines.push(strip_indent_cols(cur, f_ind));
-                i = i.saturating_add(1);
-            }
-            em.emit_code_block(&code_lines);
-            continue;
-        }
-        if let Some((level, content)) = parse_atx_heading(line) {
-            em.start_heading(level);
-            parse_md_inlines(&content, em, 0);
-            em.end_heading();
-            i = i.saturating_add(1);
-            continue;
-        }
-        if parse_thematic_break(line) {
-            em.emit_rule();
-            i = i.saturating_add(1);
-            continue;
-        }
-        if parse_blockquote_line(line).is_some() {
-            let mut bq_lines: Vec<Vec<u8>> = Vec::new();
-            while i < lines.len() {
-                if let Some(inner) = parse_blockquote_line(line_at_ref(lines, i)) {
-                    bq_lines.push(inner);
-                    i = i.saturating_add(1);
-                } else {
-                    break;
-                }
-            }
-            em.start_blockquote();
-            parse_md_blocks(&bq_lines, em, false, depth.saturating_add(1));
-            em.end_blockquote();
-            continue;
-        }
-        if let Some(first_m) = parse_list_marker(line) {
-            let list_ordered = first_m.ordered;
-            let list_delim = first_m.delim;
-            let start_num = if list_ordered { Some(first_m.start_num) } else { None };
-            em.start_list(start_num);
-            while i < lines.len() {
-                let cur_line = line_at_ref(lines, i);
-                let Some(m) = parse_list_marker(cur_line) else {
-                    break;
-                };
-                if m.ordered != list_ordered || m.delim != list_delim || parse_thematic_break(cur_line) {
-                    break;
-                }
-                let mut item_lines: Vec<Vec<u8>> = Vec::new();
-                item_lines.push(cur_line.get(m.body_byte..).unwrap_or(b"").to_vec());
-                i = i.saturating_add(1);
-                while i < lines.len() {
-                    let sub = line_at_ref(lines, i);
-                    if is_blank_md_line(sub) {
-                        let mut k = i.saturating_add(1);
-                        while k < lines.len() && is_blank_md_line(line_at_ref(lines, k)) {
-                            k = k.saturating_add(1);
-                        }
-                        if k < lines.len() && leading_indent(line_at_ref(lines, k)).0 >= m.content_col {
-                            while i < k {
-                                item_lines.push(Vec::new());
-                                i = i.saturating_add(1);
-                            }
-                            continue;
-                        }
-                        break;
-                    }
-                    let (next_ind, _) = leading_indent(sub);
-                    if next_ind >= m.content_col {
-                        item_lines.push(strip_indent_cols(sub, m.content_col));
-                        i = i.saturating_add(1);
-                    } else if parse_list_marker(sub).is_some()
-                        || parse_thematic_break(sub)
-                        || parse_atx_heading(sub).is_some()
-                        || parse_fence_open(sub).is_some()
-                        || parse_blockquote_line(sub).is_some()
-                    {
-                        break;
-                    } else {
-                        item_lines.push(sub.to_vec());
-                        i = i.saturating_add(1);
-                    }
-                }
-                em.start_item();
-                parse_md_blocks(&item_lines, em, true, depth.saturating_add(1));
-                em.end_item();
-                let mut k = i;
-                while k < lines.len() && is_blank_md_line(line_at_ref(lines, k)) {
-                    k = k.saturating_add(1);
-                }
-                if k < lines.len() {
-                    let next_l = line_at_ref(lines, k);
-                    if let Some(nm) = parse_list_marker(next_l) {
-                        if nm.ordered == list_ordered && nm.delim == list_delim && !parse_thematic_break(next_l) {
-                            i = k;
-                            continue;
-                        }
-                    }
-                }
-                break;
-            }
-            em.end_list();
-            continue;
-        }
-        let mut para_lines: Vec<Vec<u8>> = Vec::new();
-        let mut first_line = line.to_vec();
-        if in_list_item && !item_task_checked {
-            item_task_checked = true;
-            if let Some((checked, rest)) = strip_task_prefix(&first_line) {
-                em.emit_task_marker(checked);
-                first_line = rest;
-            }
-        }
-        para_lines.push(first_line);
-        i = i.saturating_add(1);
-        while i < lines.len() {
-            let nl = line_at_ref(lines, i);
-            if is_blank_md_line(nl)
-                || parse_atx_heading(nl).is_some()
-                || parse_fence_open(nl).is_some()
-                || parse_thematic_break(nl)
-                || parse_blockquote_line(nl).is_some()
-            {
-                break;
-            }
-            if let Some(m) = parse_list_marker(nl) {
-                let is_empty_item = is_blank_md_line(nl.get(m.body_byte..).unwrap_or(b""));
-                if !is_empty_item && (!m.ordered || m.start_num == 1) {
-                    break;
-                }
-            }
-            para_lines.push(nl.to_vec());
-            i = i.saturating_add(1);
-        }
-        let mut joined = Vec::new();
-        for (pi, pl) in para_lines.iter().enumerate() {
-            if 0 < pi {
-                joined.push(10);
-            }
-            if pi == 0 {
-                let (_, s) = leading_indent(pl);
-                joined.extend_from_slice(pl.get(s..).unwrap_or(b""));
-            } else {
-                joined.extend_from_slice(pl);
-            }
-        }
-        if !in_list_item || em.list_item_first_para.last() == Some(&false) {
-            em.start_paragraph();
-        } else if let Some(first) = em.list_item_first_para.last_mut() {
-            *first = false;
-        }
-        parse_md_inlines(&joined, em, 0);
-    }
-}
-
 /// Exact port of `markdown_description_text` (`br-src/src/output/components/issue_panel.rs:288`).
 #[partial]
 fn md_description_segs(source: &[u8], inner_width: u64, wrap: bool) -> Vec<MdSeg> {
-    let mut raw_lines: Vec<Vec<u8>> = Vec::new();
-    for l in source.split(|&b| b == 10) {
-        raw_lines.push(l.to_vec());
-    }
     let mut em = MdEmitter::new(inner_width);
-    parse_md_blocks(&raw_lines, &mut em, false, 0);
+    for event in crate::markdown::events(source) {
+        em.take(event);
+    }
     let rendered_segs = em.finish();
     let md_lines = md_split_segs_lines(&rendered_segs);
 
@@ -2573,7 +1848,7 @@ fn md_push_seg(segs: &mut Vec<MdSeg>, sid: &mut usize, text: Vec<u8>, st: MdStyl
 }
 
 #[partial]
-fn md_render_panel(color_on: bool, width: u64, title: &[MdSeg], border: &MdStyle, lines: &[MdLine]) -> Vec<u8> {
+fn md_render_panel(color_on: bool, width: u64, title: &[Seg], border: &MdStyle, lines: &[MdLine]) -> Vec<u8> {
     let inner = width.saturating_sub(2);
     let mut max_cw = 0u64;
     for l in lines.iter() {
@@ -2587,35 +1862,7 @@ fn md_render_panel(color_on: bool, width: u64, title: &[MdSeg], border: &MdStyle
     let pad_r = if max_cw <= inner && avail < 2 { avail.saturating_sub(pad_l).min(1) } else { 1 };
     let content_w = inner.saturating_sub(pad_l.saturating_add(pad_r));
 
-    let mut out = Vec::new();
-    let max_t = if 4 <= inner { inner.saturating_sub(4) } else { inner.saturating_sub(2) };
-    let t_segs = md_truncate_segs(max_t, title);
-    let t_w = md_line_cell_width(&t_segs);
-    let rem = inner.saturating_sub(t_w.saturating_add(2));
-    let left_d = rem / 2;
-    let right_d = rem.saturating_sub(left_d);
-
-    // Top border
-    md_emit_seg(&mut out, color_on, border, if 0 < left_d { b"\xe2\x95\xad\xe2\x94\x80" } else { b"\xe2\x95\xad" });
-    if 1 < left_d {
-        let mut ds = Vec::new();
-        for _ in 0..left_d.saturating_sub(1) {
-            ds.extend_from_slice(b"\xe2\x94\x80");
-        }
-        md_emit_seg(&mut out, color_on, border, &ds);
-    }
-    md_emit_seg(&mut out, color_on, border, b" ");
-    md_emit_segs(&mut out, color_on, &t_segs);
-    md_emit_seg(&mut out, color_on, border, b" ");
-    if 1 < right_d {
-        let mut ds = Vec::new();
-        for _ in 0..right_d.saturating_sub(1) {
-            ds.extend_from_slice(b"\xe2\x94\x80");
-        }
-        md_emit_seg(&mut out, color_on, border, &ds);
-    }
-    md_emit_seg(&mut out, color_on, border, if 0 < right_d { b"\xe2\x94\x80\xe2\x95\xae" } else { b"\xe2\x95\xae" });
-    out.push(10);
+    let mut out = panel_top_border(color_on, inner, title, Style { attrs: border.attrs, fg: border.fg });
 
     // Body lines
     for l in lines.iter() {
@@ -2820,7 +2067,7 @@ fn show_one_panel_md(color_on: bool, width: u64, wrap: bool, parts: &[Part]) -> 
 
     let raw_lines = md_split_segs_lines(&segs);
     let lines = if wrap { md_wrap_lines(inner_width, &raw_lines) } else { raw_lines };
-    let title = vec![MdSeg { text: id_clean, style: bold, span_id: 1 }];
+    let title = vec![Seg { text: id_clean, style: Style { attrs: bold.attrs, fg: bold.fg } }];
     md_render_panel(color_on, width, &title, &muted, &lines)
 }
 
