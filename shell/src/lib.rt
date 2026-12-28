@@ -9,6 +9,8 @@ mod host;
 mod lease;
 // The history in the database: what each write did
 mod events;
+// The limits of `workflow.capacity`
+mod capacity;
 // The database's ephemeral issues, as a command works with them
 mod guests;
 mod line;
@@ -42,6 +44,8 @@ pub mod deleting;
 pub mod labels;
 pub mod later;
 pub mod quickly;
+// The commands whose ids lead to other trackers
+pub mod routed;
 // modules of slice 10: coordination, capacity, scheduler, audit
 pub mod coordination;
 pub mod scheduler;
@@ -159,7 +163,7 @@ pub(crate) struct SourceInfo {
 #[partial]
 fn source(file: Option<&[u8]>, how: store::Use, no_import: bool, is_fixed: bool) -> Result<Source, &'static str> {
     let name = setup::database_name().ok_or(UNSURE)?;
-    dbpath::source_named(name.as_str(), Path::new(".beads/issues.jsonl"), file, how, no_import, is_fixed)
+    dbpath::source_named(name.as_str(), Path::new(setup::issues_file().as_str()), file, how, no_import, is_fixed)
 }
 
 /// Whether `br` can't open its database for a read, or can't make it where there is none (S13.7).
@@ -181,6 +185,7 @@ use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -223,16 +228,22 @@ const USAGE: &str = "usage: beads_rattle [--jsonl FILE] [--now SECONDS] ready --
        keeps .beads/beads.base.jsonl: it doesn't write what br's database alone has (status 7).
 ";
 
-const FOLDER: &str = ".beads/";
-
 /// Ends with the port's own words. Where they say that it can't tell what `br` would answer, `br` may have refused the import that each
 /// command begins with: then its words, and its status.
 #[unconfined]
 #[partial]
 fn fail(text: &str, status: u8) -> u8 {
+    if is_to_repeat() {
+        return status;
+    }
     if text == AHEAD || text == UNSURE {
         if let Some(refused) = say_import_err() {
             return refused;
+        }
+    }
+    if text == LOCKED {
+        if let Some(err) = write::held_err() {
+            return brerror::report(&err, *host::taken(&SAYS_JSON), false);
         }
     }
     let _ = io::stderr().write_all(text.as_bytes());
@@ -280,7 +291,6 @@ pub(crate) struct Asked {
     command: Option<Command>,
     path: Option<String>,
     db: Option<PathBuf>,
-    derived_db: bool,
     now: Option<write::Moment>,
     limit: Option<u64>,
     order: Option<Order>,
@@ -414,12 +424,17 @@ pub fn words() -> Result<Line, u8> {
 #[unconfined]
 #[partial]
 pub fn startup(line: &mut Line) -> Result<Option<String>, u8> {
+    if let Some(err) = importing::words_err(line) {
+        return Err(report_for(line, &err));
+    }
     // Of the forms of `sync`, only an import that keeps the database looks whose ids the file has
     let looks_otherwise = line.level == Level::Sync
         && (!is_given(line, "--import-only") || is_given(line, "--force") || is_given(line, "--rebuild") || is_given(line, "--rename-prefix"));
     *host::taken(&DECLINED) =
         looks_otherwise || is_given(line, "--no-auto-import") || is_given(line, "--allow-stale") || is_given(line, "--no-db");
     *host::taken(&SAYS_JSON) = error_json(line);
+    *host::taken(&ITSELF) = imports_itself(line);
+    *host::taken(&ROUTE_WAIT) = wait_asked(line).unwrap_or(30000);
     let (warns, mends, heals) = opens_db(line);
     let observes = is_observing_sync(line);
     if !warns && !mends && !heals && !observes {
@@ -429,8 +444,232 @@ pub fn startup(line: &mut Line) -> Result<Option<String>, u8> {
         return Ok(None);
     };
     let found = startup_in(line, warns, mends, heals, observes);
-    let _ = env::set_current_dir(&here);
+    // What the start tried without waiting is no matter of the command
+    let _ = write::held_err();
+    setting::leave_for(&here);
+    *host::taken(&BEGAN) = Some(here);
     found
+}
+
+/// The folder in which the program began, once `startup` has looked at a tracker.
+static BEGAN: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Whether the command has to begin anew, because another process has changed the tracker until this one had the writers' locks.
+static AGAIN: Mutex<bool> = Mutex::new(false);
+
+/// How long the command waits for the writers' locks, in milliseconds.
+static WAIT: Mutex<u64> = Mutex::new(30000);
+
+/// How long it waits for those of a tracker that a route leads to: there `br` asks the command line alone, and not the settings.
+static ROUTE_WAIT: Mutex<u64> = Mutex::new(30000);
+
+/// Whether what the command says now is not to be said, since it begins anew.
+#[unconfined]
+#[partial]
+pub(crate) fn is_to_repeat() -> bool {
+    *host::taken(&AGAIN)
+}
+
+/// Whether the command has to begin anew. Then everything is as it was before the command. A read looks at the tracker without a
+/// lock, and takes the writers' locks once it finds that others changed the file: what it has read until then may be out of date
+/// where it had to wait for them (`reopen_and_reprobe_fast_open_auto_import_under_authority`).
+#[unconfined]
+#[partial]
+pub fn begins_anew() -> bool {
+    if !std::mem::replace(&mut *host::taken(&AGAIN), false) {
+        return false;
+    }
+    host::taken(&DUE).clear();
+    routed::forget();
+    if let Some(here) = host::taken(&BEGAN).as_ref() {
+        setting::leave_for(here);
+    }
+    true
+}
+
+/// Whether the command imports the file by itself too (`imports_itself`).
+static ITSELF: Mutex<bool> = Mutex::new(false);
+
+/// Whether `br` imports a changed file in the command of `line` itself (`auto_import_storage_ctx_if_stale`), where the start has left
+/// that out since another process has `.sync.lock`. The command doesn't ask for the lock.
+#[unconfined]
+#[partial]
+fn imports_itself(line: &Line) -> bool {
+    use line::More;
+    match line.level {
+        Level::Update | Level::Close | Level::Reopen | Level::Add | Level::Link | Level::Unlink => true,
+        Level::More(
+            More::Defer
+                | More::Undefer
+                | More::DepImport
+                | More::LabelAdd
+                | More::LabelRemove
+                | More::AuditLog
+                | More::GateReport
+                | More::CapacityExempt
+                | More::CapacityRenew
+                | More::CapacityRevoke
+                | More::Orphans,
+        ) => true,
+        Level::More(More::LabelList | More::Lint) => !line.words.is_empty(),
+        // All tombstones are deleted for good
+        Level::More(More::Delete) => line.words.is_empty() && !is_given(line, "--from-file"),
+        _ => false,
+    }
+}
+
+/// How a command stands to the import of the file that it begins with.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Import {
+    Due,
+    /// Another process has `.sync.lock`, and `br` goes on without the import.
+    PassedOver,
+    /// The writers' locks can't be had, or the command begins anew. `fail` and the reports of `doctordb` know why.
+    Stopped,
+}
+
+/// What tells whether a file has been changed or replaced: its size, its time and its place on the disk.
+#[unconfined]
+#[partial]
+fn mark_of(path: &str) -> Option<(u64, i64, i64, u64)> {
+    let info = fs::metadata(path).ok()?;
+    Some((info.len(), info.mtime(), info.mtime_nsec(), info.ino()))
+}
+
+/// Notes that the database `name` lacks what others did to the file at `jsonl`, which a read takes into its answer (`note_due`). `br`
+/// takes the writers' locks before that, which a read goes without until then, and then tries for `.sync.lock`.
+#[unconfined]
+#[partial]
+pub(crate) fn import_due(name: &str, jsonl: &Path) -> Import {
+    let db = store::db_file(name);
+    let wal = format!("{db}-wal");
+    let file = jsonl.to_string_lossy();
+    let marks = || [mark_of(db.as_str()), mark_of(wal.as_str()), mark_of(&file)];
+    let before = marks();
+    let wait = *host::taken(&WAIT);
+    if !write::takes_family(name, wait) {
+        return Import::Stopped;
+    }
+    if marks() != before {
+        *host::taken(&AGAIN) = true;
+        return Import::Stopped;
+    }
+    if write::sync_lock() == write::SyncLock::Held && !*host::taken(&ITSELF) {
+        return Import::PassedOver;
+    }
+    note_due(name, jsonl);
+    Import::Due
+}
+
+/// How long the line says that the command waits for a lock (`--lock-timeout`).
+#[unconfined]
+#[partial]
+fn wait_asked(line: &Line) -> Option<u64> {
+    let mut asked: Option<u64> = None;
+    for one in line.given.iter() {
+        if one.opt.key == Key::LockTimeout {
+            asked = Some(amount(one.value.as_str()));
+        }
+    }
+    asked
+}
+
+/// Whether `br` takes the writers' locks at its start for the command of `line`, before it looks at paths, the policy or the
+/// command's words (`should_acquire_startup_write_lock`, `startup_database_authority_required`): for each write, also with `--no-db`,
+/// and for a read that can't do without them. That is a read that isn't among those which open fast, one beside a database that is
+/// missing, or of an older schema that it heals (HEALS), and one that would import the file at `jsonl` and can't look at it. `config`,
+/// `where`, `info` and `history` have a start of their own.
+#[unconfined]
+#[partial]
+fn takes_locks(line: &Line, name: &str, jsonl: &Path, no_db: bool, heals: bool) -> bool {
+    use line::More;
+    let has_own = matches!(
+        line.level,
+        Level::More(
+            More::Where
+                | More::Info
+                | More::ConfigList
+                | More::ConfigGet
+                | More::ConfigSet
+                | More::ConfigDelete
+                | More::HistoryRestore
+                | More::HistoryPrune
+        )
+    );
+    let (is_read, is_opened) = opens_db_for(line);
+    if has_own {
+        return false;
+    }
+    if !is_read {
+        return is_opened;
+    }
+    if no_db {
+        return false;
+    }
+    if line.level == Level::Sync {
+        // One that only looks makes a database that is missing, once it has found the file's path good
+        return !store::is_there(name) && syncpath::sync_fault(jsonl, is_given(line, "--allow-external-jsonl")).is_none();
+    }
+    let is_watching = is_given(line, "--no-auto-import") && is_given(line, "--no-auto-flush");
+    let opens_fast = match line.level {
+        Level::More(
+            More::GateList | More::CapacityExemptions | More::AuditLog | More::AuditSummary | More::EpicCloseEligible,
+        ) => false,
+        Level::More(More::Orphans) => is_watching,
+        Level::More(More::Stats | More::Status) => is_watching || is_given(line, "--no-activity"),
+        Level::More(More::Lint) => is_watching || line.words.is_empty(),
+        _ => true,
+    };
+    if !opens_fast || write::is_fast_open_disabled_env() || !store::is_there(name) || (heals && store::is_aged_header(name)) {
+        return true;
+    }
+    !*host::taken(&DECLINED) && jsonl.to_str().is_some_and(setup::is_jsonl_unusable)
+}
+
+/// Takes the writers' locks of the tracker in FOLDER, to which a route has just led, for a read too
+/// (`acquire_routed_workspace_write_lock`). Err where they can't be had: `held_err` knows why.
+#[unconfined]
+#[partial]
+pub(crate) fn takes_routed(folder: &Path) -> Result<(), ()> {
+    setting::note_far();
+    let Some(places) = setting::places_here() else {
+        return Ok(());
+    };
+    let held = examining::writers_locked(folder, &places.db, *host::taken(&ROUTE_WAIT));
+    if let Err(examining::LockErr::Shut(err) | examining::LockErr::Held(err) | examining::LockErr::Other(err)) = held {
+        let said = format!(
+            "Routed external workspace is busy: target write lock at {} could not be acquired: {}",
+            folder.join(".write.lock").display(),
+            String::from_utf8_lossy(&err.message)
+        );
+        write::note_held(brerror::config(said.as_bytes()));
+        return Err(());
+    }
+    Ok(())
+}
+
+/// Takes the writers' locks at the start, and for a read beside no database the file's too, from which `br` makes one. Err with the
+/// status where they can't be had: `br` ends with 2 where another process holds one for longer than the command waits.
+#[unconfined]
+#[partial]
+fn locked_first(line: &Line, name: &str, jsonl: &Path, places: &setting::Places) -> Result<(), u8> {
+    let (folder, db, wait) = (doctordb::canonical_beads_dir(), setting::as_said(&places.db), *host::taken(&WAIT));
+    let held = setting::at_start(|| examining::writers_locked(&folder, &db, wait));
+    if let Err(examining::LockErr::Shut(err) | examining::LockErr::Held(err) | examining::LockErr::Other(err)) = held {
+        return Err(report_for(line, &err));
+    }
+    // Beside what a lost database left, `br` makes none, and leaves the file alone
+    let is_alone = opens_db_for(line).0
+        && !store::is_there(name)
+        && conflict::orphaned_sidecar_err(&doctordb::canonical_db_path(name)).is_none();
+    if let (true, Some(file)) = (is_alone && fs::symlink_metadata(jsonl).is_ok_and(|info| info.is_file()), jsonl.to_str()) {
+        if !setup::is_jsonl_unusable(file) && !write::takes_jsonl(file, wait) {
+            if let Some(err) = write::held_err() {
+                return Err(report_for(line, &err));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The time that `--now` gives.
@@ -455,9 +694,32 @@ fn startup_in(line: &mut Line, warns: bool, mends: bool, heals: bool, observes: 
     let Some(target) = dbpath::enter(dbpath::db_arg(line).as_deref()) else {
         return Ok(None);
     };
-    let Some(name) = dbpath::db_name_of(&target) else {
+    let Some(name) = setup::database_name() else {
         return Ok(None);
     };
+    if observes && !setting::places_here().is_some_and(|places| places.is_no_db) {
+        if let Some(err) = doctordb::leaf_merge_warning(name.as_str()) {
+            doctordb::emit_pending_merge_warning(&err, error_json(line));
+            return Ok(None);
+        }
+    }
+    if let Some(places) = setting::places_here() {
+        *host::taken(&WAIT) = wait_asked(line).or(places.wait).unwrap_or(30000);
+        let no_db = places.is_no_db || is_given(line, "--no-db");
+        if takes_locks(line, name.as_str(), &target.jsonl_path, no_db, heals) {
+            // An index of the WAL that `br` would have to recover first: it looks at the side files without a lock
+            // (`torn_wal_present`, `wal_index_needs_recovery`)
+            if let (false, false, Some(err)) = (no_db, observes, doctordb::check_hidden_err(name.as_str(), true)) {
+                return Err(report_for(line, &err));
+            }
+            locked_first(line, name.as_str(), &target.jsonl_path, &places)?;
+            // Else an import or an export that another process does just now would be done twice
+            if !no_db && !*host::taken(&DECLINED) && !*host::taken(&ITSELF) && write::is_sync_lock_held() {
+                line::read_as_stale(line);
+                *host::taken(&DECLINED) = true;
+            }
+        }
+    }
     // br opens no database that another process has alone for longer than it waits, and says so
     if (warns || heals || observes) && store::is_there(name.as_str()) {
         let db = doctordb::canonical_db_path(name.as_str());
@@ -513,9 +775,12 @@ fn startup_in(line: &mut Line, warns: bool, mends: bool, heals: bool, observes: 
         }
     }
     if warns {
-        // `config list` and `get` warn of an inspection that fails themselves (`setting::startup_probe_warning`), and only of
-        // that: a merge that is pending they go on past silently (12-25: afterdoc_cfg_empty_db_json said it twice)
-        let says_own = matches!(line.level, Level::More(line::More::ConfigList | line::More::ConfigGet));
+        // `config list` and `get`, `where` and `info` warn of an inspection that fails themselves (`setting::startup_probe_warning`),
+        // and only of that: a merge that is pending they go on past silently (12-25: afterdoc_cfg_empty_db_json said it twice)
+        let says_own = matches!(
+            line.level,
+            Level::More(line::More::ConfigList | line::More::ConfigGet | line::More::Where | line::More::Info)
+        );
         if let Some(err) = doctordb::startup_merge_warning(name.as_str()) {
             if !says_own {
                 doctordb::emit_pending_merge_warning(&err, error_json(line));
@@ -703,7 +968,6 @@ fn asked(found: &Line) -> Result<Asked, u8> {
         command: Some(command),
         path: None,
         db: dbpath::db_arg(found),
-        derived_db: false,
         now: None,
         limit: None,
         order: None,
@@ -1077,6 +1341,13 @@ pub(crate) struct Opened {
     no_db: bool,
 }
 
+impl Opened {
+    /// The database that the command works in: none with `--no-db`, where `br` makes itself one of the file alone.
+    pub(crate) fn state(&self) -> Option<&store::State> {
+        if self.no_db { None } else { self.locks.state.as_ref() }
+    }
+}
+
 /// New ephemeral issues, of `create --ephemeral` or with `-wisp-` in their ids. They go into the database, and the file never has
 /// them (S12.11).
 #[derive(Drop)]
@@ -1216,18 +1487,14 @@ pub(crate) fn splice_inherited_json(show_json: &[u8], ids: &[Vec<u8>], text: &[u
     out
 }
 
-/// Enters the workspace for a write command, refusing non-standard `--db` targets (DISC-018 / DISC-020).
+/// Goes to the tracker for a command that writes. The folder that it began in.
 #[unconfined]
 #[partial]
-fn enter_write(it: &mut Asked) -> Result<PathBuf, u8> {
-    let Some(target) = dbpath::enter(it.db.as_deref()) else {
-        return Err(doctordb::report_not_initialized_or_fail(it.db.as_deref(), it.no_db, it.err_json));
-    };
-    if !target.is_standard {
-        return Err(fail(SET_UP_OTHERWISE, 7));
+fn enter_write(it: &Asked) -> Result<PathBuf, u8> {
+    match dbpath::enter(it.db.as_deref()) {
+        Some(target) => Ok(target.start.clone()),
+        None => Err(doctordb::report_no_tracker(it.db.as_deref(), it.err_json)),
     }
-    it.derived_db = target.derived_from_cli;
-    Ok(target.start)
 }
 
 /// Whether `br` renders errors as JSON (`should_render_errors_as_json`, `br-src/src/main.rs` line 2025).
@@ -1244,58 +1511,66 @@ pub(crate) enum Wrong {
     Br(brerror::BrError),
 }
 
+/// Says what is wrong with the command's words, and gives the status.
+#[unconfined]
+#[partial]
+fn say_wrong(it: &Asked, why: Wrong) -> u8 {
+    match why {
+        Wrong::Raw(text) => fail(text, 7),
+        Wrong::Br(err) => brerror::report(&err, err_json_mode(it), false),
+    }
+}
+
 /// The first steps of a write, in `br`'s order: the locks, the setup, the question, the rules, the file. Or the status to end
 /// with. `wrong` is what `br` finds wrong with an `update` or a `close` before it opens anything, if there is such a thing.
 #[unconfined]
 #[partial]
 fn opened_from_inner(it: &mut Asked, start: &Path, wrong: Option<Wrong>, emit_heal: bool) -> Result<Opened, u8> {
     let is_creation = it.command == Some(Command::Create) || it.command == Some(Command::Later);
-    let route_failed = if !is_creation {
-        let route_ids: Vec<Vec<u8>> = if it.command == Some(Command::Add) {
-            it.ids.first().cloned().into_iter().collect()
-        } else {
-            it.ids.clone()
-        };
-        setup::switch_to_route(&route_ids).is_err()
-    } else {
-        false
-    };
+    let is_share = routed::is_on();
+    // `br` looks at the command's words before it follows a route
+    if is_share && wrong.is_some() {
+        return Err(match wrong {
+            Some(why) => say_wrong(it, why),
+            None => 7,
+        });
+    }
+    if routed::locked().is_err() {
+        return Err(match write::held_err() {
+            Some(err) => brerror::report(&err, it.err_json, false),
+            None => fail(LOCKED, 7),
+        });
+    }
     if setup::apply_config_flags(&mut it.no_db, &mut it.no_import, &mut it.no_flush, &mut it.lock_timeout).is_err() {
         return Err(doctordb::report_setup_failure(
             setup::Kind::Write,
-            start,
-            it.db.is_some(),
             it.no_db,
             false,
             SET_UP_OTHERWISE,
             it.err_json,
         ));
     }
+    if is_share && !setting::is_far() && !it.no_db {
+        // The tracker here exports once the command is done (`routed::told`)
+        it.no_flush = true;
+    }
     let wait = it.lock_timeout.unwrap_or(30000);
     let db_name_owned = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
     let Some(workspace) = write::workspace_locked(wait) else {
-        return Err(doctordb::report_write_failure(LOCKED, db_name_owned.as_str(), ".beads/issues.jsonl", it.no_db, false, it.err_json));
+        return Err(doctordb::report_write_failure(LOCKED, db_name_owned.as_str(), setup::issues_file().as_str(), it.no_db, false, it.err_json));
     };
-    let Ok(jpath) = (if it.db.is_some() {
-        Ok(setup::beads_path("issues.jsonl"))
-    } else {
-        setup::jsonl_path(start)
-    }) else {
+    let Ok(jpath) = setup::jsonl_path() else {
         return Err(doctordb::report_setup_failure(
             setup::Kind::Write,
-            start,
-            it.db.is_some(),
             it.no_db,
             false,
             SET_UP_OTHERWISE,
             it.err_json,
         ));
     };
-    if setup::is_set_up_otherwise_db(setup::Kind::Write, it.db.is_some(), it.derived_db, None) {
+    if setup::is_set_up_otherwise(setup::Kind::Write, it.no_db) {
         return Err(doctordb::report_setup_failure(
             setup::Kind::Write,
-            start,
-            it.db.is_some(),
             it.no_db,
             false,
             SET_UP_OTHERWISE,
@@ -1375,9 +1650,9 @@ fn opened_from_inner(it: &mut Asked, start: &Path, wrong: Option<Wrong>, emit_he
     }
     // br's startup opens storage, which loads `.beads/policy.yaml` (`open_storage_with_cli`, `load_for_beads_dir`), before the
     // command looks at its words: a policy that it refuses comes first (`update a-1 --status closed` beside a wrong
-    // `class_transitions`)
-    if wrong.is_some() && !it.no_db && setup::is_ruled(false) {
-        return Err(doctordb::report_ruled_failure(false, RULED, err_json_mode(it)));
+    // `class_transitions`), and before what others did to the file is taken in
+    if (wrong.is_some() || is_said_after) && !it.no_db && setup::is_ruled(false) {
+        return Err(doctordb::report_ruled_failure(false, RULED, it.no_db, err_json_mode(it)));
     }
     if is_said_after {
         if let Some(status) = opened_first(it.no_db) {
@@ -1385,36 +1660,37 @@ fn opened_from_inner(it: &mut Asked, start: &Path, wrong: Option<Wrong>, emit_he
         }
     }
     if let Some(why) = wrong {
-        return match why {
-            Wrong::Raw(text) => Err(fail(text, 7)),
-            Wrong::Br(err) => Err(brerror::report(&err, err_json_mode(it), false)),
-        };
+        return Err(say_wrong(it, why));
     }
-    if setup::is_jsonl_dead_link(jpath.as_str()) {
-        if !it.no_db && locks.state.is_none() && it.command == Some(Command::Add) {
-            if let Some(raw_id) = it.ids.first() {
-                let trim = beads_rattle::edgetext::trimmed_edge(raw_id);
-                return Err(brerror::report(&brerror::issue_not_found(trim), it.err_json, false));
-            }
-        }
-        if let Some(e) = doctordb::diagnose_jsonl_path_err(jpath.as_str(), start, true) {
+    // A link that leads nowhere is no file beside a database, but `--no-db` would write there
+    if it.no_db && setup::is_jsonl_dead_link(jpath.as_str()) {
+        return Err(match doctordb::diagnose_jsonl_leaf_err(jpath.as_str()) {
+            Some(e) => brerror::report(&e, it.err_json, false),
+            None => fail(SET_UP_OTHERWISE, 7),
+        });
+    }
+    let is_passed_over = setup::is_jsonl_passed_over(Path::new(jpath.as_str()), it.no_db, it.no_import);
+    if !is_passed_over && setup::is_jsonl_unusable(jpath.as_str()) {
+        note_empty(it.no_db, Path::new(jpath.as_str()));
+        if let Some(e) = doctordb::diagnose_jsonl_path_err(jpath.as_str(), false) {
             return Err(brerror::report(&e, it.err_json, false));
         }
         return Err(fail(SET_UP_OTHERWISE, 7));
     }
-    if setup::is_jsonl_unusable(jpath.as_str()) {
-        if let Some(e) = doctordb::diagnose_jsonl_path_err(jpath.as_str(), start, false) {
-            return Err(brerror::report(&e, it.err_json, false));
-        }
-        return Err(fail(SET_UP_OTHERWISE, 7));
+    if routed::is_lost() {
+        let asked_first = if it.command == Some(Command::Add) { it.ids.get(..1).unwrap_or(&[]) } else { it.ids.as_slice() };
+        return Err(doctordb::report_route_failure(asked_first, RULED, it.no_db, it.err_json));
     }
-    if route_failed || setup::is_ruled(!is_creation) {
-        return Err(doctordb::report_ruled_failure(!is_creation, RULED, it.err_json));
+    // The routes of a tracker that a route leads to aren't followed
+    let is_routed = !is_creation && !is_share;
+    if setup::is_ruled(is_routed) {
+        return Err(doctordb::report_ruled_failure(is_routed, RULED, it.no_db, it.err_json));
     }
     if setup::is_prefix_unusable() {
         return Err(doctordb::report_prefix_unusable(SET_UP_OTHERWISE, it.err_json));
     }
     let (disk, has_disk) = match file_there_at_io(jpath.as_str()) {
+        _ if is_passed_over => (Vec::new(), false),
         Ok(Some(bytes)) => (bytes, true),
         Ok(None) => (Vec::new(), false),
         Err(Some(io_err)) => return Err(brerror::report(&jsonlerr::pinned_jsonl_open_err(jpath.as_str(), &io_err), it.json_err, false)),
@@ -1490,7 +1766,7 @@ fn opened_from_inner(it: &mut Asked, start: &Path, wrong: Option<Wrong>, emit_he
     let Ok(actor) = write::layer_actor(bytes_of(&it.actor)) else {
         return Err(fail(ODD_ACTOR, 7));
     };
-    if emit_heal && !it.no_db {
+    if emit_heal && !it.no_db && !routed::is_again() {
         let is_rebuilt = match &locks.state {
             Some(st) => st.olds.is_some(),
             None => false,
@@ -1502,10 +1778,8 @@ fn opened_from_inner(it: &mut Asked, start: &Path, wrong: Option<Wrong>, emit_he
             };
             if let Some(ver) = store::schema_version(db_name.as_str()) {
                 if ver < 19 {
-                    let rec_path = match fs::canonicalize(".beads") {
-                        Ok(dir) => format!("{}/.br_recovery", dir.to_string_lossy()),
-                        Err(_) => ".beads/.br_recovery".to_string(),
-                    };
+                    let folder = doctordb::canonical_db_path(db_name.as_str()).with_file_name(".br_recovery");
+                    let rec_path = folder.to_string_lossy();
                     let notice = format!(
                         "br: tracker database was on schema {ver} (this br uses 19); rebuilt it from the JSONL \u{2014} backup at {rec_path}\n"
                     );
@@ -1881,10 +2155,10 @@ fn basis_of(it: &Asked, opened: &Opened) -> (dbread::Basis, Option<dbread::Write
     (basis, None)
 }
 
-/// A file that a command answered from, and that its database doesn't know yet: the tracker's folder, the database's name and the file.
+/// A file that a command answered from, and that its database doesn't know yet: the way to the tracker, the database's name and the file.
 #[derive(Drop)]
 struct Due {
-    folder: PathBuf,
+    way: setting::Gone,
     name: String,
     jsonl: PathBuf,
 }
@@ -1896,8 +2170,8 @@ static DUE: Mutex<Vec<Due>> = Mutex::new(Vec::new());
 #[unconfined]
 #[partial]
 pub(crate) fn note_due(name: &str, jsonl: &Path) {
-    if let Ok(folder) = env::current_dir() {
-        host::taken(&DUE).push(Due { folder, name: name.to_string(), jsonl: jsonl.to_path_buf() });
+    if let Some(way) = setting::gone() {
+        host::taken(&DUE).push(Due { way, name: name.to_string(), jsonl: jsonl.to_path_buf() });
     }
 }
 
@@ -1911,11 +2185,22 @@ pub(crate) fn note_missing(no_db: bool, locks: &write::Locks, jsonl: &str) {
     }
 }
 
-/// A write has stored it, with its own change.
+/// Notes that `br` has made an empty database before it refuses what has the name of the issues' file at JSONL and is none.
+#[unconfined]
+#[partial]
+pub(crate) fn note_empty(no_db: bool, jsonl: &Path) {
+    let name = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
+    if !no_db && !jsonl.is_file() && !store::is_there(name.as_str()) {
+        note_due(name.as_str(), jsonl);
+    }
+}
+
+/// A write has stored it, with its own change, in the tracker that the program is at.
 #[unconfined]
 #[partial]
 pub(crate) fn forget_due() {
-    host::taken(&DUE).clear();
+    let here = setting::gone();
+    host::taken(&DUE).retain(|due| here.as_ref().is_some_and(|gone| !gone.is_beside(&due.way)));
 }
 
 /// After the command: stores what others did to the file, as `br` does before each command that reads the tracker, one that changes
@@ -1930,10 +2215,8 @@ pub fn import_after(line: &Line) {
         let Some(due) = next else {
             return;
         };
-        let is_there = env::set_current_dir(&due.folder).is_ok();
-        // Not a database that `--db` names elsewhere, where the port doesn't write
-        let is_own = is_there && setup::database_name().unwrap_or_else(|| "beads.db".to_string()) == due.name;
-        if let (true, Some(jsonl)) = (is_own, due.jsonl.to_str()) {
+        let is_same_one = setting::go_again(due.way.clone()) && setup::database_name().is_some_and(|name| name == due.name);
+        if let (true, Some(jsonl)) = (is_same_one, due.jsonl.to_str()) {
             let _ = store_import(jsonl, 0, write::now(moment_asked(line)));
         }
     }
@@ -1945,7 +2228,7 @@ pub fn import_after(line: &Line) {
 #[partial]
 pub(crate) fn store_import(jsonl: &str, wait: u64, at: write::Moment) -> Option<()> {
     let name = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
-    if setup::is_set_up_otherwise_db(setup::Kind::Write, false, false, None) {
+    if setup::is_set_up_otherwise(setup::Kind::Write, false) {
         return None;
     }
     if !store::is_there(name.as_str()) {
@@ -1979,7 +2262,7 @@ static ENTERED: Mutex<Option<(String, PathBuf)>> = Mutex::new(None);
 #[unconfined]
 #[partial]
 pub(crate) fn note_entered(target: &dbpath::Target) {
-    *host::taken(&ENTERED) = dbpath::db_name_of(target).map(|name| (name, target.jsonl_path.clone()));
+    *host::taken(&ENTERED) = setup::database_name().map(|name| (name, target.jsonl_path.clone()));
 }
 
 /// The database `name`, where `br` imports the file's text `disk` into it before the command.
@@ -2062,11 +2345,51 @@ pub(crate) fn opened_first(no_db: bool) -> Option<u8> {
         return None;
     }
     state_behind(name.as_str(), &disk?)?;
-    if let Some(status) = say_import_err() {
-        return Some(status);
+    match import_due(name.as_str(), &jsonl) {
+        Import::Due => {
+            let refused = say_import_err();
+            if refused.is_some() {
+                forget_due();
+            }
+            refused
+        }
+        Import::PassedOver => None,
+        Import::Stopped => Some(fail(LOCKED, 7)),
     }
-    note_due(name.as_str(), &jsonl);
-    None
+}
+
+/// Why `br` can't open a tracker whose `.beads/policy.yaml` is wrong, if it is. It reads that last as it opens storage
+/// (`open_storage_with_startup_config_impl`): with `--no-db`, or without a database, it has taken in the issues' file by then, so an
+/// unusable prefix or a wrong line comes first, and a missing database is made though the command ends here.
+#[unconfined]
+#[partial]
+pub(crate) fn opening_err(no_db: bool) -> Option<brerror::BrError> {
+    let err = doctordb::diagnose_policy_err()?;
+    let entered = host::taken(&ENTERED).clone();
+    let (name, jsonl) = match entered {
+        Some(found) => found,
+        None => {
+            let name = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
+            let Some(jsonl) = setup::jsonl_here() else {
+                return Some(err);
+            };
+            (name, jsonl)
+        }
+    };
+    let no_db = no_db || setup::load_config(None).is_ok_and(|cfg| cfg.no_db);
+    if !no_db && store::is_there(name.as_str()) {
+        return Some(err);
+    }
+    if let Some(wrong) = doctordb::prefix_err() {
+        return Some(wrong);
+    }
+    if let Some(wrong) = doctordb::diagnose_jsonl_err(jsonl.to_string_lossy().as_ref(), !no_db) {
+        return Some(wrong);
+    }
+    if !no_db {
+        note_due(name.as_str(), &jsonl);
+    }
+    Some(err)
 }
 
 /// Notes that `br` has opened the tracker, for a command that fails for its own words though the file can't be taken in either. What can be
@@ -2134,16 +2457,14 @@ pub(crate) fn put_import(state: &store::State, disk: &[u8], at: write::Moment) -
 #[unconfined]
 #[partial]
 fn store_new(name: &str, jsonl: &str, wait: u64, at: write::Moment) -> Option<()> {
-    if setup::is_jsonl_dead_link(jsonl) {
-        return None;
-    }
     let workspace = write::workspace_locked(wait)?;
     let _locks = write::locked_at(workspace, wait, false, false, false, false, jsonl)?;
     // Another process may have made it in the meantime
     if store::is_there(name) {
         return None;
     }
-    let text = file_there_at_io(jsonl).ok()?;
+    // Beside a folder of that name, or a link that leads nowhere, `br` makes an empty database, as where there is no file
+    let text = if Path::new(jsonl).is_file() { file_there_at_io(jsonl).ok()? } else { None };
     if text.as_ref().is_some_and(|text| jsonlerr::diagnose_jsonl(text, jsonl, true).is_some()) {
         return None;
     }
@@ -2181,14 +2502,36 @@ pub(crate) fn say_flush_failed(it: &Asked, jsonl: &str, err: Option<brerror::BrE
     }
 }
 
-/// `br`'s warning where a write couldn't open `.sync.lock` for its export (`main.rs` 1048–1074), after the write: nothing
-/// where the port can't name the error.
+/// How long an export waits for the lock of the file that it writes, whatever `--lock-timeout` says (`DEFAULT_WRITE_LOCK_TIMEOUT_MS`).
+pub(crate) const EXPORT_WAIT: u64 = 30000;
+
+/// Whether the export of the command IT to the file at JSONL can't even begin after a write, which leaves the change in the database
+/// alone, and `br`'s error where the port can name it: `.sync.lock` (`main.rs` 1048–1074), which it tries for after each write, or,
+/// where an export IS_DUE, the path of the file and what lies there. `create` exports by itself (`auto_flush_after_create`), and
+/// doesn't ask for `.sync.lock`.
 #[unconfined]
 #[partial]
-pub(crate) fn say_sync_lock_failed(it: &Asked, jsonl: &str) {
-    if let Some(e) = doctordb::check_sync_lock_err() {
-        say_flush_failed(it, jsonl, Some(e));
+fn barred(it: &Asked, jsonl: &str, is_due: bool) -> (bool, Option<brerror::BrError>) {
+    let lock = if it.command == Some(Command::Create) { write::SyncLock::Taken } else { write::sync_lock() };
+    match lock {
+        write::SyncLock::Taken => {}
+        write::SyncLock::Held => {
+            let place = doctordb::canonical_beads_dir().join(".sync.lock");
+            let said = format!(
+                "Automatic JSONL export skipped because sync lock at {} is held by another process",
+                place.display()
+            );
+            return (true, Some(brerror::config(said.as_bytes())));
+        }
+        write::SyncLock::Shut => return (true, doctordb::check_sync_lock_err()),
     }
+    if !is_due {
+        // Where no export is due, what has the file's name and is none isn't looked at
+        let path = Path::new(jsonl);
+        return (path.exists() && !path.is_file(), None);
+    }
+    let err = doctordb::diagnose_export_path_err(jsonl);
+    (err.is_some(), err)
 }
 
 /// `text` with more lines behind it.
@@ -2325,8 +2668,15 @@ pub(crate) fn finished_db(
     if let Some(new) = file {
         events::tell(it, opened, new, id);
     }
-    let sync_shut = !it.no_db && !it.no_flush && file.is_some() && !write::open_sync_lock();
-    if (it.no_flush || sync_shut) && !it.no_db {
+    // What waited for an export is due with a command that changes nothing too
+    let jsonl_path = Path::new(opened.jsonl.as_str());
+    let is_missing = !jsonl_path.exists();
+    let is_waiting = opened.plan.as_ref().is_some_and(|plan| {
+        plan.needs_flush || !plan.dirty_before.is_empty() || is_missing && !plan.db_jsonl.is_empty()
+    });
+    let (is_barred, why_barred) =
+        if it.no_db || it.no_flush { (false, None) } else { barred(it, opened.jsonl.as_str(), file.is_some() || is_waiting) };
+    if (it.no_flush || is_barred) && !it.no_db {
         let effective_file: Option<Vec<u8>> = if let Some(plan) = &opened.plan {
             let is_add_json = it.command == Some(Command::Add) && (it.json || it.toon);
             let (shifted_file, shifted_out) = dbread::shift_comments(plan, file, out, is_add_json);
@@ -2346,8 +2696,8 @@ pub(crate) fn finished_db(
                 return code;
             }
         }
-        if sync_shut {
-            say_sync_lock_failed(it, opened.jsonl.as_str());
+        if why_barred.is_some() {
+            say_flush_failed(it, opened.jsonl.as_str(), why_barred);
         }
     } else if !it.no_db && opened.locks.state.as_ref().is_some_and(|s| s.auto_flush_fail) {
         let mut made = file.map(|bytes| bytes.to_vec());
@@ -2358,7 +2708,7 @@ pub(crate) fn finished_db(
             made = shifted_file;
         }
         if let Some(new) = &made {
-            if !write::takes_file(&mut opened.locks, it.lock_timeout.unwrap_or(30000)) {
+            if !write::takes_file(&mut opened.locks, EXPORT_WAIT) {
                 return fail(LOCKED, 7);
             }
             // `br` stores the write, and only its export fails, on the index that the port's save makes whole again
@@ -2417,7 +2767,7 @@ pub(crate) fn finished_db(
         let is_settled = needs_lock && matches!(outcome, dbread::FlushOutcome::NoChange);
         match outcome {
             dbread::FlushOutcome::Write(new_bytes) => {
-                let wait = it.lock_timeout.unwrap_or(30000);
+                let wait = EXPORT_WAIT;
                 let lock_ok = !needs_lock
                     || if plan_has_disk {
                         write::file_locked_at(&mut opened.locks, wait, &opened.disk, opened.jsonl.as_str())
@@ -2450,7 +2800,7 @@ pub(crate) fn finished_db(
             }
             dbread::FlushOutcome::BackupOnly(guard) => {
                 if needs_lock {
-                    let wait = it.lock_timeout.unwrap_or(30000);
+                    let wait = EXPORT_WAIT;
                     let locked_ok = if plan_has_disk {
                         write::file_locked_at(&mut opened.locks, wait, &opened.disk, opened.jsonl.as_str())
                     } else {
@@ -2471,7 +2821,7 @@ pub(crate) fn finished_db(
             dbread::FlushOutcome::NoChange | dbread::FlushOutcome::Skipped | dbread::FlushOutcome::Refused(_) => {
                 let mut is_locked = true;
                 if needs_lock {
-                    let wait = it.lock_timeout.unwrap_or(30000);
+                    let wait = EXPORT_WAIT;
                     let locked_ok = if plan_has_disk {
                         write::file_locked_at(&mut opened.locks, wait, &opened.disk, opened.jsonl.as_str())
                     } else {
@@ -2569,8 +2919,7 @@ pub(crate) fn finished_db(
             }
         }
     } else if let Some(file) = file {
-        let wait = it.lock_timeout.unwrap_or(30000);
-        let lock_ok = write::file_locked_at(&mut opened.locks, wait, &opened.disk, opened.jsonl.as_str());
+        let lock_ok = write::file_locked_at(&mut opened.locks, EXPORT_WAIT, &opened.disk, opened.jsonl.as_str());
         if is_fresh_db && dbmade::hard_delete_blocked_by_ephemeral(extra, &opened.disk) {
             if !lock_ok {
                 let db_name = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
@@ -2661,23 +3010,37 @@ pub(crate) fn finished_db(
         let mut flushed = true;
         if !opened.had_file && matches!(extra, Some(dbmade::Extra::EphemeralCreate(_))) {
             // `br` exports where there is no file, also after a write that isn't for it
-            flushed = write::takes_file_at(&mut opened.locks, it.lock_timeout.unwrap_or(30000), opened.jsonl.as_str())
+            flushed = write::takes_file_at(&mut opened.locks, EXPORT_WAIT, opened.jsonl.as_str())
                 && write::replace_at(b"", opened.jsonl.as_str());
         }
         let _ = dbmade::persist_new_db(it, opened, None, id, extra, flushed);
     }
-    // `reopen` may have reopened nothing.
-    if id.len() != 0 {
+    if routed::is_on() {
+        // What was touched last is noted in the tracker here, and several trackers answer together
+        let is_handed = routed::gathers();
+        routed::keep(id, if is_handed { &final_out } else { b"" });
+        if is_handed {
+            return 0;
+        }
+    } else if id.len() != 0 {
+        // `reopen` may have reopened nothing.
         write::touch(&lowered(id), bytes_of(&write::process_actor(bytes_of(&opened.actor))));
     }
+    said(it, &final_out)
+}
+
+/// Prints OUT, the answer of a command that has written, and gives the status.
+#[unconfined]
+#[partial]
+fn said(it: &Asked, out: &[u8]) -> u8 {
     // `create --silent` prints the id also with -q, and `reopen` its answer.
     if it.quiet && !it.json && !it.toon && !it.new.silent && it.command != Some(Command::Reopen) {
         return 0;
     }
     if it.toon && !it.new.silent && !out.is_empty() {
-        return toon::print_plain(&final_out);
+        return toon::print_plain(out);
     }
-    match io::stdout().write_all(&final_out) {
+    match io::stdout().write_all(out) {
         Ok(()) => 0,
         Err(_) => 1,
     }
@@ -2770,6 +3133,20 @@ pub(crate) fn report_for(line: &Line, e: &brerror::BrError) -> u8 {
 #[partial]
 pub(crate) fn report_it(it: &Asked, e: &brerror::BrError) -> u8 {
     brerror::report(e, it.err_json, it.err_color)
+}
+
+/// Says why a write can't go on: in `br`'s words and its order, or by FALLBACK where the port finds none of its reasons.
+#[unconfined]
+#[partial]
+pub(crate) fn cannot_write(it: &Asked, fallback: &str) -> u8 {
+    let err = doctordb::diagnose_setup_failure(setup::Kind::Write, it.no_db, false)
+        .or_else(|| doctordb::write_failure_err(setup::db_here().as_str(), setup::issues_file().as_str(), it.no_db, false, it.now, None))
+        .or_else(|| opening_err(it.no_db))
+        .or_else(doctordb::prefix_err);
+    match err {
+        Some(err) => report_it(it, &err),
+        None => fail(fallback, 7),
+    }
 }
 
 #[unconfined]
@@ -4235,6 +4612,39 @@ fn diagnose_create(
         }
     }
 
+    // Then storage weighs the limits, before it looks at the links (S99.2). A dry run asks nothing of these, so it tells the id
+    let mut tried = Creation {
+        title: orig_new.title.clone(),
+        kind: orig_new.kind.clone(),
+        level: orig_new.level.clone(),
+        status: orig_new.status.clone(),
+        texts: clone_named(&orig_new.texts),
+        minutes: orig_new.minutes,
+        labels: orig_new.labels.clone(),
+        parent: orig_new.parent.clone(),
+        needs: orig_new.needs.clone(),
+        slug: orig_new.slug.clone(),
+        actor: orig_new.actor.clone(),
+        prefix: orig_new.prefix.clone(),
+        repo: orig_new.repo.clone(),
+        place: orig_new.place.clone(),
+        silent: orig_new.silent,
+    };
+    tried.texts.push(Named { key: b"dry_run".to_vec(), text: Vec::new() });
+    let tried_as = if use_sized {
+        let size = beads_rattle::setup_more::optimal_hash_len(kept.len() as u64, min_len, max_len, prob_p12);
+        beads_rattle::create::issue_create_sized(&opened.clock, false, structured, &tried, numbers, create_text, size, max_len)
+    } else {
+        beads_rattle::create::issue_create(&opened.clock, false, structured, &tried, numbers, create_text)
+    };
+    if let Ok(made) = tried_as {
+        let status = orig_new.status.as_deref().map(setup::br_status).unwrap_or_else(|| b"open".to_vec());
+        let assignee = field_last(&orig_new.texts, b"assignee");
+        if let Err(e) = new_weighed(it, opened, &made.id, &status, &orig_new.kind, assignee) {
+            return Some(e);
+        }
+    }
+
     if let Some(ref pid) = resolved_parent {
         for one in kept.iter() {
             if is_same(&one.id, pid) && is_same(&one.status, b"tombstone") {
@@ -4544,7 +4954,7 @@ pub(crate) fn observational_refusal(name: &str) -> Option<String> {
 #[unconfined]
 #[partial]
 fn stale_read_warning(it: &Asked, target: &dbpath::Target) -> Option<String> {
-    let name = dbpath::db_name_of(target)?;
+    let name = setup::database_name()?;
     if !store::is_there(name.as_str()) {
         return None;
     }
@@ -4584,7 +4994,7 @@ fn show_enriched_direct(it: &Asked, out: Vec<u8>, file: Option<&[u8]>, in_folder
     }
     let pol = match setup::load_policy() {
         Ok(p) => p,
-        Err(()) => return Err(doctordb::report_ruled_failure(false, RULED, it.err_json)),
+        Err(()) => return Err(doctordb::report_ruled_failure(false, RULED, it.no_db, it.err_json)),
     };
     let ext_projs = setup::external_projects();
     let mut out = dbread::apply_external_projects_to_show_json(&out, &ext_projs);
@@ -4896,7 +5306,7 @@ where
     };
     if wrong.is_none() {
         if let Some(path) = &it.file {
-            match read_update_desc_file(start, path.as_str()) {
+            match routed::once(|| read_update_desc_file(start, path.as_str())) {
                 Ok(text) => it.change.texts.push(Named { key: b"description".to_vec(), text }),
                 Err(w) => wrong = Some(w),
             }
@@ -4969,6 +5379,7 @@ where
     if let Some(code) = check_write_issues_seek(&it, &mut opened.locks, opened.jsonl.as_str(), &resolved_ids, err_json) {
         return code;
     }
+    routed::keep_ids(&resolved_ids);
     // S100.1: `update.rs` checks the graph for each issue before it writes, with the type after the change (`--claim` moves to
     // `in_progress`)
     let to_status = if it.change.claim { Some(b"in_progress".to_vec()) } else { it.change.status.as_deref().map(setup::br_status) };
@@ -4990,6 +5401,7 @@ where
         let (comment, change) = (&it.change.comment, Some(&it.change));
         let found = match setup::status_move_err(&pol, &opened.text, &resolved_ids, &to, kind.as_deref(), false, db, true, comment, change) {
             Ok(None) => None,
+            _ if routed::is_trial() => None,
             // and its own checks before storage's (steps 4 to 11: a target that can't change, a text it won't overwrite, labels, a
             // parent, a blocked issue to start, the claim's assignee). 12-25: random policies, `update a-9 a-7 --status in_progress
             // --transition-comment`, where br says a-7 is blocked and the port had said a-9 doesn't move
@@ -5007,54 +5419,29 @@ where
             };
         }
     }
-    let old_statuses: std::collections::HashMap<Vec<u8>, Vec<u8>> = match beads_rattle::fast::read(&opened.text) {
-        Ok(all) => {
-            let mut m = std::collections::HashMap::new();
-            for item in all.iter() {
-                m.insert(lowered(&item.id), lowered(&item.status));
-            }
-            m
+    if let Some(err) = doctordb::diagnose_policy_err() {
+        return brerror::report(&err, it.err_json, false);
+    }
+    if routed::is_trial() {
+        // `br` looks at every tracker as far as this before storage has a word in the first (`prepare_single_route`)
+        if let Some(err) = changing::diagnose_update_error(11, &opened.clock, is_utc, &it.change, false, None, &it.ids, &opened.text,
+            active_waits, false, &opened.disk)
+        {
+            return brerror::report(&err, err_json, false);
         }
-        Err(_) => std::collections::HashMap::new(),
-    };
-    let Ok(wf_cap) = dbwrite::load_workflow_capacity() else {
-        // br's words for the policy it refuses, where the port's diagnosis has them (as `capacity exempt`)
-        if let Some(err) = doctordb::diagnose_policy_err() {
-            return brerror::report(&err, it.err_json, false);
-        }
-        return fail("error: invalid workflow.capacity in .beads/policy.yaml\n", 7);
-    };
-    let target_status_opt: Option<Vec<u8>> = if it.change.claim {
-        Some(b"in_progress".to_vec())
-    } else {
-        it.change.status.as_ref().map(|s| {
-            let l = lowered(s);
-            if is_same(&l, b"inprogress") { b"in_progress".to_vec() } else { l }
-        })
-    };
-    let mut cap_transitions: Vec<(Vec<u8>, Option<Vec<u8>>, Vec<u8>)> = Vec::new();
-    if let Some(ref to_st) = target_status_opt {
-        for rid in &resolved_ids {
-            let low_id = lowered(rid);
-            if let Some(from_st) = old_statuses.get(&low_id) {
-                if !is_same(from_st, to_st) {
-                    cap_transitions.push((rid.clone(), Some(from_st.clone()), to_st.clone()));
-                }
-            }
+        return match beads_rattle::fast::read(&opened.text) {
+            Ok(_) => 0,
+            Err(line) => refused(&opened, line, false, "error: invalid issues.jsonl\n"),
+        };
+    }
+    // The core takes a row of the database as it is, and br's storage checks all of it before it changes a field
+    if changing::has_closed_early(&opened.text, &resolved_ids) {
+        if let Some(err) = changing::diagnose_update_error(12, &opened.clock, is_utc, &it.change, false, None, &it.ids, &opened.text,
+            active_waits, false, &opened.disk)
+        {
+            return brerror::report(&err, err_json, false);
         }
     }
-    // Slice 79's setup::evaluate_workflow_capacity, below before the write, gives br's verdict: its error is br's
-    // WORKFLOW_CAPACITY_EXCEEDED, and it counts the scopes, sessions and admission that this one refuses. So this one's
-    // refusal waits for it, and its warnings are used only where that one didn't run (join-44).
-    let cap_warnings = if wf_cap.is_active() && !cap_transitions.is_empty() {
-        match dbwrite::evaluate_capacity(&wf_cap, opened.locks.state.as_ref(), &opened.clock, &opened.text, &cap_transitions) {
-            Ok(w) => w,
-            Err(()) => Vec::new(),
-        }
-    } else {
-        Vec::new()
-    };
-    let mut policy_cap_ran = false;
     let mut waits_unblocked = false;
     if is_start {
         if let Some(waits) = active_waits {
@@ -5123,129 +5510,50 @@ where
             if !structured && !it.quiet {
                 changing::say_overwrite_advisories(&it.change, &it.ids, &opened.text);
             }
-            if let Ok(pol) = setup::load_policy() {
-                if pol.capacity.active {
-                    let target_status: Option<Vec<u8>> = if it.change.claim {
-                        Some(b"in_progress".to_vec())
-                    } else if let Some(ref st) = it.change.status {
-                        let low = beads_rattle::edgetext::uni_lower(st);
-                        Some(if is_same(&low, b"inprogress") { b"in_progress".to_vec() } else { low })
-                    } else {
-                        None
-                    };
-                    if let Some(to_st) = target_status {
-                        policy_cap_ran = true;
-                        let mut asgn_override: Option<Option<Vec<u8>>> = None;
-                        let mut type_override: Option<Vec<u8>> = None;
-                        for n in it.change.texts.iter() {
-                            if is_same(&n.key, b"assignee") {
-                                asgn_override = Some(beads_rattle::setup_rest::cap_session_key(&n.text));
-                            } else if is_same(&n.key, b"issue_type") {
-                                type_override = Some(n.text.clone());
-                            }
-                        }
-                        if asgn_override.is_none() && it.change.claim {
-                            asgn_override = Some(beads_rattle::setup_rest::cap_session_key(&it.change.actor));
-                        }
-                        let mut cur_by_id: std::collections::HashMap<Vec<u8>, (Vec<u8>, Option<Vec<u8>>, Vec<u8>)> = std::collections::HashMap::new();
-                        for raw in opened.text.split(|&b| b == 10) {
-                            let line = write::trimmed(raw);
-                            if line.is_empty() {
-                                continue;
-                            }
-                            let parts = beads_rattle::record::parts_of_line(line);
-                            let iid = beads_rattle::fields::text_in(b"id", &parts);
-                            if iid.is_empty() {
-                                continue;
-                            }
-                            let st_r = beads_rattle::fields::text_in(b"status", &parts);
-                            let st_v = if st_r.is_empty() { b"open".to_vec() } else { st_r.to_vec() };
-                            let ty_r = beads_rattle::fields::text_in(b"issue_type", &parts);
-                            let ty_v = if ty_r.is_empty() { b"task".to_vec() } else { ty_r.to_vec() };
-                            let as_v = beads_rattle::setup_rest::cap_session_key(beads_rattle::fields::text_in(b"assignee", &parts));
-                            cur_by_id.insert(iid.to_vec(), (st_v, as_v, ty_v));
-                        }
-                        let mut cap_trs: Vec<setup::CapTransition> = Vec::new();
-                        for rid in resolved_ids.iter() {
-                            if let Some((cur_st, cur_asgn, cur_ty)) = cur_by_id.get(rid) {
-                                if !is_same(&lowered(cur_st), &lowered(&to_st)) {
-                                    let prosp_asgn = match &asgn_override {
-                                        Some(ov) => ov.clone(),
-                                        None => cur_asgn.clone(),
-                                    };
-                                    let prosp_ty = match &type_override {
-                                        Some(tv) => Some(tv.clone()),
-                                        None => Some(cur_ty.clone()),
-                                    };
-                                    cap_trs.push(setup::CapTransition {
-                                        issue_id: rid.clone(),
-                                        from: Some(cur_st.clone()),
-                                        to: to_st.clone(),
-                                        issue_type: prosp_ty,
-                                        current_assignee: cur_asgn.clone(),
-                                        prospective_assignee: prosp_asgn,
-                                    });
-                                }
-                            }
-                        }
-                        let env_harness = match env::var("BR_HARNESS") {
-                            Ok(s) => Some(s.into_bytes()),
-                            Err(_) => None,
-                        };
-                        let eff_harness: Option<&[u8]> = match &it.harness {
-                            Some(h) => Some(h.as_slice()),
-                            None => env_harness.as_deref(),
-                        };
-                        let env_session = match env::var("BR_SESSION") {
-                            Ok(s) => Some(s.into_bytes()),
-                            Err(_) => None,
-                        };
-                        match setup::evaluate_workflow_capacity(
-                            &pol.capacity,
-                            opened.locks.state.as_ref(),
-                            &opened.text,
-                            &cap_trs,
-                            &it.change.actor,
-                            eff_harness,
-                            env_session.as_deref(),
-                            opened.at.seconds,
-                        ) {
-                            Err(cap_err) => {
-                                return brerror::report(&cap_err, err_json, false);
-                            }
-                            Ok(warnings) => {
-                                if !warnings.is_empty() {
-                                    if structured {
-                                        updated.out = beads_rattle::setup_rest::wrap_updated_with_warnings(&updated.out, &warnings);
-                                    } else if !it.quiet {
-                                        for w in warnings.iter() {
-                                            let msg = beads_rattle::setup_rest::cap_warning_display(w);
-                                            let _ = io::stderr().write_all(b"Warning: ");
-                                            let _ = io::stderr().write_all(&msg);
-                                            let _ = io::stderr().write_all(b"\n");
-                                        }
-                                    }
-                                }
-                            }
-                        }
+            // S99.2: then storage weighs the limits, over all of the moves at once
+            let to = if it.change.claim { Some(b"in_progress".to_vec()) } else { it.change.status.as_deref().map(setup::br_status) };
+            let mut warnings = Vec::new();
+            if let (Some(to), Some(scale)) = (to, capacity::Scale::of(&opened.text, opened.state())) {
+                let given = |key: &[u8]| it.change.texts.iter().find(|n| is_same(&n.key, key)).map(|n| n.text.clone());
+                let assignee = match given(b"assignee") {
+                    None if it.change.claim => Some(it.change.actor.clone()),
+                    named => named,
+                };
+                let mut moves = scale.moves(&resolved_ids, &to);
+                for one in moves.iter_mut() {
+                    one.kind = given(b"issue_type");
+                    if assignee.is_some() {
+                        one.new_assignee = assignee.clone();
                     }
                 }
+                let by = events::by_of(&it);
+                warnings = match scale.weighed(opened.state(), &moves, &it.change.actor, &by, &opened.clock) {
+                    Ok(told) => told,
+                    Err(e) => return brerror::report(&e, err_json, false),
+                };
+                // `update` alone tells them in the order of its ids, and then by the limit (update.rs 576-592)
+                let place = |id: &[u8]| resolved_ids.iter().position(|one| is_same(one, id)).unwrap_or(usize::MAX);
+                warnings.sort_by(|a, b| {
+                    (place(&a.issue_id), &a.capacity_kind, &a.capacity_name).cmp(&(place(&b.issue_id), &b.capacity_kind, &b.capacity_name))
+                });
             }
-            if !structured && !it.quiet && setup::is_inherited_enabled() && beads_rattle::update::is_start(&it.change) {
+            // `br` looks for what an issue inherits in the tracker here alone
+            let is_heir = !structured && !it.quiet && !setting::is_far() && beads_rattle::update::is_start(&it.change);
+            if is_heir && setup::is_inherited_enabled() {
                 saidshow::say_inherit_cycles(&resolved_ids, &opened.text, true);
                 if let Ok(suffix) = beads_rattle::envkeys::update_inherited_suffix(&it.ids, true, &opened.text) {
-                    updated.out.extend_from_slice(&suffix);
+                    if routed::gathers() {
+                        routed::keep_tail(&suffix);
+                    } else {
+                        updated.out.extend_from_slice(&suffix);
+                    }
                 }
             }
             let Some(last) = it.ids.last() else {
                 return fail(USAGE, 2);
             };
             let touched = beads_rattle::edge_misc::resolve_in_text(last, &opened.text).unwrap_or_else(|| last.clone());
-            let out = if !policy_cap_ran && !cap_warnings.is_empty() && structured {
-                dbwrite::wrap_update_warnings_json(&updated.out, &cap_warnings)
-            } else {
-                updated.out
-            };
+            let out = capacity::answer(updated.out, &warnings, b"updated", capacity::how(structured, it.quiet, None));
             finished(&it, &mut opened, bytes_of(&updated.file), &touched, &out)
         }
         Err(line) => {
@@ -5353,143 +5661,41 @@ fn closed_ids_from_partial_json(line: &[u8]) -> Vec<Vec<u8>> {
     ids
 }
 
-/// Close beside `workflow.capacity` (join-45): slice 79's check, as update runs it, on each move to `closed`. True when it finds
-/// neither a warning nor a refusal: then br closes as it does without the policy (`lastref_cap_close_ok`). A warning or a refusal br
-/// prints in close's own words, which the port doesn't have, so the port still refuses those.
+/// What storage says of the limits before it stores a new issue (S99.2): its warnings, or its refusal. The link to its parent isn't
+/// stored yet, so it stands alone in its tree.
 #[unconfined]
 #[partial]
-fn close_capacity_is_silent(pol: &setup::Policy, it: &Asked, opened: &Opened, ids: &[Vec<u8>]) -> bool {
-    let mut cap_trs: Vec<setup::CapTransition> = Vec::new();
-    for raw in opened.text.split(|&b| b == 10) {
-        let line = write::trimmed(raw);
-        if line.is_empty() {
-            continue;
-        }
-        let parts = beads_rattle::record::parts_of_line(line);
-        let iid = beads_rattle::fields::text_in(b"id", &parts);
-        if iid.is_empty() {
-            continue;
-        }
-        let mut asked = false;
-        for id in ids.iter() {
-            if id.as_slice() == iid {
-                asked = true;
-            }
-        }
-        if !asked {
-            continue;
-        }
-        let st_r = beads_rattle::fields::text_in(b"status", &parts);
-        let st_v = if st_r.is_empty() { b"open".to_vec() } else { st_r.to_vec() };
-        if is_same(&lowered(&st_v), b"closed") {
-            continue;
-        }
-        let ty_r = beads_rattle::fields::text_in(b"issue_type", &parts);
-        let ty_v = if ty_r.is_empty() { b"task".to_vec() } else { ty_r.to_vec() };
-        let as_v = beads_rattle::setup_rest::cap_session_key(beads_rattle::fields::text_in(b"assignee", &parts));
-        cap_trs.push(setup::CapTransition {
-            issue_id: iid.to_vec(),
-            from: Some(st_v),
-            to: b"closed".to_vec(),
-            issue_type: Some(ty_v),
-            current_assignee: as_v.clone(),
-            prospective_assignee: as_v,
-        });
-    }
-    let env_harness = match env::var("BR_HARNESS") {
-        Ok(s) => Some(s.into_bytes()),
-        Err(_) => None,
-    };
-    let eff_harness: Option<&[u8]> = match &it.harness {
-        Some(h) => Some(h.as_slice()),
-        None => env_harness.as_deref(),
-    };
-    let env_session = match env::var("BR_SESSION") {
-        Ok(s) => Some(s.into_bytes()),
-        Err(_) => None,
-    };
-    match setup::evaluate_workflow_capacity(
-        &pol.capacity,
-        opened.locks.state.as_ref(),
-        &opened.text,
-        &cap_trs,
-        &it.closing.actor,
-        eff_harness,
-        env_session.as_deref(),
-        opened.at.seconds,
-    ) {
-        Ok(warnings) => warnings.is_empty(),
-        Err(_) => false,
-    }
-}
-
-/// Create beside `workflow.capacity`, where the base's `dbwrite::evaluate_capacity` can't decide (scopes, admission) or refuses
-/// (join-45): slice 79's check on the new issue's move to its status. True when it finds neither a warning nor a refusal
-/// (`lastref_cap_create_ok`). A new issue under a parent is left to the refusal: slice 79's subtree scopes read parents from the file,
-/// where the new issue isn't yet.
-#[unconfined]
-#[partial]
-fn create_capacity_is_silent(it: &Asked, opened: &Opened, to_status: Vec<u8>) -> bool {
-    match create_capacity_verdict(it, opened, to_status, b"<new>") {
-        Some(Ok(warnings)) => warnings.is_empty(),
-        _ => false,
-    }
-}
-
-/// Slice 79's verdict on a new issue ISSUE_ID moving to TO_STATUS; None under a parent (see above) or where the policy doesn't load.
-/// After the core made the issue, its id gives br's error, which names it (review_cap_create_hard_limit_fail).
-#[unconfined]
-#[partial]
-fn create_capacity_verdict(
+pub(crate) fn new_weighed(
     it: &Asked,
     opened: &Opened,
-    to_status: Vec<u8>,
-    issue_id: &[u8],
-) -> Option<Result<Vec<beads_rattle::setup_rest::CapEvidence>, brerror::BrError>> {
-    if it.new.parent.is_some() {
-        return None;
-    }
-    let assignee = match field_last(&it.new.texts, b"assignee") {
-        Some(a) => beads_rattle::setup_rest::cap_session_key(a),
-        None => None,
+    id: &[u8],
+    status: &[u8],
+    kind: &Option<Vec<u8>>,
+    assignee: Option<&[u8]>,
+) -> Result<Vec<beads_rattle::setup_rest::CapEvidence>, brerror::BrError> {
+    let Some(scale) = capacity::Scale::of(&opened.text, opened.state()) else {
+        return Ok(Vec::new());
     };
-    let Ok(pol) = setup::load_policy() else {
-        return None;
-    };
-    let kind = match &it.new.kind {
-        Some(k) => k.clone(),
-        None => b"task".to_vec(),
-    };
-    let trs = vec![setup::CapTransition {
-        issue_id: issue_id.to_vec(),
+    let new = capacity::Move {
+        id: id.to_vec(),
         from: None,
-        to: to_status,
-        issue_type: Some(kind),
-        current_assignee: None,
-        prospective_assignee: assignee,
-    }];
-    let env_harness = match env::var("BR_HARNESS") {
-        Ok(s) => Some(s.into_bytes()),
-        Err(_) => None,
+        to: status.to_vec(),
+        kind: Some(kind.clone().unwrap_or_else(|| b"task".to_vec())),
+        assignee: None,
+        new_assignee: assignee.map(|name| name.to_vec()),
     };
-    let eff_harness: Option<&[u8]> = match &it.harness {
-        Some(h) => Some(h.as_slice()),
-        None => env_harness.as_deref(),
-    };
-    let env_session = match env::var("BR_SESSION") {
-        Ok(s) => Some(s.into_bytes()),
-        Err(_) => None,
-    };
-    Some(setup::evaluate_workflow_capacity(
-        &pol.capacity,
-        opened.locks.state.as_ref(),
-        &opened.text,
-        &trs,
-        &write::actor_of(bytes_of(&opened.actor)), // it.new.actor is set after this check
-        eff_harness,
-        env_session.as_deref(),
-        opened.at.seconds,
-    ))
+    let actor = write::actor_of(bytes_of(&opened.actor));
+    // `q` stages no attribution
+    let by = if it.command == Some(Command::Create) { events::by_of(it) } else { events::by_nobody() };
+    scale.weighed(opened.state(), &[new], &actor, &by, &opened.clock)
+}
+
+/// The end of a `close` that closes nothing, with the status CODE of `changing::emit_close_error`. One tracker of several has nothing to
+/// say for itself, and exports what waits.
+#[unconfined]
+#[partial]
+fn skipped_all(it: &Asked, opened: &mut Opened, code: u8) -> u8 {
+    if code != 0 { code } else { finished(it, opened, None, &[], b"") }
 }
 
 /// `close` (S16).
@@ -5581,8 +5787,7 @@ where
                 false,
             );
         }
-        let capacity_unruled = pol.has_workflow_capacity && !close_capacity_is_silent(&pol, &it, &opened, &resolved_ids);
-        if capacity_unruled || (pol.require_close_reason && pol.has_close_reason_regex) {
+        if pol.require_close_reason && pol.has_close_reason_regex {
             return fail(RULED, 7);
         }
         let any_gate = pol.require_close_reason
@@ -5664,7 +5869,7 @@ where
                         &pol,
                         &it.closing.reason,
                         &it.closing.actor,
-                        &resolved_ids,
+                        &eval_ids,
                         &ip_actors,
                         gate_text,
                     ) {
@@ -5705,6 +5910,18 @@ where
             }
         }
     }
+    // S99.2: then storage weighs the limits, over all the closes at once, also with `--bypass-policy`
+    let warnings = match (targets.as_deref(), capacity::Scale::of(&opened.text, opened.state())) {
+        (Some(moving), Some(scale)) => {
+            let moves = scale.moves(moving, b"closed");
+            let by = events::by_of_close(&it, &setup::load_policy().unwrap_or_else(|_| setup::Policy::empty()));
+            match scale.weighed(opened.state(), &moves, &it.closing.actor, &by, &opened.clock) {
+                Ok(told) => told,
+                Err(e) => return report_opened(&it, &opened, &e),
+            }
+        }
+        _ => Vec::new(),
+    };
     let active_waits = match &opened.plan {
         Some(plan) => plan.active_waits.as_deref(),
         None => None,
@@ -5713,8 +5930,10 @@ where
         Some(plan) => plan.unportable_active.as_slice(),
         None => &[],
     };
-    let structured = it.json || it.toon;
+    let is_handed = routed::gathers();
+    let structured = it.json || it.toon || is_handed;
     let core_no_db = it.no_db && opened.plan.is_none();
+    routed::keep_ids(&resolved_ids);
     if !it.closing.force {
         if opened.plan.as_ref().is_some_and(|plan| dbread::has_unportable_open_child(&resolved_ids, plan)) {
             if let Some(code) = changing::emit_close_error(
@@ -5735,7 +5954,7 @@ where
                 err_json,
                 it.quiet,
             ) {
-                return code;
+                return skipped_all(&it, &mut opened, code);
             }
             return refused(
                 &opened,
@@ -5746,7 +5965,12 @@ where
         }
     }
     let tty = panels::tty_info(it.no_color);
-    let is_rich = !it.json && !it.toon && !it.env_toon && !it.quiet && tty.is_rich;
+    let is_rich = !it.json && !it.toon && !it.env_toon && !it.quiet && !is_handed && tty.is_rich;
+    // Beside a skipped issue, or with `--suggest-next`, the answer in JSON is an object already
+    let warned = |out: Vec<u8>| {
+        let wrap: &[u8] = if out.starts_with(b"[") { b"closed" } else { b"" };
+        capacity::answer(out, &warnings, wrap, capacity::how(structured, it.quiet, if is_rich { Some(tty.color_on) } else { None }))
+    };
     if 1 < it.ids.len() {
         if let Some(gates_list) = &bypass_gates {
             if opened.ahead_text.is_none() {
@@ -5773,6 +5997,7 @@ where
                     } else {
                         updated.out
                     };
+                    let out = warned(out);
                     return finished(&it, &mut opened, bytes_of(&updated.file), &touched, &out);
                 }
             }
@@ -5789,23 +6014,53 @@ where
             use_cache,
             effective,
         ) {
-            Ok(done) => {
+            Ok(mut done) => {
                 if opened.ahead_text.is_some() && (done.status != 3 || done.file.is_some()) {
                     return fail(AHEAD, 7);
                 }
+                if done.status == 3 && routed::is_on() {
+                    // What it closes is written as by any other command, and the skipped issues are told at the end
+                    let told = if partial_json {
+                        done.out
+                    } else {
+                        match beads_rattle::edge_misc::issues_close_partial(
+                            &opened.clock,
+                            core_no_db,
+                            true,
+                            &it.closing,
+                            &it.ids,
+                            &waits,
+                            use_cache,
+                            effective,
+                        ) {
+                            Ok(again) => again.out,
+                            Err(line) => return refused(&opened, line, false, "error: nothing is closed\n"),
+                        }
+                    };
+                    let closed_ids = closed_ids_from_partial_json(beads_rattle::record::first_line(&told));
+                    let mut forced = it.closing.clone();
+                    forced.force = true;
+                    let made = beads_rattle::close::issues_close(&opened.clock, core_no_db, false, &forced, &closed_ids, effective);
+                    routed::note_incomplete(&told);
+                    routed::keep_warnings(&warnings);
+                    return match made {
+                        Ok(updated) => finished(&it, &mut opened, bytes_of(&updated.file), &done.last_id, b""),
+                        Err(line) => refused(&opened, line, false, "error: nothing is closed\n"),
+                    };
+                }
                 if done.status == 3 {
                     if let Some(ref file) = done.file {
-                        let sync_shut = !it.no_db && !it.no_flush && !write::open_sync_lock();
-                        if (it.no_flush || sync_shut) && !it.no_db {
+                        let (is_barred, why_barred) =
+                            if !it.no_db && !it.no_flush { barred(&it, opened.jsonl.as_str(), true) } else { (false, None) };
+                        if (it.no_flush || is_barred) && !it.no_db {
                             if let Err(code) = commit_deferred_db(&it, &opened, file, &done.last_id) {
                                 return code;
                             }
-                            if sync_shut {
-                                say_sync_lock_failed(&it, opened.jsonl.as_str());
+                            if why_barred.is_some() {
+                                say_flush_failed(&it, opened.jsonl.as_str(), why_barred);
                             }
                         } else {
-                            let wait = it.lock_timeout.unwrap_or(30000);
-                            let lock_ok = write::file_locked_at(&mut opened.locks, wait, &opened.disk, opened.jsonl.as_str());
+                            let lock_ok = write::file_locked_at(&mut opened.locks, EXPORT_WAIT, &opened.disk, opened.jsonl.as_str());
                             let backed = lock_ok && if opened.had_file { write::back_up_at(opened.at, &opened.disk, opened.jsonl.as_str()) } else { true };
                             let for_file = guests::part(&opened.guests, file, &opened.disk).file;
                             let write_ok = backed && write::replace_at(&for_file, opened.jsonl.as_str());
@@ -5960,6 +6215,11 @@ where
                     if done.last_id.len() != 0 {
                         write::touch(&lowered(&done.last_id), bytes_of(&write::process_actor(bytes_of(&opened.actor))));
                     }
+                    if partial_json {
+                        done.out = capacity::answer(done.out, &warnings, b"", capacity::How::Json);
+                    } else {
+                        done.err = capacity::among(&done.err, &warnings);
+                    }
                     if is_rich {
                         let mut warns_out = Vec::new();
                         let mut rest_err = Vec::new();
@@ -6061,6 +6321,7 @@ where
                 } else {
                     done.out
                 };
+                let out = warned(out);
                 finished(&it, &mut opened, bytes_of(&done.file), &done.last_id, &out)
             }
             Err(line) => {
@@ -6083,7 +6344,7 @@ where
                         err_json,
                         it.quiet,
                     ) {
-                        return code;
+                        return skipped_all(&it, &mut opened, code);
                     }
                 }
                 let wisp = line == 0
@@ -6140,7 +6401,7 @@ where
                         err_json,
                         it.quiet,
                     ) {
-                        return code;
+                        return skipped_all(&it, &mut opened, code);
                     }
                     return refused(
                         &opened,
@@ -6193,6 +6454,7 @@ where
             } else {
                 out_bytes
             };
+            let out = warned(out);
             finished(&it, &mut opened, bytes_of(&updated.file), &touched, &out)
         }
         Err(line) => {
@@ -6215,7 +6477,7 @@ where
                     err_json,
                     it.quiet,
                 ) {
-                    return code;
+                    return skipped_all(&it, &mut opened, code);
                 }
             }
             let mut wisp = line == 0 && core_no_db && close(&opened.clock, false, structured, &closing_for_core, &it.ids, &opened.text).is_ok();
@@ -6367,9 +6629,14 @@ where
     );
     let pfx_opt = Some(pfx.clone());
     let tty = panels::tty_info(it.no_color);
-    let is_rich = !it.json && !it.toon && !it.env_toon && !it.quiet && tty.is_rich;
-    let structured = it.json || it.toon || is_rich;
+    let is_handed = routed::gathers();
+    let is_rich = !it.json && !it.toon && !it.env_toon && !it.quiet && !is_handed && tty.is_rich;
+    let structured = it.json || it.toon || is_rich || is_handed;
+    if is_handed {
+        routed::keep_ids(&meant_ids(&opened, &it.ids, &opened.text));
+    }
     // S100.1, S100.3: storage's check of `closed` -> `open` before it writes
+    let mut warnings = Vec::new();
     if let Ok(pol) = setup::load_policy() {
         let ids = meant_ids(&opened, &it.ids, &opened.text);
         // only a closed issue reaches storage: reopen passes over the others, a tombstone too (reopen.rs 251-271)
@@ -6379,10 +6646,21 @@ where
         // S101: then for each issue its required fields and gates, with "Reopened: REASON" as the transition comment (reopen.rs 284)
         let comment = it.closing.reason.as_ref().map(|r| [b"Reopened: ".as_slice(), r].concat());
         let db = !opened.no_db;
+        // A file that br can't take in ends the command before storage has a word: the core refuses it below
+        let is_taken = || !is_same(&opened.text, &opened.disk) || beads_rattle::fast::read(&opened.text).is_ok();
         match setup::status_move_err(&pol, &opened.text, &ids, b"open", None, false, db, true, &comment, None) {
-            Ok(None) => {}
-            Ok(Some(e)) => return brerror::report(&e, err_json, false),
-            Err(()) => return fail(RULED, 7),
+            Ok(Some(e)) if is_taken() => return brerror::report(&e, err_json, false),
+            Err(()) if is_taken() => return fail(RULED, 7),
+            _ => {}
+        }
+        // S99.2: and the limits
+        if let Some(scale) = capacity::Scale::of(&opened.text, opened.state()) {
+            let moves = scale.moves(&ids, b"open");
+            match scale.weighed(opened.state(), &moves, &actor, &events::by_of(&it), &opened.clock) {
+                Ok(told) => warnings = told,
+                Err(e) if is_taken() => return brerror::report(&e, err_json, false),
+                Err(_) => {}
+            }
         }
     }
     match reopen(&pfx_opt, &opened.clock, it.no_db, structured, &actor, &it.closing.reason, &it.ids, &opened.text) {
@@ -6392,6 +6670,8 @@ where
             } else {
                 done.out
             };
+            let how = capacity::how(it.json || it.toon, it.quiet, if is_rich { Some(tty.color_on) } else { None });
+            let out = capacity::answer(out, &warnings, b"", how);
             finished(&it, &mut opened, bytes_of(&done.file), &done.id, &out)
         }
         Err(line) => {
@@ -6582,32 +6862,8 @@ where
             return report_opened(&it, &opened, &e);
         }
     }
-    let Ok(wf_cap) = dbwrite::load_workflow_capacity() else {
-        // br's words for the policy it refuses, where the port's diagnosis has them (as `capacity exempt`)
-        if let Some(err) = doctordb::diagnose_policy_err() {
-            return brerror::report(&err, it.err_json, false);
-        }
-        return fail("error: invalid workflow.capacity in .beads/policy.yaml\n", 7);
-    };
-    let mut cap_deferred: Option<Vec<u8>> = None;
-    if wf_cap.is_active() && !it.is_dry {
-        let create_st = match &it.new.status {
-            Some(st) => {
-                let l = lowered(st);
-                if is_same(&l, b"inprogress") { b"in_progress".to_vec() } else { l }
-            }
-            None => b"open".to_vec(),
-        };
-        let trans = vec![(b"<new>".to_vec(), None, create_st.clone())];
-        if dbwrite::evaluate_capacity(&wf_cap, opened.locks.state.as_ref(), &opened.clock, &opened.text, &trans).is_err()
-            && !create_capacity_is_silent(&it, &opened, create_st.clone())
-        {
-            if it.new.parent.is_some() {
-                return fail("error: create exceeds workflow.capacity limit\n", 7);
-            }
-            // Asked again once the core has made the issue: br's error names its id
-            cap_deferred = Some(create_st);
-        }
+    if let Some(err) = doctordb::diagnose_policy_err() {
+        return brerror::report(&err, it.err_json, false);
     }
     if let Some(name) = it.unported {
         // DISC-024
@@ -6690,12 +6946,13 @@ where
     };
     match result {
         Ok(created) => {
-            if let Some(create_st) = cap_deferred {
-                match create_capacity_verdict(&it, &opened, create_st, &created.id) {
-                    Some(Err(e)) => return report_opened(&it, &opened, &e),
-                    Some(Ok(warnings)) if warnings.is_empty() => {}
-                    _ => return fail("error: create exceeds workflow.capacity limit\n", 7),
-                }
+            let mut warnings = Vec::new();
+            if !it.is_dry {
+                let status = it.new.status.as_deref().map(setup::br_status).unwrap_or_else(|| b"open".to_vec());
+                warnings = match new_weighed(&it, &opened, &created.id, &status, &it.new.kind, field_last(&it.new.texts, b"assignee")) {
+                    Ok(told) => told,
+                    Err(e) => return report_opened(&it, &opened, &e),
+                };
             }
             if opened.plan.is_none() {
                 if let Some(state) = &opened.locks.state {
@@ -6709,15 +6966,18 @@ where
             } else {
                 created.out.clone()
             };
+            // `--silent` prints the id, and the warnings beside it unless JSON is asked for
+            let how = capacity::how(structured && !it.new.silent, it.quiet, if is_rich { Some(tty.color_on) } else { None });
+            let out = if structured && it.new.silent { out } else { capacity::answer(out, &warnings, b"created", how) };
             let is_wisp_id = beads_rattle::text::contains(b"-wisp-", &created.id);
             if it.is_dry {
                 finished(&it, &mut opened, None, &[], &out)
             } else if (it.is_ephemeral || is_wisp_id) && !it.no_db {
                 if is_wisp_id && !it.is_ephemeral && !it.no_flush {
                     let locked_ok = if opened.plan.as_ref().is_some_and(|p| !p.has_disk) {
-                        write::takes_file_at(&mut opened.locks, it.lock_timeout.unwrap_or(30000), opened.jsonl.as_str())
+                        write::takes_file_at(&mut opened.locks, EXPORT_WAIT, opened.jsonl.as_str())
                     } else {
-                        write::file_locked_at(&mut opened.locks, it.lock_timeout.unwrap_or(30000), &opened.disk, opened.jsonl.as_str())
+                        write::file_locked_at(&mut opened.locks, EXPORT_WAIT, &opened.disk, opened.jsonl.as_str())
                     };
                     if !locked_ok {
                         return fail(LOCKED, 7);
@@ -6902,8 +7162,18 @@ pub(crate) fn file_there_at(path: &str) -> Result<Option<Vec<u8>>, ()> {
 #[unconfined]
 #[partial]
 fn file_there() -> Result<Option<Vec<u8>>, ()> {
-    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let path = setup::jsonl_path(&cwd)?;
+    let path = setup::jsonl_path()?;
+    file_there_at(path.as_str())
+}
+
+/// The issues' file as the command of IT sees it, which may pass over what has its name and is none (`setup::is_jsonl_passed_over`).
+#[unconfined]
+#[partial]
+pub(crate) fn file_seen(it: &Asked) -> Result<Option<Vec<u8>>, ()> {
+    let path = setup::jsonl_path()?;
+    if setup::is_jsonl_passed_over(Path::new(path.as_str()), it.no_db, it.no_import) {
+        return Ok(None);
+    }
     file_there_at(path.as_str())
 }
 
@@ -7080,20 +7350,10 @@ where
     if setup::apply_config_flags(&mut it.no_db, &mut it.no_import, &mut it.no_flush, &mut it.lock_timeout).is_err() {
         return fail(SET_UP_OTHERWISE, 7);
     }
-    let Ok(jpath) = (match target {
-        Some(t) if t.has_cli_db => match t.jsonl_path.to_str() {
-            Some(s) => Ok(s.to_string()),
-            None => Err(()),
-        },
-        Some(t) => setup::jsonl_path(&t.start),
-        None => setup::jsonl_path(Path::new(".")),
-    }) else {
+    let Ok(jpath) = setup::jsonl_path() else {
         return fail(SET_UP_OTHERWISE, 7);
     };
-    let Some(name) = (match target {
-        Some(t) => dbpath::db_name_of(t),
-        None => setup::database_name(),
-    }) else {
+    let Some(name) = setup::database_name() else {
         return fail(SHUT, 7);
     };
     let is_alone = !it.no_db && !store::is_there(name.as_str());
@@ -7138,6 +7398,9 @@ where
             empty_ws = write::workspace_locked(wait);
             write::take_db_lock(wait);
         }
+    }
+    if it.no_db && setup::is_jsonl_dead_link(jpath.as_str()) {
+        return doctordb::report_sync_source_err(true, it.err_json);
     }
     if setup::is_ruled(false) {
         return doctordb::report_sync_setup_err(RULED, it.no_db, jpath.as_str(), it.err_json);
@@ -7252,11 +7515,7 @@ where
         return fail(SET_UP_OTHERWISE, 7);
     }
     let wait = it.lock_timeout.unwrap_or(30000);
-    let Ok(jpath) = (if it.db.is_some() {
-        Ok(setup::beads_path("issues.jsonl"))
-    } else {
-        setup::jsonl_path(start)
-    }) else {
+    let Ok(jpath) = setup::jsonl_path() else {
         return fail(SET_UP_OTHERWISE, 7);
     };
     let word = match &it.policy {
@@ -7272,8 +7531,6 @@ where
         wait,
         it.now,
         word,
-        it.db.is_some(),
-        it.derived_db,
         jpath.as_str(),
     )
 }
@@ -7296,7 +7553,7 @@ pub(crate) fn query_source(it: &Asked, allow_unclosed_tomb: bool, list_only: boo
         return Err(fail(USAGE, 2));
     }
     let Some(target) = dbpath::enter(it.db.as_deref()) else {
-        return Err(doctordb::report_not_initialized_or_fail(it.db.as_deref(), it.no_db, it.err_json));
+        return Err(doctordb::report_no_tracker(it.db.as_deref(), it.err_json));
     };
     let mut no_db = it.no_db;
     let mut no_import = it.no_import;
@@ -7305,8 +7562,6 @@ pub(crate) fn query_source(it: &Asked, allow_unclosed_tomb: bool, list_only: boo
     if setup::apply_config_flags(&mut no_db, &mut no_import, &mut no_flush, &mut lt).is_err() {
         return Err(doctordb::report_setup_failure(
             setup::Kind::Read,
-            &target.start,
-            target.has_cli_db,
             no_db,
             false,
             SET_UP_OTHERWISE,
@@ -7315,15 +7570,13 @@ pub(crate) fn query_source(it: &Asked, allow_unclosed_tomb: bool, list_only: boo
     };
     // `br query list` never loads its merged configuration, so never refuses an unusable configured prefix (add_db_clean_no_prefix's
     // state: `query list` answered as text and JSON); `query run` is taken as `list`: as text alone
-    let prefix_checked = (!list_only && !it.json && !it.toon && it.prefix_checked) || dbpath::makes_db(&target, no_db);
+    let prefix_checked = (!list_only && !it.json && !it.toon && it.prefix_checked) || dbpath::makes_db(no_db);
     if !target.jsonl_valid
-        || setup::is_set_up_otherwise_db(setup::Kind::Read, target.has_cli_db, target.derived_from_cli, Some(&target.jsonl_dir))
+        || setup::is_set_up_otherwise(setup::Kind::Read, no_db)
         || (prefix_checked && setup::is_prefix_unusable())
     {
         return Err(doctordb::report_setup_failure(
             setup::Kind::Read,
-            &target.start,
-            target.has_cli_db,
             no_db,
             prefix_checked,
             SET_UP_OTHERWISE,
@@ -7331,7 +7584,7 @@ pub(crate) fn query_source(it: &Asked, allow_unclosed_tomb: bool, list_only: boo
         ));
     }
     if setup::is_ruled(false) {
-        return Err(doctordb::report_ruled_failure(false, RULED, it.err_json));
+        return Err(doctordb::report_ruled_failure(false, RULED, no_db, it.err_json));
     }
     let shown_path = target.jsonl_path.to_string_lossy().into_owned();
     if no_db {
@@ -7352,7 +7605,7 @@ pub(crate) fn query_source(it: &Asked, allow_unclosed_tomb: bool, list_only: boo
         ));
     }
     if store::is_shared() {
-        let name = dbpath::db_name_of(&target).unwrap_or_else(|| "beads.db".to_string());
+        let name = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
         return Err(doctordb::report_read_failure_ex(
             SHUT,
             name.as_str(),
@@ -7366,14 +7619,14 @@ pub(crate) fn query_source(it: &Asked, allow_unclosed_tomb: bool, list_only: boo
             None,
         ));
     }
-    if dbpath::is_absent_non_utf8_db(&target) {
+    if dbpath::is_absent_non_utf8_db() {
         if store::is_folder_shut(setup::beads_dir()) || store::is_folder_shut_path(&target.jsonl_dir) {
             return Err(fail(SHUT, 7));
         }
-        let file = dbpath::read_jsonl_for_mode(&target, false, it.err_json)?;
+        let file = dbpath::read_jsonl_for(&target, false, it.no_import, it.err_json)?;
         return Ok((file.unwrap_or(Vec::new()), Vec::new()));
     }
-    let Some(name) = dbpath::db_name_of(&target) else {
+    let Some(name) = setup::database_name() else {
         return Err(fail(UNSURE, 7));
     };
     if write::is_shut_to_a_read_at(name.as_str(), &target.jsonl_path) {
@@ -7390,7 +7643,7 @@ pub(crate) fn query_source(it: &Asked, allow_unclosed_tomb: bool, list_only: boo
             None,
         ));
     }
-    let file = dbpath::read_jsonl_for_mode(&target, false, it.err_json)?;
+    let file = dbpath::read_jsonl_for(&target, false, it.no_import, it.err_json)?;
     if !store::is_there(name.as_str()) {
         note_due(name.as_str(), &target.jsonl_path);
         return Ok((file.unwrap_or(Vec::new()), Vec::new()));
@@ -7471,6 +7724,7 @@ pub(crate) fn query_source(it: &Asked, allow_unclosed_tomb: bool, list_only: boo
         return Err(fail(UNSURE, 7));
     }
     let no_import = no_import || is_loose;
+    let mut no_import = no_import;
     let mut importing = false;
     if let Some(bytes) = file.as_deref() {
         store::compare(&mut state, bytes);
@@ -7479,7 +7733,14 @@ pub(crate) fn query_source(it: &Asked, allow_unclosed_tomb: bool, list_only: boo
             return Err(fail(SHUT, 7));
         }
         if importing {
-            note_due(name.as_str(), &target.jsonl_path);
+            match import_due(name.as_str(), &target.jsonl_path) {
+                Import::Due => {}
+                Import::PassedOver => {
+                    no_import = true;
+                    importing = false;
+                }
+                Import::Stopped => return Err(fail(LOCKED, 7)),
+            }
         }
     }
     let Some(rows) = store::saved_queries(&state) else {
@@ -7507,6 +7768,19 @@ fn issues(it: &Asked, kind: setup::Kind, how: store::Use, is_routed: bool) -> Re
     Ok((text, own))
 }
 
+/// Goes to the tracker that the ids of a read lead to. One share of a command (`routed.rs`) is there already, and only takes its locks.
+#[unconfined]
+#[partial]
+fn go_to_ids(it: &Asked, target: &mut dbpath::Target) -> Result<(), u8> {
+    let gone = if routed::is_on() { routed::locked().map(|()| false) } else { setup::switch_to_route(&it.ids) };
+    match gone {
+        Ok(true) => dbpath::refresh_jsonl(target),
+        Ok(false) => {}
+        Err(()) => return Err(doctordb::report_route_failure(&it.ids, RULED, it.no_db, it.err_json)),
+    }
+    Ok(())
+}
+
 #[unconfined]
 #[partial]
 pub(crate) fn issues_with_damaged(
@@ -7519,14 +7793,10 @@ pub(crate) fn issues_with_damaged(
         return Err(fail(USAGE, 2));
     }
     let Some(mut target) = dbpath::enter(it.db.as_deref()) else {
-        return Err(doctordb::report_not_initialized_or_fail(it.db.as_deref(), it.no_db, it.err_json));
+        return Err(doctordb::report_no_tracker(it.db.as_deref(), it.err_json));
     };
     if is_routed {
-        match setup::switch_to_route(&it.ids) {
-            Ok(true) => dbpath::refresh_jsonl(&mut target),
-            Ok(false) => {}
-            Err(()) => return Err(doctordb::report_route_failure(&it.ids, RULED, it.err_json)),
-        }
+        go_to_ids(it, &mut target)?;
     }
     target.prefix_checked = it.prefix_checked;
     dbpath::read_target_info(&target, kind, how, is_routed, it.no_db, it.no_import, it.is_fixed, it.no_flush, it.err_json)
@@ -7546,14 +7816,10 @@ fn issues_with_target_src(it: &Asked, kind: setup::Kind, how: store::Use, is_rou
         return Err(fail(USAGE, 2));
     }
     let Some(mut target) = dbpath::enter(it.db.as_deref()) else {
-        return Err(doctordb::report_not_initialized_or_fail(it.db.as_deref(), it.no_db, it.err_json));
+        return Err(doctordb::report_no_tracker(it.db.as_deref(), it.err_json));
     };
     if is_routed {
-        match setup::switch_to_route(&it.ids) {
-            Ok(true) => dbpath::refresh_jsonl(&mut target),
-            Ok(false) => {}
-            Err(()) => return Err(doctordb::report_route_failure(&it.ids, RULED, it.err_json)),
-        }
+        go_to_ids(it, &mut target)?;
     }
     target.prefix_checked = it.prefix_checked;
     let (text, own, from_db) = dbpath::read_target_issues_src(&target, kind, how, is_routed, it.no_db, it.no_import, it.is_fixed, it.no_flush, it.err_json)?;
@@ -7643,43 +7909,25 @@ where
     let mut target_opt: Option<dbpath::Target> = None;
     if it.path.is_none() {
         let Some(mut target) = dbpath::enter(it.db.as_deref()) else {
-            return doctordb::report_not_initialized_or_fail(it.db.as_deref(), it.no_db, it.err_json);
+            return doctordb::report_no_tracker(it.db.as_deref(), it.err_json);
         };
-        if (kind == setup::Kind::Write || command == Command::Standing) && !target.is_standard {
-            return fail(SET_UP_OTHERWISE, 7);
-        }
         if is_routed_read {
             if command == Command::Show && it.db.is_none() && 1 < it.ids.len() {
                 match setup::route_groups(&it.ids) {
                     Err(()) => return fail(RULED, 7),
                     Ok(Some(groups)) => {
-                        let orig_cwd = match env::current_dir() {
-                            Ok(p) => p,
-                            Err(_) => target.start.clone(),
-                        };
+                        let home = setting::gone();
                         let mut slots: Vec<Option<Vec<u8>>> = vec![None; it.ids.len()];
                         let mut err_code: Option<u8> = None;
+                        let own_folder = doctordb::canonical_beads_dir();
                         for (target_beads, group_items) in groups {
-                            let Some(parent) = target_beads.parent() else {
-                                err_code = Some(fail(RULED, 7));
-                                break;
-                            };
-                            if env::set_current_dir(parent).is_err() {
-                                err_code = Some(fail(RULED, 7));
+                            if setting::go_by_route(&target_beads).is_none()
+                                || (target_beads != own_folder && takes_routed(&target_beads).is_err())
+                            {
+                                err_code = Some(doctordb::report_route_failure(&it.ids, RULED, it.no_db, it.err_json));
                                 break;
                             }
-                            let mut sub_target = dbpath::Target {
-                                start: target.start.clone(),
-                                has_cli_db: false,
-                                derived_from_cli: false,
-                                is_standard: true,
-                                db_spec: None,
-                                jsonl_path: PathBuf::from(setup::beads_path("issues.jsonl")),
-                                jsonl_dir: PathBuf::from(setup::beads_dir()),
-                                jsonl_valid: true,
-                                prefix_checked: true,
-                            };
-                            dbpath::refresh_jsonl(&mut sub_target);
+                            let sub_target = dbpath::here(target.start.clone());
                             let mut sub_no_db = it.no_db;
                             let mut sub_no_import = it.no_import;
                             let mut sub_no_flush = it.no_flush;
@@ -7689,14 +7937,15 @@ where
                                 break;
                             }
                             if !sub_target.jsonl_valid
-                                || setup::is_set_up_otherwise_db(setup::Kind::Show, false, false, Some(&sub_target.jsonl_dir))
+                                || setup::is_set_up_otherwise(setup::Kind::Show, sub_no_db)
                                 || setup::is_prefix_unusable()
                             {
-                                err_code = Some(fail(SET_UP_OTHERWISE, 7));
+                                err_code =
+                                    Some(doctordb::report_setup_failure(setup::Kind::Show, sub_no_db, true, SET_UP_OTHERWISE, it.err_json));
                                 break;
                             }
-                            if setup::is_ruled(false) {
-                                err_code = Some(fail(RULED, 7));
+                            if (command != Command::Show || !sub_no_db) && setup::is_ruled(false) {
+                                err_code = Some(doctordb::report_ruled_failure(false, RULED, sub_no_db, it.err_json));
                                 break;
                             }
                             if store::is_shared() {
@@ -7704,7 +7953,7 @@ where
                                 break;
                             }
                             let db_name = if !sub_no_db {
-                                let Some(name) = dbpath::db_name_of(&sub_target) else {
+                                let Some(name) = setup::database_name() else {
                                     err_code = Some(fail(SHUT, 7));
                                     break;
                                 };
@@ -7716,7 +7965,7 @@ where
                             } else {
                                 None
                             };
-                            let file = match dbpath::read_jsonl_for(&sub_target, false) {
+                            let file = match dbpath::read_jsonl_for(&sub_target, sub_no_db, it.no_import, it.err_json) {
                                 Ok(f) => f,
                                 Err(code) => {
                                     err_code = Some(code);
@@ -7797,7 +8046,7 @@ where
                                 break;
                             }
                         }
-                        let _ = env::set_current_dir(&orig_cwd);
+                        let _ = home.is_some_and(setting::go_again);
                         if let Some(code) = err_code {
                             return code;
                         }
@@ -7831,15 +8080,13 @@ where
             match setup::switch_to_route(&it.ids) {
                 Ok(true) => dbpath::refresh_jsonl(&mut target),
                 Ok(false) => {}
-                Err(()) => return doctordb::report_route_failure(&it.ids, RULED, it.err_json),
+                Err(()) => return doctordb::report_route_failure(&it.ids, RULED, it.no_db, it.err_json),
             }
         }
         if kind != setup::Kind::Write && command != Command::Standing {
             if setup::apply_config_flags(&mut it.no_db, &mut it.no_import, &mut it.no_flush, &mut it.lock_timeout).is_err() {
                 return doctordb::report_setup_failure(
                     kind,
-                    &target.start,
-                    it.db.is_some(),
                     it.no_db,
                     false,
                     SET_UP_OTHERWISE,
@@ -7848,37 +8095,27 @@ where
             }
         }
         start = target.start.clone();
-        it.derived_db = target.derived_from_cli;
         target_opt = Some(target);
     }
-    let jsonl_dir = match &target_opt {
-        Some(t) => Some(t.jsonl_dir.as_path()),
-        None => None,
-    };
     // A write refuses for the rest holding `.write.lock`, in `opened`, as `br` does.
     let is_other = if kind == setup::Kind::Write {
-        setup::is_unloadable_db(kind, it.db.is_some(), it.derived_db, jsonl_dir)
+        setup::is_unloadable(kind)
     } else {
-        setup::is_set_up_otherwise_db(kind, it.db.is_some(), it.derived_db, jsonl_dir)
+        setup::is_set_up_otherwise(kind, it.no_db)
             || (command != Command::Standing
-                && match &target_opt {
-                    Some(t) => it.prefix_checked || dbpath::makes_db(t, it.no_db),
-                    None => true,
-                }
+                && (target_opt.is_none() || it.prefix_checked || dbpath::makes_db(it.no_db))
                 && setup::is_prefix_unusable())
     };
     if it.path.is_none() && is_other {
-        if command == Command::Flush || command == Command::Standing {
+        if command == Command::Flush || (command == Command::Standing && !it.no_db) {
             let jpath = match &target_opt {
                 Some(t) => t.jsonl_path.to_string_lossy().into_owned(),
-                None => ".beads/issues.jsonl".to_string(),
+                None => setup::issues_file(),
             };
             return doctordb::report_sync_setup_err(SET_UP_OTHERWISE, it.no_db, jpath.as_str(), it.err_json);
         }
         return doctordb::report_setup_failure(
             kind,
-            &start,
-            it.db.is_some(),
             it.no_db,
             command != Command::Standing,
             SET_UP_OTHERWISE,
@@ -7887,10 +8124,7 @@ where
     }
     if kind == setup::Kind::Write && !it.no_db && is_db_hidden() {
         let db_name = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
-        let jpath = match setup::jsonl_path(&start) {
-            Ok(p) => p,
-            Err(()) => setup::beads_path("issues.jsonl"),
-        };
+        let jpath = setup::issues_file();
         return doctordb::report_write_failure_ex(SHUT, db_name.as_str(), jpath.as_str(), false, command == Command::Flush, it.err_json, it.now, None);
     }
     // DISC-021: rich TTY formatting is handled inside each command (S52).
@@ -7951,29 +8185,29 @@ where
         if !target.jsonl_valid {
             return doctordb::report_setup_failure(
                 kind,
-                &target.start,
-                it.db.is_some(),
                 it.no_db,
                 false,
                 SET_UP_OTHERWISE,
                 it.err_json,
             );
         }
-        if setup::is_ruled(is_routed_read) {
-            return doctordb::report_ruled_failure(is_routed_read, RULED, it.err_json);
+        // `show` reads the file itself where it has no database, and no policy with it (`load_issue_details_from_jsonl`)
+        let is_file_alone = command == Command::Show && it.no_db;
+        if if is_file_alone { setup::check_routes(&[]).is_err() } else { setup::is_ruled(is_routed_read) } {
+            return doctordb::report_ruled_failure(is_routed_read, RULED, it.no_db, it.err_json);
         }
         if it.no_db && command != Command::Show && !write::is_tmpdir_writable() {
             return doctordb::report_nodb_tmpdir_err(it.err_json);
         }
         let shown_path = target.jsonl_path.to_string_lossy().into_owned();
         if store::is_shared() {
-            let db_name = dbpath::db_name_of(target).unwrap_or_else(|| "beads.db".to_string());
+            let db_name = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
             let use_mem = it.no_db || (command == Command::Ready && !store::is_there(db_name.as_str()));
             return doctordb::report_read_failure_ex(SHUT, db_name.as_str(), shown_path.as_str(), use_mem, it.is_fixed && it.no_flush, false, it.err_json, None, it.now, show_ids_opt);
         }
-        let absent_non_utf8 = dbpath::is_absent_non_utf8_db(target);
+        let absent_non_utf8 = dbpath::is_absent_non_utf8_db();
         let db_name = if !it.no_db && !absent_non_utf8 {
-            let Some(name) = dbpath::db_name_of(target) else {
+            let Some(name) = setup::database_name() else {
                 return fail(SHUT, 7);
             };
             if write::is_shut_to_a_read_at(name.as_str(), &target.jsonl_path) {
@@ -8002,17 +8236,18 @@ where
             }
             None
         };
-        let is_plain = command == Command::Ready || command == Command::Blocked;
-        let file = match dbpath::read_jsonl_for_mode(target, is_plain, it.err_json) {
+        // br's `show` without its database loads the issues from the file, and a missing file is an I/O error, where `comments` finds
+        // no issue (merge_check seed 61 pairs 184 and 487: an old database beside no file, whose upgrade br refuses, and the port
+        // said "Issue not found")
+        if command == Command::Show && it.no_db && !it.ids.is_empty() {
+            if let Some(err) = dbpath::show_file_err(target) {
+                return report_it(&it, &err);
+            }
+        }
+        let file = match dbpath::read_jsonl_for(target, it.no_db, it.no_import, it.err_json) {
             Ok(f) => f,
             Err(code) => return code,
         };
-        // br's `show` without its database loads the issues from the file (`load_issue_details_from_jsonl`), and a missing file is
-        // an I/O error, where `comments` finds no issue (merge_check seed 61 pairs 184 and 487: an old database beside no file, whose
-        // upgrade br refuses, and the port said "Issue not found")
-        if command == Command::Show && it.no_db && !it.ids.is_empty() && fs::symlink_metadata(&target.jsonl_path).is_err() {
-            return report_it(&it, &brerror::io_error(b"No such file or directory (os error 2)"));
-        }
         if it.json || it.toon {
             if let Some(ref name) = db_name {
                 if let Some(direct) = dbmade::try_read_from_db(
@@ -8086,7 +8321,7 @@ where
         };
         (shown_path, text, own, info.waits, info.show_fallback, info.has_unclosed_tomb, info.null_orig_ids, info.damaged, disk_copy, db_name)
     } else {
-        let path = it.path.clone().unwrap_or(format!("{FOLDER}issues.jsonl"));
+        let path = it.path.clone().unwrap_or_else(setup::issues_file);
         let text = match fs::read(path.as_str()) {
             Ok(text) => text,
             Err(_) => return fail(&format!("error: cannot read {path}\n"), 3),
@@ -8098,10 +8333,7 @@ where
     if target_opt.is_some() {
         crate::examining::warn_policy_unknown_keys();
     }
-    let active_db_name = match &target_opt {
-        Some(t) => dbpath::db_name_of(t).unwrap_or_else(|| "beads.db".to_string()),
-        None => setup::database_name().unwrap_or_else(|| "beads.db".to_string()),
-    };
+    let active_db_name = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
     let show_default_prefix = if command == Command::Show {
         setup::resolved_prefix(
             if in_folder && !it.no_db { read_db_name.as_deref() } else { None },
@@ -8173,7 +8405,8 @@ where
     let pol = if in_folder {
         match setup::load_policy() {
             Ok(p) => p,
-            Err(()) => return doctordb::report_ruled_failure(false, RULED, it.err_json),
+            Err(()) if command == Command::Show && it.no_db => setup::Policy::empty(),
+            Err(()) => return doctordb::report_ruled_failure(false, RULED, it.no_db, it.err_json),
         }
     } else {
         setup::Policy::empty()

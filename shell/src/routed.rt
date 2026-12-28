@@ -1,0 +1,1190 @@
+//! Commands whose ids lead to other trackers (`routes.jsonl`): `update`, `close`, `reopen`, `comments add`, `dep add`, `dep remove`,
+//! `label add`, `label remove`, `defer`, `undefer` and `delete`, and `lint` where its ids lead to more than one tracker.
+//!
+//! The command's line becomes a line for each of the trackers, with the ids that lead there: a share. The program answers the shares
+//! one after another (`next`, `note`), each as it would answer the command in that tracker (`setting::go_to` asks `folder`). What `br`
+//! does only once, at the end, is done by `told`: it notes the issue that was touched last, in the tracker here, exports what waits
+//! here, and with more than one share it puts together the answer from what they hand over.
+//!
+//! `update`, `label` and `delete` look at every tracker before they write to the first. So their shares have a trial before.
+
+use crate::brerror;
+use crate::capacity::{self, How};
+use crate::changing;
+use crate::line::{Given, Key, Level, Line, More, Opt, Takes};
+use crate::{asked, bytes_of, dbpath, events, finished, host, named, opened_from, opened_from_br, panels, setting, setup, takes_routed, write, Asked, Command};
+use beads_rattle::answer::push_quoted;
+use beads_rattle::fields::{number_in, text_in};
+use beads_rattle::record::{first_line, parts_of_line};
+use beads_rattle::setup_rest::CapEvidence;
+use beads_rattle::text::{is_same, lowered};
+use beads_rattle::update::push_clean;
+use std::env;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// The ids that lead to one tracker.
+#[derive(Clone, Drop)]
+struct Share {
+    /// The tracker's folder. None for the one here, which the command line may name (`--db`).
+    folder: Option<PathBuf>,
+    ids: Vec<Vec<u8>>,
+    /// Where each of them stands among all ids of the command.
+    places: Vec<usize>,
+}
+
+/// What a share hands over.
+#[derive(Clone, Drop)]
+struct Part {
+    /// The issues that its ids mean.
+    ids: Vec<Vec<u8>>,
+    /// Its answer: as JSON, but for an `update` that answers in words.
+    out: Vec<u8>,
+    /// What an `update` says below the issues of all shares.
+    tail: Vec<u8>,
+    /// The issue that it touched last.
+    last: Vec<u8>,
+    warnings: Vec<CapEvidence>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Step {
+    Trial,
+    Work,
+    Over,
+}
+
+/// How far the command is.
+#[derive(Drop)]
+struct Course {
+    /// The folder that the command began in.
+    start: PathBuf,
+    shares: Vec<Share>,
+    parts: Vec<Part>,
+    /// The labels that `label add` and `label remove` have among their words.
+    labels: Vec<Vec<u8>>,
+    is_delete: bool,
+    /// The share that is being answered.
+    turn: usize,
+    step: Step,
+    has_trial: bool,
+    /// The status of the share that failed, which has said why.
+    status: u8,
+    /// Whether a `close` has skipped an issue: it ends with 3 then, though what it closed stays so.
+    is_incomplete: bool,
+    /// What a `delete` shows that deletes nothing.
+    preview: Option<Preview>,
+}
+
+static COURSE: Mutex<Option<Course>> = Mutex::new(None);
+
+/// Whether the command goes the ordinary way.
+static IS_PASSED: Mutex<bool> = Mutex::new(false);
+
+/// Whether the routes can't be followed.
+static IS_LOST: Mutex<bool> = Mutex::new(false);
+
+/// What `update --description-file` read, which may be the standard input.
+static TEXT: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+/// The issues that `lint` asks for, with the lines of all trackers that have one.
+static GATHERED: Mutex<Option<(Vec<Vec<u8>>, Vec<u8>)>> = Mutex::new(None);
+
+// ---- What the commands ask
+
+/// Whether the command that is being answered is a share.
+#[unconfined]
+#[partial]
+pub(crate) fn is_on() -> bool {
+    host::taken(&COURSE).is_some()
+}
+
+/// Whether the shares hand over their answers, for `told` to say them. They are JSON then, but for `update`.
+#[unconfined]
+#[partial]
+pub(crate) fn gathers() -> bool {
+    host::taken(&COURSE).as_ref().is_some_and(is_gathering)
+}
+
+/// Whether nothing is to be written yet.
+#[unconfined]
+#[partial]
+pub(crate) fn is_trial() -> bool {
+    host::taken(&COURSE).as_ref().is_some_and(|course| course.step == Step::Trial)
+}
+
+/// Whether the tracker has been opened before, and its warnings said.
+#[unconfined]
+#[partial]
+pub(crate) fn is_again() -> bool {
+    host::taken(&COURSE).as_ref().is_some_and(|course| {
+        let is_here = course.shares.get(course.turn).is_some_and(|share| share.folder.is_none());
+        is_here || course.has_trial && course.step == Step::Work
+    })
+}
+
+/// The folder of the tracker that the share works in, if it isn't the one here.
+#[unconfined]
+#[partial]
+pub(crate) fn folder() -> Option<PathBuf> {
+    host::taken(&COURSE).as_ref().and_then(|course| course.shares.get(course.turn)).and_then(|share| share.folder.clone())
+}
+
+/// Whether the routes can't be followed. The command says so where `br` does (`doctordb::report_route_failure`).
+#[unconfined]
+#[partial]
+pub(crate) fn is_lost() -> bool {
+    *host::taken(&IS_LOST)
+}
+
+/// Takes the writers' locks of the share's tracker, if it isn't the one here. Err where they can't be had (`write::held_err`).
+#[unconfined]
+#[partial]
+pub(crate) fn locked() -> Result<(), ()> {
+    match folder() {
+        Some(folder) => takes_routed(&folder),
+        None => Ok(()),
+    }
+}
+
+/// The text that `read` finds, or found for an earlier share.
+#[unconfined]
+#[partial]
+pub(crate) fn once<E, R>(read: R) -> Result<Vec<u8>, E>
+where
+    R: Fn() -> Result<Vec<u8>, E> + Drop,
+    requires reads_any { (arguments : _) → R-Fn.pre read arguments }
+{
+    let known = host::taken(&TEXT).clone();
+    if let Some(text) = known {
+        return Ok(text);
+    }
+    let text = read()?;
+    if is_on() {
+        *host::taken(&TEXT) = Some(text.clone());
+    }
+    Ok(text)
+}
+
+/// The issues that `lint` asks for, and the lines that have them, once the shares have brought them.
+#[unconfined]
+#[partial]
+pub(crate) fn gathered() -> Option<(Vec<Vec<u8>>, Vec<u8>)> {
+    host::taken(&GATHERED).clone()
+}
+
+// ---- What the shares hand over
+
+/// Hands over the issues that the ids of the share mean.
+#[unconfined]
+#[partial]
+pub(crate) fn keep_ids(ids: &[Vec<u8>]) {
+    let mut kept = host::taken(&COURSE);
+    if let Some(course) = kept.as_mut() {
+        if let Some(part) = course.parts.get_mut(course.turn) {
+            part.ids = ids.to_vec();
+        }
+    }
+}
+
+/// Hands over the answer OUT of the share, and the issue that it touched LAST. A `close` that skips an issue has no OUT here
+/// (`note_incomplete`).
+#[unconfined]
+#[partial]
+pub(crate) fn keep(last: &[u8], out: &[u8]) {
+    let mut kept = host::taken(&COURSE);
+    if let Some(course) = kept.as_mut() {
+        if let Some(part) = course.parts.get_mut(course.turn) {
+            part.last = last.to_vec();
+            if !out.is_empty() {
+                part.out = out.to_vec();
+            }
+        }
+    }
+}
+
+/// Hands over what the limits say (`capacity::answer`).
+#[unconfined]
+#[partial]
+pub(crate) fn keep_warnings(warnings: &[CapEvidence]) {
+    let mut kept = host::taken(&COURSE);
+    if let Some(course) = kept.as_mut() {
+        if let Some(part) = course.parts.get_mut(course.turn) {
+            part.warnings.extend(warnings.iter().cloned());
+        }
+    }
+}
+
+/// Hands over what comes below the issues that an `update` names. `br` looks for it in the tracker here alone.
+#[unconfined]
+#[partial]
+pub(crate) fn keep_tail(tail: &[u8]) {
+    let mut kept = host::taken(&COURSE);
+    if let Some(course) = kept.as_mut() {
+        if let Some(part) = course.parts.get_mut(course.turn) {
+            part.tail.extend_from_slice(tail);
+        }
+    }
+}
+
+/// Notes that a `close` has skipped an issue, and hands over its answer OUT, which `told` says also where there is one share alone.
+#[unconfined]
+#[partial]
+pub(crate) fn note_incomplete(out: &[u8]) {
+    let mut kept = host::taken(&COURSE);
+    if let Some(course) = kept.as_mut() {
+        course.is_incomplete = true;
+        if let Some(part) = course.parts.get_mut(course.turn) {
+            part.out = first_line(out).to_vec();
+        }
+    }
+}
+
+// ---- The course
+
+#[partial]
+fn is_gathering(course: &Course) -> bool {
+    course.is_delete || course.is_incomplete || 1 < course.shares.len()
+}
+
+#[unconfined]
+#[partial]
+fn no_parts(shares: &[Share]) -> Vec<Part> {
+    let mut parts: Vec<Part> = Vec::new();
+    for _ in shares.iter() {
+        parts.push(Part { ids: Vec::new(), out: Vec::new(), tail: Vec::new(), last: Vec::new(), warnings: Vec::new() });
+    }
+    parts
+}
+
+/// The values of the option NAME.
+#[unconfined]
+#[partial]
+fn values_of(line: &Line, name: &str) -> Vec<Vec<u8>> {
+    let mut values: Vec<Vec<u8>> = Vec::new();
+    for one in line.given.iter() {
+        if one.opt.name == name {
+            values.push(one.value.as_bytes().to_vec());
+        }
+    }
+    values
+}
+
+/// The ids by which `br` looks for the command's trackers, and the labels that stand among its words. None for another command, and
+/// where the words are wrong, which the ordinary way says.
+#[unconfined]
+#[partial]
+fn ids_of(line: &Line) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
+    let words: Vec<Vec<u8>> = line.words.iter().map(|word| word.as_bytes().to_vec()).collect();
+    match line.level {
+        Level::Update | Level::Close | Level::Reopen | Level::More(More::Defer | More::Undefer | More::Lint) => Some((words, Vec::new())),
+        Level::Add | Level::Link | Level::Unlink => Some((words.into_iter().take(1).collect(), Vec::new())),
+        Level::More(More::LabelAdd | More::LabelRemove) => {
+            let flags = values_of(line, "--label");
+            if changing::early_label_change_error(&words, &flags).is_some() {
+                return None;
+            }
+            changing::parse_label_issues_and_labels(&words, &flags).ok()
+        }
+        Level::More(More::Delete) => {
+            let mut ids = words;
+            for path in values_of(line, "--from-file") {
+                let text = fs::read_to_string(String::from_utf8_lossy(&path).as_ref()).ok()?;
+                ids.extend(beads_rattle::deleting::ids_from_lines(text.as_bytes()));
+            }
+            ids.sort();
+            ids.dedup();
+            Some((ids, Vec::new()))
+        }
+        _ => None,
+    }
+}
+
+/// The course of a command that has ended with STATUS before its first share.
+#[unconfined]
+#[partial]
+fn ended(start: &Path, status: u8) -> Course {
+    Course {
+        start: start.to_path_buf(),
+        shares: Vec::new(),
+        parts: Vec::new(),
+        labels: Vec::new(),
+        is_delete: false,
+        turn: 0,
+        step: Step::Over,
+        has_trial: false,
+        status,
+        is_incomplete: false,
+        preview: None,
+    }
+}
+
+/// The course of the command of LINE, if its ids lead away from here.
+#[unconfined]
+#[partial]
+fn begun(line: &Line) -> Option<Course> {
+    if line.given.iter().any(|one| one.opt.key == Key::Jsonl) {
+        return None;
+    }
+    let start = env::current_dir().ok()?;
+    let (ids, labels) = ids_of(line)?;
+    dbpath::enter(dbpath::db_arg(line).as_deref())?;
+    let course = led(line, &start, ids, labels);
+    setting::leave_for(&start);
+    course
+}
+
+/// `begun`, in the tracker here. `br` opens this one before it looks for others, and what is wrong with it comes first.
+#[unconfined]
+#[partial]
+fn led(line: &Line, start: &Path, given: Vec<Vec<u8>>, labels: Vec<Vec<u8>>) -> Option<Course> {
+    let is_read = line.level == Level::More(More::Lint);
+    let is_nameless = given.is_empty();
+    let mut ids = given;
+    if is_nameless {
+        if !matches!(line.level, Level::Update | Level::Close | Level::Reopen) {
+            return None;
+        }
+        let (id, _) = write::read_last_touched();
+        if id.is_empty() {
+            return None;
+        }
+        ids.push(id);
+    }
+    // One issue alone may have these
+    if 1 < ids.len() && line.given.iter().any(|one| matches!(one.opt.key, Key::IfUnchanged | Key::Next)) {
+        return None;
+    }
+    let target = match line.level {
+        Level::Link | Level::Unlink => line.words.get(1).filter(|word| !word.starts_with("external:")),
+        _ => None,
+    };
+    let is_crossing = match target {
+        Some(target) => setup::grouped_by_route(&[ids.concat(), target.as_bytes().to_vec()]).map(|(_, groups)| 1 < groups.len()),
+        None => Ok(false),
+    };
+    let (Ok(is_crossing), Ok((here, groups))) = (is_crossing, setup::grouped_by_route(&ids)) else {
+        *host::taken(&IS_LOST) = true;
+        return None;
+    };
+    let is_all_here = groups.iter().all(|(folder, _)| *folder == here);
+    if is_all_here && !is_crossing || is_read && groups.len() < 2 {
+        return None;
+    }
+    let mut it = match asked(line) {
+        Ok(it) => it,
+        Err(status) => return Some(ended(start, status)),
+    };
+    if is_nameless && named(&mut it).is_some() {
+        return None;
+    }
+    if !is_read {
+        it.command = Some(Command::Later);
+        if let Err(status) = opened_from_br(&mut it, start, None) {
+            return Some(ended(start, status));
+        }
+    }
+    if let (true, Some(target)) = (is_crossing, target) {
+        let said = format!(
+            "issue '{}' and dependency target '{target}' resolve to different projects; use an explicit external:... dependency for \
+             cross-project links",
+            String::from_utf8_lossy(&ids.concat())
+        );
+        let err = brerror::validation(b"depends_on", said.as_bytes());
+        return Some(ended(start, brerror::report(&err, it.err_json, false)));
+    }
+    let mut shares: Vec<Share> = Vec::new();
+    for (folder, group) in groups {
+        let mut share = Share { folder: if folder == here { None } else { Some(folder) }, ids: Vec::new(), places: Vec::new() };
+        for (place, id) in group {
+            share.places.push(place);
+            share.ids.push(id);
+        }
+        shares.push(share);
+    }
+    let is_delete = line.level == Level::More(More::Delete);
+    let looks_first = matches!(line.level, Level::Update | Level::More(More::LabelAdd | More::LabelRemove));
+    let has_trial = is_delete || looks_first && 1 < shares.len();
+    let mut course = ended(start, 0);
+    course.parts = no_parts(&shares);
+    course.shares = shares;
+    course.labels = labels;
+    course.is_delete = is_delete;
+    course.has_trial = has_trial;
+    course.step = if has_trial { Step::Trial } else { Step::Work };
+    Some(course)
+}
+
+/// The line of SHARE.
+#[unconfined]
+#[partial]
+fn line_of(line: &Line, share: &Share, labels: &[Vec<u8>]) -> Line {
+    let mut given: Vec<Given> = Vec::new();
+    for one in line.given.iter() {
+        // The ids of the file are the share's now, and so are the labels. The named database is that of the tracker here
+        let is_left_out = match one.opt.name {
+            "--from-file" => true,
+            "--label" => !labels.is_empty(),
+            "--db" => share.folder.is_some(),
+            _ => false,
+        };
+        if !is_left_out {
+            given.push(Given { opt: one.opt, value: one.value.clone() });
+        }
+    }
+    for label in labels.iter() {
+        let opt = Opt { name: "--label", key: Key::Own, takes: Takes::Text, many: true };
+        given.push(Given { opt, value: String::from_utf8_lossy(label).into_owned() });
+    }
+    let words = match line.level {
+        Level::Add | Level::Link | Level::Unlink => line.words.clone(),
+        _ => share.ids.iter().map(|id| String::from_utf8_lossy(id).into_owned()).collect(),
+    };
+    Line { level: line.level, other: line.other.clone(), given, words }
+}
+
+/// The line of the next share of the command of LINE. None where there is none any more, or the command goes the ordinary way.
+#[unconfined]
+#[partial]
+pub fn next(line: &Line) -> Option<Line> {
+    if *host::taken(&IS_PASSED) {
+        return None;
+    }
+    let is_new = host::taken(&COURSE).is_none();
+    if is_new {
+        let course = begun(line);
+        if course.is_none() {
+            *host::taken(&IS_PASSED) = true;
+        }
+        *host::taken(&COURSE) = course;
+    }
+    let (start, share) = {
+        let kept = host::taken(&COURSE);
+        let course = kept.as_ref()?;
+        if course.step == Step::Over {
+            return None;
+        }
+        (course.start.clone(), line_of(line, course.shares.get(course.turn)?, &course.labels))
+    };
+    events::forget();
+    setting::leave_for(&start);
+    Some(share)
+}
+
+/// Notes the STATUS of the share that `next` gave. One that fails ends the command: those before it stay done.
+#[unconfined]
+#[partial]
+pub fn note(line: &Line, status: u8) {
+    let mut kept = host::taken(&COURSE);
+    let Some(course) = kept.as_mut() else {
+        return;
+    };
+    if status != 0 {
+        course.status = status;
+        course.step = Step::Over;
+        return;
+    }
+    course.turn = course.turn.saturating_add(1);
+    if course.turn < course.shares.len() {
+        return;
+    }
+    course.turn = 0;
+    if course.step == Step::Work {
+        course.step = Step::Over;
+        return;
+    }
+    course.step = Step::Work;
+    if course.is_delete {
+        course.preview = shown_only(line, &course.parts);
+        if course.preview.is_some() {
+            course.step = Step::Over;
+        }
+    }
+    let reference = values_of(line, "--external-ref").pop().unwrap_or_default();
+    let mut ids = all_ids(course);
+    ids.sort();
+    ids.dedup();
+    if line.level == Level::Update && !reference.is_empty() && 1 < ids.len() {
+        let said = [b"cannot set external_ref '".as_slice(), &reference, b"' on multiple issues in a single update"].concat();
+        course.status = crate::report_for(line, &brerror::validation(b"external_ref", &said));
+        course.step = Step::Over;
+    }
+    course.parts = no_parts(&course.shares);
+}
+
+/// Forgets what was handed over, for a command that begins anew.
+#[unconfined]
+#[partial]
+pub(crate) fn forget() {
+    *host::taken(&COURSE) = None;
+    *host::taken(&IS_PASSED) = false;
+    *host::taken(&IS_LOST) = false;
+    *host::taken(&GATHERED) = None;
+}
+
+/// Ends a command that had shares, with its status. None for the ordinary way.
+#[unconfined]
+#[partial]
+pub fn told(line: &Line) -> Option<u8> {
+    let course = std::mem::replace(&mut *host::taken(&COURSE), None)?;
+    if course.status != 0 {
+        return Some(course.status);
+    }
+    events::forget();
+    setting::leave_for(&course.start);
+    if line.level == Level::More(More::Lint) {
+        *host::taken(&IS_PASSED) = true;
+        *host::taken(&GATHERED) = Some(lines_of(&course));
+        return None;
+    }
+    let mut it = match asked(line) {
+        Ok(it) => it,
+        Err(status) => return Some(status),
+    };
+    dbpath::enter(it.db.as_deref());
+    let _ = setup::apply_config_flags(&mut it.no_db, &mut it.no_import, &mut it.no_flush, &mut it.lock_timeout);
+    let said = if is_gathering(&course) {
+        said_of(line, &it, &course)
+    } else {
+        let last = course.parts.first().map(|part| part.last.clone()).unwrap_or_default();
+        Said { last, out: Vec::new(), err: None }
+    };
+    if !said.last.is_empty() {
+        if let Ok(actor) = write::layer_actor(bytes_of(&it.actor)) {
+            write::touch(&lowered(&said.last), bytes_of(&write::process_actor(bytes_of(&actor))));
+        }
+    }
+    if !said.out.is_empty() && crate::said(&it, &said.out) != 0 {
+        return Some(1);
+    }
+    if let Some(err) = &said.err {
+        return Some(brerror::report(err, it.err_json, false));
+    }
+    // What waits here is exported after the command (`main.rs`)
+    if !it.no_db && !it.no_flush {
+        it.command = Some(Command::Later);
+        if let Ok(mut opened) = opened_from(&mut it, &course.start, None) {
+            let _ = finished(&it, &mut opened, None, &[], b"");
+        }
+    }
+    Some(0)
+}
+
+/// What the shares of a command say together.
+#[derive(Drop)]
+struct Said {
+    /// The issue that was touched last.
+    last: Vec<u8>,
+    out: Vec<u8>,
+    /// What it ends with.
+    err: Option<brerror::BrError>,
+}
+
+#[unconfined]
+#[partial]
+fn said_of(line: &Line, it: &Asked, course: &Course) -> Said {
+    let tty = panels::tty_info(it.no_color);
+    let is_rich = !it.json && !it.toon && !it.env_toon && !it.quiet && tty.is_rich;
+    let color = if is_rich { Some(tty.color_on) } else { None };
+    let is_json = it.json || it.toon;
+    let mut said = Said { last: Vec::new(), out: Vec::new(), err: None };
+    let mut warnings: Vec<CapEvidence> = Vec::new();
+    for part in course.parts.iter() {
+        warnings.extend(part.warnings.iter().cloned());
+    }
+    let mut wrap: &[u8] = b"";
+    match line.level {
+        Level::Update => {
+            let ids = all_ids(course);
+            said.last = ids.last().cloned().unwrap_or_default();
+            let place = |id: &[u8]| ids.iter().rposition(|one| is_same(one, id)).unwrap_or(usize::MAX);
+            warnings.sort_by(|a, b| {
+                (place(&a.issue_id), &a.capacity_kind, &a.capacity_name).cmp(&(place(&b.issue_id), &b.capacity_kind, &b.capacity_name))
+            });
+            let mut placed: Vec<(usize, Vec<u8>)> = Vec::new();
+            for (share, part) in course.shares.iter().zip(course.parts.iter()) {
+                let items = if is_json { items_of(&part.out) } else { blocks_of(&part.out, &part.ids) };
+                for (place, item) in share.places.iter().zip(items) {
+                    placed.push((*place, item));
+                }
+            }
+            let items = sorted(placed);
+            if is_json {
+                said.out = [listed(&items), b"\n".to_vec()].concat();
+                wrap = b"updated";
+            } else {
+                said.out = items.concat();
+            }
+        }
+        Level::Close | Level::Reopen | Level::More(More::Defer | More::Undefer) => {
+            let list = match line.level {
+                Level::Close => "closed",
+                Level::Reopen => "reopened",
+                Level::More(More::Defer) => "deferred",
+                _ => "undeferred",
+            };
+            let (changed, skipped) = (in_order(course, list), in_order(course, "skipped"));
+            said.last = changed.last().map(|item| text_of(b"id", item)).unwrap_or_default();
+            let is_close = line.level == Level::Close;
+            let is_bare = is_close && skipped.is_empty();
+            let mut json = Vec::new();
+            if is_bare {
+                json.extend_from_slice(&listed(&changed));
+                wrap = b"closed";
+            } else {
+                json.extend_from_slice(format!("{{\"{list}\":").as_bytes());
+                json.extend_from_slice(&listed(&changed));
+                if !skipped.is_empty() {
+                    json.extend_from_slice(b",\"skipped\":");
+                    json.extend_from_slice(&listed(&skipped));
+                }
+                if is_close && it.closing.next {
+                    // It has one issue, which is skipped: else that has said it for itself
+                    json.extend_from_slice(b",\"unblocked\":[]");
+                }
+                json.push(125);
+            }
+            json.push(10);
+            said.out = match (color, line.level) {
+                _ if is_json => json,
+                (Some(color), Level::Reopen) => beads_rattle::panels::reopen_rich(color, tty.width, &it.closing.reason, &json),
+                (Some(color), Level::More(More::Defer)) => beads_rattle::panels::defer_rich(color, tty.width, &json),
+                (Some(color), Level::More(More::Undefer)) => beads_rattle::panels::undefer_rich(color, tty.width, &json),
+                _ => {
+                    let mut voice = Voice { out: Vec::new(), err: Vec::new(), color };
+                    for item in changed.iter() {
+                        say_changed(&mut voice, list, item, &it.closing.reason);
+                    }
+                    for item in skipped.iter() {
+                        let mut words = b"Skipped ".to_vec();
+                        push_clean(&mut words, &text_of(b"id", item));
+                        words.extend_from_slice(b": ");
+                        push_clean(&mut words, &text_of(b"reason", item));
+                        if is_close {
+                            voice.warning(&words);
+                        } else {
+                            voice.line(&[b"\xe2\x8a\x98 ".as_slice(), &words].concat());
+                        }
+                    }
+                    if !it.quiet {
+                        let _ = io::stderr().write_all(&voice.err);
+                    }
+                    voice.out
+                }
+            };
+            if is_close && !skipped.is_empty() {
+                let told: Vec<(Vec<u8>, Vec<u8>)> =
+                    skipped.iter().map(|item| (text_of(b"id", item), text_of(b"reason", item))).collect();
+                said.err = Some(changing::skipped_err(changed.len(), &told));
+            }
+        }
+        Level::More(More::LabelAdd | More::LabelRemove) => {
+            let is_add = line.level == Level::More(More::LabelAdd);
+            let all: usize = course.shares.iter().map(|share| share.places.len()).sum();
+            let mut placed: Vec<(usize, Vec<u8>)> = Vec::new();
+            for (share, part) in course.shares.iter().zip(course.parts.iter()) {
+                // One label after the other, over all issues
+                let items = items_of(&part.out);
+                for (nth, chunk) in items.chunks(share.places.len().max(1)).enumerate() {
+                    for (place, item) in share.places.iter().zip(chunk.iter()) {
+                        placed.push((nth.saturating_mul(all).saturating_add(*place), item.clone()));
+                    }
+                }
+            }
+            let items = sorted(placed);
+            said.last = items.last().map(|item| text_of(b"issue_id", item)).unwrap_or_default();
+            let json = [listed(&items), b"\n".to_vec()].concat();
+            said.out = match color {
+                _ if is_json => json,
+                Some(color) => beads_rattle::panels::label_action_rich(color, is_add, &json),
+                None => items.iter().map(|item| label_line(is_add, item)).collect::<Vec<_>>().concat(),
+            };
+        }
+        _ => {
+            let mut voice = Voice { out: Vec::new(), err: Vec::new(), color };
+            if let Some(preview) = &course.preview {
+                if is_json {
+                    voice.out = preview.json();
+                } else {
+                    preview.say(&mut voice);
+                }
+            } else {
+                let deleted = deleted_of(course);
+                write::clear_last_touched(&deleted.ids);
+                if is_json {
+                    voice.out = deleted.json();
+                } else {
+                    deleted.say(&mut voice);
+                }
+            }
+            if !it.quiet && !is_json {
+                let _ = io::stderr().write_all(&voice.err);
+            }
+            said.out = voice.out;
+        }
+    }
+    let how = if is_json { How::Json } else { capacity::how(false, it.quiet, color) };
+    said.out = capacity::answer(std::mem::take(&mut said.out), &warnings, wrap, how);
+    for part in course.parts.iter() {
+        said.out.extend_from_slice(&part.tail);
+    }
+    said
+}
+
+/// The words for an issue that the command changed, one of LIST.
+#[unconfined]
+#[partial]
+fn say_changed(voice: &mut Voice, list: &str, item: &[u8], reason: &Option<Vec<u8>>) {
+    let named = |verb: &[u8]| {
+        let mut words = verb.to_vec();
+        words.push(32);
+        push_clean(&mut words, &text_of(b"id", item));
+        words.extend_from_slice(b": ");
+        push_clean(&mut words, &text_of(b"title", item));
+        words
+    };
+    let (mut words, note) = match list {
+        "closed" => {
+            let has_reason = !value_in("close_reason", item).is_empty();
+            (named(b"Closed"), if has_reason { Some(text_of(b"close_reason", item)) } else { None })
+        }
+        "reopened" => (named(b"Reopened"), reason.clone()),
+        "deferred" => {
+            let until = text_of(b"defer_until", item);
+            let note = if until.is_empty() { b"indefinitely".to_vec() } else { [b"until ".as_slice(), &until].concat() };
+            (named(b"Deferred"), Some(note))
+        }
+        _ => (named(b"Undeferred"), Some([b"now ".as_slice(), &text_of(b"status", item)].concat())),
+    };
+    if let Some(note) = note {
+        words.extend_from_slice(b" (");
+        push_clean(&mut words, &note);
+        words.push(41);
+    }
+    if list == "deferred" {
+        voice.line(&[b"\xe2\x8f\xb1 ".as_slice(), &words].concat());
+    } else {
+        voice.success(&words);
+    }
+}
+
+/// The line for one label of one issue (`format_label_action_plain_line`).
+#[unconfined]
+#[partial]
+fn label_line(is_add: bool, item: &[u8]) -> Vec<u8> {
+    let (mut label, mut id) = (Vec::new(), Vec::new());
+    push_clean(&mut label, &text_of(b"label", item));
+    push_clean(&mut id, &text_of(b"issue_id", item));
+    let status = text_of(b"status", item);
+    let words = match (is_add, status.as_slice()) {
+        (true, b"added") => [b"Added label ".as_slice(), &label, b" to ", &id].concat(),
+        (true, _) => [b"Label ".as_slice(), &label, b" already exists on ", &id].concat(),
+        (false, b"removed") => [b"Removed label ".as_slice(), &label, b" from ", &id].concat(),
+        (false, _) => [b"Label ".as_slice(), &label, b" not found on ", &id, b" (no-op)"].concat(),
+    };
+    [b"\xe2\x9c\x93 ".as_slice(), &words, b"\n"].concat()
+}
+
+// ---- The answers of the shares
+
+/// The items of the JSON array TEXT, or the members of an object, as they are written.
+#[partial]
+fn items_of(text: &[u8]) -> Vec<Vec<u8>> {
+    let mut items: Vec<Vec<u8>> = Vec::new();
+    let mut item: Vec<u8> = Vec::new();
+    let (mut depth, mut is_quoted, mut is_escaped) = (0usize, false, false);
+    for byte in text.iter().copied() {
+        if is_quoted {
+            if is_escaped {
+                is_escaped = false;
+            } else if byte == 92 {
+                is_escaped = true;
+            } else if byte == 34 {
+                is_quoted = false;
+            }
+            item.push(byte);
+            continue;
+        }
+        match byte {
+            91 | 123 => {
+                depth = depth.saturating_add(1);
+                if depth == 1 {
+                    continue;
+                }
+            }
+            93 | 125 => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+            }
+            44 if depth == 1 => {
+                items.push(std::mem::take(&mut item));
+                continue;
+            }
+            34 => is_quoted = true,
+            _ => {}
+        }
+        item.push(byte);
+    }
+    if !item.is_empty() {
+        items.push(item);
+    }
+    items
+}
+
+/// The value of KEY in the object TEXT, as it is written: empty where there is none.
+#[unconfined]
+#[partial]
+fn value_in(key: &str, text: &[u8]) -> Vec<u8> {
+    let mark = format!("\"{key}\":");
+    for item in items_of(text) {
+        if let Some(value) = item.strip_prefix(mark.as_bytes()) {
+            return value.to_vec();
+        }
+    }
+    Vec::new()
+}
+
+/// The text at KEY in the object ITEM.
+#[unconfined]
+#[partial]
+fn text_of(key: &[u8], item: &[u8]) -> Vec<u8> {
+    text_in(key, &parts_of_line(item)).to_vec()
+}
+
+/// The texts of the array at KEY in the object TEXT.
+#[unconfined]
+#[partial]
+fn texts_in(key: &str, text: &[u8]) -> Vec<Vec<u8>> {
+    let mut texts: Vec<Vec<u8>> = Vec::new();
+    for item in items_of(&value_in(key, text)) {
+        texts.push(text_of(b"it", &[b"{\"it\":".as_slice(), &item, b"}"].concat()));
+    }
+    texts
+}
+
+/// ITEMS as an array.
+#[partial]
+fn listed(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = vec![91];
+    for (nth, item) in items.iter().enumerate() {
+        if 0 < nth {
+            out.push(44);
+        }
+        out.extend_from_slice(item);
+    }
+    out.push(93);
+    out
+}
+
+#[partial]
+fn sorted(placed: Vec<(usize, Vec<u8>)>) -> Vec<Vec<u8>> {
+    let mut placed = placed;
+    placed.sort_by(|a, b| a.0.cmp(&b.0));
+    placed.into_iter().map(|(_, item)| item).collect()
+}
+
+/// The issues that the ids of the command mean, in their order.
+#[unconfined]
+#[partial]
+fn all_ids(course: &Course) -> Vec<Vec<u8>> {
+    let mut placed: Vec<(usize, Vec<u8>)> = Vec::new();
+    for (share, part) in course.shares.iter().zip(course.parts.iter()) {
+        for (place, id) in share.places.iter().zip(part.ids.iter()) {
+            placed.push((*place, id.clone()));
+        }
+    }
+    sorted(placed)
+}
+
+/// What the answers have in their list KEY, in the order of the command's ids. A `close` that skips nothing answers with a list alone.
+#[unconfined]
+#[partial]
+fn in_order(course: &Course, key: &str) -> Vec<Vec<u8>> {
+    let mut placed: Vec<(usize, Vec<u8>)> = Vec::new();
+    for (share, part) in course.shares.iter().zip(course.parts.iter()) {
+        let items = if !part.out.starts_with(b"[") {
+            items_of(&value_in(key, &part.out))
+        } else if key == "skipped" {
+            Vec::new()
+        } else {
+            items_of(&part.out)
+        };
+        let mut left: Vec<(usize, Vec<u8>)> = share.places.iter().copied().zip(part.ids.iter().cloned()).collect();
+        for item in items {
+            let id = text_of(b"id", &item);
+            let place = match left.iter().position(|(_, one)| is_same(one, &id)) {
+                Some(at) => left.remove(at).0,
+                None => usize::MAX,
+            };
+            placed.push((place, item));
+        }
+    }
+    sorted(placed)
+}
+
+/// The words that an `update` has for each of IDS, one after another: a line that names the issue, and those below it.
+#[unconfined]
+#[partial]
+fn blocks_of(out: &[u8], ids: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut blocks: Vec<Vec<u8>> = Vec::new();
+    for line in out.split_inclusive(|byte| *byte == 10) {
+        let is_head = ids.get(blocks.len()).is_some_and(|id| {
+            let mut name = Vec::new();
+            push_clean(&mut name, id);
+            line.starts_with(&[b"Updated ".as_slice(), &name, b": "].concat())
+                || is_same(line, &[b"No updates specified for ".as_slice(), &name, b"\n"].concat())
+        });
+        if is_head {
+            blocks.push(Vec::new());
+        }
+        if let Some(block) = blocks.last_mut() {
+            block.extend_from_slice(line);
+        }
+    }
+    blocks
+}
+
+/// The issues that `lint` asks for, and their lines.
+#[unconfined]
+#[partial]
+fn lines_of(course: &Course) -> (Vec<Vec<u8>>, Vec<u8>) {
+    (all_ids(course), course.parts.iter().map(|part| part.out.clone()).collect::<Vec<_>>().concat())
+}
+
+// ---- What `br` says in words
+
+/// The words of a command, on the standard output and the standard error, or both on a terminal, with colors or without
+/// (`OutputContext`).
+#[derive(Drop)]
+struct Voice {
+    out: Vec<u8>,
+    err: Vec<u8>,
+    color: Option<bool>,
+}
+
+impl Voice {
+    #[partial]
+    fn line(&mut self, words: &[u8]) {
+        self.out.extend_from_slice(words);
+        self.out.push(10);
+    }
+
+    #[partial]
+    fn success(&mut self, words: &[u8]) {
+        let line = [b"\xe2\x9c\x93 ".as_slice(), words, b"\n"].concat();
+        match self.color {
+            Some(color) => self.out.extend_from_slice(&beads_rattle::panels::upgrade_semantic_plain(color, &line)),
+            None => self.out.extend_from_slice(&line),
+        }
+    }
+
+    #[partial]
+    fn info(&mut self, words: &[u8]) {
+        match self.color {
+            Some(color) => self.out.extend_from_slice(&beads_rattle::panels::rich_info(color, words)),
+            None => self.line(words),
+        }
+    }
+
+    #[partial]
+    fn warning(&mut self, words: &[u8]) {
+        match self.color {
+            Some(color) => self.out.extend_from_slice(&beads_rattle::panels::rich_warning(color, words)),
+            None => self.err.extend_from_slice(&[b"Warning: ".as_slice(), words, b"\n"].concat()),
+        }
+    }
+
+    /// The ids of a list, each on a line.
+    #[partial]
+    fn ids(&mut self, ids: &[Vec<u8>]) {
+        for id in ids.iter() {
+            let mut words = b"  - ".to_vec();
+            push_clean(&mut words, id);
+            self.line(&words);
+        }
+    }
+}
+
+// ---- `delete`
+
+/// What a `delete` over routes would delete (`DeletePreviewResult`).
+#[derive(Drop)]
+struct Preview {
+    ids: Vec<Vec<u8>>,
+    /// All that depend on them.
+    cascade: Vec<Vec<u8>>,
+    /// Those that depend on them directly, where these keep it from deleting.
+    blocked: Vec<Vec<u8>>,
+    orphaned: Vec<Vec<u8>>,
+}
+
+/// What a `delete` over routes has deleted (`DeleteResult`).
+#[derive(Drop)]
+struct Removed {
+    ids: Vec<Vec<u8>>,
+    links: u64,
+    labels: u64,
+    events: u64,
+    orphaned: Vec<Vec<u8>>,
+}
+
+/// The texts at KEY in the answers of all shares, sorted, each once.
+#[unconfined]
+#[partial]
+fn union_of(parts: &[Part], key: &str) -> Vec<Vec<u8>> {
+    let mut all: Vec<Vec<u8>> = Vec::new();
+    for part in parts.iter() {
+        all.extend(texts_in(key, &part.out));
+    }
+    all.sort();
+    all.dedup();
+    all
+}
+
+/// What the command shows instead of deleting: `--dry-run`, or without `--force` and `--cascade` where other issues depend on those it is to
+/// delete. PARTS are the answers to a trial.
+#[unconfined]
+#[partial]
+fn shown_only(line: &Line, parts: &[Part]) -> Option<Preview> {
+    let is_given = |name: &str| crate::is_given(line, name);
+    let (is_forced, is_cascade) = (is_given("--force"), is_given("--cascade"));
+    let (ids, cascade, blocked) = (union_of(parts, "would_delete"), union_of(parts, "cascade_delete"), union_of(parts, "blocked_dependents"));
+    if !blocked.is_empty() && !is_forced && !is_cascade {
+        return Some(Preview { ids, cascade, blocked, orphaned: Vec::new() });
+    }
+    if !is_given("--dry-run") {
+        return None;
+    }
+    Some(Preview {
+        ids,
+        cascade: if is_cascade { cascade } else { Vec::new() },
+        blocked: Vec::new(),
+        orphaned: if is_forced && !is_cascade { blocked } else { Vec::new() },
+    })
+}
+
+#[unconfined]
+#[partial]
+fn deleted_of(course: &Course) -> Removed {
+    let sum = |key: &[u8]| {
+        let mut sum = 0u64;
+        for part in course.parts.iter() {
+            let number = number_in(key, &parts_of_line(first_line(&part.out))).to_vec();
+            sum = sum.saturating_add(String::from_utf8_lossy(&number).parse::<u64>().unwrap_or(0));
+        }
+        sum
+    };
+    Removed {
+        ids: union_of(&course.parts, "deleted"),
+        links: sum(b"dependencies_removed"),
+        labels: sum(b"labels_removed"),
+        events: sum(b"events_removed"),
+        orphaned: union_of(&course.parts, "orphaned_issues"),
+    }
+}
+
+/// `"KEY":[TEXTS]`
+#[partial]
+fn push_texts(out: &mut Vec<u8>, key: &[u8], texts: &[Vec<u8>]) {
+    push_quoted(out, key);
+    out.push(58);
+    let quoted: Vec<Vec<u8>> = texts
+        .iter()
+        .map(|text| {
+            let mut one = Vec::new();
+            push_quoted(&mut one, text);
+            one
+        })
+        .collect();
+    out.extend_from_slice(&listed(&quoted));
+}
+
+impl Preview {
+    #[unconfined]
+    #[partial]
+    fn json(&self) -> Vec<u8> {
+        let mut out = b"{\"preview\":true,".to_vec();
+        push_texts(&mut out, b"would_delete", &self.ids);
+        out.push(44);
+        push_texts(&mut out, b"cascade_delete", &self.cascade);
+        out.push(44);
+        push_texts(&mut out, b"blocked_dependents", &self.blocked);
+        out.push(44);
+        push_texts(&mut out, b"orphaned_issues", &self.orphaned);
+        out.extend_from_slice(b"}\n");
+        out
+    }
+
+    /// `render_routed_delete_preview`
+    #[unconfined]
+    #[partial]
+    fn say(&self, voice: &mut Voice) {
+        if !self.blocked.is_empty() {
+            voice.warning(b"The following issues depend on issues being deleted:");
+            voice.ids(&self.blocked);
+            let more = self.cascade.len().saturating_sub(self.blocked.len());
+            if 0 < more {
+                voice.line(b"");
+                voice.info(format!("{more} additional issue(s) would be transitively affected by --cascade:").as_bytes());
+                let others: Vec<Vec<u8>> = self.cascade.iter().filter(|id| !self.blocked.contains(id)).cloned().collect();
+                voice.ids(&others);
+            }
+            voice.line(b"");
+            voice.info(b"Use --force to orphan these dependents, or --cascade to delete them recursively.");
+            if !self.cascade.is_empty() {
+                voice.info(format!("--cascade would delete {} total dependent(s).", self.cascade.len()).as_bytes());
+            }
+            voice.info(b"No changes made (preview mode).");
+            return;
+        }
+        voice.info(format!("Dry-run: Would delete {} issue(s):", self.ids.len()).as_bytes());
+        voice.ids(&self.ids);
+        if !self.cascade.is_empty() {
+            voice.info(format!("Would also cascade delete {} dependent(s):", self.cascade.len()).as_bytes());
+            voice.ids(&self.cascade);
+        }
+        if !self.orphaned.is_empty() {
+            voice.warning(format!("Would orphan {} dependent(s):", self.orphaned.len()).as_bytes());
+            voice.ids(&self.orphaned);
+        }
+    }
+}
+
+impl Removed {
+    #[unconfined]
+    #[partial]
+    fn json(&self) -> Vec<u8> {
+        let mut out = vec![123];
+        push_texts(&mut out, b"deleted", &self.ids);
+        let numbers = format!(
+            ",\"deleted_count\":{},\"dependencies_removed\":{},\"labels_removed\":{},\"events_removed\":{},\"references_updated\":0,",
+            self.ids.len(),
+            self.links,
+            self.labels,
+            self.events
+        );
+        out.extend_from_slice(numbers.as_bytes());
+        push_texts(&mut out, b"orphaned_issues", &self.orphaned);
+        out.extend_from_slice(b"}\n");
+        out
+    }
+
+    /// The end of `execute_routed`
+    #[unconfined]
+    #[partial]
+    fn say(&self, voice: &mut Voice) {
+        voice.success(format!("Deleted {} issue(s)", self.ids.len()).as_bytes());
+        voice.ids(&self.ids);
+        if 0 < self.links {
+            voice.info(format!("Removed {} dependency link(s)", self.links).as_bytes());
+        }
+        if !self.orphaned.is_empty() {
+            voice.warning(format!("Orphaned {} issue(s):", self.orphaned.len()).as_bytes());
+            voice.ids(&self.orphaned);
+        }
+    }
+}
