@@ -1,5 +1,38 @@
 # State of the port of beads_rattle
 
+12-28 14:3x. **Main builds again.** The sweep of 13:00 (a81c493, e73b79f) committed `mod capacity;` and the files that the
+paragraphs below found missing, and main still didn't build. The lab's joins of e73b79f found five faults, one stage at a time
+(join-130 to join-134); `rustc` builds of the same tree saw none of them:
+
+- `capacity.rt`: `Limit` and `Book` had no `#[derive(Drop)]` (32 errors, with the next one).
+- `setting.rt`: `at_start`'s closure, `L: Fn() -> T`, could be neither dropped nor called. It is
+  `L: Fn() -> T + Unconditional + Drop` now: with `+ Drop` alone each call owed the closure's `requires` (join-133). No caller's
+  closure has one. `macos/as_rust.py` drops `+ Unconditional` for `rustc`, as it drops `+ Drop`.
+- `write.rt`: the static `KEPT` held the `File`s of the locks taken, and a static can't hold a type with ghost parameters. It
+  holds their device and inode, and `keep` leaves its copy of the file open with `mem::forget`, so the lock stays taken until the
+  process ends, as before. `is_kept` compares the same two numbers that it compared.
+- `lib.rt`: `diagnose_create` passed `max_len` to `issue_create_sized`, whose `requires` is `max_size < 255`, where the code
+  beside it already used `safe_max_len`. Both calls use `safe_max_len` now.
+- `proofs/Invariants.antt`: `create.is_any_lost` takes `dry` since its last change, and the loop invariant of `create-is_any_lost`
+  didn't.
+
+The lab's join of e73b79f with these five (join-135), against the tree's own goldens:
+
+```
+build:               bazel build //...  exit 0
+conform:             26,106 passed, 7 refused as agreed, 17 failed, of the 26,130 cases of this cases.tsv
+errors:              7,784 cases, 7,748 the same, answered_differ 3: FAIL; 68 vary in br's runs, the port fits 16
+warnings:            18,262 cases, 18,262 the same: PASS; 9 vary in br's runs
+```
+
+join-128 (the paragraph below) had 8 failed and answered_differ 0. The failures that are new since: 11 cases of `setup ready`
+and its relatives (`setup_ready_link_file_dead`, `setup_ready_link_lock`, `setup_ready_mode_folder_read`,
+`setup_ready_mode_folder_read_no_file`, `setupr_ready_ro_json`, `setupr_ready_ro_text`, `setupr_ready_ro_no_file`,
+`setupr_blocked_ro_json`, `setupr_ready_lock_read`, `setupr_ready_lock_folder`, `setupr_ready_link_text`), and the 3 errors that
+answer otherwise, `add_setup_mode_folder_none`, `setup_list_mode_folder_none` and `setup_show_mode_folder_none`. They come with
+main's work on the routed commands since join-126 (bdr-ps9.3.1), not with these five: a `rustc` build of e73b79f without them,
+through the same three checks and goldens, fails the same 20 cases and no other. Main is not green until they pass.
+
 12-28 02:2x, `blocked --detailed` through the index (bdr-ps9.2.7). Main still doesn't build (the next paragraph), so this was
 joined on the last tree that builds, join-126's (12ffcaf with `fast::position_in` and the 64 KiB), with this one change.
 `blocked --detailed` looked up each blocker's issue with `graph::position`, a search from the front, for each blocker of each row,

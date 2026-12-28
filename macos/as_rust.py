@@ -5,7 +5,7 @@ usage: python3 -I macos/as_rust.py SRC_DIR OUT_DIR [--feature NAME]... [--in-pla
 
 The `.rt` files are the source, here as on Linux, and this changes nothing in them: it writes copies. What goes are the contracts
 (`requires`, `ensures`, `total_if`, `panics_only_if`, `always`, `canceled`, `spec`), `ghost { .. }` blocks, `derive(Drop)`, `+ Drop`
-in bounds, and the attributes that only Rattle has. Comments, strings and line numbers stay. A `main` that returns a `u8` ends the
+and `+ Unconditional` in bounds, and the attributes that only Rattle has. Comments, strings and line numbers stay. A `main` that returns a `u8` ends the
 process with it, and `thread::join`, which Rust's library lacks, is written with its scoped threads. `--in-place-of host.rt=macos/host.rs` takes FILE, which is Rust already, instead of the source's `host.rt`.
 
 What Rattle proves of these files holds for the program that Rattle compiles. rustc gives no verdict: that the two languages mean
@@ -23,7 +23,7 @@ CLAUSE = re.compile(r"\b(always|canceled|ensures|panics_only_if|requires|spec|to
 # Before the brace of a `match` or an `if`, `spec` and the like are the names of values.
 VALUE = re.compile(r"(?:\b(?:match|if|while|in|return|else)|=>|[=&(!])\s*\Z")
 GHOST = re.compile(r"\bghost\s*\{")
-BOUND = re.compile(r"\s*\+\s*Drop\b")
+BOUND = re.compile(r"\s*\+\s*(?:Drop|Unconditional)\b")
 DERIVE = re.compile(r"#\[derive\(([^)]*)\)\]")
 MAIN = re.compile(r"^fn main\(\) -> u8", re.M)
 THREAD = re.compile(r"^use std::thread;", re.M)

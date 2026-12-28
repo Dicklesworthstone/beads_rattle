@@ -5,6 +5,16 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Main builds again (2026-12-28)
+
+`bazel build //...` exit 0 on main for the first time since an automatic commit at 00:30. conform still has 17 failures and
+errors 3 answers that differ, all in `setup` cases, from work on the routed commands that is still open (`docs/STATE.md`).
+
+- Five faults that only Rattle's build reports: two structs without `#[derive(Drop)]`, a closure argument without
+  `+ Unconditional + Drop`, a `File` in a static, a call that passed an unchecked `max_len` where its contract wants it below 255,
+  and a loop invariant left behind a function's new argument.
+- `macos/as_rust.py` drops `+ Unconditional` for `rustc`.
+
 ### `blocked --detailed` through the index (2026-12-28)
 
 `bazel build //...` exit 0, and conform, errors and warnings as before, on the last tree that builds (`docs/STATE.md`: main
