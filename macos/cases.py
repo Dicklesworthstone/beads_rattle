@@ -69,9 +69,10 @@ class Stream:
 
 
 def terminal(command, place, env):
-    """The oracle's `terminal`, 24 rows of 80 columns, with two things more. This process holds the terminal open until it has read all. And
-    it puts the carriage return before each newline itself: where a write fills the driver's buffer, the driver of macOS puts two there,
-    whoever writes. So the driver gets every byte as the program wrote it, and a return of the program's own still shows."""
+    """The oracle's `terminal`, 24 rows of 80 columns, with three things more. This process holds the terminal open until it has read all.
+    It puts the carriage return before each newline itself: where a write fills the driver's buffer, the driver of macOS puts two there,
+    whoever writes. So the driver gets every byte as the program wrote it, and a return of the program's own still shows. And the program
+    gets a session of its own: it asks `/dev/tty` for the width first, which would be the terminal that this check was started in."""
     master, slave = os.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     modes = termios.tcgetattr(slave)
@@ -80,7 +81,7 @@ def terminal(command, place, env):
     chunks = []
     try:
         with tempfile.TemporaryFile() as errors:
-            process = subprocess.Popen(command, cwd=place, env=env, stdin=subprocess.DEVNULL, stdout=slave, stderr=errors)
+            process = subprocess.Popen(command, cwd=place, env=env, stdin=subprocess.DEVNULL, stdout=slave, stderr=errors, start_new_session=True)
             try:
                 while True:
                     ended = process.poll() is not None

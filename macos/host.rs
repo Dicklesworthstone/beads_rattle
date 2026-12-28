@@ -1,8 +1,10 @@
 //! `shell/src/host.rt` for macOS on Apple silicon: the same names, with this system's numbers and calls. `macos/build.sh` puts it
 //! in that file's place. No verdict is about it: it is Rust, compiled by rustc, and tested against `br`'s own macOS program.
 
-use std::ffi::{CString, c_char, c_int};
-use std::io::{Error, ErrorKind};
+use std::ffi::{CString, c_char, c_int, c_ulong};
+use std::fs::File;
+use std::io::{self, Error, ErrorKind};
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -26,6 +28,27 @@ const X_OK: c_int = 1 << 0;
 unsafe extern "C" {
     safe fn geteuid() -> u32;
     fn faccessat(fd: c_int, path: *const c_char, mode: c_int, flag: c_int) -> c_int;
+    fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+}
+
+/// `TIOCGWINSZ`, from <sys/ttycom.h>, which asks a terminal for its size.
+const ASK_SIZE: c_ulong = 0x4008_7468;
+
+/// How many columns the terminal says it has: the one that this process belongs to, or without one what it writes to
+/// (`window_size` of crossterm 0.29). It may say 0. `None` where there is no terminal.
+pub fn columns() -> Option<u64> {
+    match File::open("/dev/tty") {
+        Ok(file) => columns_of(&file),
+        Err(_) => columns_of(&io::stdout()),
+    }
+}
+
+/// Four numbers of 16 bits: rows, columns, and the size in dots.
+fn columns_of<T: AsFd>(it: &T) -> Option<u64> {
+    let mut size = [0u16; 4];
+    // SAFETY: the descriptor is open as long as `it` is borrowed, and the call writes a `struct winsize`, four numbers of 16 bits.
+    let answer = unsafe { ioctl(it.as_fd().as_raw_fd(), ASK_SIZE, size.as_mut_ptr()) };
+    (answer == 0).then_some(u64::from(size[1]))
 }
 
 /// The value of a `static`, for as long as the guard lives. Nothing that holds one panics, so there is no poison to mind.
