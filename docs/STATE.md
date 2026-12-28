@@ -29,9 +29,11 @@ The committed tree is join-136's, file for file, but for these notes, the commen
 its own), `macos/as_rust.py`, and a tool of the lab's that stays out (`legacy/yamldiff/closure.py`). `cases.tsv`, the three
 goldens files and the `Vectors*.antt` equations are the ones that its cases step wrote. The failures, by the full lists of a run
 of the same checks on join-136's proved program: main's 20 of the paragraph below, and 8 of the 15 `dbread_worded_*` cases in
-conform (2 of them also in warnings). There the port refuses with status 7 where `br` answers: a status such as `done` that `br`
-wrote itself. The port refuses rather than answering wrong, and DISC-022, still open, describes it. It is bdr-ps9.2.8's to answer
-them.
+conform (2 of them also in warnings), all beside a status such as `done` that `br` wrote itself. In 4 the port refuses with status
+7 where `br` answers (`count`, `ready`, `close`, `blocked`). **In the other 4 it answers wrong, and writes:** `update` writes
+`closed` where `br` keeps `done` or `resolved`, and `reopen` reopens an issue that `br` skips as already done. Main did that before
+these cases came: the lab's refusal of such writes (12-27) was left out of the merge for the other session's `from_row` mark, and
+the mark doesn't reach these writes. bdr-ps9.2.8, next.
 
 12-28 14:3x. **Main builds again.** The sweep of 13:00 (a81c493, e73b79f) committed `mod capacity;` and the files that the
 paragraphs below found missing, and main still didn't build. The lab's joins of e73b79f found five faults, one stage at a time
