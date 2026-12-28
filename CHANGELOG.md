@@ -5,6 +5,34 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### What a terminal shows: its own width, `br`'s wrapping, and Markdown (2026-12-28)
+
+Tested on macOS, where conform fails the same 58 cases as before it, all explained in `docs/STATE.md`. **Not built by Rattle yet**,
+so nothing here is proved. 77 new cases (`mdtext_*`, slice 88-markdown, S108), compared beside `br` far beyond them.
+
+- A description with Markdown on a colored terminal was drawn by a reader that knew the common forms. 8 in 100 descriptions of a
+  public tracker came out otherwise than from `br`, though every captured case passed. The port has the parser of `br`'s library now
+  (`shell/src/markdown.rt`), and none of 1,037 public and 13,600 random texts differs.
+- Every panel and table was 80 columns wide on any terminal. They take the terminal's width, as `br` does, and so does plain
+  `blocked --wrap`. Titles that don't fit end in `...`, and windows too narrow for a frame are drawn as `br` draws them.
+- Lines with two or more spaces at a break wrapped a cell late, a line cut before a character two cells wide was a cell too long,
+  characters without a width behind a full line were lost, and so was a line of nothing but wide spaces.
+- `show` of issues in several trackers was refused on a colored terminal.
+- `show --no-db` answered beside lines that `br` refuses, such as one with a number for a title.
+- In a `.beads` that nobody may enter, a command ends with `br`'s I/O error (8), before it tries for a lock.
+
+### Commands over routes, and beside another process's locks (2026-12-28)
+
+In the trees of join-135 and join-136, whose `bazel build //...` ended with 0. No case can hold a lock or show two trackers at work,
+so these were found by running both programs side by side.
+
+- 79 of 115 commands whose ids lead to other trackers differed from `br`, though every captured case passed: ids in two trackers were
+  refused, `label`, `defer`, `undefer`, `delete` and `lint` found nothing there, `last-touched` was written in the far tracker, and
+  a far tracker was changed although the file here was damaged. All 115 are the same now, and 79 more beside damaged files.
+- While another process held a lock, the port ended with 7 and words of its own. It waits as long as `br`, in `br`'s queue, and
+  ends with 2 and `br`'s words. Reads that import a changed file wait, too.
+- Commands without an id named the missing id before the error of the file: 30 of 360 runs. None now.
+
 ### Databases, snapshots and policies: the lab's work merged (2026-12-28)
 
 `bazel build //...` exit 0. 467 new cases. conform fails 8 of them, beside main's 20 (`docs/STATE.md`): beside a status like

@@ -1,5 +1,32 @@
 # State of the port of beads_rattle
 
+12-28 16:xx. **Slice 88-markdown, and what a terminal shows** (the commits after f4db143). Tested on macOS, **not built by
+Rattle or checked by `antt` yet**: the Linux host is reserved for another project's release. New or changed since join-136:
+
+- 77 cases `mdtext_*` (S108), their goldens captured with the tools and the identity of the present ones, and 7 equations
+  (`VectorsMarkdown`). The other 26,597 cases and goldens are unchanged.
+- `shell/src/markdown.rt`, the parser of `br`'s library, and `shell/src/markdown/tables.rt`, which `slices/88-markdown/tables.py`
+  writes. The port's own reader of Markdown is gone from `panels.rt`.
+- The core: panels, tables and `blocked --wrap` at the terminal's width (`Panels`, `ToonStart`, `SaidList`, `Filters`).
+  `blocked_text` takes a width for a yes or no, 0 for uncut. The four generators of its 44 equations wrote `true` and `false`
+  until 16:00: a build before that fails on them.
+- Of the 3 errors that answered otherwise, in a `.beads` of mode 0, none is left: `check_hidden_err` in `doctordb.rt` ends with
+  `br`'s I/O error where it can't look at the database.
+- Slice 02's planted bugs: 13 named text that the code no longer has, and have a new place. In all slices 127 of 844 still name text
+  that isn't there or stands twice (28 and 7 wrong specs, 3 and 1 wrong cores, 88 wrong shells).
+
+```
+macos conform:       26,669 cases, 26,604 pass, 7 refused as agreed, 58 fail
+macos errors:        of 1,696 in the groups that the last change can reach, 1,693 the same; `br` panics in the other 3 (DISC-301)
+macos warnings:      2,052 of the same groups, all the same
+```
+
+The 58: 39 `stats` and `status` cases that count commits by git's own clock (no fixed clock reaches git on macOS), the 11 `ready` and
+`blocked` ones of the paragraph below, and the 8 `dbread_worded_*` (bdr-ps9.2.8). **About the 11, a person has to decide.** Their
+goldens are `br --no-db ready` (`WITHOUT_DATABASE` in `legacy/oracle.py`), and the gate gives the port no `--no-db`. Run by hand with
+the same line, `br` and the port agree in all 11. Giving the port `--no-db` for them would let through nothing that a golden shows,
+but no golden would ask `ready` beside a lock that can't be opened with the database.
+
 12-28 15:xx. **The lab's work since join-115, merged onto main** (fded09a). 467 new cases with their goldens, 173 new error
 goldens and 298 new warning goldens, all captured by the tools, and the code that answers them:
 
