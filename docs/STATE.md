@@ -6,7 +6,7 @@ fixes of 7da77c0, 4b9b8b0 and 3e7f0db), by the lab's join of a `git archive` of 
 ```
 build:               bazel build //...  exit 0
 conform:             26,113 passed, 9 refused as agreed, 8 failed, of the 26,130 cases of this cases.tsv
-errors:              7,784 cases, 7,514 the same, answered_differ 226
+errors:              7,784 cases, 7,740 the same, answered_differ 0: PASS; 68 vary in br's runs, the port fits 16 (12-27 20:4x)
 warnings:            18,258 cases, 18,250 the same, 8 differ
 aged_check.py:       129 real trackers, 9,254 questions, 79 answered otherwise, standard error the same in all (12-27 20:01)
 ```
@@ -32,10 +32,17 @@ there a search that it had called RULE WRONG is DISC-017's.
 
 What fails: in conform, 6 `setting_cfg_path_*` and `envfmt_cfg_path_toon`, from a user config file of the build host's own (not
 the port's), and `revdoc_fix_bad_cfg_json` and `revdoc_fix_bad_meta_json`, which the port now answers where DISC-069 agreed a
-refusal (the second byte for byte as `br`; the first differs in the YAML error of `metadata`). The errors gate's 226: the oracle
-gives `br` `--no-db` for `ready` and `blocked` and the port not (`legacy/oracle.py`, `WITHOUT_DATABASE`). With the port given the same
-flag, a lab trial had errors PASS, 0 answered differ; the change would need a `--repin`. The warnings' 8: db_{blocked,count,list,
-list_later,ready,search,show,stats}_aged_damaged, from the doctor commit's reader (bdr-ps9.2.9 has the cause and a tested fix).
+refusal (the second byte for byte as `br`; the first differs in the YAML error of `metadata`). The warnings' 8: db_{blocked,count,
+list,list_later,ready,search,show,stats}_aged_damaged, from the doctor commit's reader (bdr-ps9.2.9 has the cause and a tested fix).
+
+The errors and warnings lines are the repository's `legacy/errors_gate.py`'s, run in join-122's folder at 20:4x. The lab's join had
+run an older copy of the gate, which said errors 7,514 the same and answered_differ 226. That copy gives the port none of the
+`--no-db` that the oracle gives `br` for `ready` and `blocked` (`legacy/oracle.py`, `WITHOUT_DATABASE`), and it doesn't compare the
+cases that vary. The repository's gate does both (`for_the_port`, since 4e4b91c), with no change to `legacy/oracle.py`. So no
+`--repin` is needed, though this paragraph said one was at 19:1x. The lab's tree of join-123 with its own gate, which is this one
+with two masks more (the random name of `br`'s private snapshot, and how long its engine's one-time pass took): errors 7,957 cases,
+7,914 the same, answered_differ 0, PASS; warnings 18,556 cases, 18,554 the same, 2 differ: `dbread_worded_done_close` and
+`_count`, lab cases of the DISC-022 extension that waits for the owner.
 
 12-27 18:0x, the spec alone on the tree of this commit (the commits of 17:31 that record the shell's refactor, and two fixes): `antt`
 refused it, since `beads_rattle/src/lib.rt` has `lost` in `Edge` and `Bond` and `ephemeral` in `Issue`, and `alone/types.antt` had

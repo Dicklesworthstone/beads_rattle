@@ -49,6 +49,8 @@ MASKS = [(re.compile(p), r) for p, r in [
     (r"thread ('[^']*') \(\d+\)", r"thread \1 (<thread>)"),                   # a panic's thread id
     (re.escape(os.environ.get("ORACLE_WS", "/var/tmp/beads-rattle")) + r"/tmp[A-Za-z0-9_]{8}", "<tmp>"),
     (r"(\.vacuum-source-)[A-Za-z0-9]{6}", r"\1<random>"),
+    (r"(/\.tmp)[A-Za-z0-9]{6}(/snapshot\.db)", r"\1<random>\2"),               # a private snapshot of br's (S40.9)
+    (r"\(took \d+\.\ds\)", "(took <time>)"),                                      # how long its engine's one-time pass took
     (r"(Z-|\.restore-staging\.|beads_mem_)\d+", r"\1<pid>"),
 ]]
 
