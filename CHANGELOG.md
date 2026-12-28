@@ -5,6 +5,14 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### `ready` and `blocked` without a walk through all issues for each link (2026-12-27)
+
+`bazel build //...` exit 0, and conform, errors and warnings as on the tree before (`docs/STATE.md`).
+
+- `ready` and `blocked`, and the blockers that a read beside `br`'s database compares, looked each link's target up by going through
+  all issues: links times issues. They use the core's index now (`fast::all_links`, under the same contract). On 10,000 issues with
+  50,000 links that was a third of their time; on 100,000 they took 48 to 56 s where `list` took 5 to 7
+
 ### A program for macOS, and writes that treat `br`'s database as `br` does (2026-12-26)
 
 Conform 26,119 of 26,130 equal with 11 refused as agreed and none different, the errors gate 7,740 of 7,784 the same with none answered

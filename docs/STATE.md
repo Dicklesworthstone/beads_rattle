@@ -1,5 +1,24 @@
 # State of the port of beads_rattle
 
+12-27 23:1x, the tree of this commit: 991a3f2, with `ready` and `blocked` taking the core's indexed `fast::all_links` in the three
+modules that still took `graph::all_links`, which looks each link's target up through all issues (`edge_misc.rt`'s
+`local_blockers`, which a read beside `br`'s database calls, and the pages of `setup_more.rt` and `sifting.rt`; bdr-ps9.2.7). The
+two carry the same `ensures`. 991a3f2's code has a918dd2's cold work too (`shell/src/yaml.rt`, the change of
+`shell/src/examining.rt`), which no join had built. The lab's join of a `git archive` of it against join-122's goldens (join-124):
+
+```
+build:               bazel build //...  exit 0
+conform:             26,113 passed, 9 refused as agreed, 8 failed, of the 26,130 cases of this cases.tsv
+errors:              7,784 cases, 7,740 the same, answered_differ 0: PASS; 68 vary in br's runs, the port fits 16
+warnings:            18,258 cases, 18,250 the same, 8 differ
+```
+
+Each number is join-122's, and what fails is what fails there (below). The time, by a `rustc` build of the lab's tree with and
+without the change (opt-level 3), on 10,000 issues with 50,000 links beside `br`'s database: `ready --json` 5.5 s before, 3.6 to
+4.0 after; `blocked --json` 5.4 to 6.1 before, 3.6 to 3.8 after; `list --json` 3.5 both; the outputs the same. That is
+maintenance, not a win: `br` hasn't run beside the new program. Beside the old one, at 100,000 issues, `ready` and `blocked` took
+48 to 56 s, `list` 5 to 7, and `br` 1.1 to 1.6 (`large_check`, bdr-ps9.2.7).
+
 12-27 19:1x, the tree of 3e7f0db itself (main at 18:39: the refactor of 17:31, the store and doctor commits of 17:48, and the three
 fixes of 7da77c0, 4b9b8b0 and 3e7f0db), by the lab's join of a `git archive` of it against the lab's goldens (join-122):
 
