@@ -17,7 +17,18 @@ join-145, b11c2eb with these answers:   check-spec 17,725 admitted; bazel build 
 
 The 17 are those of the next paragraph: 6 `cfg_path` cases and the 11 of `legacy/without_database.tsv`, which b11c2eb's gate
 didn't ask with `--no-db` yet. The sweep's 7 commits since (c9776f0 to 8cadb74, the paragraph after next) change nothing that these
-goals read: in the core one line of `Vectors.antt`, and `panels.rt` and the specs not at all. Rattle hasn't built 8cadb74 yet.
+goals read: in the core one line of `Vectors.antt`, and `panels.rt` and the specs not at all. Main's code, 8cadb74 with the answers:
+
+```
+join-147, 3218829's code:               check-spec admitted; bazel build //... exit 0
+  its program, 26,732 cases:            conform 26,704 pass, 11 refused as agreed, 17 fail
+                                        errors 7,971: 0 answered otherwise; warnings 18,673, all the same
+  conform of 24 cases, the tree's own legacy/oracle_port.py:  24 pass
+```
+
+11 of the 17 failed only because the lab's gate ran its own older copy of `oracle_port.py`, without the `--no-db` of
+`legacy/without_database.tsv`. With the tree's own wrapper those 11 and the 11 `setupr_made_*` pass, so main fails conform in the 6
+`cfg_path` cases only, which see a settings file outside the tree on the host that ran them.
 
 12-28 16:4x. **bdr-ps9.2.8: a status like `done` that `br` wrote itself, beside its database** (S39.11). Where `br` doesn't import
 the file, it answers from its row and keeps the word: `done` doesn't end an issue, and it holds others up. The port read it as
