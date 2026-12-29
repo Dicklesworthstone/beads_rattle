@@ -690,7 +690,13 @@ spec in AnTT has none of them, and only the goldens test them.
     its own within the file. `br`'s engine reads the schema before anything else, also with `--no-db`, and fails where a letter is
     another; where one of the 73 is gone, `br` fails once it needs that. Beside an index of somebody else's it goes on (DISC-026). A trigger
     in the schema stops `br` where it reads or writes the database, and with `--no-db` it passes over it, and so does the port. A row of `issues` that ends before its last columns has their defaults.
-    A write also needs the list of free pages whole, and no root of a tree on it. A row `sync_merge_pending_v1` or `_v2` in `metadata`
+    A row of `comments`, `events`, `gate_result_history` or `capacity_exemption_history` has a place for its number, where SQLite writes
+    NULL. An early engine of `br` left the place out, so that each other value stands one place before its column, and a later one wrote
+    the number itself there. The place is there if the row has as many values as the table has columns, or NULL stands in it, or the row
+    is shorter and its own number stands in it; the number is always the tree's (`storage_cursor_payload_includes_rowid_alias`,
+    fsqlite-vdbe 0.4.10; no case yet).
+    A write also needs the list of free pages, and no root of a tree on it. The list has as many pages as the header counts, and what
+    stands behind them is nothing to `br`; it fails where a trunk comes twice before that count, or has more leaves than fit. A row `sync_merge_pending_v1` or `_v2` in `metadata`
     stops a write, also with `--no-db`, when it holds two locks, before it could find such damage; and `br` reads there as before,
     where the port refuses. The row `runtime_schema_witness_v1` names version 19 and the schema's cookie, unless the schema was
     changed: `br` then mends it, and the port refuses (DISC-022), but for a trigger or an index of another's name, where both do.
@@ -976,7 +982,9 @@ As in S14, the answer is standard output, the status, and the files after the co
   `✓ Closed ID: TITLE (REASON)` for each, where a control character is written as in S14.13. `-q` prints nothing.
   Cases: close_one_*, close_two_human, close_title_control, and those above with `--json`
 - **S16.8** `--suggest-next`, for one id: what was blocked (S4.4) before the closing, isn't afterwards, and is `open` or `in_progress`, by
-  priority, the newest first, then by id. With `--json` an object with `closed`, the list of S16.7, and `unblocked`, each with `id`,
+  priority, the newest first, then by id. A link to `external:…`, in any letter case, doesn't count here, before or after: `br` asks its
+  table `blocked_issues_cache`, which has none of these, so an issue that still waits for another project is named too, and `ready`
+  leaves it out all the same. With `--json` an object with `closed`, the list of S16.7, and `unblocked`, each with `id`,
   `title` and `priority`. Without it, after an empty line `Unblocked N issue(s):` and a line `  ID: TITLE` for each, or nothing if there
   is none. Refused for two ids. Cases: close_next, close_next_*
 - **S16.9** The options, the locks, the setup and the rules are as for `update` (S14.14), and there is `--robot`. `--agent-name`,
