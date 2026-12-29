@@ -1,5 +1,33 @@
 # State of the port of beads_rattle
 
+12-29 00:4x. **bdr-ps9.2.6: the port's SYNC_CONFLICT beside `br`'s writers, answered.** One read of the port in three of the four
+mixed runs ended with `SYNC_CONFLICT` (6), where none of `br`'s 9,768 reads did. `repro-conflict.sh` (the lab's: 8 processes
+writing comments while the port reads with `count` and `blocked`) catches it, always with "engine recovery refused before opening:
+WAL contains frames that may hold committed, uncheckpointed changes", and only beside writers of `br`: 6 of 1,500 reads beside
+them, 0 of 1,500 beside writers of the port. A lab build that tells when it looks again saw each such index settle 1 ms later,
+so it is a moment of a writer and not damage: most likely the one where a writer starts its WAL again, since SQLite writes the
+index's new header (new salts, no frames) before the WAL's (`walRestartHdr`), and for that moment the index is stale beside the
+old frames. `br`'s readers hold SQLite's locks then and wait; the port's checks (`conflict.rt`), reading the two files one after
+the other, refused. `settled_wal` looks again at a stale index, up to 100 times with 1 ms between, at the five places that read
+the WAL and its index together; one that stays stale, as a crash leaves it, is answered as before. No case changes, since no file
+changes without another process:
+
+```
+join-151, 5e938c7 with family_now and settled_wal:
+                                        check-spec 17,725 admitted; bazel build //... exit 0
+  its program, 26,732 cases:            conform 26,715 pass, 11 refused as agreed, 6 fail (the 6 cfg_path ones)
+                                        errors 7,971: 0 answered otherwise; warnings 18,673, all the same
+repro-conflict.sh, 1,500 reads beside 8 processes of br writing, three trackers at the same time:
+  join-149's program (Bazel's):         2 SYNC_CONFLICT
+  with settled_wal (rustc's build):     0
+  the same, telling (BR_DIAG):          0; 4 times the index was stale, and each was settled 1 ms later
+before, join-149's program:             3 of 1,500 beside mixed writers, 6 of 1,500 beside br's, 0 of 1,500 beside the port's
+```
+
+It lands, as 6f1f485 did, on the sweep's commits, which Rattle doesn't build (below); the patch applies to HEAD's `conflict.rt`
+unchanged. What stands for a planted bug here is the run of join-149's program beside it: without `settled_wal` the same check
+fails, for the named reason.
+
 12-28 23:4x. **bdr-ps9.2.6: many processes at once, and the port's reads among them.** `mixed_check.py` runs `br` and the port in
 many processes on one tracker (its paragraph in AGENTS.md). Its first run, 16 processes of `br` and 16 of join-147's program, 500
 random commands each: no write lost, doubled or left by a command that failed, and `integrity_check` ok. But **116 of the port's

@@ -5,6 +5,17 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Reads beside the writers of br: a stale index looked at again (2026-12-29)
+
+Proved at join-151, 5e938c7 with this change and `family_now` (`bazel build //...` exit 0), where conform fails the same 6 cases
+as before. It lands on the sweep's commits, which Rattle doesn't build (docs/STATE.md).
+
+- A read of the port beside writers of `br` could end with `SYNC_CONFLICT`, "engine recovery refused before opening", where `br`
+  answers: 6 of 1,500 reads beside 8 writing processes of `br`. The port's checks read the WAL and its index one after the other,
+  and met the moment when the index was stale beside the WAL, which `br`'s readers wait out under SQLite's locks. They look again
+  now at a stale index, up to 100 times 1 ms apart; one that stays stale, as a crash leaves it, is answered as before. With the
+  change 0 of 3,000.
+
 ### Reads among other processes, and a check of many at once (2026-12-28)
 
 Proved at join-149, 5e938c7 with this change (`bazel build //...` exit 0), where conform fails the same 6 cases as before. It
