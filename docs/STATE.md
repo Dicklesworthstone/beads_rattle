@@ -1,5 +1,24 @@
 # State of the port of beads_rattle
 
+12-28 20:2x. **Rattle builds main again: answers for 5 goals of `panels.rt`.** Since a64233f gave `render_panel`'s spec the
+cutting of titles (`fit_title`, `panel_top_narrow`), the default tactic, which unfolds every `abbrev` on both sides, no longer closed
+the goals of `sync_status_rich`, `config_set_rich`, `graph_single_rich`, `count_rich` (its second return) and `lint_rich`, so neither
+322f74f nor b11c2eb built. `proofs/Panels.antt` answers the five as it answered `changelog_rich` already: each argument of
+`render_panel` on its own (from the callees' `ensures`, or `grind_qf` where a branch decides the segments), then `render_panel_eq`.
+`render_panel` stays an `abbrev`, as the equations of `VectorsPanels` compute through it. No code or spec changed. The errors and
+warnings stages captured the goldens of b11c2eb's 47 cases, which no run had reached: 3 errors and 42 warnings, all `*_worded_*`,
+and no other entry changed.
+
+```
+join-145, b11c2eb with these answers:   check-spec 17,725 admitted; bazel build //... exit 0
+  its program, 26,721 cases:            conform 26,693 pass, 11 refused as agreed, 17 fail
+                                        errors 7,961: 0 answered otherwise; warnings 18,672, all the same
+```
+
+The 17 are those of the next paragraph: 6 `cfg_path` cases and the 11 of `legacy/without_database.tsv`, which b11c2eb's gate
+didn't ask with `--no-db` yet. The sweep's 7 commits since (c9776f0 to 8cadb74, the paragraph after next) change nothing that these
+goals read: in the core one line of `Vectors.antt`, and `panels.rt` and the specs not at all. Rattle hasn't built 8cadb74 yet.
+
 12-28 16:4x. **bdr-ps9.2.8: a status like `done` that `br` wrote itself, beside its database** (S39.11). Where `br` doesn't import
 the file, it answers from its row and keeps the word: `done` doesn't end an issue, and it holds others up. The port read it as
 `closed`, and 4 of its writes stored `closed` (24341a7's note below said 8 refusals; d94a9b7 corrected it). Now the core's

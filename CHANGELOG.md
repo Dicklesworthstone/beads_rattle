@@ -5,6 +5,15 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Rattle builds main again (2026-12-28)
+
+`bazel build //...` exits with 0 on b11c2eb with five answers more in `proofs/Panels.antt`, and conform fails the same 17 cases
+as before them.
+
+- The panels of `sync --status`, `config set`, `graph` of one issue, `count --by-*` and `lint` were proved by the default tactic
+  until `render_panel` learned to cut titles. They have answers by hand now, as `changelog` had.
+- The goldens of the errors' and warnings' words for the 47 cases of the entry below: 3 and 42.
+
 ### A status like `done` that `br` wrote itself (2026-12-28)
 
 Proved at d94a9b7 (`bazel build` exit 0), where conform fails the same 17 cases as before it, and tested on 322f74f with `rustc`,
