@@ -1,5 +1,39 @@
 # State of the port of beads_rattle
 
+12-29 01:4x. **bdr-ps9.2.6: the port's SHUT beside writers of both, answered.** In the run of 6a0e082 one read of the port
+(`search`) ended with SHUT (7), where `br` answers. Lab builds that tell which test refused (a line at each `return` of
+`is_shut_to_import`, `source_named_for`, `is_shut_to_a_read_at`, and later `opened`) caught it twice in 32,500 reads of
+`repro-conflict.sh` beside 8 writing processes, half of them the port's. Both times `opened`, whether the engine can go on from
+the WAL, said "shut", and the diagnosis after it found the index busy (2); the second time, with a line at each of `opened`'s
+returns, because it had read an index of 0 bytes beside a WAL of its header alone: what `br` makes for a moment where it opens a
+database that the port's write left without WAL and index, the moment that `family_now` already waits out (6f1f485), here
+between two reads of one command. Where the diagnosis finds nothing any more, the answer is a bare SHUT (7), most likely so in the
+run of 6a0e082. `index_and_wal` reads the two files for `opened` as `family_now` does: again while the index's header moves,
+and beside a WAL it waits for the index to be whole, up to 100 ms. `br`'s reads never failed so; made without an opener of `br`
+at work, that state makes `br` refuse from 30 ms on, so its readers most likely don't wait but block on `br`'s locks while the
+opener makes the index. The other readers of the index were looked through: on an ordinary read only these three refuse on what
+they find in it (`family_now`, the checks of `conflict.rt`, `opened`); `merged` falls back to the WAL's frames alone, the
+`is_shm_*` checks only choose the message after a refusal, and `is_unindexed` only lets the old-schema refusal go.
+
+```
+join-152, 5e938c7 with family_now, settled_wal and index_and_wal:
+                                        check-spec 17,725 admitted; bazel build //... exit 0
+  its program, 26,732 cases:            conform 26,715 pass, 11 refused as agreed, 6 fail (the 6 cfg_path ones)
+                                        errors 7,971: 0 answered otherwise; warnings 18,673, all the same
+the moment made between two reads of one command (pause-check.sh: a lab build that pauses 400 ms before `opened`; the WAL's
+header and an index of 0 bytes at 150 ms, the whole index at 450 ms), 3 times each:
+  before (5e938c7 with settled_wal):    2, 2, 2, each "opened frames_none index_len=Some(0) wal_len=32"
+  with index_and_wal:                   0, 0, 0
+  no WAL or index at all:               0 for both; an index never whole: 2 for both, as br
+repro-conflict.sh, 8 processes writing comments, half of them br's:
+  before, telling:                      1 of 7,500, 0 of 9,000, 1 of 16,000 reads
+  both at the same time, 3 loops each:  0 of 24,000 before, 0 of 24,000 with it: at the rate before about 1 was due, so no answer
+```
+
+What stands for a planted bug is the build before in the moment made on purpose: it refuses, for the named reason, where the
+change answers. The patch applies to HEAD's `store.rt` unchanged. With it `settled_wal`'s comment calls `walRestartHdr` the
+likeliest cause, as the paragraph below does: that comment is the only change that wasn't in join-152's tree.
+
 12-29 00:4x. **bdr-ps9.2.6: the port's SYNC_CONFLICT beside `br`'s writers, answered.** One read of the port in three of the four
 mixed runs ended with `SYNC_CONFLICT` (6), where none of `br`'s 9,768 reads did. `repro-conflict.sh` (the lab's: 8 processes
 writing comments while the port reads with `count` and `blocked`) catches it, always with "engine recovery refused before opening:

@@ -5,6 +5,21 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Reads beside the writers of both: the index that br is making waited for (2026-12-29)
+
+Proved at join-152, 5e938c7 with this change, `settled_wal` and `family_now` (`bazel build //...` exit 0), where conform fails the
+same 6 cases as before. It lands on the sweep's commits, which Rattle doesn't build (docs/STATE.md).
+
+- A read of the port beside writers of both programs could end with SHUT (7), or with `DATABASE_ERROR` "database is busy
+  (recovery in progress)" (2), where `br` answers: 2 of 32,500 reads beside 8 writing processes, half of them the port's, and 1 of
+  2,909 in a run of `mixed_check.py`. Both times that a build told, the check whether the engine can go on from the WAL
+  (`opened`) had refused, and the second time it said why: it had read an index of 0 bytes beside a WAL of its header alone. That
+  is what `br` makes for a moment where it opens a database that the port's write left without either. `br`'s reads never failed
+  so in these runs, most likely because its opener holds `br`'s locks meanwhile (made without an opener, that state makes `br`
+  refuse from 30 ms on). The check reads the two files now as `family_now` does, and waits for the index, up to 100 ms. Where
+  that moment is made on purpose between two reads of one command, the build before refuses 3 times of 3, for this reason, and the
+  change answers 3 times of 3; where the index never comes, both refuse, as `br` does.
+
 ### Reads beside the writers of br: a stale index looked at again (2026-12-29)
 
 Proved at join-151, 5e938c7 with this change and `family_now` (`bazel build //...` exit 0), where conform fails the same 6 cases
