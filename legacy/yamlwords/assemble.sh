@@ -7,6 +7,8 @@
 #
 # It compares the value, or the error's words, with those of br's own library. Each difference is shown, except of real files.
 # exit: 0 no difference, 1 differences, 2 wrong use
+#
+# This script ends with 1 where a function that it takes out of the shell isn't there any more.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -20,10 +22,21 @@ edition = "2024"
 END
 python3 -I "$root/macos/as_rust.py" "$root/shell/src" "$here/shell" --in-place-of "host.rt=$root/macos/host.rs"
 cp "$here/shell/yaml.rs" "$here/src/port/yaml.rs"
+# The function of FILE whose first line is matched by START, to its first line `}`. A name that isn't there any more would copy
+# nothing and say nothing, as `legacy/yamldiff` came to test nothing so (bdr-ps9.4.6): that ends here with an error.
+take() {
+    local text
+    text=$(awk "/$2/,/^}/" "$1")
+    if [ -z "$text" ]; then
+        echo "assemble.sh: nothing in $1 begins with /$2/" >&2
+        exit 1
+    fi
+    printf '%s\n' "$text"
+}
 {
-    awk '/^fn push_hex_escape\(/,/^}/' "$here/shell/brerror.rs"
-    awk '/^fn push_debug_str\(/,/^}/' "$here/shell/brerror.rs"
-    awk '/^pub fn debug_quote\(/,/^}/' "$here/shell/brerror.rs"
+    take "$here/shell/brerror.rs" '^fn push_hex_escape\('
+    take "$here/shell/brerror.rs" '^fn push_debug_str\('
+    take "$here/shell/brerror.rs" '^pub fn debug_quote\('
 } > "$here/src/port/brerror.rs"
-awk '/^pub\(crate\) fn push_utf8_cp\(/,/^}/' "$here/shell/jsonlerr.rs" > "$here/src/port/jsonlerr.rs"
+take "$here/shell/jsonlerr.rs" '^pub\(crate\) fn push_utf8_cp\(' > "$here/src/port/jsonlerr.rs"
 echo "wrote $here/core and $here/src/port"
