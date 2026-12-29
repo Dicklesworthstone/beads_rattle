@@ -178,6 +178,30 @@ case("setupr_ready_lock_folder", bundle(**{"issues.jsonl": ONE, ".write.lock/": 
      ["@bundle", "ready", "--json"])
 case("setupr_ready_lock_link_text", bundle(**{"issues.jsonl": ONE, "other": "", ".write.lock": "link:other"}),
      ["@bundle", "ready"])
+# The same places without `--no-db`: the oracle gives that to `br` only where `ready` or `blocked` is the first word. With an option
+# before it `br` goes to make its database, as it does for a person.
+case("setupr_made_file_link_dead", bundle(**{"issues.jsonl": "link:none.jsonl"}),
+     ["@bundle", "--json", "ready"])
+case("setupr_made_lock_link", bundle(**{"issues.jsonl": ONE, "other": "", ".write.lock": "link:other"}),
+     ["@bundle", "--json", "ready"])
+case("setupr_made_lock_link_text", bundle(**{"issues.jsonl": ONE, "other": "", ".write.lock": "link:other"}),
+     ["@bundle", "--no-color", "ready"])
+case("setupr_made_lock_read", bundle(**{"issues.jsonl": ONE, ".write.lock": "mode:444:"}),
+     ["@bundle", "--json", "ready"])
+case("setupr_made_lock_folder", bundle(**{"issues.jsonl": ONE, ".write.lock/": "mode:755"}),
+     ["@bundle", "--json", "ready"])
+case("setupr_made_ro_one", bundle(**{"issues.jsonl": ONE}, root={".beads/": "mode:555"}),
+     ["@bundle", "--json", "ready"])
+case("setupr_made_ro_json", bundle(**{"issues.jsonl": _S51_TWO_DEP}, root={".beads/": "mode:555"}),
+     ["@bundle", "--json", "ready"])
+case("setupr_made_ro_text", bundle(**{"issues.jsonl": _S51_TWO_DEP}, root={".beads/": "mode:555"}),
+     ["@bundle", "--no-color", "ready"])
+case("setupr_made_ro_blocked", bundle(**{"issues.jsonl": _S51_TWO_DEP}, root={".beads/": "mode:555"}),
+     ["@bundle", "--json", "blocked"])
+case("setupr_made_ro_no_file", bundle(root={".beads/": "mode:555"}),
+     ["@bundle", "--json", "ready"])
+case("setupr_made_ro_no_file_blocked", bundle(root={".beads/": "mode:555"}),
+     ["@bundle", "--json", "blocked"])
 
 # ---- S72.3: `gate list` with `.beads/policy.yaml` `workflow.gates`
 case("setupr_gate_pol_simple_json", bundle(**{"issues.jsonl": ONE, "policy.yaml": _S51_POL_SIMPLE}),
