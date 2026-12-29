@@ -18,6 +18,17 @@ where it makes 25 cases pass and fails none. Rattle doesn't build 322f74f itself
   (DISC-022, 4 cases).
 - Three databases more that `br` made, and 47 cases.
 
+### 9,841 lines of dead code out, and `ready` beside locks that can't be opened (2026-12-28)
+
+conform on macOS fails 47 cases for 58 before, all explained in `docs/STATE.md`, and no golden's answer changed. The gates of the
+errors' and warnings' words haven't run on it, and **Rattle hasn't built it yet**.
+
+- `shell/src` lost its functions, types and constants that nothing used: the readers of YAML before `yaml.rt`, the readers of
+  `policy.yaml` before `yaml/policy.rt`, and three engines for `workflow.capacity` beside the one in `capacity.rt`.
+- 11 cases of `ready` and `blocked` compared the port, asked with a database, with `br --no-db`. The gate asks both alike now, and
+  only there (`legacy/without_database.tsv`). 11 new cases (`setupr_made_*`, S72.2a) ask the same folders with the database.
+- Three planted bugs lay in dead code and tested nothing. They lie in the code that does the work now.
+
 ### What a terminal shows: its own width, `br`'s wrapping, and Markdown (2026-12-28)
 
 Tested on macOS, where conform fails the same 58 cases as before it, all explained in `docs/STATE.md`. **Not built by Rattle yet**,

@@ -391,7 +391,7 @@ legacy/                  how br is run for goldens: oracle.py, fixed_clock.c, an
 macos/                   the program for macOS: build.sh, as_rust.py and host.rs build it, cases.py and fixed_clock.c test it
                          against br's own, and stop_at.c kills it for db_crash_check.py
 legacy/databases/        databases that br made for the cases, and make.py, which has br make them
-legacy/yamldiff/         the shell's YAML reader against br's library, on made-up and real files
+legacy/yamlwords/        the shell's YAML reader against br's library, on made-up and real files
 store_check.py           the shell's reader of br's database against SQLite and br, on copies of real databases
 merge_check.py           reads and writes beside a database and a changed file against br, on random pairs of the two
 cases.py, cases.tsv      the cases

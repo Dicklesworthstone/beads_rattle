@@ -129,11 +129,14 @@ bazel build //...
 bash $SKILL/scripts/plant-bugs.sh code-bugs.toml . -- bash $RATTLE_SKILL/scripts/rattle-check.sh --build //beads_rattle
 bash $SKILL/scripts/built-conform.sh //tool:beads --no-stderr --refuses differences.tsv --answers 5,3 --refusal 7 \
   --state-after 1e --refusal-leaves '\.beads/\.[a-z<>-]*\.lock' cases.tsv goldens.json \
-  -- python3 -I legacy/oracle.py --port {}
+  -- python3 -I legacy/oracle_port.py {}
 bash $SKILL/scripts/plant-bugs.sh --work PLACE shell-bugs.toml . -- bash $SKILL/scripts/built-conform.sh //tool:beads \
   --no-stderr --refuses differences.tsv --answers 5,3 --refusal 7 --state-after 1e \
-  --refusal-leaves '\.beads/\.[a-z<>-]*\.lock' cases.tsv goldens.json -- python3 -I legacy/oracle.py --port {}
+  --refusal-leaves '\.beads/\.[a-z<>-]*\.lock' cases.tsv goldens.json -- python3 -I legacy/oracle_port.py {}
 ```
+
+`oracle_port.py` runs `oracle.py --port` and takes the port's errors by the oracle's own rules for `br`. It also asks the port with
+`--no-db` in the 11 cases of `legacy/without_database.tsv`, whose goldens are answers of `br --no-db`.
 
 The reader of `br`'s database (`shell/src/store.rt`, DISC-022) has one more check, `store_check.py`, on copies of what `br`
 reads of each real tracker, which prints counts: the port's decision against the same rule on what SQLite reads of the copy,
@@ -150,9 +153,10 @@ and nothing in the pair says why. It should be empty. Its writes come from
 `random_cases.py`. `store_check.py` has a list of its own, where a new command has to be put in by hand. Both run under a clock
 (`NOW`) behind the dates of all real issues: before them `br` and the port refuse a write for that alone, and nothing is tested.
 
-The shell's YAML reader (`setup.rt`, `write.rt`) is checked against `br`'s own parser, `serde_norway` 0.9.42, in
-`legacy/yamldiff`: `assemble.sh` copies the reader's functions into a Rust program that runs both on random YAML and on the real
-`config.yaml` files, and prints counts. Each count of danger has to be 0. Run it after a change of those functions.
+The shell's YAML reader (`yaml.rt`) is checked against `br`'s own parser, `serde_norway` 0.9.42, in `legacy/yamlwords`: `assemble.sh`
+makes Rust of the reader, and the program runs both on random YAML and on real `config.yaml` files, and compares the values and the
+errors' words. There may be no difference. Run it after a change of `yaml.rt`. The older `legacy/yamldiff` copies functions of
+`setup.rt` and `write.rt` that are gone, so it tests nothing now.
 
 ---
 
