@@ -36,6 +36,36 @@ The 25 more of 322f74f alone are all `dbread_worded_*`, and nothing fails with t
 their `.beads/issues.jsonl` is this tracker's own, which 322f74f changed. Their exit, stdout and stderr are the same; only that
 checksum is new. `ubs` on `make.py` and `cases.py`: 1 critical and 1 warning, both on lines that this change doesn't touch.
 
+12-28 16:3x. **The 11 `ready` and `blocked` cases, and dead code** (after 322f74f). The owner agreed to both today. Tested on macOS,
+**not built by Rattle or checked by `antt` yet**, like the paragraph below. Neither the core nor the spec changed.
+
+- The gate gives the port `--no-db` where the golden is an answer of `br --no-db`: in the 11 cases whose digests stand in
+  `legacy/without_database.tsv`, and in no other (`legacy/oracle_port.py`; `oracle.py` is as it was). What that lets through: a
+  port that is wrong in those 11 folders only when it uses a database. So 11 new cases `setupr_made_*` ask the same folders with the
+  database (S72.2a), captured with the tools and the identity of the present goldens. Two older programs that have those faults,
+  from before the work on the locks, fail all 11 new ones.
+- 9,841 fewer lines in `shell/src`: functions, types and constants that nothing in the program used, among them the readers of
+  YAML before `yaml.rt` and three more engines for `workflow.capacity`. `rustc`'s `dead_code` found them in a scratch copy whose
+  modules were all private but for what `tool/src/main.rt` uses. It names no function or type any more, but 26 fields and
+  variants, left as they are. No proof, contract or `tool/` file named any of them.
+- Three planted bugs of slices 11 and 12 lay in that dead code, so they had tested nothing. They have a place in the code that does
+  the work now. 91 wrong shells had no place after the cut, 88 again.
+- **`legacy/yamldiff` tests nothing now.** It copies functions by name from `setup.rt` and `write.rt`. 9 of them were gone before
+  today, 10 went with the dead code, and the reader in use, `yaml.rt`, was never among them. `legacy/yamlwords` compares that one
+  with `br`'s library, and hasn't been run on this tree.
+
+```
+macos conform:       26,680 cases, 26,626 pass, 7 refused as agreed, 47 fail
+macos planted bugs:  the 3 with a new place: each fails the case that its `expect` names, and the unchanged program passes it
+macos errors:        NOT RUN on the program without the dead code: two runs ended without a result, the second because the disk of
+macos warnings:      NOT RUN  the test machine was full. The 11 new cases passed both with the program before the cut. Next
+```
+
+After those runs only comments of `shell/src` changed. The final sources compile, and nothing else was tested on them.
+
+The 47: 39 `stats` and `status` cases that count commits by git's own clock, which no fixed clock reaches on macOS, and the 8
+`dbread_worded_*` (bdr-ps9.2.8).
+
 12-28 16:xx. **Slice 88-markdown, and what a terminal shows** (the commits after f4db143). Tested on macOS, **not built by
 Rattle or checked by `antt` yet**: the Linux host is reserved for another project's release. New or changed since join-136:
 
@@ -57,11 +87,10 @@ macos errors:        of 1,696 in the groups that the last change can reach, 1,69
 macos warnings:      2,052 of the same groups, all the same
 ```
 
-The 58: 39 `stats` and `status` cases that count commits by git's own clock (no fixed clock reaches git on macOS), the 11 `ready` and
-`blocked` ones of the paragraph below, and the 8 `dbread_worded_*` (bdr-ps9.2.8). **About the 11, a person has to decide.** Their
-goldens are `br --no-db ready` (`WITHOUT_DATABASE` in `legacy/oracle.py`), and the gate gives the port no `--no-db`. Run by hand with
-the same line, `br` and the port agree in all 11. Giving the port `--no-db` for them would let through nothing that a golden shows,
-but no golden would ask `ready` beside a lock that can't be opened with the database.
+The 58: 39 `stats` and `status` cases that count commits by git's own clock (no fixed clock reaches git on macOS), 11 `ready` and
+`blocked` cases, and the 8 `dbread_worded_*` (bdr-ps9.2.8). The goldens of the 11 are `br --no-db ready` (`WITHOUT_DATABASE` in
+`legacy/oracle.py`), and the gate gave the port no `--no-db`. Run by hand with the same line, `br` and the port agree in all 11.
+Decided since: the paragraph above.
 
 12-28 15:xx. **The lab's work since join-115, merged onto main** (fded09a). 467 new cases with their goldens, 173 new error
 goldens and 298 new warning goldens, all captured by the tools, and the code that answers them:
