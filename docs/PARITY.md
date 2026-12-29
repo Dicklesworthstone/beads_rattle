@@ -42,7 +42,7 @@ beside the database that only `br` writes, DISC-022). `store_check.py` and `corp
 | S17 `create` | `create::issues_create`; `shell/src/lib.rt` for SHA-256 and the prefix, `shell/src/write.rt` | `ensures result ≡ twin.issues_create …` for the answer and the new file, with the ten hashes given. 837 goldens, each with the files it left | proved (core), tested (shell, and with it the hash) |
 | S18 `dep add`, `dep remove` | `dep::dep_add`, `dep::dep_remove`; `shell/src/write.rt` | `ensures result ≡ twin.dep_add …`, `twin.dep_remove …` for the answer and the new file. 1,031 goldens, each with the files it left | proved (core), tested (shell) |
 | S19 `reopen` | `reopen::issues_reopen`; `shell/src/write.rt` | `ensures result ≡ twin.issues_reopen …` for the answer and the new file. 380 goldens, each with the files it left | proved (core), tested (shell) |
-| DISC-002 … DISC-033 | | 1,672 goldens that the port refuses, by name in `differences.tsv`, with status 7 | excluded |
+| DISC-022, DISC-115 | | 11 goldens that `br` answers and the port refuses, by name in `differences.tsv`, with status 7: 5 of DISC-022, 6 of DISC-115 (conform's "refused as agreed" at join-152) | excluded |
 
 What `br` does is behind "proved" only as far as the goldens and the comparisons below say it. The proofs speak of the spec.
 
