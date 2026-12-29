@@ -9,7 +9,7 @@ use crate::yaml::policy::Typed;
 use crate::yaml::{self, Value};
 use beads_rattle::fields::text_in;
 use beads_rattle::record::parts_of_line;
-use beads_rattle::setup_more::{is_inherited_env_enabled, match_route, parse_bool_str, parse_routes};
+use beads_rattle::setup_more::{is_inherited_env_enabled, match_route, parse_bool_str};
 use beads_rattle::text::{is_same, lowered, natural};
 use beads_rattle::Named;
 use std::collections::{HashMap, HashSet};
@@ -804,7 +804,7 @@ pub struct Policy {
     pub capacity: CapPolicy,
     pub require_close_reason: bool,
     pub min_close_reason_len: usize,
-    pub has_close_reason_regex: bool,
+    pub close_reason_regex: Option<Vec<u8>>,
     pub require_acceptance: bool,
     pub forbid_self_close: bool,
     pub forbid_deferred_dependents: bool,
@@ -842,7 +842,7 @@ impl Policy {
             capacity: CapPolicy::empty(),
             require_close_reason: false,
             min_close_reason_len: 20,
-            has_close_reason_regex: false,
+            close_reason_regex: None,
             require_acceptance: false,
             forbid_self_close: false,
             forbid_deferred_dependents: false,
@@ -1403,31 +1403,108 @@ fn required_rules_err(pol: &Policy) -> Result<(), crate::brerror::BrError> {
     Ok(())
 }
 
-/// Does the database, where the write uses one (DB), hold results of gates for issue ID, or can't the port tell? `br` weighs a gate
-/// against them, scoped to the issue's revision of its status (sqlite.rs 4623-4760), which the port doesn't (DISC-025). A tracker
-/// that `br` makes from its file has none, and the port refuses `gate report` (DISC-043).
+/// What `gate report` has recorded of the move of an issue from one status to another, in the order of its reports, and the number of
+/// the issue's last change of status, for which alone a report counts (sqlite.rs 4623-4760).
+#[derive(Drop)]
+struct Reported {
+    reports: Vec<beads_rattle::gate::GateRecord>,
+    revision: u64,
+}
+
+/// A verdict that counts: the last one of its gate and provider.
+#[derive(Clone, Drop)]
+struct Verdict {
+    gate: Vec<u8>,
+    provider: Vec<u8>,
+    is_passed: bool,
+}
+
+/// What is recorded of the move FROM -> TO of issue ID in the database, where the write uses one (DB). A tracker that `br` makes from its
+/// file has nothing. Err(()) where the port can't read it.
 #[unconfined]
 #[partial]
-fn has_gate_results(db: bool, id: &[u8]) -> bool {
+fn reported(db: bool, id: &[u8], from: &[u8], to: &[u8]) -> Result<Reported, ()> {
+    let none = Reported { reports: Vec::new(), revision: 0 };
     if !db {
-        return false;
+        return Ok(none);
     }
-    let Some(name) = database_name() else {
-        return true;
-    };
+    let name = database_name().ok_or(())?;
     if !crate::store::is_there(name.as_str()) {
-        return false;
+        return Ok(none);
     }
-    let Some(state) = crate::store::facts(name.as_str(), crate::store::Use::Read) else {
-        return true;
-    };
-    if state.is_replaced {
-        return true;
+    let state = crate::store::facts(name.as_str(), crate::store::Use::Read).ok_or(())?;
+    let (history, _) = crate::store::gate_rows(&state).ok_or(())?;
+    let (from, to) = (lowered(from), lowered(to));
+    let reports = history
+        .into_iter()
+        .filter(|one| is_same(&one.issue_id, id) && is_same(&one.from_status, &from) && is_same(&one.to_status, &to))
+        .collect();
+    let revision = crate::store::status_revisions(&state).iter().find(|one| is_same(&one.issue_id, id)).map_or(0, |one| one.revision);
+    Ok(Reported { reports, revision })
+}
+
+impl Reported {
+    /// The verdicts that count for REVISION, by gate and provider, but for case (`get_scoped_gate_results_in_tx`).
+    #[unconfined]
+    #[partial]
+    fn verdicts(&self, revision: u64) -> Vec<Verdict> {
+        let mut found: Vec<((Vec<u8>, Vec<u8>), Verdict)> = Vec::new();
+        for one in self.reports.iter().filter(|one| one.status_revision == revision) {
+            let key = (lowered(&one.gate), lowered(&one.provider));
+            let new = Verdict { gate: one.gate.clone(), provider: one.provider.clone(), is_passed: one.passed };
+            match found.iter_mut().find(|(other, _)| *other == key) {
+                Some((_, old)) => *old = new,
+                None => found.push((key, new)),
+            }
+        }
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found.into_iter().map(|(_, verdict)| verdict).collect()
     }
-    match crate::store::gate_rows(&state) {
-        Some((history, _)) => history.iter().any(|h| is_same(&h.issue_id, id)),
-        None => true,
+
+    /// The earlier revisions for which SPEC was met (`prior_satisfying_gate_revisions_in_tx`).
+    #[unconfined]
+    #[partial]
+    fn stale(&self, spec: &beads_rattle::gate::PolicyGateSpec) -> Vec<u64> {
+        let mut found: Vec<u64> = self.reports.iter().map(|one| one.status_revision).filter(|one| *one != self.revision).collect();
+        found.sort_unstable();
+        found.dedup();
+        found.retain(|one| is_met(spec, &self.verdicts(*one)));
+        found
     }
+}
+
+/// `is_reviewer_provider`
+#[unconfined]
+#[partial]
+fn is_reviewer(provider: &[u8]) -> bool {
+    match lowered(provider).strip_prefix(b"reviewer") {
+        Some(rest) => matches!(rest.first(), None | Some(b':' | b'-')),
+        None => false,
+    }
+}
+
+/// Who has passed as a reviewer, each name once, and where IS_FOLDED in lower case.
+#[unconfined]
+#[partial]
+fn reviewers(verdicts: &[Verdict], is_folded: bool) -> Vec<Vec<u8>> {
+    let mut found: Vec<Vec<u8>> = verdicts
+        .iter()
+        .filter(|one| one.is_passed && is_reviewer(&one.provider))
+        .map(|one| if is_folded { lowered(&one.provider) } else { one.provider.clone() })
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// `gate_spec_satisfied`
+#[unconfined]
+#[partial]
+fn is_met(spec: &beads_rattle::gate::PolicyGateSpec, verdicts: &[Verdict]) -> bool {
+    if spec.is_min_rev {
+        return u64::try_from(reviewers(verdicts, true).len()).unwrap_or(u64::MAX) >= spec.min_rev;
+    }
+    verdicts.iter().any(|one| one.is_passed && is_same(&lowered(&one.gate), &lowered(&spec.name)))
 }
 
 /// One of `br`'s `PolicyViolation`s: its gate, its message, and the object in compact form.
@@ -1469,34 +1546,66 @@ fn unmet_violation(id: &[u8], from: &[u8], to: &[u8], u: &beads_rattle::setup_mo
     violation(b"transition_acceptance_criteria_missing", message, detail)
 }
 
-/// S101.5: the gates that guard the move and that no result has met (`evaluate_gates`, with no results): each named gate, and
-/// `min_reviewers` above 0.
+/// S101.5: the gates that guard the move and that no report has met (`evaluate_gates`). Where NAMES_STALE, also the earlier revisions of
+/// the issue's status for which a report did, as `br`'s store says before it writes.
 #[unconfined]
 #[partial]
-fn gate_violations(id: &[u8], from: &[u8], to: &[u8], specs: &[beads_rattle::gate::PolicyGateSpec]) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> {
-    use crate::brerror::{jlist, jnumber, jtext, object};
+fn gate_violations(
+    id: &[u8], from: &[u8], to: &[u8], specs: &[beads_rattle::gate::PolicyGateSpec], told: &Reported, names_stale: bool,
+) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    use crate::brerror::{jlist, jtext, object};
     let head = [b"transition '".as_slice(), from, b"' -> '", to, b"' requires "].concat();
-    let (j_id, j_from, j_to, none) = (jtext(id), jtext(from), jtext(to), jlist(&[]));
+    let (j_id, j_from, j_to) = (jtext(id), jtext(from), jtext(to));
+    let texts = |names: &[Vec<u8>]| jlist(&names.iter().map(|name| jtext(name)).collect::<Vec<Vec<u8>>>());
+    let numbers = |all: &[u64]| all.iter().map(|one| one.to_string().into_bytes()).collect::<Vec<Vec<u8>>>();
+    let verdicts = told.verdicts(told.revision);
+    let revision = told.revision.to_string().into_bytes();
     let mut out = Vec::new();
     for s in specs {
+        if is_met(s, &verdicts) {
+            continue;
+        }
+        let stale = if names_stale { numbers(&told.stale(s)) } else { Vec::new() };
+        let (j_revision, j_stale) = (revision.clone(), jlist(&stale));
+        let mut more: Vec<(&str, &[u8])> = Vec::new();
+        let mut note: Vec<u8> = Vec::new();
+        let reason = jtext(b"stale_status_revision");
+        if !stale.is_empty() {
+            note = [b" A pass exists only for stale status revision(s) ".as_slice(), &stale.join(b", ".as_slice()),
+                b"; report a fresh result for current revision ", &revision, b"."].concat();
+            more = vec![("reason", &reason), ("current_status_revision", &j_revision), ("stale_status_revisions", &j_stale)];
+        }
         if s.is_min_rev {
-            if s.min_rev == 0 {
-                continue;
-            }
             let n = s.min_rev.to_string().into_bytes();
-            let message = [head.as_slice(), b"at least ", &n, b" reviewer(s) to pass for ", id,
-                b", but only 0 distinct reviewer(s) have. Record a review with `br gate report ", id,
-                b" --gate min_reviewers --provider reviewer:<who> --status pass --to ", to, b"`."].concat();
-            let detail = object(&[("issue_id", &j_id), ("gate", &jtext(b"min_reviewers")), ("from", &j_from), ("to", &j_to),
-                ("required", &n), ("actual", &jnumber(0)), ("reviewers", &none)]);
-            out.push(violation(b"gate_min_reviewers", message, detail));
+            let who = reviewers(&verdicts, false);
+            let count = who.len().to_string().into_bytes();
+            let message = [head.as_slice(), b"at least ", &n, b" reviewer(s) to pass for ", id, b", but only ", &count,
+                b" distinct reviewer(s) have. Record a review with `br gate report ", id,
+                b" --gate min_reviewers --provider reviewer:<who> --status pass --to ", to, b"`.", &note].concat();
+            let (gate, names) = (jtext(b"min_reviewers"), texts(&who));
+            let mut detail: Vec<(&str, &[u8])> = vec![("issue_id", &j_id), ("gate", &gate), ("from", &j_from), ("to", &j_to),
+                ("required", &n), ("actual", &count), ("reviewers", &names)];
+            detail.append(&mut more);
+            out.push(violation(b"gate_min_reviewers", message, object(&detail)));
         } else {
-            let message = [head.as_slice(), b"gate '", &s.name, b"' to pass for ", id,
-                b", but no provider has reported a pass. Record a result with `br gate report ", id, b" --gate ", &s.name,
-                b" --provider <name> --status pass --to ", to, b"`."].concat();
-            let detail = object(&[("issue_id", &j_id), ("gate", &jtext(&s.name)), ("from", &j_from), ("to", &j_to),
-                ("failing_providers", &none)]);
-            out.push(violation(&[b"gate_".as_slice(), &s.name].concat(), message, detail));
+            let failing: Vec<Vec<u8>> = verdicts
+                .iter()
+                .filter(|one| !one.is_passed && is_same(&lowered(&one.gate), &lowered(&s.name)))
+                .map(|one| one.provider.clone())
+                .collect();
+            let but = if failing.is_empty() {
+                b"no provider has reported a pass".to_vec()
+            } else {
+                [b"failing provider(s): ".as_slice(), &failing.join(b", ".as_slice())].concat()
+            };
+            let message = [head.as_slice(), b"gate '", &s.name, b"' to pass for ", id, b", but ", &but,
+                b". Record a result with `br gate report ", id, b" --gate ", &s.name, b" --provider <name> --status pass --to ", to,
+                b"`.", &note].concat();
+            let (gate, names) = (jtext(&s.name), texts(&failing));
+            let mut detail: Vec<(&str, &[u8])> = vec![("issue_id", &j_id), ("gate", &gate), ("from", &j_from), ("to", &j_to),
+                ("failing_providers", &names)];
+            detail.append(&mut more);
+            out.push(violation(&[b"gate_".as_slice(), &s.name].concat(), message, object(&detail)));
         }
     }
     out
@@ -1596,7 +1705,8 @@ pub fn status_move_err(
             ),
             None => (it.acceptance.clone(), it.prerequisites.clone(), it.labels.clone(), it.priority),
         };
-        let found = move_violations(&rules, &gates, db, &it.id, &from, &to, &acceptance, &prerequisites, &labels, priority, comment)?;
+        let found =
+            move_violations(&rules, &gates, db, &it.id, &from, &to, &acceptance, &prerequisites, &labels, priority, comment, true)?;
         if found.is_empty() {
             continue;
         }
@@ -1626,13 +1736,14 @@ fn is_guarded(rules: &[beads_rattle::setup_more::FieldRule], gates: &[beads_ratt
 }
 
 /// What the move FROM -> TO of issue ID misses, as (gate, message, object): the fields that RULES require of it (S101.1 to S101.4),
-/// then under `strict` the gates that guard it (S101.5), with the issue's values as the change leaves them. Err(()) where a gate
-/// would be weighed against results in the database (DISC-025).
+/// then under `strict` the gates that guard it (S101.5), with the issue's values as the change leaves them, and NAMES_STALE as
+/// `gate_violations` takes it. Err(()) where a gate is to be weighed against a database that the port can't read.
 #[unconfined]
 #[partial]
 fn move_violations(
     rules: &[beads_rattle::setup_more::FieldRule], gates: &[beads_rattle::gate::PolicyTrans], db: bool, id: &[u8], from: &[u8],
     to: &[u8], acceptance: &[u8], prerequisites: &[u8], labels: &[Vec<u8>], priority: u64, comment: &Option<Vec<u8>>,
+    names_stale: bool,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>, ()> {
     let mut found: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
     for u in beads_rattle::setup_more::required_unmet(rules, from, to, acceptance, prerequisites, comment).iter() {
@@ -1641,27 +1752,26 @@ fn move_violations(
     let guarded = gates.iter().any(|g| is_same(&lowered(&g.from_status), &lowered(from)) && is_same(&lowered(&g.to_status), &lowered(to)));
     if guarded {
         let specs = beads_rattle::gate::required_gates_for(from, to, labels, priority, gates);
-        let failing = gate_violations(id, from, to, &specs);
-        if !failing.is_empty() && has_gate_results(db, id) {
-            return Err(());
+        if !specs.is_empty() {
+            found.extend(gate_violations(id, from, to, &specs, &reported(db, id, from, to)?, names_stale));
         }
-        found.extend(failing);
     }
     Ok(found)
 }
 
-/// S101 under `close --bypass-policy`: for each of IDS, the gates of the fields and gates that its close misses, which `close.rs`
-/// weighs only to name them in the close's record (171-200), after those of `close_policy`; none for an issue that isn't one of
-/// TARGETS, which the close passes over (S16.2). COMMENT is the close's transition comment. Err(()) where the port doesn't decide.
+/// S101 under `close --bypass-policy`: for each of IDS, the gates and the messages of the fields and gates that its close misses, which
+/// `close.rs` weighs only to warn of them and to name them in the close's record (171-200), after those of `close_policy`; none for an
+/// issue that isn't one of TARGETS, which the close passes over (S16.2). COMMENT is the close's transition comment. Err(()) where the
+/// port doesn't decide.
 #[unconfined]
 #[partial]
 pub fn bypassed_gates(
     pol: &Policy, text: &[u8], ids: &[Vec<u8>], targets: &[Vec<u8>], db: bool, comment: &Option<Vec<u8>>,
-) -> Result<Vec<Vec<Vec<u8>>>, ()> {
+) -> Result<Vec<Vec<(Vec<u8>, Vec<u8>)>>, ()> {
     let states = states_by_id(text);
     let to = b"closed".to_vec();
     let closing: Vec<&Vec<u8>> = ids.iter().filter(|id| targets.iter().any(|t| is_same(t, id))).collect();
-    let mut out: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut out: Vec<Vec<(Vec<u8>, Vec<u8>)>> = Vec::new();
     if closing.is_empty() {
         for _ in ids {
             out.push(Vec::new());
@@ -1672,7 +1782,7 @@ pub fn bypassed_gates(
     let gates = if pol.strict { pol.workflow_gates.clone() } else { Vec::new() };
     let mut issues: Option<Vec<beads_rattle::Issue>> = None;
     for id in ids {
-        let mut names: Vec<Vec<u8>> = Vec::new();
+        let mut names: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let from = match states.get(id) {
             Some((from, _)) if closing.iter().any(|c| is_same(c, id)) && is_guarded(&rules, &gates, from, &to) => Some(from),
             _ => None,
@@ -1685,9 +1795,9 @@ pub fn bypassed_gates(
                 return Err(());
             };
             let found = move_violations(&rules, &gates, db, &it.id, from, &to, &it.acceptance, &it.prerequisites, &it.labels,
-                it.priority, comment)?;
-            for (gate, _, _) in found {
-                names.push(gate);
+                it.priority, comment, false)?;
+            for (gate, message, _) in found {
+                names.push((gate, message));
             }
         }
         out.push(names);
@@ -1790,7 +1900,7 @@ fn policy_of(told: &Typed) -> Policy {
             Some(length) => usize::try_from(length).unwrap_or(usize::MAX),
             None => 20,
         },
-        has_close_reason_regex: told.word(&["close_policy", "require_close_reason", "regex"]).is_some(),
+        close_reason_regex: told.word(&["close_policy", "require_close_reason", "regex"]),
         require_acceptance: is_on("require_acceptance_criteria_satisfied"),
         forbid_self_close: is_on("forbid_self_close_after_in_progress"),
         forbid_deferred_dependents: is_on("forbid_close_with_deferred_dependents"),
@@ -2179,36 +2289,32 @@ pub(crate) fn find_town_root(start: &Path) -> Option<PathBuf> {
     }
 }
 
+/// The routes in the file at PATH, by serde's rules (`doctordb::load_routes`): a list of the two texts is a route too, and a key twice
+/// is an error.
 #[unconfined]
 #[partial]
 fn load_routes_file(path: &Path) -> Result<Vec<Named>, ()> {
-    if !path.is_file() {
-        return Ok(Vec::new());
+    let mut routes = Vec::new();
+    for (prefix, target) in crate::doctordb::load_routes(path).map_err(|_| ())? {
+        routes.push(Named { key: prefix.into_bytes(), text: target.into_bytes() });
     }
-    let text = fs::read(path).map_err(|_| ())?;
-    parse_routes(&text).ok_or(())
+    Ok(routes)
 }
 
+/// The tracker that a route from the folder BASE to ROUTE_PATH leads to, or br's error (`routing.rs` `resolve_route_entry`): `.` names
+/// BASE's `.beads`, a path that ends in a tracker folder's own name that folder, and each other one the `.beads` in it, never a
+/// `_beads`. The path stands as the file says it, with its spaces. Then the redirects are followed.
 #[unconfined]
 #[partial]
-fn resolve_route_target(base: &Path, route_path: &[u8]) -> Option<PathBuf> {
-    let rel = std::str::from_utf8(route_path).ok()?.trim();
-    let target_root = if rel == "." || rel.is_empty() {
-        base.to_path_buf()
+fn resolve_route_target(base: &Path, route_path: &[u8]) -> Result<PathBuf, brerror::BrError> {
+    let rel = Path::new(OsStr::from_bytes(route_path));
+    let place = if is_same(route_path, b".") {
+        base.join(".beads")
     } else {
-        let p = PathBuf::from(rel);
-        if p.is_absolute() { p } else { base.join(p) }
+        let whole = if rel.is_absolute() { rel.to_path_buf() } else { base.join(rel) };
+        if whole.file_name().is_some_and(is_beads_dir_name) { whole } else { whole.join(".beads") }
     };
-    let cand = if target_root.file_name().is_some_and(is_beads_dir_name) {
-        target_root
-    } else if target_root.join(".beads").is_dir() {
-        target_root.join(".beads")
-    } else if target_root.join("_beads").is_dir() {
-        target_root.join("_beads")
-    } else {
-        return None;
-    };
-    crate::setting::follow_redirects(&cand).ok()
+    crate::setting::follow_redirects(&place)
 }
 
 /// Validates local & town `.beads/routes.jsonl` and resolves external routes for `ids`.
@@ -2251,7 +2357,7 @@ pub fn check_routes(ids: &[Vec<u8>]) -> Result<Option<PathBuf>, ()> {
             None
         };
         if let Some((base, rel_path)) = matched {
-            let Some(target) = resolve_route_target(&base, &rel_path) else {
+            let Ok(target) = resolve_route_target(&base, &rel_path) else {
                 return Err(());
             };
             if target != local_canon {
@@ -2265,10 +2371,9 @@ pub fn check_routes(ids: &[Vec<u8>]) -> Result<Option<PathBuf>, ()> {
     Ok(external_target)
 }
 
-/// br's error for a route whose target isn't a folder (`routing.rs` `resolve_route_entry`, `follow_redirects`): a route to PATH
-/// names PATH/.beads, unless PATH ends in a tracker folder's own name (`.` the base's `.beads`), and where that isn't a folder br
-/// says "Redirect target not found" (review_route_missing_target_fail). None where each id's route has its folder, or where the
-/// routes can't be read: `doctordb::diagnose_routes_err` says why then.
+/// br's error for the first id whose route leads to no tracker: its folder isn't there (review_route_missing_target_fail), or a
+/// redirect in it can't be read, leads round in a loop, too far, or to nowhere. None where each id's route has its folder, or where
+/// the routes can't be read: `doctordb::diagnose_routes_err` says why then.
 #[unconfined]
 #[partial]
 pub fn route_target_err(ids: &[Vec<u8>]) -> Option<crate::brerror::BrError> {
@@ -2299,24 +2404,9 @@ pub fn route_target_err(ids: &[Vec<u8>]) -> Option<crate::brerror::BrError> {
         let Some((base, rel_path)) = matched else {
             continue;
         };
-        let rel = std::str::from_utf8(&rel_path).ok()?;
-        let target = if rel == "." {
-            base.join(".beads")
-        } else {
-            let p = PathBuf::from(rel);
-            let resolved = if p.is_absolute() { p } else { base.join(p) };
-            if resolved.file_name().is_some_and(is_beads_dir_name) {
-                resolved
-            } else {
-                resolved.join(".beads")
-            }
-        };
-        if target.is_dir() {
-            continue;
+        if let Err(err) = resolve_route_target(&base, &rel_path) {
+            return Some(err);
         }
-        let shown = fs::canonicalize(&target).unwrap_or(target);
-        let msg = format!("Redirect target not found: {}", shown.display());
-        return Some(crate::brerror::config(msg.as_bytes()));
     }
     None
 }
@@ -2361,7 +2451,7 @@ pub(crate) fn grouped_by_route(ids: &[Vec<u8>]) -> Result<(PathBuf, Vec<(PathBuf
             None
         };
         let target = match matched {
-            Some((base, rel_path)) => resolve_route_target(&base, &rel_path).ok_or(())?,
+            Some((base, rel_path)) => resolve_route_target(&base, &rel_path).map_err(|_| ())?,
             None => local_canon.clone(),
         };
         let mut placed = false;

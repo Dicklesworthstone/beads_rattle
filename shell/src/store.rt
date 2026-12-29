@@ -17,7 +17,7 @@ pub mod standing;
 use crate::host;
 use crate::lease;
 use crate::setup::{beads_path, is_link, is_prefix_key, is_usable_prefix, normal};
-use crate::sqlwrite::{added_index, AddedIndex, Layout, Need};
+use crate::sqlwrite::{added_index, with_slots, AddedIndex, Layout, Need};
 use beads_rattle::answer::{push_always, push_behind, push_count, push_listed, push_name, push_number, push_plain, push_quoted};
 use beads_rattle::text::lowered;
 use std::collections::{HashMap, HashSet};
@@ -80,6 +80,13 @@ pub fn is_open(path: &str) -> bool {
     }
 }
 
+/// Whether this process can open the lock at PATH, or make it: one that isn't there can't be made in a folder that takes no new file.
+#[unconfined]
+#[partial]
+pub fn is_lock_open(path: &str) -> bool {
+    is_open(path) && (fs::symlink_metadata(path).is_ok() || !Path::new(path).parent().is_some_and(is_folder_shut_path))
+}
+
 /// Whether something else than a file is there: a link, a folder or a special file.
 #[unconfined]
 #[partial]
@@ -96,7 +103,8 @@ pub fn is_no_file_path(path: &Path) -> bool {
     }
 }
 
-/// Whether `beads.db` is a 0-byte regular file with no WAL/SHM sidecars (so `br sync --status` initializes it under write locks).
+/// Whether `beads.db` is a 0-byte regular file without a WAL that says anything: a database without a schema. An index of the WAL that
+/// is left says nothing then.
 #[unconfined]
 #[partial]
 pub fn is_empty_db_file(name: &str) -> bool {
@@ -108,9 +116,6 @@ pub fn is_empty_db_file(name: &str) -> bool {
         return false;
     };
     if !info.file_type().is_file() || info.len() != 0 {
-        return false;
-    }
-    if is_there(format!("{name}-shm").as_str()) {
         return false;
     }
     match fs::metadata(format!("{path}-wal").as_str()) {
@@ -1403,6 +1408,9 @@ pub struct State {
     pub is_empty_db: bool,
     /// That `runtime_schema_witness_v1` is missing or has a stale schema cookie (`DISC-059` on `sync --import-only`).
     pub is_unchecked: bool,
+    /// That a table, an index or a column of `br`'s own is gone from a database on the present schema. `br` makes it again as it opens
+    /// the database, for a read too (`apply_schema`).
+    pub is_lacking: bool,
     /// That an older-schema database's WAL index had to be remade (`is_index_remade`).
     pub is_remade_shm: bool,
     /// That an older-schema database is below version 13 with no `last_export_time` (`DISC-027` on `sync`).
@@ -2611,36 +2619,37 @@ pub(crate) fn rows_of<'a>(name: &[u8], tables: &'a [Table]) -> Option<&'a [Row]>
     None
 }
 
-/// The pages on the list of free ones, which a write takes new ones from (`S40.1`). `br` takes one without a
-/// first page, or with a count of 0, as none; ignores cycles, out-of-range trunks/leaves, and header count mismatches;
-/// and still fails if a trunk names more leaves than fit on a page or if any valid free page is a schema root.
+/// The pages on the list of free ones, which a write takes new ones from (`S40.1`), as `load_freelist_from_committed_state`
+/// (fsqlite-pager 0.4.10) has them: as many as the header counts, so that what the list has behind them is nothing to it, and a
+/// count of 0 is no list. A trunk past the end of the file ends the list, and a leaf there doesn't count. `None` where `br` fails:
+/// for a trunk that comes twice before the count is reached, or one with more leaves than fit on a page.
 fn free_list(pages: &Pages) -> Option<Vec<usize>> {
     let first = page(pages, 1)?;
-    let (mut next, left) = (four(first, 32)? as usize, four(first, 36)? as usize);
+    let (mut next, most) = (four(first, 32)? as usize, four(first, 36)? as usize);
     let mut out: Vec<usize> = Vec::new();
-    if next == 0 || left == 0 {
-        return Some(out);
-    }
-    let most = less(pages.usable / 4, 2)?;
-    let mut seen: Vec<usize> = Vec::new();
-    while next != 0 && next <= pages.count && !seen.iter().any(|one| *one == next) {
-        seen.push(next);
+    let room = less(pages.size / 4, 2)?;
+    let mut seen: HashSet<usize> = HashSet::new();
+    while next != 0 && next <= pages.count && out.len() < most {
+        if !seen.insert(next) {
+            return None;
+        }
         out.push(next);
         let trunk = page(pages, next)?;
         let leaves = four(trunk, 4)? as usize;
-        if leaves > most {
+        if leaves > room {
             return None;
         }
         let mut i = 0usize;
-        while i < leaves {
+        while i < leaves && out.len() < most {
             let leaf = four(trunk, i.saturating_mul(4).saturating_add(8))? as usize;
-            if 2 <= leaf && leaf <= pages.count {
+            if leaf != 0 && leaf <= pages.count {
                 out.push(leaf);
             }
             i = i.wrapping_add(1);
         }
         next = four(trunk, 0)? as usize;
     }
+    out.retain(|number| *number > 1);
     Some(out)
 }
 
@@ -3072,6 +3081,7 @@ fn little(hash: Option<Vec<u8>>, merging: bool, late: bool, is_replaced: bool, i
         has_bad_prefix: false,
         is_empty_db: false,
         is_unchecked: false,
+        is_lacking: false,
         is_remade_shm: false,
         is_below_13_unexported: false,
         has_odd_bypass: false,
@@ -3142,7 +3152,7 @@ fn is_whole_for_aged(pages: &Pages, schema: &[Row], used: &mut Vec<bool>) -> Opt
         };
         let root = *root as usize;
         if kind == b"table".as_slice() {
-            let rows = whole(pages, root, false, used)?;
+            let rows = with_slots(text_of(&row.values, 4).unwrap_or(b""), whole(pages, root, false, used)?);
             tables.push(Table { name: name.to_vec(), rows });
             names.push(name.to_vec());
             roots.push(root);
@@ -3246,6 +3256,7 @@ fn aged(pages: &Pages, version: u32, how: Use, check_whole: bool) -> Option<Stat
                     (row.values.get(3), is_one_of(name, &KEPT) || name == Some(b"metadata".as_slice()))
                 {
                     if let Some(rows) = whole(pages, *root as usize, false, &mut used) {
+                        let rows = with_slots(text_of(&row.values, 4).unwrap_or(b""), rows);
                         tables.push(Table { name: name?.to_vec(), rows });
                     }
                 }
@@ -3385,7 +3396,7 @@ fn needs_index(how: Use, name: &str, table: &str) -> bool {
 /// The facts, from the bytes of the database, of its WAL (empty if there is none), and of the WAL's index. `None` if the
 /// database is another one than `br` 0.7.6 leaves, or damaged where this use needs it.
 fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: bool) -> Option<State> {
-    if main.is_empty() && wal.is_empty() && index.is_none() {
+    if main.is_empty() && wal.is_empty() {
         let mut state = little(None, false, false, false, false);
         state.is_empty_db = true;
         return Some(state);
@@ -3586,7 +3597,7 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
             match whole(&pages, root, false, &mut probe) {
                 Some(rows) => {
                     used = probe;
-                    let rows = with_columns(&layout, rows)?;
+                    let rows = with_columns(&layout, with_slots(text_of(&row.values, 4).unwrap_or(b""), rows))?;
                     tables.push(Table { name: name.to_vec(), rows });
                 }
                 None => {
@@ -4159,7 +4170,7 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
     Some(State {
         is_newer, hash, is_unseen: true, is_stale: imports, is_strange, merging, late, is_unsure_of_changes, is_aged: false,
         is_replaced: false, has_dup_config: is_twice, has_bad_prefix: is_unusable, is_empty_db: false, is_unchecked,
-        is_remade_shm: false, is_below_13_unexported: false, has_odd_bypass, held, waits, said, counter, lines,
+        is_lacking: wants_none, is_remade_shm: false, is_below_13_unexported: false, has_odd_bypass, held, waits, said, counter, lines,
         is_receipted, tables, olds: None, dirty_count, has_labels, has_links, has_comments, has_bad_add_import_idx,
         has_bad_dep_idx, labels_override, show_labels_broken_ids, labels_table_broken_nonempty, issues_seek,
         labels_aliases_schema, auto_flush_fail, added, guests,
@@ -4448,7 +4459,7 @@ fn told_with(file: &[u8], how: Use, keep_wisps: bool, allow_early_close: bool) -
     said.sort_unstable();
     let (mut waits, mut done): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
     if how == Use::Ready {
-        let reasons = beads_rattle::edge_misc::local_blockers(&all);
+        let reasons = beads_rattle::graph::local_blockers(&all);
         let mut at = 0usize;
         for issue in all.iter() {
             if beads_rattle::issues::is_terminal(&issue.status) {
@@ -4494,7 +4505,7 @@ pub fn is_waiting_told(state: &State, file: &[u8], ids: Option<&[Vec<u8>]>, no_i
     let Ok(all) = beads_rattle::fast::read(file) else {
         return true;
     };
-    let reasons = beads_rattle::edge_misc::local_blockers(&all);
+    let reasons = beads_rattle::graph::local_blockers(&all);
     let mut at = 0usize;
     for issue in all.iter() {
         let is_asked = match ids {
@@ -4777,6 +4788,9 @@ pub fn facts_lent(name: &str, how: Use, is_fixed: bool) -> Option<(State, u64)> 
         serial = known.serial.wrapping_add(1);
     }
     let state = state_of(&main, &wal, index.as_deref(), how, is_fixed)?;
+    if state.is_lacking {
+        crate::note_lacking(name);
+    }
     *host::taken(&LAST_FACTS) = Some(Facts { main, wal, index, how, is_fixed, serial, state: None });
     Some((state, serial))
 }
@@ -4869,7 +4883,7 @@ pub(crate) fn looked_at(name: &str, is_for_write: bool) -> Option<Looked> {
         if text_of(&row.values, 0) != Some(b"table".as_slice()) || !is_known_row(&row.values, &OWN_ROWS) {
             continue;
         }
-        let rows = whole(&pages, *root as usize, false, &mut used)?;
+        let rows = with_slots(text_of(&row.values, 4).unwrap_or(b""), whole(&pages, *root as usize, false, &mut used)?);
         for one in catalog.iter() {
             let (Some(own), Some(Value::Number(root))) = (text_of(&one.values, 1), one.values.get(3)) else {
                 continue;
@@ -4909,7 +4923,10 @@ pub(crate) fn tables_apart(name: &str) -> Option<(Vec<Table>, Vec<String>)> {
             continue;
         }
         match whole(&pages, *root as usize, false, &mut used.clone()) {
-            Some(rows) => tables.push(Table { name: name.to_vec(), rows }),
+            Some(rows) => {
+                let rows = with_slots(text_of(&row.values, 4).unwrap_or(b""), rows);
+                tables.push(Table { name: name.to_vec(), rows });
+            }
             None => lost.push(String::from_utf8_lossy(name).into_owned()),
         }
     }
@@ -5793,6 +5810,7 @@ pub(crate) fn diagnose_stale_schema_heal(name: &str, jsonl_path: &str) -> Option
             probe.push(false);
         }
         if let Some(rows) = whole(&pgs, root, false, &mut probe) {
+            let rows = with_slots(text_of(&row.values, 4).unwrap_or(b""), rows);
             tables.push(Table { name: tname.to_vec(), rows });
         }
     }

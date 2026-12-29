@@ -2152,8 +2152,8 @@ pub(crate) fn warn_policy_unknown_keys() {
     warn_policy_keys_in(&beads_dir);
 }
 
-/// Whether the warning has been said: `br` says it once in a process.
-static HAS_WARNED: Mutex<bool> = Mutex::new(false);
+/// The policies that have been warned of, and the keys: `br` says it once for each such pair (`warn_unknown_policy_fields_once`).
+static WARNED: Mutex<Vec<(PathBuf, Vec<String>)>> = Mutex::new(Vec::new());
 
 /// `warn_policy_unknown_keys` for the policy of the tracker in BEADS_DIR.
 #[unconfined]
@@ -2166,11 +2166,11 @@ pub(crate) fn warn_policy_keys_in(beads_dir: &Path) {
     let Some(unknown) = unknown_policy_keys(body.as_bytes()) else {
         return;
     };
-    let mut has_warned = crate::host::taken(&HAS_WARNED);
-    if unknown.is_empty() || *has_warned {
+    let mut warned = crate::host::taken(&WARNED);
+    if unknown.is_empty() || warned.iter().any(|(path, keys)| *path == policy_path && *keys == unknown) {
         return;
     }
-    *has_warned = true;
+    warned.push((policy_path.clone(), unknown.clone()));
     let msg = format!(
         "warning: {} has {} unknown key(s) that br ignores, so the rules they were meant to configure are NOT enforced: {}. Check for typos (run `br doctor` for details).\n",
         path_str(&policy_path),
@@ -3765,22 +3765,51 @@ fn lock_err(said: String) -> LockErr {
     LockErr::Other(brerror::config(said.as_bytes()))
 }
 
+/// Why `br` takes no lock at all for the database at WHOLE, an absolute path as the settings name it
+/// (`reject_unsafe_database_routing_leaf`): each folder on the way to it has to be one, and no link, the nearest looked at first, and
+/// what lies there itself a file. What isn't there is no fault.
+#[unconfined]
+#[partial]
+fn way_err(whole: &Path) -> Option<LockErr> {
+    let shown = crate::doctordb::path_descriptor(whole, "database-authority");
+    for place in whole.ancestors().skip(1) {
+        let said = match fs::symlink_metadata(place) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                format!("Refusing configured database route with a symlinked parent component {shown}")
+            }
+            Ok(meta) if !meta.is_dir() => {
+                format!("Refusing configured database route with a non-directory parent component {shown}")
+            }
+            Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                format!("Could not inspect configured database route {shown}: {err}")
+            }
+            _ => continue,
+        };
+        return Some(lock_err(said));
+    }
+    match fs::symlink_metadata(whole) {
+        Ok(meta) if !meta.is_file() => Some(lock_err(format!(
+            "Refusing unsafe configured database leaf {shown}: expected a regular file, not a symlink or special file"
+        ))),
+        Err(err) if err.kind() != io::ErrorKind::NotFound => {
+            Some(lock_err(format!("Could not inspect configured database leaf {shown}: {err}")))
+        }
+        _ => None,
+    }
+}
+
 /// Takes the workspace's lock and then the database's (`blocking_database_family_write_lock_with_timeout`), waiting for both
 /// together at most `wait` milliseconds.
 #[unconfined]
 #[partial]
 pub(crate) fn writers_locked(beads_dir: &Path, db_path: &Path, wait: u64) -> Result<Vec<File>, LockErr> {
     let begun = Instant::now();
-    // `reject_unsafe_database_routing_leaf`, before it takes any lock
-    if fs::symlink_metadata(db_path).is_ok_and(|meta| !meta.is_file()) {
-        let whole = match env::current_dir() {
-            Ok(here) if !db_path.is_absolute() => here.join(db_path),
-            _ => db_path.to_path_buf(),
-        };
-        let shown = crate::doctordb::path_descriptor(&whole, "database-authority");
-        return Err(lock_err(format!(
-            "Refusing unsafe configured database leaf {shown}: expected a regular file, not a symlink or special file"
-        )));
+    let whole = match env::current_dir() {
+        Ok(here) if !db_path.is_absolute() => here.join(db_path),
+        _ => db_path.to_path_buf(),
+    };
+    if let Some(err) = way_err(&whole) {
+        return Err(err);
     }
     let lock_path = beads_dir.join(".write.lock");
     let workspace = match write::lock_in(&lock_path, "workspace write lock", None, write::left_of(begun, wait)) {
@@ -3793,10 +3822,6 @@ pub(crate) fn writers_locked(beads_dir: &Path, db_path: &Path, wait: u64) -> Res
         }
     };
     let mut locks = vec![workspace];
-    let whole = match env::current_dir() {
-        Ok(here) if !db_path.is_absolute() => here.join(db_path),
-        _ => db_path.to_path_buf(),
-    };
     let real = match (fs::canonicalize(&whole), whole.parent().map(|parent| fs::canonicalize(parent))) {
         (Ok(real), _) => real,
         (Err(_), Some(Err(err))) => {
@@ -4056,6 +4081,8 @@ pub(crate) struct Look {
     pub(crate) repo_root: PathBuf,
     pub(crate) places: Places,
     pub(crate) now: write::Moment,
+    /// The time that `--now` gives.
+    asked_now: Option<write::Moment>,
 }
 
 /// The tracker in `beads_dir`, or what is wrong with its settings.
@@ -4074,7 +4101,7 @@ pub(crate) fn look_in(
         return Err(brerror::internal(b"the settings of this tracker can't be read"));
     };
     let repo_root = beads_dir.parent().unwrap_or(&beads_dir).to_path_buf();
-    Ok(Look { beads_dir, repo_root, places, now: write::now(asked_now) })
+    Ok(Look { beads_dir, repo_root, places, now: write::now(asked_now), asked_now })
 }
 
 /// The database's name as the functions take it that work in the tracker's project (`store::db_file`).
@@ -4313,7 +4340,8 @@ pub(crate) fn checks_of(look: &Look, is_quick: bool, git_runtime_files: bool) ->
     check_policy_unknown_keys(beads_dir, checks);
     check_metadata_json(beads_dir, checks);
     check_binary_version_mismatch(beads_dir, checks);
-    check_orphaned_write_lock(beads_dir, now, checks);
+    // By the time of this check: the command itself may have made the lock's file since it began
+    check_orphaned_write_lock(beads_dir, write::now(look.asked_now), checks);
     check_routes_targets(beads_dir, checks);
     check_startup_cache(beads_dir, look.places.named_db.as_deref(), checks);
     check_database_group(look, is_quick, live_inspectable, snap.as_ref().map_err(String::as_str), checks)?;
@@ -4438,9 +4466,21 @@ pub(crate) fn collect_for_explain(
     err_json: bool,
 ) -> Result<Vec<CheckItem>, u8> {
     match look_in(beads_dir, cli_db, no_db, asked_now) {
-        Ok(look) => checks_of(&look, false, false).map_err(|()| fail(DISC_069, 7)),
+        Ok(look) => match unlisted_err(&look) {
+            Some(err) => Err(brerror::report(&err, err_json, false)),
+            None => checks_of(&look, false, false).map_err(|()| fail(DISC_069, 7)),
+        },
         Err(err) => Err(brerror::report(&err, err_json, false)),
     }
+}
+
+/// What ends each form of `doctor` that goes through the checks: a tracker's folder that can't be listed. `br` looks there for what a
+/// merge left before anything else (`check_merge_artifacts`).
+#[unconfined]
+#[partial]
+fn unlisted_err(look: &Look) -> Option<BrError> {
+    let err = fs::read_dir(&look.beads_dir).err()?;
+    Some(brerror::io_error(err.to_string().as_bytes()))
 }
 
 /// How a report is said.
@@ -4584,6 +4624,9 @@ fn run_flat(f: DoctorFlags) -> u8 {
         Ok(locks) => locks,
         Err(code) => return code,
     };
+    if let Some(err) = unlisted_err(&look) {
+        return brerror::report(&err, f.err_json || f.robot_triage, false);
+    }
     if f.repair_indexes && !f.robot_triage {
         return crate::repairing::indexes(&f, &look, manner);
     }

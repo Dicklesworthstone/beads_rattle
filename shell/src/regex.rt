@@ -1,0 +1,3023 @@
+//! Regular expressions as `br` 0.7.6 reads the `regex` of a close reason: `Regex::new` and `is_match` of the crate `regex` 1.13.1, with
+//! regex-syntax 0.8.11 and regex-automata 0.4.18.
+//!
+//! It takes the library's steps one by one, since a pattern has to be refused with the library's words, and at the same size:
+//!
+//! - `Reader` reads the pattern to a tree of nodes (`ast/parse.rs`), and says where it can't.
+//! - `Former` makes forms of the tree (`hir/translate.rs`, `hir/mod.rs`): the flags are gone, classes are ranges, neighbours are joined.
+//! - `Machine` makes the states of an automaton of a form (`nfa/thompson/compiler.rs`), and counts their memory as the library does: over
+//!   10 MiB the pattern is refused. The library makes one forwards and one backwards, and either can be the one that is too big.
+//! - `Machine::is_found` walks all states at once over the text. The library has faster ways, all with the same answer.
+//!
+//! One case is left out: a pattern that stands for at most 250 short texts, though its automaton is over the limit. That takes empty
+//! classes repeated in one another (`([a&&b]{10}){10}` six deep, beside a letter); the library searches the texts, and never makes the
+//! automaton.
+
+mod tables;
+
+use tables::{FOLDS, NAMES, SETS, VALUES};
+
+/// The most memory that the library allows an automaton.
+const LIMIT: usize = 10_485_760;
+/// The memory of a state, of a way out of a state with more than one, and of a state's number.
+const STATE: usize = 32;
+const WAY: usize = 8;
+const NUMBER: usize = 4;
+/// How deep groups, classes, repetitions and rows may stand in one another.
+const DEEPEST: usize = 250;
+const LAST: u32 = 0x0010_FFFF;
+
+// ---- Places and errors (`ast/mod.rs`, `error.rs`)
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Place {
+    offset: usize,
+    line: usize,
+    column: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Span {
+    start: Place,
+    end: Place,
+}
+
+/// What is wrong with a pattern, where, and the place before it that it clashes with.
+#[derive(Clone, Drop)]
+struct Fault {
+    words: &'static str,
+    span: Span,
+    other: Option<Span>,
+}
+
+/// A decimal without a digit, which only a repetition says, in words of its own.
+const NO_DECIMAL: &str = "repetition quantifier expects a valid decimal";
+
+#[unconfined]
+#[partial]
+fn fault<T>(start: Place, end: Place, words: &'static str) -> Result<T, Fault> {
+    Err(Fault { words, span: Span { start, end }, other: None })
+}
+
+#[unconfined]
+#[partial]
+fn fault_at<T>(span: Span, words: &'static str) -> Result<T, Fault> {
+    Err(Fault { words, span, other: None })
+}
+
+#[unconfined]
+#[partial]
+fn repeated(one: char, count: usize) -> String {
+    let mut out = String::new();
+    for _ in 0..count {
+        out.push(one);
+    }
+    out
+}
+
+/// The marks below a line, for the places that lie in it.
+#[unconfined]
+#[partial]
+fn marks_of(spans: &[Span], margin: usize) -> String {
+    let mut out = repeated(' ', margin);
+    let mut at = 1usize;
+    for span in spans.iter() {
+        let gap = span.start.column.saturating_sub(at);
+        out.push_str(&repeated(' ', gap));
+        let length = span.end.column.saturating_sub(span.start.column).max(1);
+        out.push_str(&repeated('^', length));
+        at = at.saturating_add(gap).saturating_add(length);
+    }
+    out
+}
+
+/// A fault as the library words it (`Formatter`).
+#[unconfined]
+#[partial]
+fn worded(pattern: &str, wrong: &Fault) -> String {
+    let mut spans = vec![wrong.span];
+    if let Some(other) = wrong.other {
+        spans.push(other);
+    }
+    spans.sort_by(|a, b| (a.start.offset, a.end.offset).cmp(&(b.start.offset, b.end.offset)));
+    let has_lines = pattern.contains('\n');
+    let mut count = pattern.lines().count();
+    if pattern.ends_with('\n') {
+        count = count.saturating_add(1);
+    }
+    let width = if count <= 1 { 0 } else { count.to_string().len() };
+    let margin = if width == 0 { 4 } else { width.saturating_add(2) };
+    let mut out = String::from("regex parse error:\n");
+    let divider = repeated('~', 79);
+    if has_lines {
+        out.push_str(&divider);
+        out.push('\n');
+    }
+    for (i, line) in pattern.lines().enumerate() {
+        let number = i.saturating_add(1);
+        if width > 0 {
+            let said = number.to_string();
+            out.push_str(&repeated(' ', width.saturating_sub(said.len())));
+            out.push_str(&said);
+            out.push_str(": ");
+        } else {
+            out.push_str("    ");
+        }
+        out.push_str(line);
+        out.push('\n');
+        let here: Vec<Span> = spans.iter().filter(|span| span.start.line == number && span.end.line == number).copied().collect();
+        if here.len() != 0 {
+            out.push_str(&marks_of(&here, margin));
+            out.push('\n');
+        }
+    }
+    if has_lines {
+        out.push_str(&divider);
+        out.push('\n');
+        for span in spans.iter().filter(|span| span.start.line != span.end.line) {
+            out.push_str(&format!(
+                "on line {} (column {}) through line {} (column {})\n",
+                span.start.line,
+                span.start.column,
+                span.end.line,
+                span.end.column.saturating_sub(1)
+            ));
+        }
+    }
+    out.push_str("error: ");
+    out.push_str(wrong.words);
+    out
+}
+
+// ---- The tree (`ast/mod.rs`)
+
+/// Each flag as it is set, unset or not named.
+#[derive(Clone, Copy)]
+struct Flags {
+    ignores_case: Option<bool>,
+    has_lines: Option<bool>,
+    dot_is_all: Option<bool>,
+    is_swapped: Option<bool>,
+    is_unicode: Option<bool>,
+    is_crlf: Option<bool>,
+    ignores_space: Option<bool>,
+}
+
+const NO_FLAGS: Flags = Flags {
+    ignores_case: None,
+    has_lines: None,
+    dot_is_all: None,
+    is_swapped: None,
+    is_unicode: None,
+    is_crlf: None,
+    ignores_space: None,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Anchor {
+    LineStart,
+    LineEnd,
+    TextStart,
+    TextEnd,
+    Edge,
+    NoEdge,
+    WordStart,
+    WordEnd,
+    HalfStart,
+    HalfEnd,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Named {
+    Digit,
+    Space,
+    Word,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Both,
+    Less,
+    Either,
+}
+
+#[derive(Clone, Drop)]
+enum Kind {
+    Empty,
+    Flags(Flags),
+    /// With whether it was written as `\xNN`, and so may be a byte.
+    Literal(char, bool),
+    Dot,
+    Anchor(Anchor),
+    /// `\d`, and whether it is negated.
+    Named(Named, bool),
+    /// `\p{NAME}` or `\p{NAME=VALUE}`, and whether it is negated.
+    Property(String, Option<String>, bool),
+    /// `[:NAME:]`, and whether it is negated.
+    Ascii(&'static [(u32, u32)], bool),
+    /// Between two literals.
+    Range(usize, usize),
+    /// `[…]`, whether it is negated, and what it holds.
+    Class(bool, usize),
+    Union(Vec<usize>),
+    Action(Action, usize, usize),
+    /// The least and the most times, whether it is greedy, and what is repeated.
+    Repeat(u32, Option<u32>, bool, usize),
+    /// Its flags, whether it is captured, and what it holds.
+    Group(Flags, bool, usize),
+    Row(Vec<usize>),
+    Choice(Vec<usize>),
+}
+
+#[derive(Clone, Drop)]
+struct Node {
+    span: Span,
+    kind: Kind,
+}
+
+/// Nodes side by side, not yet one node.
+#[derive(Clone, Drop)]
+struct Side {
+    span: Span,
+    nodes: Vec<usize>,
+}
+
+/// A group or a choice that is being read.
+#[derive(Clone, Drop)]
+enum Open {
+    /// What stands before the group, its opening, its flags, whether it is captured, and whether space was ignored before it.
+    Group(Side, Span, Flags, bool, bool),
+    Choice(Side),
+}
+
+/// A class that is being read.
+#[derive(Clone, Drop)]
+enum Level {
+    /// What stands before the class in the one around it, its opening, and whether it is negated.
+    Class(Side, Span, bool),
+    Action(Action, usize),
+}
+
+/// What an escape or a single character stands for.
+#[derive(Clone, Drop)]
+struct Single {
+    span: Span,
+    kind: Kind,
+}
+
+/// What a `(` begins.
+#[derive(Clone, Drop)]
+enum Begun {
+    /// `(?i)`
+    Flags(Span, Flags),
+    Group(Span, Flags, bool),
+}
+
+// ---- Reading a pattern (`ast/parse.rs`)
+
+#[derive(Drop)]
+struct Reader<'a> {
+    text: &'a str,
+    at: Place,
+    ignores_space: bool,
+    names: Vec<(String, Span)>,
+    open: Vec<Open>,
+    levels: Vec<Level>,
+    nodes: Vec<Node>,
+}
+
+#[unconfined]
+#[partial]
+fn is_meta(one: char) -> bool {
+    matches!(
+        one,
+        '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' | '#' | '&' | '-' | '~'
+    )
+}
+
+/// Whether a character may be escaped though it means nothing special.
+#[unconfined]
+#[partial]
+fn is_escapable(one: char) -> bool {
+    is_meta(one) || (one.is_ascii() && !one.is_ascii_alphanumeric() && one != '<' && one != '>')
+}
+
+/// The place behind the character ONE that stands at AT.
+#[unconfined]
+#[partial]
+fn behind(at: Place, one: char) -> Place {
+    let offset = at.offset.saturating_add(one.len_utf8());
+    if one == '\n' {
+        Place { offset, line: at.line.saturating_add(1), column: 1 }
+    } else {
+        Place { offset, line: at.line, column: at.column.saturating_add(1) }
+    }
+}
+
+const ALNUM: &[(u32, u32)] = &[(0x30, 0x39), (0x41, 0x5A), (0x61, 0x7A)];
+const ALPHA: &[(u32, u32)] = &[(0x41, 0x5A), (0x61, 0x7A)];
+const ASCII: &[(u32, u32)] = &[(0, 0x7F)];
+const BLANK: &[(u32, u32)] = &[(9, 9), (0x20, 0x20)];
+const CNTRL: &[(u32, u32)] = &[(0, 0x1F), (0x7F, 0x7F)];
+const DIGIT: &[(u32, u32)] = &[(0x30, 0x39)];
+const GRAPH: &[(u32, u32)] = &[(0x21, 0x7E)];
+const LOWER: &[(u32, u32)] = &[(0x61, 0x7A)];
+const PRINT: &[(u32, u32)] = &[(0x20, 0x7E)];
+const PUNCT: &[(u32, u32)] = &[(0x21, 0x2F), (0x3A, 0x40), (0x5B, 0x60), (0x7B, 0x7E)];
+const SPACE: &[(u32, u32)] = &[(9, 0xD), (0x20, 0x20)];
+const UPPER: &[(u32, u32)] = &[(0x41, 0x5A)];
+const WORD: &[(u32, u32)] = &[(0x30, 0x39), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A)];
+const XDIGIT: &[(u32, u32)] = &[(0x30, 0x39), (0x41, 0x46), (0x61, 0x66)];
+
+#[unconfined]
+#[partial]
+fn ascii_class(name: &str) -> Option<&'static [(u32, u32)]> {
+    match name {
+        "alnum" => Some(ALNUM),
+        "alpha" => Some(ALPHA),
+        "ascii" => Some(ASCII),
+        "blank" => Some(BLANK),
+        "cntrl" => Some(CNTRL),
+        "digit" => Some(DIGIT),
+        "graph" => Some(GRAPH),
+        "lower" => Some(LOWER),
+        "print" => Some(PRINT),
+        "punct" => Some(PUNCT),
+        "space" => Some(SPACE),
+        "upper" => Some(UPPER),
+        "word" => Some(WORD),
+        "xdigit" => Some(XDIGIT),
+        _ => None,
+    }
+}
+
+const NO_ESCAPE_END: &str = "incomplete escape sequence, reached end of pattern prematurely";
+const NO_CLASS_END: &str = "unclosed character class";
+const NO_COUNT_END: &str = "unclosed counted repetition";
+const NO_GROUP_END: &str = "unclosed group";
+const NOTHING_REPEATED: &str = "repetition operator missing expression";
+const NO_SCALAR: &str = "hexadecimal literal is not a Unicode scalar value";
+const NO_DIGIT: &str = "invalid hexadecimal digit";
+const NO_BACK_REFERENCE: &str = "backreferences are not supported";
+const TOO_DEEP: &str = "exceed the maximum number of nested parentheses/brackets (250)";
+
+impl<'a> Reader<'a> {
+    #[unconfined]
+    #[partial]
+    fn new(text: &'a str) -> Reader<'a> {
+        Reader {
+            text,
+            at: Place { offset: 0, line: 1, column: 1 },
+            ignores_space: false,
+            names: Vec::new(),
+            open: Vec::new(),
+            levels: Vec::new(),
+            nodes: Vec::new(),
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn now(&self) -> Option<char> {
+        self.text.get(self.at.offset..)?.chars().next()
+    }
+
+    #[unconfined]
+    #[partial]
+    fn is_at(&self, one: char) -> bool {
+        self.now() == Some(one)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn is_end(&self) -> bool {
+        self.now().is_none()
+    }
+
+    /// The place of no character, here.
+    #[unconfined]
+    #[partial]
+    fn here(&self) -> Span {
+        Span { start: self.at, end: self.at }
+    }
+
+    /// The place of the character that stands here.
+    #[unconfined]
+    #[partial]
+    fn this(&self) -> Span {
+        let end = match self.now() {
+            Some(one) => behind(self.at, one),
+            None => self.at,
+        };
+        Span { start: self.at, end }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn add(&mut self, span: Span, kind: Kind) -> usize {
+        self.nodes.push(Node { span, kind });
+        self.nodes.len().saturating_sub(1)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn span_of(&self, node: usize) -> Span {
+        match self.nodes.get(node) {
+            Some(one) => one.span,
+            None => self.here(),
+        }
+    }
+
+    /// Goes behind this character. False at the end of the pattern (`bump`).
+    #[unconfined]
+    #[partial]
+    fn step(&mut self) -> bool {
+        let Some(one) = self.now() else {
+            return false;
+        };
+        self.at = behind(self.at, one);
+        !self.is_end()
+    }
+
+    /// `bump_if`
+    #[unconfined]
+    #[partial]
+    fn step_over(&mut self, prefix: &str) -> bool {
+        let is_there = self.text.get(self.at.offset..).is_some_and(|rest| rest.starts_with(prefix));
+        if is_there {
+            for _ in prefix.chars() {
+                let _ = self.step();
+            }
+        }
+        is_there
+    }
+
+    /// Goes over white space and comments, where the flag `x` says so (`bump_space`).
+    #[unconfined]
+    #[partial]
+    fn skip_space(&mut self) {
+        if !self.ignores_space {
+            return;
+        }
+        while let Some(one) = self.now() {
+            if one.is_whitespace() {
+                let _ = self.step();
+            } else if one == '#' {
+                while let Some(more) = self.now() {
+                    let _ = self.step();
+                    if more == '\n' {
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// `bump_and_bump_space`
+    #[unconfined]
+    #[partial]
+    fn step_on(&mut self) -> bool {
+        if !self.step() {
+            return false;
+        }
+        self.skip_space();
+        !self.is_end()
+    }
+
+    /// The character behind this one (`peek`).
+    #[unconfined]
+    #[partial]
+    fn next(&self) -> Option<char> {
+        let mut rest = self.text.get(self.at.offset..)?.chars();
+        let _ = rest.next()?;
+        rest.next()
+    }
+
+    /// The character behind this one and behind white space, where that is ignored (`peek_space`). In a comment the library stops at the
+    /// first character that is no white space.
+    #[unconfined]
+    #[partial]
+    fn next_on(&self) -> Option<char> {
+        if !self.ignores_space {
+            return self.next();
+        }
+        let mut rest = self.text.get(self.at.offset..)?.chars();
+        let _ = rest.next()?;
+        let first = rest.clone().next();
+        let mut is_comment = false;
+        for one in rest {
+            if one.is_whitespace() {
+                continue;
+            }
+            if !is_comment && one == '#' {
+                is_comment = true;
+                continue;
+            }
+            return Some(one);
+        }
+        first
+    }
+
+    /// The whole pattern as one node.
+    #[unconfined]
+    #[partial]
+    fn read(&mut self) -> Result<usize, Fault> {
+        let mut row = Side { span: self.here(), nodes: Vec::new() };
+        loop {
+            self.skip_space();
+            let Some(one) = self.now() else {
+                break;
+            };
+            match one {
+                '(' => row = self.open_group(row)?,
+                ')' => row = self.close_group(row)?,
+                '|' => {
+                    row.span.end = self.at;
+                    self.add_choice(row);
+                    let _ = self.step();
+                    row = Side { span: self.here(), nodes: Vec::new() };
+                }
+                '[' => {
+                    let class = self.read_class()?;
+                    row.nodes.push(class);
+                }
+                '?' => self.repeat(&mut row, 0, Some(1))?,
+                '*' => self.repeat(&mut row, 0, None)?,
+                '+' => self.repeat(&mut row, 1, None)?,
+                '{' => self.repeat_counted(&mut row)?,
+                _ => {
+                    let single = self.read_single()?;
+                    let node = self.add(single.span, single.kind);
+                    row.nodes.push(node);
+                }
+            }
+        }
+        let all = self.close_all(row)?;
+        self.check_depth(all, 0)?;
+        Ok(all)
+    }
+
+    /// A row as one node (`Concat::into_ast`).
+    #[unconfined]
+    #[partial]
+    fn row_node(&mut self, row: Side) -> usize {
+        match (row.nodes.first(), row.nodes.len()) {
+            (Some(&only), 1) => only,
+            (None, _) => self.add(row.span, Kind::Empty),
+            _ => self.add(row.span, Kind::Row(row.nodes.clone())),
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn choice_node(&mut self, choice: Side) -> usize {
+        match (choice.nodes.first(), choice.nodes.len()) {
+            (Some(&only), 1) => only,
+            (None, _) => self.add(choice.span, Kind::Empty),
+            _ => self.add(choice.span, Kind::Choice(choice.nodes.clone())),
+        }
+    }
+
+    /// `push_or_add_alternation`
+    #[unconfined]
+    #[partial]
+    fn add_choice(&mut self, row: Side) {
+        let start = row.span.start;
+        let node = self.row_node(row);
+        if let Some(Open::Choice(choice)) = self.open.last_mut() {
+            choice.nodes.push(node);
+            return;
+        }
+        self.open.push(Open::Choice(Side { span: Span { start, end: self.at }, nodes: vec![node] }));
+    }
+
+    /// `push_group`
+    #[unconfined]
+    #[partial]
+    fn open_group(&mut self, mut row: Side) -> Result<Side, Fault> {
+        match self.read_group()? {
+            Begun::Flags(span, flags) => {
+                if let Some(ignores) = flags.ignores_space {
+                    self.ignores_space = ignores;
+                }
+                let node = self.add(span, Kind::Flags(flags));
+                row.nodes.push(node);
+                Ok(row)
+            }
+            Begun::Group(span, flags, is_captured) => {
+                let before = self.ignores_space;
+                self.open.push(Open::Group(row, span, flags, is_captured, before));
+                self.ignores_space = flags.ignores_space.unwrap_or(before);
+                Ok(Side { span: self.here(), nodes: Vec::new() })
+            }
+        }
+    }
+
+    /// `pop_group`
+    #[unconfined]
+    #[partial]
+    fn close_group(&mut self, mut row: Side) -> Result<Side, Fault> {
+        const UNOPENED: &str = "unopened group";
+        let mut choice = None;
+        let mut last = self.open.pop();
+        if let Some(Open::Choice(found)) = last {
+            choice = Some(found);
+            last = self.open.pop();
+        }
+        let Some(Open::Group(mut before, mut span, flags, is_captured, ignores)) = last else {
+            return fault_at(self.this(), UNOPENED);
+        };
+        self.ignores_space = ignores;
+        row.span.end = self.at;
+        let _ = self.step();
+        span.end = self.at;
+        let end = row.span.end;
+        let inner = self.row_node(row);
+        let inner = match choice {
+            Some(mut choice) => {
+                choice.span.end = end;
+                choice.nodes.push(inner);
+                self.choice_node(choice)
+            }
+            None => inner,
+        };
+        let node = self.add(span, Kind::Group(flags, is_captured, inner));
+        before.nodes.push(node);
+        Ok(before)
+    }
+
+    /// `pop_group_end`
+    #[unconfined]
+    #[partial]
+    fn close_all(&mut self, mut row: Side) -> Result<usize, Fault> {
+        row.span.end = self.at;
+        let node = match self.open.pop() {
+            None => self.row_node(row),
+            Some(Open::Choice(mut choice)) => {
+                choice.span.end = self.at;
+                let last = self.row_node(row);
+                choice.nodes.push(last);
+                self.add(choice.span, Kind::Choice(choice.nodes.clone()))
+            }
+            Some(Open::Group(_, span, _, _, _)) => return fault_at(span, NO_GROUP_END),
+        };
+        match self.open.pop() {
+            Some(Open::Group(_, span, _, _, _)) => fault_at(span, NO_GROUP_END),
+            _ => Ok(node),
+        }
+    }
+
+    /// Takes the last node of a row, to be repeated.
+    #[unconfined]
+    #[partial]
+    fn repeated_node(&mut self, row: &mut Side) -> Result<usize, Fault> {
+        let Some(node) = row.nodes.pop() else {
+            return fault_at(self.here(), NOTHING_REPEATED);
+        };
+        match self.nodes.get(node) {
+            Some(Node { kind: Kind::Empty | Kind::Flags(_), .. }) | None => fault_at(self.here(), NOTHING_REPEATED),
+            Some(_) => Ok(node),
+        }
+    }
+
+    /// `parse_uncounted_repetition`
+    #[unconfined]
+    #[partial]
+    fn repeat(&mut self, row: &mut Side, least: u32, most: Option<u32>) -> Result<(), Fault> {
+        let node = self.repeated_node(row)?;
+        let mut is_greedy = true;
+        if self.step() && self.is_at('?') {
+            is_greedy = false;
+            let _ = self.step();
+        }
+        let span = Span { start: self.span_of(node).start, end: self.at };
+        let made = self.add(span, Kind::Repeat(least, most, is_greedy, node));
+        row.nodes.push(made);
+        Ok(())
+    }
+
+    /// `parse_counted_repetition`
+    #[unconfined]
+    #[partial]
+    fn repeat_counted(&mut self, row: &mut Side) -> Result<(), Fault> {
+        let start = self.at;
+        let node = self.repeated_node(row)?;
+        if !self.step_on() {
+            return fault(start, self.at, NO_COUNT_END);
+        }
+        let first = self.read_decimal();
+        if self.is_end() {
+            return fault(start, self.at, NO_COUNT_END);
+        }
+        let (least, most) = if self.is_at(',') {
+            if !self.step_on() {
+                return fault(start, self.at, NO_COUNT_END);
+            }
+            let least = first?;
+            if self.is_at('}') { (least, None) } else { (least, Some(self.read_decimal()?)) }
+        } else {
+            let count = first?;
+            (count, Some(count))
+        };
+        if !self.is_at('}') {
+            return fault(start, self.at, NO_COUNT_END);
+        }
+        let mut is_greedy = true;
+        if self.step_on() && self.is_at('?') {
+            is_greedy = false;
+            let _ = self.step();
+        }
+        if most.is_some_and(|most| least > most) {
+            return fault(start, self.at, "invalid repetition count range, the start must be <= the end");
+        }
+        let span = Span { start: self.span_of(node).start, end: self.at };
+        let made = self.add(span, Kind::Repeat(least, most, is_greedy, node));
+        row.nodes.push(made);
+        Ok(())
+    }
+
+    #[unconfined]
+    #[partial]
+    fn read_decimal(&mut self) -> Result<u32, Fault> {
+        while self.now().is_some_and(char::is_whitespace) {
+            let _ = self.step();
+        }
+        let start = self.at;
+        let mut digits = String::new();
+        while let Some(one) = self.now() {
+            if !one.is_ascii_digit() {
+                break;
+            }
+            digits.push(one);
+            let _ = self.step_on();
+        }
+        let end = self.at;
+        while self.now().is_some_and(char::is_whitespace) {
+            let _ = self.step_on();
+        }
+        if digits.is_empty() {
+            return fault(start, end, NO_DECIMAL);
+        }
+        match digits.parse::<u32>() {
+            Ok(number) => Ok(number),
+            Err(_) => fault(start, end, "decimal literal invalid"),
+        }
+    }
+
+    /// What the `(` here begins (`parse_group`).
+    #[unconfined]
+    #[partial]
+    fn read_group(&mut self) -> Result<Begun, Fault> {
+        let open = self.this();
+        let _ = self.step();
+        self.skip_space();
+        if self.step_over("?=") || self.step_over("?!") || self.step_over("?<=") || self.step_over("?<!") {
+            return fault(open.start, self.at, "look-around, including look-ahead and look-behind, is not supported");
+        }
+        let inner = self.here();
+        if self.step_over("?P<") || self.step_over("?<") {
+            self.read_name()?;
+            return Ok(Begun::Group(open, NO_FLAGS, true));
+        }
+        if !self.step_over("?") {
+            return Ok(Begun::Group(open, NO_FLAGS, true));
+        }
+        if self.is_end() {
+            return fault_at(open, NO_GROUP_END);
+        }
+        let (flags, count) = self.read_flags()?;
+        let is_whole = self.is_at(')');
+        let _ = self.step();
+        if !is_whole {
+            return Ok(Begun::Group(open, flags, false));
+        }
+        if count == 0 {
+            return fault_at(inner, NOTHING_REPEATED);
+        }
+        Ok(Begun::Flags(Span { start: open.start, end: self.at }, flags))
+    }
+
+    /// The name of a group, up to its `>` (`parse_capture_name`).
+    #[unconfined]
+    #[partial]
+    fn read_name(&mut self) -> Result<(), Fault> {
+        const UNCLOSED: &str = "unclosed capture group name";
+        let start = self.at;
+        while let Some(one) = self.now() {
+            if one == '>' {
+                break;
+            }
+            let is_first = self.at == start;
+            let is_fit = one == '_'
+                || if is_first { one.is_alphabetic() } else { matches!(one, '.' | '[' | ']') || one.is_alphanumeric() };
+            if !is_fit {
+                return fault_at(self.this(), "invalid capture group character");
+            }
+            let _ = self.step();
+        }
+        let end = self.at;
+        if self.is_end() {
+            return fault_at(self.here(), UNCLOSED);
+        }
+        let _ = self.step();
+        let name = self.text.get(start.offset..end.offset).unwrap_or("").to_string();
+        if name.is_empty() {
+            return fault(start, start, "empty capture group name");
+        }
+        let span = Span { start, end };
+        if let Some((_, before)) = self.names.iter().find(|(one, _)| *one == name) {
+            return Err(Fault { words: "duplicate capture group name", span, other: Some(*before) });
+        }
+        self.names.push((name, span));
+        Ok(())
+    }
+
+    /// Flags, up to a `:` or a `)`, and how many signs they are (`parse_flags`).
+    #[unconfined]
+    #[partial]
+    fn read_flags(&mut self) -> Result<(Flags, usize), Fault> {
+        let mut flags = NO_FLAGS;
+        let mut seen: Vec<(char, Span)> = Vec::new();
+        let mut is_on = true;
+        let mut dangling = None;
+        while let Some(one) = self.now() {
+            if one == ':' || one == ')' {
+                break;
+            }
+            let span = self.this();
+            let before = seen.iter().find(|(other, _)| *other == one).map(|(_, before)| *before);
+            if one == '-' {
+                dangling = Some(span);
+                if before.is_some() {
+                    return Err(Fault { words: "flag negation operator repeated", span, other: before });
+                }
+                is_on = false;
+            } else {
+                dangling = None;
+                let flag = match one {
+                    'i' => &mut flags.ignores_case,
+                    'm' => &mut flags.has_lines,
+                    's' => &mut flags.dot_is_all,
+                    'U' => &mut flags.is_swapped,
+                    'u' => &mut flags.is_unicode,
+                    'R' => &mut flags.is_crlf,
+                    'x' => &mut flags.ignores_space,
+                    _ => return fault_at(span, "unrecognized flag"),
+                };
+                if before.is_some() {
+                    return Err(Fault { words: "duplicate flag", span, other: before });
+                }
+                *flag = Some(is_on);
+            }
+            seen.push((one, span));
+            if !self.step() {
+                return fault_at(self.here(), "expected flag but got end of regex");
+            }
+        }
+        match dangling {
+            Some(span) => fault_at(span, "dangling flag negation operator"),
+            None => Ok((flags, seen.len())),
+        }
+    }
+
+    /// `parse_primitive`
+    #[unconfined]
+    #[partial]
+    fn read_single(&mut self) -> Result<Single, Fault> {
+        let kind = match self.now() {
+            Some('\\') => return self.read_escape(),
+            Some('.') => Kind::Dot,
+            Some('^') => Kind::Anchor(Anchor::LineStart),
+            Some('$') => Kind::Anchor(Anchor::LineEnd),
+            Some(one) => Kind::Literal(one, false),
+            None => Kind::Empty,
+        };
+        let span = self.this();
+        let _ = self.step();
+        Ok(Single { span, kind })
+    }
+
+    /// `parse_escape`
+    #[unconfined]
+    #[partial]
+    fn read_escape(&mut self) -> Result<Single, Fault> {
+        let start = self.at;
+        let _ = self.step();
+        let Some(one) = self.now() else {
+            return fault(start, self.at, NO_ESCAPE_END);
+        };
+        let mut kind = match one {
+            '0'..='9' => return fault(start, self.this().end, NO_BACK_REFERENCE),
+            'x' | 'u' | 'U' => self.read_hex(one)?,
+            'p' | 'P' => self.read_property(one == 'P')?,
+            _ => {
+                let _ = self.step();
+                match one {
+                    'd' | 'D' => Kind::Named(Named::Digit, one == 'D'),
+                    's' | 'S' => Kind::Named(Named::Space, one == 'S'),
+                    'w' | 'W' => Kind::Named(Named::Word, one == 'W'),
+                    'a' => Kind::Literal('\u{7}', false),
+                    'f' => Kind::Literal('\u{C}', false),
+                    't' => Kind::Literal('\t', false),
+                    'n' => Kind::Literal('\n', false),
+                    'r' => Kind::Literal('\r', false),
+                    'v' => Kind::Literal('\u{B}', false),
+                    'A' => Kind::Anchor(Anchor::TextStart),
+                    'z' => Kind::Anchor(Anchor::TextEnd),
+                    'b' => Kind::Anchor(Anchor::Edge),
+                    'B' => Kind::Anchor(Anchor::NoEdge),
+                    '<' => Kind::Anchor(Anchor::WordStart),
+                    '>' => Kind::Anchor(Anchor::WordEnd),
+                    _ if is_escapable(one) => Kind::Literal(one, false),
+                    _ => return fault(start, self.at, "unrecognized escape sequence"),
+                }
+            }
+        };
+        if one == 'b' && self.is_at('{') {
+            if let Some(anchor) = self.read_edge(start)? {
+                kind = Kind::Anchor(anchor);
+            }
+        }
+        Ok(Single { span: Span { start, end: self.at }, kind })
+    }
+
+    /// `\b{start}` and its like, from the `{` on; nothing where it is a repetition (`maybe_parse_special_word_boundary`).
+    #[unconfined]
+    #[partial]
+    fn read_edge(&mut self, edge: Place) -> Result<Option<Anchor>, Fault> {
+        const NO_END: &str = "found either the beginning of a special word boundary or a bounded repetition on a \\b with an opening \
+                              brace, but no closing brace";
+        const UNCLOSED: &str = "special word boundary assertion is either unclosed or contains an invalid character";
+        const UNKNOWN: &str = "unrecognized special word boundary assertion, valid choices are: start, end, start-half or end-half";
+        let start = self.at;
+        if !self.step_on() {
+            return fault(edge, self.at, NO_END);
+        }
+        let inner = self.at;
+        let mut name = String::new();
+        while let Some(one) = self.now() {
+            if !one.is_ascii_alphabetic() && one != '-' {
+                break;
+            }
+            name.push(one);
+            let _ = self.step_on();
+        }
+        if name.is_empty() {
+            self.at = start;
+            return Ok(None);
+        }
+        if !self.is_at('}') {
+            return fault(start, self.at, UNCLOSED);
+        }
+        let end = self.at;
+        let _ = self.step();
+        match name.as_str() {
+            "start" => Ok(Some(Anchor::WordStart)),
+            "end" => Ok(Some(Anchor::WordEnd)),
+            "start-half" => Ok(Some(Anchor::HalfStart)),
+            "end-half" => Ok(Some(Anchor::HalfEnd)),
+            _ => fault(inner, end, UNKNOWN),
+        }
+    }
+
+    /// `\xNN`, `\uNNNN`, `\UNNNNNNNN` or `\x{N..}`, from its letter on (`parse_hex`).
+    #[unconfined]
+    #[partial]
+    fn read_hex(&mut self, letter: char) -> Result<Kind, Fault> {
+        let length = match letter {
+            'x' => 2usize,
+            'u' => 4,
+            _ => 8,
+        };
+        if !self.step_on() {
+            return fault_at(self.here(), NO_ESCAPE_END);
+        }
+        let mut digits = String::new();
+        if !self.is_at('{') {
+            let start = self.at;
+            for i in 0..length {
+                if i > 0 && !self.step_on() {
+                    return fault_at(self.here(), NO_ESCAPE_END);
+                }
+                match self.now() {
+                    Some(one) if one.is_ascii_hexdigit() => digits.push(one),
+                    _ => return fault_at(self.this(), NO_DIGIT),
+                }
+            }
+            let _ = self.step_on();
+            return match u32::from_str_radix(&digits, 16).ok().and_then(char::from_u32) {
+                Some(one) => Ok(Kind::Literal(one, letter == 'x')),
+                None => fault(start, self.at, NO_SCALAR),
+            };
+        }
+        let brace = self.at;
+        let start = self.this().end;
+        while self.step_on() && !self.is_at('}') {
+            match self.now() {
+                Some(one) if one.is_ascii_hexdigit() => digits.push(one),
+                _ => return fault_at(self.this(), NO_DIGIT),
+            }
+        }
+        if self.is_end() {
+            return fault(brace, self.at, NO_ESCAPE_END);
+        }
+        let end = self.at;
+        let _ = self.step_on();
+        if digits.is_empty() {
+            return fault(brace, self.at, "hexadecimal literal empty");
+        }
+        match u32::from_str_radix(&digits, 16).ok().and_then(char::from_u32) {
+            Some(one) => Ok(Kind::Literal(one, false)),
+            None => fault(start, end, NO_SCALAR),
+        }
+    }
+
+    /// `\pL` or `\p{…}`, from the `p` on (`parse_unicode_class`).
+    #[unconfined]
+    #[partial]
+    fn read_property(&mut self, is_negated: bool) -> Result<Kind, Fault> {
+        if !self.step_on() {
+            return fault_at(self.here(), NO_ESCAPE_END);
+        }
+        if !self.is_at('{') {
+            if self.is_at('\\') {
+                return fault_at(self.this(), "invalid Unicode character class");
+            }
+            let mut name = String::new();
+            if let Some(one) = self.now() {
+                name.push(one);
+            }
+            let _ = self.step_on();
+            return Ok(Kind::Property(name, None, is_negated));
+        }
+        let mut said = String::new();
+        while self.step_on() && !self.is_at('}') {
+            if let Some(one) = self.now() {
+                said.push(one);
+            }
+        }
+        if self.is_end() {
+            return fault_at(self.here(), NO_ESCAPE_END);
+        }
+        let _ = self.step();
+        if let Some((name, value)) = said.split_once("!=") {
+            return Ok(Kind::Property(name.to_string(), Some(value.to_string()), !is_negated));
+        }
+        if let Some((name, value)) = said.split_once(':').or_else(|| said.split_once('=')) {
+            return Ok(Kind::Property(name.to_string(), Some(value.to_string()), is_negated));
+        }
+        Ok(Kind::Property(said, None, is_negated))
+    }
+
+    /// `ClassSetUnion::push`
+    #[unconfined]
+    #[partial]
+    fn put(&self, side: &mut Side, node: usize) {
+        let span = self.span_of(node);
+        if side.nodes.is_empty() {
+            side.span.start = span.start;
+        }
+        side.span.end = span.end;
+        side.nodes.push(node);
+    }
+
+    /// `ClassSetUnion::into_item`
+    #[unconfined]
+    #[partial]
+    fn union_node(&mut self, side: Side) -> usize {
+        match (side.nodes.first(), side.nodes.len()) {
+            (Some(&only), 1) => only,
+            (None, _) => self.add(side.span, Kind::Empty),
+            _ => self.add(side.span, Kind::Union(side.nodes.clone())),
+        }
+    }
+
+    /// The error of a class without an end: at the opening of the innermost one.
+    #[unconfined]
+    #[partial]
+    fn unclosed<T>(&self) -> Result<T, Fault> {
+        for level in self.levels.iter().rev() {
+            if let Level::Class(_, span, _) = level {
+                return fault_at(*span, NO_CLASS_END);
+            }
+        }
+        fault_at(self.here(), NO_CLASS_END)
+    }
+
+    /// `parse_set_class`
+    #[unconfined]
+    #[partial]
+    fn read_class(&mut self) -> Result<usize, Fault> {
+        let mut side = Side { span: self.here(), nodes: Vec::new() };
+        loop {
+            self.skip_space();
+            let Some(one) = self.now() else {
+                return self.unclosed();
+            };
+            let action = match one {
+                '&' if self.next() == Some('&') => Some(Action::Both),
+                '-' if self.next() == Some('-') => Some(Action::Less),
+                '~' if self.next() == Some('~') => Some(Action::Either),
+                _ => None,
+            };
+            if let Some(action) = action {
+                let _ = self.step();
+                let _ = self.step();
+                let right = self.union_node(side);
+                let left = self.close_action(right);
+                self.levels.push(Level::Action(action, left));
+                side = Side { span: self.here(), nodes: Vec::new() };
+            } else if one == '[' {
+                if !self.levels.is_empty() {
+                    if let Some(node) = self.read_ascii_class() {
+                        self.put(&mut side, node);
+                        continue;
+                    }
+                }
+                side = self.open_class(side)?;
+            } else if one == ']' {
+                let inner = self.union_node(side);
+                let inner = self.close_action(inner);
+                let Some(Level::Class(before, mut span, is_negated)) = self.levels.pop() else {
+                    return fault_at(self.here(), NO_CLASS_END);
+                };
+                let _ = self.step();
+                span.end = self.at;
+                let node = self.add(span, Kind::Class(is_negated, inner));
+                if self.levels.is_empty() {
+                    return Ok(node);
+                }
+                side = before;
+                self.put(&mut side, node);
+            } else {
+                let node = self.read_range()?;
+                self.put(&mut side, node);
+            }
+        }
+    }
+
+    /// `pop_class_op`
+    #[unconfined]
+    #[partial]
+    fn close_action(&mut self, right: usize) -> usize {
+        let Some(&Level::Action(action, left)) = self.levels.last() else {
+            return right;
+        };
+        let _ = self.levels.pop();
+        let span = Span { start: self.span_of(left).start, end: self.span_of(right).end };
+        self.add(span, Kind::Action(action, left, right))
+    }
+
+    /// The opening of a class with the `-` and the `]` that mean themselves there (`parse_set_class_open`).
+    #[unconfined]
+    #[partial]
+    fn open_class(&mut self, before: Side) -> Result<Side, Fault> {
+        let start = self.at;
+        if !self.step_on() {
+            return fault(start, self.at, NO_CLASS_END);
+        }
+        let is_negated = self.is_at('^');
+        if is_negated && !self.step_on() {
+            return fault(start, self.at, NO_CLASS_END);
+        }
+        let mut side = Side { span: self.here(), nodes: Vec::new() };
+        while self.is_at('-') {
+            let node = self.add(self.this(), Kind::Literal('-', false));
+            self.put(&mut side, node);
+            if !self.step_on() {
+                return fault(start, start, NO_CLASS_END);
+            }
+        }
+        if side.nodes.is_empty() && self.is_at(']') {
+            let node = self.add(self.this(), Kind::Literal(']', false));
+            self.put(&mut side, node);
+            if !self.step_on() {
+                return fault(start, self.at, NO_CLASS_END);
+            }
+        }
+        self.levels.push(Level::Class(before, Span { start, end: self.at }, is_negated));
+        Ok(side)
+    }
+
+    /// `[:NAME:]`, or nothing, and then nothing is read (`maybe_parse_ascii_class`).
+    #[unconfined]
+    #[partial]
+    fn read_ascii_class(&mut self) -> Option<usize> {
+        let start = self.at;
+        let rest = self.text.get(start.offset..)?.strip_prefix("[:")?;
+        let (is_negated, rest) = match rest.strip_prefix('^') {
+            Some(rest) => (true, rest),
+            None => (false, rest),
+        };
+        let (name, more) = rest.split_once(':')?;
+        if !more.starts_with(']') {
+            return None;
+        }
+        let ranges = ascii_class(name)?;
+        let _ = self.step_over("[:");
+        if is_negated {
+            let _ = self.step();
+        }
+        let _ = self.step_over(name);
+        let _ = self.step_over(":]");
+        Some(self.add(Span { start, end: self.at }, Kind::Ascii(ranges, is_negated)))
+    }
+
+    /// `parse_set_class_item`
+    #[unconfined]
+    #[partial]
+    fn read_item(&mut self) -> Result<Single, Fault> {
+        let Some(one) = self.now() else {
+            return self.unclosed();
+        };
+        if one == '\\' {
+            return self.read_escape();
+        }
+        let span = self.this();
+        let _ = self.step();
+        Ok(Single { span, kind: Kind::Literal(one, false) })
+    }
+
+    /// `parse_set_class_range`
+    #[unconfined]
+    #[partial]
+    fn read_range(&mut self) -> Result<usize, Fault> {
+        const NO_LITERAL: &str = "invalid range boundary, must be a literal";
+        let first = self.read_item()?;
+        self.skip_space();
+        if self.is_end() {
+            return self.unclosed();
+        }
+        if !self.is_at('-') || matches!(self.next_on(), Some(']' | '-')) {
+            return match &first.kind {
+                Kind::Literal(_, _) | Kind::Named(_, _) | Kind::Property(_, _, _) => Ok(self.add(first.span, first.kind.clone())),
+                _ => fault_at(first.span, "invalid escape sequence found in character class"),
+            };
+        }
+        if !self.step_on() {
+            return self.unclosed();
+        }
+        let last = self.read_item()?;
+        let Kind::Literal(low, _) = &first.kind else {
+            return fault_at(first.span, NO_LITERAL);
+        };
+        let Kind::Literal(high, _) = &last.kind else {
+            return fault_at(last.span, NO_LITERAL);
+        };
+        let span = Span { start: first.span.start, end: last.span.end };
+        if low > high {
+            return fault_at(span, "invalid character class range, the start must be <= the end");
+        }
+        let low = self.add(first.span, first.kind.clone());
+        let high = self.add(last.span, last.kind.clone());
+        Ok(self.add(span, Kind::Range(low, high)))
+    }
+
+    /// `NestLimiter`
+    #[unconfined]
+    #[partial]
+    fn check_depth(&self, node: usize, depth: usize) -> Result<(), Fault> {
+        let Some(one) = self.nodes.get(node) else {
+            return Ok(());
+        };
+        let depth = depth.saturating_add(1);
+        let is_deep = depth > DEEPEST;
+        match &one.kind {
+            Kind::Class(_, inner) | Kind::Repeat(_, _, _, inner) | Kind::Group(_, _, inner) => {
+                if is_deep {
+                    return fault_at(one.span, TOO_DEEP);
+                }
+                self.check_depth(*inner, depth)
+            }
+            Kind::Action(_, left, right) => {
+                if is_deep {
+                    return fault_at(one.span, TOO_DEEP);
+                }
+                self.check_depth(*left, depth)?;
+                self.check_depth(*right, depth)
+            }
+            Kind::Union(nodes) | Kind::Row(nodes) | Kind::Choice(nodes) => {
+                if is_deep {
+                    return fault_at(one.span, TOO_DEEP);
+                }
+                for &inner in nodes.iter() {
+                    self.check_depth(inner, depth)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+// ---- Sets of characters (`hir/interval.rs`, `unicode.rs`)
+
+/// Ranges of characters or bytes, in order and with a gap between two.
+type Ranges = Vec<(u32, u32)>;
+
+/// `canonicalize`
+#[unconfined]
+#[partial]
+fn ordered(mut ranges: Ranges) -> Ranges {
+    ranges.sort();
+    let mut out: Ranges = Vec::new();
+    for (first, last) in ranges {
+        match out.last_mut() {
+            Some(before) if first <= before.1.saturating_add(1) => before.1 = before.1.max(last),
+            _ => out.push((first, last)),
+        }
+    }
+    out
+}
+
+/// The character behind another one. There is none between U+D7FF and U+E000.
+#[unconfined]
+#[partial]
+fn up(one: u32) -> u32 {
+    if one == 0xD7FF { 0xE000 } else { one.saturating_add(1) }
+}
+
+#[unconfined]
+#[partial]
+fn down(one: u32) -> u32 {
+    if one == 0xE000 { 0xD7FF } else { one.saturating_sub(1) }
+}
+
+/// A range between two ends in any order, as the library makes it.
+#[unconfined]
+#[partial]
+fn range(one: u32, other: u32) -> (u32, u32) {
+    (one.min(other), one.max(other))
+}
+
+/// What isn't in RANGES, up to MOST (`negate`). Between two ranges that meet at the surrogates the library finds the two characters
+/// beside them.
+#[unconfined]
+#[partial]
+fn negated(ranges: &[(u32, u32)], most: u32) -> Ranges {
+    let mut out: Ranges = Vec::new();
+    let mut before: Option<u32> = None;
+    for &(first, last) in ranges.iter() {
+        match before {
+            None if first > 0 => out.push((0, down(first))),
+            None => {}
+            Some(end) => out.push(range(up(end), down(first))),
+        }
+        before = Some(last);
+    }
+    match before {
+        None => out.push((0, most)),
+        Some(end) if end < most => out.push(range(up(end), most)),
+        Some(_) => {}
+    }
+    out
+}
+
+/// `intersect`
+#[unconfined]
+#[partial]
+fn shared(left: &[(u32, u32)], right: &[(u32, u32)]) -> Ranges {
+    let mut out: Ranges = Vec::new();
+    let mut others = right.iter().peekable();
+    for &(first, last) in left.iter() {
+        while let Some(&&(low, high)) = others.peek() {
+            if low.max(first) <= high.min(last) {
+                out.push((low.max(first), high.min(last)));
+            }
+            if last < high {
+                break;
+            }
+            let _ = others.next();
+        }
+    }
+    out
+}
+
+/// `difference`
+#[unconfined]
+#[partial]
+fn without(left: &[(u32, u32)], right: &[(u32, u32)]) -> Ranges {
+    let mut out: Ranges = Vec::new();
+    for &(first, last) in left.iter() {
+        let mut rest = Some((first, last));
+        for &(low, high) in right.iter() {
+            let Some((from, to)) = rest else {
+                break;
+            };
+            if high < from {
+                continue;
+            }
+            if low > to {
+                break;
+            }
+            if low > from {
+                out.push(range(from, down(low)));
+            }
+            rest = if high < to { Some(range(up(high), to)) } else { None };
+        }
+        if let Some(range) = rest {
+            out.push(range);
+        }
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn joined(left: &[(u32, u32)], right: &[(u32, u32)]) -> Ranges {
+    let mut all = left.to_vec();
+    all.extend_from_slice(right);
+    ordered(all)
+}
+
+/// `symmetric_difference`
+#[unconfined]
+#[partial]
+fn in_one(left: &[(u32, u32)], right: &[(u32, u32)]) -> Ranges {
+    without(&joined(left, right), &shared(left, right))
+}
+
+/// The set KIND NAME of the tables.
+#[unconfined]
+#[partial]
+fn table(kind: &str, name: &str) -> Option<Ranges> {
+    for line in SETS.iter() {
+        let mut words = line.split(' ');
+        if words.next() != Some(kind) || words.next() != Some(name) {
+            continue;
+        }
+        let mut out: Ranges = Vec::new();
+        let mut last = 0u32;
+        for word in words {
+            let (gap, more) = word.split_once('-').unwrap_or((word, "0"));
+            let first = last.saturating_add(u32::from_str_radix(gap, 16).unwrap_or(0));
+            last = first.saturating_add(u32::from_str_radix(more, 16).unwrap_or(0));
+            out.push((first, last));
+        }
+        return Some(ordered(out));
+    }
+    None
+}
+
+/// The table's own name for one that is written another way, behind PREFIX.
+#[unconfined]
+#[partial]
+fn own_name(lines: &'static [&'static str], prefix: &str, said: &str) -> Option<&'static str> {
+    for line in lines.iter() {
+        let Some(rest) = line.strip_prefix(prefix) else {
+            continue;
+        };
+        if let Some((other, name)) = rest.rsplit_once(' ') {
+            if other == said {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+/// A name without its `is`, spaces, hyphens, underscores and capitals (`symbolic_name_normalize`).
+#[unconfined]
+#[partial]
+fn plain_name(said: &str) -> String {
+    let bytes = said.as_bytes();
+    let has_is = bytes.get(..2).is_some_and(|start| start.eq_ignore_ascii_case(b"is"));
+    let rest = if has_is { bytes.get(2..).unwrap_or(&[]) } else { bytes };
+    let mut out = String::new();
+    for &byte in rest.iter() {
+        if byte != b' ' && byte != b'_' && byte != b'-' && byte.is_ascii() {
+            out.push(char::from(byte.to_ascii_lowercase()));
+        }
+    }
+    if has_is && out == "c" { "isc".to_string() } else { out }
+}
+
+const NO_PROPERTY: &str = "Unicode property not found";
+const NO_VALUE: &str = "Unicode property value not found";
+
+/// The characters of a general category.
+#[unconfined]
+#[partial]
+fn category(name: &str) -> Option<Ranges> {
+    match name {
+        "ASCII" => Some(vec![(0, 0x7F)]),
+        "Any" => Some(vec![(0, LAST)]),
+        "Assigned" => Some(negated(&table("General_Category", "Unassigned")?, LAST)),
+        _ => table("General_Category", name),
+    }
+}
+
+/// The library's name of a general category.
+#[unconfined]
+#[partial]
+fn category_name(said: &str) -> Option<&'static str> {
+    match said {
+        "any" => Some("Any"),
+        "assigned" => Some("Assigned"),
+        "ascii" => Some("ASCII"),
+        _ => own_name(VALUES, "General_Category ", said),
+    }
+}
+
+/// The characters of `\p{NAME}` (`ClassQuery::canonical_binary`, `class`).
+#[unconfined]
+#[partial]
+fn property(name: &str) -> Result<Ranges, &'static str> {
+    let said = plain_name(name);
+    // These stand for a category or a script as well, and mean that
+    if said != "cf" && said != "sc" && said != "lc" {
+        if let Some(own) = own_name(NAMES, "", &said) {
+            let found = match own {
+                "Decimal_Number" => table("General_Category", own),
+                _ => table("Binary", own),
+            };
+            return found.ok_or(NO_PROPERTY);
+        }
+    }
+    if let Some(own) = category_name(&said) {
+        return category(own).ok_or(NO_VALUE);
+    }
+    match own_name(VALUES, "Script ", &said) {
+        Some(own) => table("Script", own).ok_or(NO_VALUE),
+        None => Err(NO_PROPERTY),
+    }
+}
+
+/// The characters of `\p{NAME=VALUE}`.
+#[unconfined]
+#[partial]
+fn property_value(name: &str, value: &str) -> Result<Ranges, &'static str> {
+    let name = own_name(NAMES, "", &plain_name(name)).ok_or(NO_PROPERTY)?;
+    let value = plain_name(value);
+    if name == "General_Category" {
+        return category(category_name(&value).ok_or(NO_VALUE)?).ok_or(NO_VALUE);
+    }
+    let own = own_name(VALUES, &format!("{name} "), &value).ok_or(NO_VALUE)?;
+    match name {
+        // All characters that were there at that age
+        "Age" => {
+            let mut ages: Vec<&'static str> = SETS.iter().filter_map(|line| line.strip_prefix("Age ")?.split(' ').next()).collect();
+            ages.sort_by_key(|age| age_key(age));
+            let mut out: Ranges = Vec::new();
+            for age in ages {
+                out = joined(&out, &table("Age", age).unwrap_or_default());
+                if age == own {
+                    return Ok(out);
+                }
+            }
+            Err(NO_VALUE)
+        }
+        "Script" | "Script_Extensions" | "Grapheme_Cluster_Break" | "Sentence_Break" | "Word_Break" => {
+            table(name, own).ok_or(NO_VALUE)
+        }
+        _ => Err(NO_PROPERTY),
+    }
+}
+
+/// `V12_1` as numbers, to put the versions in order.
+#[unconfined]
+#[partial]
+fn age_key(age: &str) -> (u32, u32) {
+    let (major, minor) = age.trim_start_matches('V').split_once('_').unwrap_or((age, "0"));
+    (major.parse().unwrap_or(0), minor.parse().unwrap_or(0))
+}
+
+/// The characters that stand for one another without regard to case, by the character.
+#[unconfined]
+#[partial]
+fn read_folds() -> Vec<(u32, Vec<u32>)> {
+    let mut out = Vec::new();
+    for line in FOLDS.iter() {
+        for entry in line.split(';') {
+            let (one, others) = entry.split_once(' ').unwrap_or((entry, ""));
+            let others = others.split(',').filter_map(|other| u32::from_str_radix(other, 16).ok()).collect();
+            out.push((u32::from_str_radix(one, 16).unwrap_or(0), others));
+        }
+    }
+    out
+}
+
+// ---- Forms (`hir/mod.rs`)
+
+/// The looks around, as bits of a set.
+const TEXT_START: u32 = 1;
+const TEXT_END: u32 = 1 << 1;
+const LF_START: u32 = 1 << 2;
+const LF_END: u32 = 1 << 3;
+const CRLF_START: u32 = 1 << 4;
+const CRLF_END: u32 = 1 << 5;
+const ASCII_EDGE: u32 = 1 << 6;
+const ASCII_NO_EDGE: u32 = 1 << 7;
+const ASCII_WORD_START: u32 = 1 << 8;
+const ASCII_WORD_END: u32 = 1 << 9;
+const ASCII_HALF_START: u32 = 1 << 10;
+const ASCII_HALF_END: u32 = 1 << 11;
+const EDGE: u32 = 1 << 12;
+const NO_EDGE: u32 = 1 << 13;
+const WORD_START: u32 = 1 << 14;
+const WORD_END: u32 = 1 << 15;
+const HALF_START: u32 = 1 << 16;
+const HALF_END: u32 = 1 << 17;
+
+#[derive(Clone, PartialEq, Eq, Drop)]
+enum Shape {
+    Empty,
+    Literal(Vec<u8>),
+    /// With whether it is of characters; else it is of bytes.
+    Class(Ranges, bool),
+    Look(u32),
+    Repeat(u32, Option<u32>, bool, usize),
+    /// With its number.
+    Capture(usize, usize),
+    Row(Vec<usize>),
+    Choice(Vec<usize>),
+}
+
+/// What is known of a form (`Properties`).
+#[derive(Clone, Copy)]
+struct Facts {
+    /// The least and the most bytes of what it matches.
+    least: Option<usize>,
+    most: Option<usize>,
+    looks: u32,
+    /// The looks that hold at the start and at the end of each match.
+    first: u32,
+    last: u32,
+    has_captures: bool,
+    is_literal: bool,
+    /// A literal or a choice of literals.
+    is_literals: bool,
+}
+
+const NO_FACTS: Facts =
+    Facts { least: Some(0), most: Some(0), looks: 0, first: 0, last: 0, has_captures: false, is_literal: false, is_literals: false };
+
+#[derive(Drop)]
+struct Former<'a> {
+    nodes: &'a [Node],
+    flags: Flags,
+    folds: Vec<(u32, Vec<u32>)>,
+    captures: usize,
+    forms: Vec<(Shape, Facts)>,
+}
+
+#[unconfined]
+#[partial]
+fn utf8_length(one: u32) -> usize {
+    match one {
+        0..=0x7F => 1,
+        0x80..=0x7FF => 2,
+        0x800..=0xFFFF => 3,
+        _ => 4,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn utf8_of(one: u32) -> Vec<u8> {
+    let mut text = String::new();
+    if let Some(one) = char::from_u32(one) {
+        text.push(one);
+    }
+    text.into_bytes()
+}
+
+impl<'a> Former<'a> {
+    #[unconfined]
+    #[partial]
+    fn add(&mut self, shape: Shape, facts: Facts) -> usize {
+        self.forms.push((shape, facts));
+        self.forms.len().saturating_sub(1)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn shape(&self, form: usize) -> Shape {
+        match self.forms.get(form) {
+            Some((shape, _)) => shape.clone(),
+            None => Shape::Empty,
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn facts(&self, form: usize) -> Facts {
+        match self.forms.get(form) {
+            Some((_, facts)) => *facts,
+            None => NO_FACTS,
+        }
+    }
+
+    /// Whether two forms are the same, all that they hold included.
+    #[unconfined]
+    #[partial]
+    fn is_same(&self, one: usize, other: usize) -> bool {
+        if one == other {
+            return true;
+        }
+        let (Some((left, _)), Some((right, _))) = (self.forms.get(one), self.forms.get(other)) else {
+            return false;
+        };
+        match (left, right) {
+            (Shape::Repeat(a, b, c, inner), Shape::Repeat(d, e, f, other)) => a == d && b == e && c == f && self.is_same(*inner, *other),
+            (Shape::Capture(a, inner), Shape::Capture(b, other)) => a == b && self.is_same(*inner, *other),
+            (Shape::Row(a), Shape::Row(b)) | (Shape::Choice(a), Shape::Choice(b)) => {
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(&x, &y)| self.is_same(x, y))
+            }
+            _ => left == right,
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn empty(&mut self) -> usize {
+        self.add(Shape::Empty, NO_FACTS)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn literal(&mut self, bytes: Vec<u8>) -> usize {
+        let length = Some(bytes.len());
+        self.add(Shape::Literal(bytes), Facts { least: length, most: length, is_literal: true, is_literals: true, ..NO_FACTS })
+    }
+
+    /// `Hir::class`
+    #[unconfined]
+    #[partial]
+    fn class(&mut self, ranges: Ranges, is_unicode: bool) -> usize {
+        let (Some(&(low, end)), Some(&(_, high))) = (ranges.first(), ranges.last()) else {
+            // What never matches is an empty class of bytes
+            return self.add(Shape::Class(Vec::new(), false), Facts { least: None, most: None, ..NO_FACTS });
+        };
+        if ranges.len() == 1 && low == end {
+            let bytes = if is_unicode { utf8_of(low) } else { vec![u8::try_from(low).unwrap_or(0)] };
+            return self.literal(bytes);
+        }
+        let (least, most) = if is_unicode { (utf8_length(low), utf8_length(high)) } else { (1, 1) };
+        self.add(Shape::Class(ranges, is_unicode), Facts { least: Some(least), most: Some(most), ..NO_FACTS })
+    }
+
+    #[unconfined]
+    #[partial]
+    fn look(&mut self, look: u32) -> usize {
+        self.add(Shape::Look(look), Facts { looks: look, first: look, last: look, ..NO_FACTS })
+    }
+
+    /// `Hir::repetition`
+    #[unconfined]
+    #[partial]
+    fn repeat(&mut self, least: u32, most: Option<u32>, is_greedy: bool, inner: usize) -> usize {
+        let facts = self.facts(inner);
+        // What is empty needn't be repeated
+        let (least, most) = if facts.most == Some(0) { (least.min(1), Some(most.unwrap_or(1).min(1))) } else { (least, most) };
+        if most == Some(0) {
+            return self.empty();
+        }
+        if least == 1 && most == Some(1) {
+            return inner;
+        }
+        let times = usize::try_from(least).unwrap_or(usize::MAX);
+        let all = most.and_then(|most| facts.most?.checked_mul(usize::try_from(most).ok()?));
+        let made = Facts {
+            least: facts.least.map(|one| one.saturating_mul(times)),
+            most: all,
+            first: if least > 0 { facts.first } else { 0 },
+            last: if least > 0 { facts.last } else { 0 },
+            is_literal: false,
+            is_literals: false,
+            ..facts
+        };
+        self.add(Shape::Repeat(least, most, is_greedy, inner), made)
+    }
+
+    /// `Properties::concat`
+    #[unconfined]
+    #[partial]
+    fn row_facts(&self, forms: &[usize]) -> Facts {
+        let mut all = Facts { is_literal: true, is_literals: true, ..NO_FACTS };
+        for &form in forms.iter() {
+            let facts = self.facts(form);
+            all.looks |= facts.looks;
+            all.has_captures = all.has_captures || facts.has_captures;
+            all.is_literal = all.is_literal && facts.is_literal;
+            all.is_literals = all.is_literals && facts.is_literals;
+            all.least = match (all.least, facts.least) {
+                (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                _ => None,
+            };
+            all.most = match (all.most, facts.most) {
+                (Some(a), Some(b)) => a.checked_add(b),
+                _ => None,
+            };
+        }
+        for &form in forms.iter() {
+            let facts = self.facts(form);
+            all.first |= facts.first;
+            if facts.most != Some(0) {
+                break;
+            }
+        }
+        for &form in forms.iter().rev() {
+            let facts = self.facts(form);
+            all.last |= facts.last;
+            if facts.most != Some(0) {
+                break;
+            }
+        }
+        all
+    }
+
+    /// `Properties::union`
+    #[unconfined]
+    #[partial]
+    fn choice_facts(&self, forms: &[usize]) -> Facts {
+        let mut all = Facts { least: Some(usize::MAX), first: u32::MAX, last: u32::MAX, is_literals: true, ..NO_FACTS };
+        for &form in forms.iter() {
+            let facts = self.facts(form);
+            all.looks |= facts.looks;
+            all.first &= facts.first;
+            all.last &= facts.last;
+            all.has_captures = all.has_captures || facts.has_captures;
+            all.is_literals = all.is_literals && facts.is_literal;
+            all.least = match (all.least, facts.least) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                _ => None,
+            };
+            all.most = match (all.most, facts.most) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                _ => None,
+            };
+        }
+        all
+    }
+
+    /// `Hir::concat`
+    #[unconfined]
+    #[partial]
+    fn row(&mut self, forms: &[usize]) -> usize {
+        let mut flat: Vec<usize> = Vec::new();
+        for &form in forms.iter() {
+            match self.shape(form) {
+                Shape::Row(inner) => flat.extend_from_slice(&inner),
+                _ => flat.push(form),
+            }
+        }
+        let mut made: Vec<usize> = Vec::new();
+        let mut text: Vec<u8> = Vec::new();
+        for form in flat {
+            match self.shape(form) {
+                Shape::Literal(bytes) => text.extend_from_slice(&bytes),
+                Shape::Empty => {}
+                _ => {
+                    if text.len() != 0 {
+                        let literal = self.literal(std::mem::take(&mut text));
+                        made.push(literal);
+                    }
+                    made.push(form);
+                }
+            }
+        }
+        if text.len() != 0 {
+            let literal = self.literal(text);
+            made.push(literal);
+        }
+        match (made.first(), made.len()) {
+            (None, _) => self.empty(),
+            (Some(&only), 1) => only,
+            _ => {
+                let facts = self.row_facts(&made);
+                self.add(Shape::Row(made), facts)
+            }
+        }
+    }
+
+    /// The characters of a choice of single characters, or of classes (`singleton_chars`, `class_chars`).
+    #[unconfined]
+    #[partial]
+    fn merged(&self, forms: &[usize]) -> Option<Ranges> {
+        let mut all: Ranges = Vec::new();
+        let mut is_first_class = None;
+        for &form in forms.iter() {
+            let (shape, _) = self.forms.get(form)?;
+            let is_class = match shape {
+                Shape::Class(ranges, _) => {
+                    all.extend_from_slice(ranges);
+                    true
+                }
+                Shape::Literal(bytes) => {
+                    let mut text = std::str::from_utf8(bytes).ok()?.chars();
+                    let one = u32::from(text.next()?);
+                    if text.next().is_some() {
+                        return None;
+                    }
+                    all.push((one, one));
+                    false
+                }
+                _ => return None,
+            };
+            if *is_first_class.get_or_insert(is_class) != is_class {
+                return None;
+            }
+        }
+        Some(ordered(all))
+    }
+
+    /// `Hir::alternation`
+    #[unconfined]
+    #[partial]
+    fn choice(&mut self, forms: &[usize]) -> usize {
+        let mut flat: Vec<usize> = Vec::new();
+        for &form in forms.iter() {
+            match self.shape(form) {
+                Shape::Choice(inner) => flat.extend_from_slice(&inner),
+                _ => flat.push(form),
+            }
+        }
+        match (flat.first(), flat.len()) {
+            (None, _) => return self.class(Vec::new(), false),
+            (Some(&only), 1) => return only,
+            _ => {}
+        }
+        if let Some(ranges) = self.merged(&flat) {
+            return self.class(ranges, true);
+        }
+        if let Some(lifted) = self.lifted(&flat) {
+            return lifted;
+        }
+        let facts = self.choice_facts(&flat);
+        self.add(Shape::Choice(flat), facts)
+    }
+
+    /// Rows that begin alike, with what they share before the choice (`lift_common_prefix`).
+    #[unconfined]
+    #[partial]
+    fn lifted(&mut self, forms: &[usize]) -> Option<usize> {
+        let mut rows: Vec<Vec<usize>> = Vec::new();
+        for &form in forms.iter() {
+            let Shape::Row(inner) = self.shape(form) else {
+                return None;
+            };
+            rows.push(inner);
+        }
+        let first = rows.first()?.clone();
+        let mut length = first.len();
+        for row in rows.iter().skip(1) {
+            let same = first.iter().take(length).zip(row.iter()).take_while(|&(&a, &b)| self.is_same(a, b)).count();
+            length = same;
+        }
+        if length == 0 {
+            return None;
+        }
+        let mut ends: Vec<usize> = Vec::new();
+        for row in rows.iter() {
+            let rest = row.get(length..).unwrap_or(&[]).to_vec();
+            let end = self.row(&rest);
+            ends.push(end);
+        }
+        let mut all = first.get(..length).unwrap_or(&[]).to_vec();
+        let choice = self.choice(&ends);
+        all.push(choice);
+        Some(self.row(&all))
+    }
+
+    // ---- From the tree to forms (`hir/translate.rs`)
+
+    #[unconfined]
+    #[partial]
+    fn is_unicode(&self) -> bool {
+        self.flags.is_unicode.unwrap_or(true)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn ignores_case(&self) -> bool {
+        self.flags.ignores_case.unwrap_or(false)
+    }
+
+    /// The last character or byte of a class.
+    #[unconfined]
+    #[partial]
+    fn most(&self) -> u32 {
+        if self.is_unicode() { LAST } else { 0xFF }
+    }
+
+    /// The flags of a group or of `(?i)`, and those before them where they name none.
+    #[unconfined]
+    #[partial]
+    fn set_flags(&mut self, new: Flags) {
+        let old = self.flags;
+        self.flags = Flags {
+            ignores_case: new.ignores_case.or(old.ignores_case),
+            has_lines: new.has_lines.or(old.has_lines),
+            dot_is_all: new.dot_is_all.or(old.dot_is_all),
+            is_swapped: new.is_swapped.or(old.is_swapped),
+            is_unicode: new.is_unicode.or(old.is_unicode),
+            is_crlf: new.is_crlf.or(old.is_crlf),
+            ignores_space: None,
+        };
+    }
+
+    /// `case_fold_simple`
+    #[unconfined]
+    #[partial]
+    fn folded(&mut self, ranges: &[(u32, u32)]) -> Ranges {
+        let mut out = ranges.to_vec();
+        if !self.is_unicode() {
+            for (low, high) in shared(ranges, UPPER) {
+                out.push((low.saturating_add(32), high.saturating_add(32)));
+            }
+            for (low, high) in shared(ranges, LOWER) {
+                out.push((low.saturating_sub(32), high.saturating_sub(32)));
+            }
+            return ordered(out);
+        }
+        if self.folds.is_empty() {
+            self.folds = read_folds();
+        }
+        for &(low, high) in ranges.iter() {
+            let from = self.folds.partition_point(|(one, _)| *one < low);
+            for (one, others) in self.folds.iter().skip(from) {
+                if *one > high {
+                    break;
+                }
+                out.extend(others.iter().map(|&other| (other, other)));
+            }
+        }
+        ordered(out)
+    }
+
+    /// A literal in a class of bytes (`class_literal_byte`).
+    #[unconfined]
+    #[partial]
+    fn byte_of(&self, node: &Node) -> Result<u32, Fault> {
+        let Kind::Literal(one, is_byte) = &node.kind else {
+            return Ok(0);
+        };
+        if one.is_ascii() {
+            return Ok(u32::from(*one));
+        }
+        fault_at(node.span, if *is_byte { NO_UTF8 } else { NO_UNICODE })
+    }
+
+    /// A class with its case folded and negated, as it says.
+    #[unconfined]
+    #[partial]
+    fn finished(&mut self, ranges: Ranges, is_negated: bool, span: Span) -> Result<Ranges, Fault> {
+        let ranges = if self.ignores_case() { self.folded(&ranges) } else { ranges };
+        self.turned(ranges, is_negated, span)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn turned(&mut self, ranges: Ranges, is_negated: bool, span: Span) -> Result<Ranges, Fault> {
+        let ranges = if is_negated { negated(&ranges, self.most()) } else { ranges };
+        if !self.is_unicode() && ranges.last().is_some_and(|last| last.1 > 0x7F) {
+            return fault_at(span, NO_UTF8);
+        }
+        Ok(ranges)
+    }
+
+    /// What a class, or a part of one, holds.
+    #[unconfined]
+    #[partial]
+    fn ranges_of(&mut self, node: usize) -> Result<Ranges, Fault> {
+        let nodes = self.nodes;
+        let Some(one) = nodes.get(node) else {
+            return Ok(Vec::new());
+        };
+        match &one.kind {
+            Kind::Literal(letter, _) => {
+                let code = if self.is_unicode() { u32::from(*letter) } else { self.byte_of(one)? };
+                Ok(vec![(code, code)])
+            }
+            Kind::Range(low, high) => {
+                let (Some(low), Some(high)) = (nodes.get(*low), nodes.get(*high)) else {
+                    return Ok(Vec::new());
+                };
+                if !self.is_unicode() {
+                    return Ok(vec![(self.byte_of(low)?, self.byte_of(high)?)]);
+                }
+                match (&low.kind, &high.kind) {
+                    (Kind::Literal(low, _), Kind::Literal(high, _)) => Ok(vec![(u32::from(*low), u32::from(*high))]),
+                    _ => Ok(Vec::new()),
+                }
+            }
+            Kind::Ascii(ranges, is_negated) => self.finished(ranges.to_vec(), *is_negated, one.span),
+            Kind::Named(name, is_negated) => {
+                let ranges = match (name, self.is_unicode()) {
+                    (Named::Digit, true) => table("General_Category", "Decimal_Number").unwrap_or_default(),
+                    (Named::Space, true) => table("Binary", "White_Space").unwrap_or_default(),
+                    (Named::Word, true) => table("Perl", "Word").unwrap_or_default(),
+                    (Named::Digit, false) => DIGIT.to_vec(),
+                    (Named::Space, false) => SPACE.to_vec(),
+                    (Named::Word, false) => WORD.to_vec(),
+                };
+                self.turned(ranges, *is_negated, one.span)
+            }
+            Kind::Property(name, value, is_negated) => {
+                if !self.is_unicode() {
+                    return fault_at(one.span, NO_UNICODE);
+                }
+                let found = match value {
+                    Some(value) => property_value(name, value),
+                    None => property(name),
+                };
+                match found {
+                    Ok(ranges) => self.finished(ranges, *is_negated, one.span),
+                    Err(words) => fault_at(one.span, words),
+                }
+            }
+            Kind::Class(is_negated, inner) => {
+                let ranges = self.ranges_of(*inner)?;
+                self.finished(ranges, *is_negated, one.span)
+            }
+            Kind::Union(parts) => {
+                let mut all: Ranges = Vec::new();
+                for &part in parts.iter() {
+                    let ranges = self.ranges_of(part)?;
+                    all.extend_from_slice(&ranges);
+                }
+                Ok(ordered(all))
+            }
+            Kind::Action(action, left, right) => {
+                let mut left = self.ranges_of(*left)?;
+                let mut right = self.ranges_of(*right)?;
+                if self.ignores_case() {
+                    left = self.folded(&left);
+                    right = self.folded(&right);
+                }
+                Ok(match action {
+                    Action::Both => shared(&left, &right),
+                    Action::Less => without(&left, &right),
+                    Action::Either => in_one(&left, &right),
+                })
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// `hir_assertion`
+    #[unconfined]
+    #[partial]
+    fn look_of(&self, anchor: Anchor) -> u32 {
+        let has_lines = self.flags.has_lines.unwrap_or(false);
+        let is_crlf = self.flags.is_crlf.unwrap_or(false);
+        let (unicode, ascii) = match anchor {
+            Anchor::LineStart if has_lines => return if is_crlf { CRLF_START } else { LF_START },
+            Anchor::LineEnd if has_lines => return if is_crlf { CRLF_END } else { LF_END },
+            Anchor::LineStart | Anchor::TextStart => return TEXT_START,
+            Anchor::LineEnd | Anchor::TextEnd => return TEXT_END,
+            Anchor::Edge => (EDGE, ASCII_EDGE),
+            Anchor::NoEdge => (NO_EDGE, ASCII_NO_EDGE),
+            Anchor::WordStart => (WORD_START, ASCII_WORD_START),
+            Anchor::WordEnd => (WORD_END, ASCII_WORD_END),
+            Anchor::HalfStart => (HALF_START, ASCII_HALF_START),
+            Anchor::HalfEnd => (HALF_END, ASCII_HALF_END),
+        };
+        if self.is_unicode() { unicode } else { ascii }
+    }
+
+    /// The form of a node.
+    #[unconfined]
+    #[partial]
+    fn form_of(&mut self, node: usize) -> Result<usize, Fault> {
+        let nodes = self.nodes;
+        let Some(one) = nodes.get(node) else {
+            return Ok(self.empty());
+        };
+        match &one.kind {
+            Kind::Empty => Ok(self.empty()),
+            Kind::Flags(flags) => {
+                self.set_flags(*flags);
+                Ok(self.empty())
+            }
+            Kind::Literal(letter, is_byte) => {
+                let code = u32::from(*letter);
+                if !self.is_unicode() && *is_byte && code > 0x7F {
+                    return fault_at(one.span, NO_UTF8);
+                }
+                if self.ignores_case() && (self.is_unicode() || letter.is_ascii()) {
+                    let ranges = self.folded(&[(code, code)]);
+                    return Ok(self.class(ranges, self.is_unicode()));
+                }
+                Ok(self.literal(utf8_of(code)))
+            }
+            Kind::Dot => {
+                if !self.is_unicode() {
+                    return fault_at(one.span, NO_UTF8);
+                }
+                let ranges = if self.flags.dot_is_all.unwrap_or(false) {
+                    vec![(0, LAST)]
+                } else if self.flags.is_crlf.unwrap_or(false) {
+                    vec![(0, 9), (0xB, 0xC), (0xE, LAST)]
+                } else {
+                    vec![(0, 9), (0xB, LAST)]
+                };
+                Ok(self.class(ranges, true))
+            }
+            Kind::Anchor(anchor) => Ok(self.look(self.look_of(*anchor))),
+            Kind::Repeat(least, most, is_greedy, inner) => {
+                let inner = self.form_of(*inner)?;
+                let is_greedy = *is_greedy != self.flags.is_swapped.unwrap_or(false);
+                Ok(self.repeat(*least, *most, is_greedy, inner))
+            }
+            Kind::Group(flags, is_captured, inner) => {
+                let before = self.flags;
+                self.set_flags(*flags);
+                self.captures = self.captures.saturating_add(1);
+                let number = self.captures;
+                let inner = self.form_of(*inner)?;
+                self.flags = before;
+                if !*is_captured {
+                    return Ok(inner);
+                }
+                let facts = Facts { has_captures: true, is_literal: false, is_literals: false, ..self.facts(inner) };
+                Ok(self.add(Shape::Capture(number, inner), facts))
+            }
+            Kind::Row(parts) => {
+                let mut forms: Vec<usize> = Vec::new();
+                for &part in parts.iter() {
+                    let form = self.form_of(part)?;
+                    forms.push(form);
+                }
+                Ok(self.row(&forms))
+            }
+            Kind::Choice(parts) => {
+                let mut forms: Vec<usize> = Vec::new();
+                for &part in parts.iter() {
+                    let form = self.form_of(part)?;
+                    forms.push(form);
+                }
+                Ok(self.choice(&forms))
+            }
+            _ => {
+                let ranges = self.ranges_of(node)?;
+                Ok(self.class(ranges, self.is_unicode()))
+            }
+        }
+    }
+}
+
+const NO_UTF8: &str = "pattern can match invalid UTF-8";
+const NO_UNICODE: &str = "Unicode not allowed here";
+
+// ---- The bytes of a range of characters (`utf8.rs`)
+
+/// The sequences of byte ranges that spell the characters from FIRST to LAST_ONE, in the library's order.
+#[unconfined]
+#[partial]
+fn sequences(first: u32, last_one: u32) -> Vec<Vec<(u8, u8)>> {
+    /// The last character of one, two and three bytes, and the bits below the first byte then.
+    const ENDS: [u32; 3] = [0x7F, 0x7FF, 0xFFFF];
+    const BITS: [u32; 3] = [0x3F, 0xFFF, 0x3_FFFF];
+    let mut out = Vec::new();
+    let mut left = vec![(first, last_one)];
+    'next: while let Some((start, mut end)) = left.pop() {
+        'again: loop {
+            if start < 0xE000 && end > 0xD7FF {
+                left.push((0xE000, end));
+                end = 0xD7FF;
+                continue 'again;
+            }
+            if start > end {
+                continue 'next;
+            }
+            for &most in ENDS.iter() {
+                if start <= most && most < end {
+                    left.push((most.saturating_add(1), end));
+                    end = most;
+                    continue 'again;
+                }
+            }
+            if end <= 0x7F {
+                out.push(vec![(u8::try_from(start).unwrap_or(0), u8::try_from(end).unwrap_or(0))]);
+                continue 'next;
+            }
+            for &bits in BITS.iter() {
+                if (start & !bits) != (end & !bits) {
+                    if (start & bits) != 0 {
+                        left.push(((start | bits).saturating_add(1), end));
+                        end = start | bits;
+                        continue 'again;
+                    }
+                    if (end & bits) != bits {
+                        left.push((end & !bits, end));
+                        end = (end & !bits).saturating_sub(1);
+                        continue 'again;
+                    }
+                }
+            }
+            out.push(utf8_of(start).into_iter().zip(utf8_of(end)).collect());
+            continue 'next;
+        }
+    }
+    out
+}
+
+// ---- The automaton (`nfa/thompson/compiler.rs`, `builder.rs`, `map.rs`, `literal_trie.rs`)
+
+#[derive(Clone, Drop)]
+enum State {
+    /// Goes on without a byte.
+    Go(usize),
+    Byte(u8, u8, usize),
+    /// Ranges of bytes, each with where it leads.
+    Bytes(Vec<(u8, u8, usize)>),
+    Look(u32, usize),
+    Union(Vec<usize>),
+    Match,
+}
+
+/// An automaton is over the limit.
+#[derive(Clone, Copy)]
+struct TooBig;
+
+/// The first and the last state of a part.
+#[derive(Clone, Copy)]
+struct Part {
+    start: usize,
+    end: usize,
+}
+
+#[derive(Drop)]
+struct Machine<'a> {
+    forms: &'a [(Shape, Facts)],
+    is_reverse: bool,
+    states: Vec<State>,
+    /// What the states hold besides themselves.
+    more: usize,
+    /// States made for a class of characters, each at its key's hash, with the number of the class that made it.
+    made: Vec<(usize, Vec<(u8, u8, usize)>, usize)>,
+    made_backwards: Vec<(usize, (usize, u8, u8), usize)>,
+    classes: usize,
+}
+
+const PRIME: u64 = 1_099_511_628_211;
+const SEED: u64 = 14_695_981_039_346_656_037;
+const MADE: usize = 10_000;
+const MADE_BACKWARDS: usize = 1000;
+
+#[unconfined]
+#[partial]
+fn mixed(hash: u64, number: usize) -> u64 {
+    (hash ^ u64::try_from(number).unwrap_or(0)).wrapping_mul(PRIME)
+}
+
+#[unconfined]
+#[partial]
+fn slot(hash: u64, room: usize) -> usize {
+    let room = u64::try_from(room).unwrap_or(1);
+    usize::try_from(hash.checked_rem(room).unwrap_or(0)).unwrap_or(0)
+}
+
+/// A node of a class that is being made: its ways so far, and the range whose way isn't known yet.
+#[derive(Clone, Drop)]
+struct Loose {
+    ways: Vec<(u8, u8, usize)>,
+    last: Option<(u8, u8)>,
+}
+
+/// A state of the tree of a choice's literals: its ways, in runs that end where a literal ends.
+#[derive(Clone, Drop)]
+struct Twig {
+    ways: Vec<(u8, usize)>,
+    runs: Vec<(usize, usize)>,
+}
+
+impl Twig {
+    #[unconfined]
+    #[partial]
+    fn open_from(&self) -> usize {
+        self.runs.last().map_or(0, |run| run.1)
+    }
+
+    /// The runs, and the open one after them.
+    #[unconfined]
+    #[partial]
+    fn run(&self, number: usize) -> Option<(usize, usize)> {
+        match self.runs.get(number) {
+            Some(&run) => Some(run),
+            None if number == self.runs.len() => Some((self.open_from(), self.ways.len())),
+            None => None,
+        }
+    }
+}
+
+/// A twig on the way to its states: its number, its run, the way in it, and what is made of it so far.
+#[derive(Clone, Drop)]
+struct Visit {
+    twig: usize,
+    run: usize,
+    way: usize,
+    end: usize,
+    union: Vec<usize>,
+    ways: Vec<(u8, u8, usize)>,
+}
+
+impl<'a> Machine<'a> {
+    /// The automaton of the form ALL, with where it begins.
+    #[unconfined]
+    #[partial]
+    fn build(forms: &'a [(Shape, Facts)], all: usize, is_reverse: bool) -> Result<(Machine<'a>, usize), TooBig> {
+        let mut it = Machine {
+            forms,
+            is_reverse,
+            states: Vec::new(),
+            more: 0,
+            made: Vec::new(),
+            made_backwards: Vec::new(),
+            classes: 0,
+        };
+        let facts = it.facts(all);
+        let is_anchored = if is_reverse { facts.last & TEXT_END != 0 } else { facts.first & TEXT_START != 0 };
+        // What goes over the text before a match; `is_found` begins at each place instead
+        let before = if is_anchored {
+            it.add(State::Go(0))?
+        } else {
+            let union = it.add(State::Union(Vec::new()))?;
+            let end = it.add(State::Go(0))?;
+            let any = it.add(State::Bytes(vec![(0, 0xFF, end)]))?;
+            it.join(union, any)?;
+            it.join(end, union)?;
+            union
+        };
+        let part = it.captured(all)?;
+        let found = it.add(State::Match)?;
+        it.join(part.end, found)?;
+        it.join(before, part.start)?;
+        Ok((it, part.start))
+    }
+
+    #[unconfined]
+    #[partial]
+    fn facts(&self, form: usize) -> Facts {
+        self.forms.get(form).map_or(NO_FACTS, |(_, facts)| *facts)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn check(&self) -> Result<(), TooBig> {
+        if self.states.len().saturating_mul(STATE).saturating_add(self.more) > LIMIT { Err(TooBig) } else { Ok(()) }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn add(&mut self, state: State) -> Result<usize, TooBig> {
+        let held = match &state {
+            State::Bytes(ways) => ways.len().saturating_mul(WAY),
+            State::Union(ways) => ways.len().saturating_mul(NUMBER),
+            _ => 0,
+        };
+        self.more = self.more.saturating_add(held);
+        self.states.push(state);
+        self.check()?;
+        Ok(self.states.len().saturating_sub(1))
+    }
+
+    /// Leads the state FROM to TO (`patch`).
+    #[unconfined]
+    #[partial]
+    fn join(&mut self, from: usize, to: usize) -> Result<(), TooBig> {
+        match self.states.get_mut(from) {
+            Some(State::Go(next) | State::Byte(_, _, next) | State::Look(_, next)) => *next = to,
+            Some(State::Union(ways)) => {
+                ways.push(to);
+                self.more = self.more.saturating_add(NUMBER);
+                return self.check();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    #[partial]
+    fn single(&mut self, state: State) -> Result<Part, TooBig> {
+        let at = self.add(state)?;
+        Ok(Part { start: at, end: at })
+    }
+
+    /// A captured part: two states around it forwards, none backwards.
+    #[unconfined]
+    #[partial]
+    fn captured(&mut self, form: usize) -> Result<Part, TooBig> {
+        if self.is_reverse {
+            return self.part(form);
+        }
+        let start = self.add(State::Go(0))?;
+        let inner = self.part(form)?;
+        let end = self.add(State::Go(0))?;
+        self.join(start, inner.start)?;
+        self.join(inner.end, end)?;
+        Ok(Part { start, end })
+    }
+
+    #[unconfined]
+    #[partial]
+    fn part(&mut self, form: usize) -> Result<Part, TooBig> {
+        let forms = self.forms;
+        let Some((shape, _)) = forms.get(form) else {
+            return self.single(State::Go(0));
+        };
+        match shape {
+            Shape::Empty => self.single(State::Go(0)),
+            Shape::Literal(bytes) => {
+                let mut parts = Row { all: None };
+                for i in 0..bytes.len() {
+                    let at = if self.is_reverse { bytes.len().saturating_sub(i).saturating_sub(1) } else { i };
+                    let byte = bytes.get(at).copied().unwrap_or(0);
+                    let part = self.single(State::Byte(byte, byte, 0))?;
+                    parts.push(self, part)?;
+                }
+                parts.end(self)
+            }
+            Shape::Class(ranges, is_unicode) => {
+                if !*is_unicode || !ranges.last().is_some_and(|last| last.1 > 0x7F) {
+                    let end = self.add(State::Go(0))?;
+                    let byte = |code: u32| u8::try_from(code).unwrap_or(0xFF);
+                    let ways = ranges.iter().map(|&(low, high)| (byte(low), byte(high), end)).collect();
+                    let start = self.add(State::Bytes(ways))?;
+                    Ok(Part { start, end })
+                } else if self.is_reverse {
+                    self.class_backwards(ranges)
+                } else {
+                    self.class(ranges)
+                }
+            }
+            Shape::Look(look) => self.single(State::Look(*look, 0)),
+            Shape::Capture(_, inner) => self.captured(*inner),
+            Shape::Repeat(least, most, _, inner) => match (*least, *most) {
+                (0, Some(1)) => self.at_most_once(*inner),
+                (least, None) => self.at_least(*inner, least),
+                (least, Some(most)) => self.between(*inner, least, most),
+            },
+            Shape::Row(inner) => {
+                let mut parts = Row { all: None };
+                for i in 0..inner.len() {
+                    let at = if self.is_reverse { inner.len().saturating_sub(i).saturating_sub(1) } else { i };
+                    let part = self.part(inner.get(at).copied().unwrap_or(0))?;
+                    parts.push(self, part)?;
+                }
+                parts.end(self)
+            }
+            Shape::Choice(inner) => self.choice(inner),
+        }
+    }
+
+    /// `c_exactly`
+    #[unconfined]
+    #[partial]
+    fn exactly(&mut self, form: usize, times: u32) -> Result<Part, TooBig> {
+        let mut parts = Row { all: None };
+        for _ in 0..times {
+            let part = self.part(form)?;
+            parts.push(self, part)?;
+        }
+        parts.end(self)
+    }
+
+    /// `c_bounded`
+    #[unconfined]
+    #[partial]
+    fn between(&mut self, form: usize, least: u32, most: u32) -> Result<Part, TooBig> {
+        let first = self.exactly(form, least)?;
+        if least == most {
+            return Ok(first);
+        }
+        let end = self.add(State::Go(0))?;
+        let mut last = first.end;
+        for _ in least..most {
+            let union = self.add(State::Union(Vec::new()))?;
+            let part = self.part(form)?;
+            self.join(last, union)?;
+            self.join(union, part.start)?;
+            self.join(union, end)?;
+            last = part.end;
+        }
+        self.join(last, end)?;
+        Ok(Part { start: first.start, end })
+    }
+
+    /// `c_at_least`
+    #[unconfined]
+    #[partial]
+    fn at_least(&mut self, form: usize, least: u32) -> Result<Part, TooBig> {
+        if least == 0 && self.facts(form).least.is_some_and(|least| least > 0) {
+            let union = self.add(State::Union(Vec::new()))?;
+            let part = self.part(form)?;
+            self.join(union, part.start)?;
+            self.join(part.end, union)?;
+            return Ok(Part { start: union, end: union });
+        }
+        if least == 0 {
+            let part = self.part(form)?;
+            let plus = self.add(State::Union(Vec::new()))?;
+            self.join(part.end, plus)?;
+            self.join(plus, part.start)?;
+            let question = self.add(State::Union(Vec::new()))?;
+            let end = self.add(State::Go(0))?;
+            self.join(question, part.start)?;
+            self.join(question, end)?;
+            self.join(plus, end)?;
+            return Ok(Part { start: question, end });
+        }
+        if least == 1 {
+            let part = self.part(form)?;
+            let union = self.add(State::Union(Vec::new()))?;
+            self.join(part.end, union)?;
+            self.join(union, part.start)?;
+            return Ok(Part { start: part.start, end: union });
+        }
+        let first = self.exactly(form, least.saturating_sub(1))?;
+        let last = self.part(form)?;
+        let union = self.add(State::Union(Vec::new()))?;
+        self.join(first.end, last.start)?;
+        self.join(last.end, union)?;
+        self.join(union, last.start)?;
+        Ok(Part { start: first.start, end: union })
+    }
+
+    /// `c_zero_or_one`
+    #[unconfined]
+    #[partial]
+    fn at_most_once(&mut self, form: usize) -> Result<Part, TooBig> {
+        let union = self.add(State::Union(Vec::new()))?;
+        let part = self.part(form)?;
+        let end = self.add(State::Go(0))?;
+        self.join(union, part.start)?;
+        self.join(union, end)?;
+        self.join(part.end, end)?;
+        Ok(Part { start: union, end })
+    }
+
+    /// `c_alt_slice`
+    #[unconfined]
+    #[partial]
+    fn choice(&mut self, inner: &[usize]) -> Result<Part, TooBig> {
+        let forms = self.forms;
+        let literals: Vec<&Vec<u8>> = inner
+            .iter()
+            .filter_map(|&form| match forms.get(form) {
+                Some((Shape::Literal(bytes), _)) => Some(bytes),
+                _ => None,
+            })
+            .collect();
+        if literals.len() == inner.len() && literals.len() > 1 {
+            return self.literals(&literals);
+        }
+        let mut first: Option<Part> = None;
+        let mut all: Option<Part> = None;
+        for &form in inner.iter() {
+            let part = self.part(form)?;
+            match (all, first) {
+                (Some(all), _) => {
+                    self.join(all.start, part.start)?;
+                    self.join(part.end, all.end)?;
+                }
+                (None, None) => first = Some(part),
+                (None, Some(first)) => {
+                    let union = self.add(State::Union(Vec::new()))?;
+                    let end = self.add(State::Go(0))?;
+                    self.join(union, first.start)?;
+                    self.join(first.end, end)?;
+                    self.join(union, part.start)?;
+                    self.join(part.end, end)?;
+                    all = Some(Part { start: union, end });
+                }
+            }
+        }
+        match all.or(first) {
+            Some(part) => Ok(part),
+            None => self.single(State::Bytes(Vec::new())),
+        }
+    }
+
+    /// A choice of literals, as a tree of their bytes (`LiteralTrie`).
+    #[unconfined]
+    #[partial]
+    fn literals(&mut self, literals: &[&Vec<u8>]) -> Result<Part, TooBig> {
+        let bare = Twig { ways: Vec::new(), runs: Vec::new() };
+        let mut twigs = vec![bare.clone()];
+        for literal in literals.iter() {
+            let mut at = 0usize;
+            for i in 0..literal.len() {
+                let place = if self.is_reverse { literal.len().saturating_sub(i).saturating_sub(1) } else { i };
+                let byte = literal.get(place).copied().unwrap_or(0);
+                let new = twigs.len();
+                let Some(twig) = twigs.get_mut(at) else {
+                    break;
+                };
+                let from = twig.open_from();
+                let open = twig.ways.get(from..).unwrap_or(&[]);
+                match open.binary_search_by(|way| way.0.cmp(&byte)) {
+                    Ok(found) => at = open.get(found).map_or(0, |way| way.1),
+                    Err(place) => {
+                        twig.ways.insert(from.saturating_add(place), (byte, new));
+                        twigs.push(bare.clone());
+                        at = new;
+                    }
+                }
+            }
+            if let Some(twig) = twigs.get_mut(at) {
+                if !twig.ways.is_empty() || twig.runs.is_empty() {
+                    let run = (twig.open_from(), twig.ways.len());
+                    twig.runs.push(run);
+                }
+            }
+        }
+        self.twig_states(&twigs)
+    }
+
+    #[unconfined]
+    #[partial]
+    fn twig_states(&mut self, twigs: &[Twig]) -> Result<Part, TooBig> {
+        let visit = |twig: usize| {
+            let (way, end) = twigs.get(twig).and_then(|one| one.run(0)).unwrap_or((0, 0));
+            Visit { twig, run: 0, way, end, union: Vec::new(), ways: Vec::new() }
+        };
+        let end = self.add(State::Go(0))?;
+        let mut stack: Vec<Visit> = Vec::new();
+        let mut now = visit(0);
+        loop {
+            let twig = twigs.get(now.twig);
+            if now.way < now.end {
+                let (byte, next) = twig.and_then(|one| one.ways.get(now.way)).copied().unwrap_or((0, 0));
+                now.way = now.way.saturating_add(1);
+                now.ways.push((byte, byte, end));
+                if twigs.get(next).is_some_and(|one| !one.ways.is_empty()) {
+                    stack.push(now);
+                    now = visit(next);
+                }
+                continue;
+            }
+            if let Some(&(low, high, to)) = now.ways.first() {
+                let ways = std::mem::take(&mut now.ways);
+                let state = if ways.len() == 1 { State::Byte(low, high, to) } else { State::Bytes(ways) };
+                let made = self.add(state)?;
+                now.union.push(made);
+            }
+            now.run = now.run.saturating_add(1);
+            if let Some((way, last)) = twig.and_then(|one| one.run(now.run)) {
+                now.union.push(end);
+                now.way = way;
+                now.end = last;
+                continue;
+            }
+            let start = self.add(State::Union(std::mem::take(&mut now.union)))?;
+            let Some(mut parent) = stack.pop() else {
+                return Ok(Part { start, end });
+            };
+            if let Some(way) = parent.ways.last_mut() {
+                way.2 = start;
+            }
+            now = parent;
+        }
+    }
+
+    /// A class of characters (`Utf8Compiler`). States that lead the same ways are made once, as far as the library remembers them.
+    #[unconfined]
+    #[partial]
+    fn class(&mut self, ranges: &[(u32, u32)]) -> Result<Part, TooBig> {
+        let end = self.add(State::Go(0))?;
+        self.classes = self.classes.saturating_add(1);
+        let mut loose = vec![Loose { ways: Vec::new(), last: None }];
+        for &(first, last) in ranges.iter() {
+            for sequence in sequences(first, last) {
+                let same = sequence.iter().zip(loose.iter()).take_while(|(range, node)| node.last == Some(**range)).count();
+                self.tie(&mut loose, same, end)?;
+                let mut rest = sequence.iter().skip(same);
+                if let (Some(node), Some(&range)) = (loose.last_mut(), rest.next()) {
+                    node.last = Some(range);
+                }
+                for &range in rest {
+                    loose.push(Loose { ways: Vec::new(), last: Some(range) });
+                }
+            }
+        }
+        self.tie(&mut loose, 0, end)?;
+        let ways = loose.pop().map_or(Vec::new(), |node| node.ways.clone());
+        let start = self.shared_state(ways)?;
+        Ok(Part { start, end })
+    }
+
+    /// Makes states of the nodes behind the one at FROM (`compile_from`).
+    #[unconfined]
+    #[partial]
+    fn tie(&mut self, loose: &mut Vec<Loose>, from: usize, end: usize) -> Result<(), TooBig> {
+        let mut next = end;
+        while from.saturating_add(1) < loose.len() {
+            let Some(mut node) = loose.pop() else {
+                break;
+            };
+            if let Some((low, high)) = node.last.take() {
+                node.ways.push((low, high, next));
+            }
+            next = self.shared_state(node.ways.clone())?;
+        }
+        if let Some(node) = loose.last_mut() {
+            if let Some((low, high)) = node.last.take() {
+                node.ways.push((low, high, next));
+            }
+        }
+        Ok(())
+    }
+
+    /// `Utf8BoundedMap`
+    #[unconfined]
+    #[partial]
+    fn shared_state(&mut self, ways: Vec<(u8, u8, usize)>) -> Result<usize, TooBig> {
+        if self.made.is_empty() {
+            self.made = vec![(0, Vec::new(), 0); MADE];
+        }
+        let mut hash = SEED;
+        for &(low, high, next) in ways.iter() {
+            hash = mixed(mixed(mixed(hash, usize::from(low)), usize::from(high)), next);
+        }
+        let place = slot(hash, MADE);
+        if let Some((class, key, state)) = self.made.get(place) {
+            if *class == self.classes && *key == ways {
+                return Ok(*state);
+            }
+        }
+        let state = self.add(State::Bytes(ways.clone()))?;
+        if let Some(entry) = self.made.get_mut(place) {
+            *entry = (self.classes, ways, state);
+        }
+        Ok(state)
+    }
+
+    /// `c_unicode_class_reverse_with_suffix`
+    #[unconfined]
+    #[partial]
+    fn class_backwards(&mut self, ranges: &[(u32, u32)]) -> Result<Part, TooBig> {
+        if self.made_backwards.is_empty() {
+            self.made_backwards = vec![(0, (0, 0, 0), 0); MADE_BACKWARDS];
+        }
+        self.classes = self.classes.saturating_add(1);
+        let union = self.add(State::Union(Vec::new()))?;
+        let end = self.add(State::Go(0))?;
+        for &(first, last) in ranges.iter() {
+            for sequence in sequences(first, last) {
+                let mut next = end;
+                for &(low, high) in sequence.iter() {
+                    let key = (next, low, high);
+                    let place = slot(mixed(mixed(mixed(SEED, next), usize::from(low)), usize::from(high)), MADE_BACKWARDS);
+                    if let Some(&(class, other, state)) = self.made_backwards.get(place) {
+                        if class == self.classes && other == key {
+                            next = state;
+                            continue;
+                        }
+                    }
+                    next = self.add(State::Byte(low, high, next))?;
+                    if let Some(entry) = self.made_backwards.get_mut(place) {
+                        *entry = (self.classes, key, next);
+                    }
+                }
+                self.join(union, next)?;
+            }
+        }
+        Ok(Part { start: union, end })
+    }
+
+    // ---- Walking it
+
+    /// Whether the automaton, begun at any character of TEXT or at its end, comes to a match.
+    #[unconfined]
+    #[partial]
+    fn is_found(&self, start: usize, text: &str) -> bool {
+        let looks = self.states.iter().any(|state| matches!(state, State::Look(look, _) if *look >= EDGE));
+        let words = if looks { table("Perl", "Word").unwrap_or_default() } else { Vec::new() };
+        // Where each state was last put on the list, as the place and one
+        let mut seen = vec![0usize; self.states.len()];
+        let mut now: Vec<usize> = Vec::new();
+        for at in 0..=text.len() {
+            if text.is_char_boundary(at) {
+                now.push(start);
+            }
+            let byte = text.as_bytes().get(at).copied();
+            let mut next: Vec<usize> = Vec::new();
+            while let Some(state) = now.pop() {
+                match seen.get_mut(state) {
+                    Some(place) if *place != at.saturating_add(1) => *place = at.saturating_add(1),
+                    _ => continue,
+                }
+                match self.states.get(state) {
+                    Some(State::Match) => return true,
+                    Some(State::Go(to)) => now.push(*to),
+                    Some(State::Union(ways)) => now.extend_from_slice(ways),
+                    Some(State::Look(look, to)) => {
+                        if is_seen(*look, text, at, &words) {
+                            now.push(*to);
+                        }
+                    }
+                    Some(State::Byte(low, high, to)) => {
+                        if byte.is_some_and(|byte| *low <= byte && byte <= *high) {
+                            next.push(*to);
+                        }
+                    }
+                    Some(State::Bytes(ways)) => {
+                        for &(low, high, to) in ways.iter() {
+                            if byte.is_some_and(|byte| low <= byte && byte <= high) {
+                                next.push(to);
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            now = next;
+        }
+        false
+    }
+}
+
+/// Parts one behind the other (`c_concat`).
+#[derive(Clone, Copy)]
+struct Row {
+    all: Option<Part>,
+}
+
+impl Row {
+    #[unconfined]
+    #[partial]
+    fn push(&mut self, machine: &mut Machine<'_>, part: Part) -> Result<(), TooBig> {
+        match &mut self.all {
+            Some(all) => {
+                machine.join(all.end, part.start)?;
+                all.end = part.end;
+            }
+            None => self.all = Some(part),
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    #[partial]
+    fn end(&self, machine: &mut Machine<'_>) -> Result<Part, TooBig> {
+        match self.all {
+            Some(all) => Ok(all),
+            None => machine.single(State::Go(0)),
+        }
+    }
+}
+
+/// Whether a look holds at AT, which is no place inside a character (`util/look.rs`).
+#[unconfined]
+#[partial]
+fn is_seen(look: u32, text: &str, at: usize, words: &[(u32, u32)]) -> bool {
+    let before = text.get(..at).and_then(|start| start.chars().next_back());
+    let after = text.get(at..).and_then(|rest| rest.chars().next());
+    let is_word = |one: Option<char>| {
+        let Some(one) = one else {
+            return false;
+        };
+        if look >= EDGE {
+            let code = u32::from(one);
+            let from = words.partition_point(|range| range.1 < code);
+            words.get(from).is_some_and(|range| range.0 <= code)
+        } else {
+            one.is_ascii_alphanumeric() || one == '_'
+        }
+    };
+    match look {
+        TEXT_START => before.is_none(),
+        TEXT_END => after.is_none(),
+        LF_START => matches!(before, None | Some('\n')),
+        LF_END => matches!(after, None | Some('\n')),
+        CRLF_START => matches!(before, None | Some('\n')) || (before == Some('\r') && after != Some('\n')),
+        CRLF_END => matches!(after, None | Some('\r')) || (after == Some('\n') && before != Some('\r')),
+        EDGE | ASCII_EDGE => is_word(before) != is_word(after),
+        NO_EDGE | ASCII_NO_EDGE => is_word(before) == is_word(after),
+        WORD_START | ASCII_WORD_START => !is_word(before) && is_word(after),
+        WORD_END | ASCII_WORD_END => is_word(before) && !is_word(after),
+        HALF_START | ASCII_HALF_START => !is_word(before),
+        HALF_END | ASCII_HALF_END => !is_word(after),
+        _ => false,
+    }
+}
+
+/// Whether PATTERN matches somewhere in TEXT, or why the library refuses PATTERN.
+#[unconfined]
+#[partial]
+pub(crate) fn is_match(pattern: &str, text: &str) -> Result<bool, String> {
+    let mut reader = Reader::new(pattern);
+    let all = reader.read().map_err(|wrong| worded(pattern, &wrong))?;
+    let mut former = Former { nodes: &reader.nodes, flags: NO_FLAGS, folds: Vec::new(), captures: 0, forms: Vec::new() };
+    let all = former.form_of(all).map_err(|wrong| worded(pattern, &wrong))?;
+    let facts = former.facts(all);
+    // So many literals the library searches without an automaton, and so without its limit (`alternation_literals`)
+    if let Shape::Choice(inner) = former.shape(all) {
+        if inner.len() >= 3000 && facts.is_literals && facts.looks == 0 && !facts.has_captures {
+            return Ok(inner.iter().any(|&form| match former.shape(form) {
+                Shape::Literal(bytes) => std::str::from_utf8(&bytes).is_ok_and(|literal| text.contains(literal)),
+                _ => false,
+            }));
+        }
+    }
+    let too_big = |_: TooBig| format!("Compiled regex exceeds size limit of {LIMIT} bytes.");
+    let (machine, start) = Machine::build(&former.forms, all, false).map_err(too_big)?;
+    let _ = Machine::build(&former.forms, all, true).map_err(too_big)?;
+    Ok(machine.is_found(start, text))
+}

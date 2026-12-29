@@ -3433,6 +3433,9 @@ pub(crate) fn lock_authority_abs(tag: &[u8], target: &Path, form: &str) -> Optio
 #[unconfined]
 #[partial]
 pub(crate) fn emit_pending_merge_warning(err: &BrError, json_mode: bool) {
+    if crate::conflict::has_looked() {
+        return;
+    }
     let is_busy = is_same(&err.message, b"Database error: database is busy (recovery in progress)");
     if json_mode {
         let rem: &[u8] = if is_busy {
@@ -3470,12 +3473,27 @@ pub(crate) fn warn_pending_merge(name: &str, json_mode: bool) -> bool {
     true
 }
 
+/// The database at `db` as `br` names it: as the settings say it, with each link and `..` in it. Another one stays as it is.
+#[unconfined]
+#[partial]
+pub(crate) fn said_db(db: &Path) -> PathBuf {
+    let Some(places) = crate::setting::places_here() else {
+        return db.to_path_buf();
+    };
+    let is_it = match (fs::canonicalize(&places.db), fs::canonicalize(db)) {
+        (Ok(named), Ok(real)) => named == real,
+        _ => false,
+    };
+    if is_it { crate::setting::as_said(&places.db) } else { db.to_path_buf() }
+}
+
 /// Why `br`'s inspection at its start can't tell whether a sync merge is pending, for a database `db` of no schema it knows.
 #[unconfined]
 #[partial]
 pub(crate) fn schema_unknown(db: &Path) -> BrError {
+    let shown = said_db(db);
     brerror::sync_conflict(
-        format!("Pending sync-merge state is unknown because database '{}' does not have the current supported schema", db.display())
+        format!("Pending sync-merge state is unknown because database '{}' does not have the current supported schema", shown.display())
             .as_bytes(),
     )
 }
@@ -3487,7 +3505,7 @@ fn loose_unknown(db: &Path) -> BrError {
     brerror::sync_conflict(
         format!(
             "Pending sync-merge state is unknown because an fsqlite namespace sidecar beside database '{}' is group/other accessible; the repair to owner-only (0600) runs once the database-family authority is held",
-            db.display()
+            said_db(db).display()
         )
         .as_bytes(),
     )
@@ -3534,6 +3552,48 @@ pub(crate) fn startup_merge_warning(name: &str) -> Option<BrError> {
         return Some(schema_unknown(&canonical_db_path(name)));
     }
     None
+}
+
+/// What `br`'s inspection at its start says of the database `name`, where that is there and this process can't read it.
+#[unconfined]
+#[partial]
+pub(crate) fn unread_unknown(name: &str) -> Option<BrError> {
+    let db = store::db_file(name);
+    // A regular file only: to open a named pipe would wait for its other end
+    if !fs::symlink_metadata(db.as_str()).is_ok_and(|info| info.is_file()) {
+        return None;
+    }
+    let err = File::open(db.as_str()).err()?;
+    Some(brerror::sync_conflict(
+        format!("database changed before its no-follow schema-preflight handle could be opened: {err}").as_bytes(),
+    ))
+}
+
+/// Why `br`'s engine can't open the database `name` for a command that may write to it, where the folder takes no new file: one of the
+/// two files that guard the database isn't there. A read that opens fast does without them.
+#[unconfined]
+#[partial]
+pub(crate) fn unguarded_err(name: &str) -> Option<BrError> {
+    let db = canonical_db_path(name);
+    if !store::is_there(name) || !db.parent().is_some_and(store::is_folder_shut_path) || check_opener_lease_err(name, false).is_some() {
+        return None;
+    }
+    for end in ["-fsqlite-ns-gate", "-fsqlite-ns-use"] {
+        let guard = format!("{}{end}", db.display());
+        if fs::symlink_metadata(guard.as_str()).is_err() {
+            return Some(brerror::database(format!("unable to open database file: '{guard}'").as_bytes()));
+        }
+    }
+    None
+}
+
+/// Whether `br` would heal the older schema of the database `name`, and can't make the files that this takes: the database's folder or
+/// `.beads/` takes no new file.
+#[unconfined]
+#[partial]
+pub(crate) fn is_heal_shut(name: &str) -> bool {
+    store::is_aged_header(name)
+        && (store::is_folder_shut(setup::beads_dir()) || canonical_db_path(name).parent().is_some_and(store::is_folder_shut_path))
 }
 
 /// What a `sync` that only observes warns of as it starts beside a database that is a link or no regular file, before it looks at
@@ -3656,8 +3716,15 @@ fn check_db_write_authority_err(name: &str) -> Option<BrError> {
 #[partial]
 pub(crate) fn check_jsonl_family_lock_err(jsonl: &str) -> Option<BrError> {
     let jp = canonical_jsonl_path(jsonl);
+    // It finds the lock's name first, and for that the folder's real one (`canonical_database_authority_key`)
+    if let Some(err) = jp.parent().and_then(|folder| fs::canonicalize(folder).err()) {
+        let said = if crate::jsonlerr::is_sync() { jp.clone() } else { crate::setting::as_said(&jp) };
+        let shown = path_descriptor(&said, "database-authority");
+        return Some(brerror::config(format!("Could not canonicalize database lock authority parent for {shown}: {err}").as_bytes()));
+    }
     let lock = lock_authority_abs(b"beads-rust-jsonl-write-authority-v1\0", &jp, ".br-jsonl-write-")?;
     check_lock_file_err(&lock, "JSONL-family write lock", Some("jsonl-authority"), true)
+        .or_else(|| crate::syncpath::pin_fault(Path::new(jsonl)).map(|said| brerror::config(said.as_bytes())))
 }
 
 #[unconfined]
@@ -4133,10 +4200,24 @@ pub(crate) fn report_sync_setup_err(fallback: &str, no_db: bool, jpath: &str, js
         crate::note_empty(no_db, Path::new(jpath));
         return brerror::report(&err, json_mode, false);
     }
+    // Without a database it makes one from the file by the path as it was written, where another sync goes by the folder's real name
+    if let Some(err) = diagnose_jsonl_path_err(jpath, no_db) {
+        return brerror::report(&err, json_mode, false);
+    }
     if let Some(err) = crate::opening_err(no_db) {
         return brerror::report(&err, json_mode, false);
     }
     fail(fallback, 7)
+}
+
+/// Reports why a sync can't read the issues' file: for its path, or in the port's own words.
+#[unconfined]
+#[partial]
+pub(crate) fn report_sync_unread(no_db: bool, json_mode: bool) -> u8 {
+    match diagnose_jsonl_path_err(&setup::issues_file(), no_db) {
+        Some(err) => brerror::report(&err, json_mode, false),
+        None => fail("error: cannot read .beads/issues.jsonl\n", 7),
+    }
 }
 
 /// Reports why a sync that only reads the issues' file can't: as `report_sync_setup_err`, but it locks no file, and so meets a link that
@@ -4701,10 +4782,7 @@ pub(crate) fn classify_read_failure(
         return (None, None, Some(err));
     }
     // Unreadable `beads.db` (e.g. mode 0000)
-    if let Err(open_err) = File::open(&db) {
-        let warn = brerror::sync_conflict(
-            format!("database changed before its no-follow schema-preflight handle could be opened: {open_err}").as_bytes(),
-        );
+    if let Some(warn) = unread_unknown(name) {
         let final_err = check_workspace_lock_err()
             .or_else(|| check_db_family_lock_err(name))
             .or_else(|| check_db_write_authority_err(name));
