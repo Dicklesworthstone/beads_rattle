@@ -153,6 +153,17 @@ and nothing in the pair says why. It should be empty. Its writes come from
 `random_cases.py`. `store_check.py` has a list of its own, where a new command has to be put in by hand. Both run under a clock
 (`NOW`) behind the dates of all real issues: before them `br` and the port refuse a write for that alone, and nothing is tested.
 
+Many processes at once on one tracker have `mixed_check.py`, as agents run `br`: half of them `br`, half the port, each running
+random commands, whose writes each leave a word of their own. Afterwards each write that ended with 0 is in the database and in
+`issues.jsonl` once, none that failed left anything, `integrity_check` says ok, and `br doctor` is no worse; it prints each program's
+statuses, failures and times. The goldens run one process at a time, so only this sees a write between two reads of another
+process, or a moment of a file that a write passes through. Run it after a change of how the store is read or written (`store.rt`,
+`sqlwrite.rt`, `lease.rt`, `write.rt`), and once with `ALONE=1` from the same seed: what `br` alone does too (its times, `doctor`'s
+`base_jsonl`) isn't the port's, so give that run's last line as `ALONE_JSON`. The times depend on what else the machine runs, and
+mean something only beside a run at the same time:
+`python3 -I mixed_check.py BR legacy/fixed_clock.so PORT WORK [PROCS [COUNT [SEED]]]`, 32 processes of 500 commands by default,
+about an hour.
+
 The shell's YAML reader (`yaml.rt`) is checked against `br`'s own parser, `serde_norway` 0.9.42, in `legacy/yamlwords`: `assemble.sh`
 makes Rust of the reader, and the program runs both on random YAML and on real `config.yaml` files, and compares the values and the
 errors' words. There may be no difference. Run it after a change of `yaml.rt`. The older `legacy/yamldiff` copies functions of

@@ -1,5 +1,63 @@
 # State of the port of beads_rattle
 
+12-28 23:4x. **bdr-ps9.2.6: many processes at once, and the port's reads among them.** `mixed_check.py` runs `br` and the port in
+many processes on one tracker (its paragraph in AGENTS.md). Its first run, 16 processes of `br` and 16 of join-147's program, 500
+random commands each: no write lost, doubled or left by a command that failed, and `integrity_check` ok. But **116 of the port's
+2,920 reads said "can't tell what br would answer"** (status 7), which `br` never says. Each was one of two moments:
+- a write committed while the port read the database's three files one after another, without the read mark that SQLite's readers
+  hold in the index, so the index's header moved between its first and its last read, and `family_now` gave up;
+- a WAL beside an index of 0 bytes: what `br` makes for a moment where it opens a database that has neither, as the port's write
+  leaves one (`br`'s own writes leave both). `br`'s readers say `BusyRecovery` there, and so does the port's preflight, byte for byte;
+  but the facts are a second read, which met the moment after the preflight had seen the files whole.
+
+`family_now` (`store.rt`) reads the files again now, up to 100 times with 1 ms between, while the header moves, as SQLite's reader
+tries again (`walTryBeginRead`); and beside a WAL whose index isn't whole it waits for the index, asking only its size, as `br`'s
+engine asks of its readers ("Retry the operation after a short delay"), and then reads what is there, as before. A single process
+never meets either, so no case changes:
+
+```
+join-149, 5e938c7 with family_now:      check-spec 17,725 admitted; bazel build //... exit 0
+  its program, 26,732 cases:            conform 26,715 pass, 11 refused as agreed, 6 fail (the 6 cfg_path ones)
+                                        errors 7,971: 0 answered otherwise; warnings 18,673, all the same
+mixed_check.py, 32 x 500, seed 1, two trackers at the same time (rustc builds, macos/as_rust.py):
+  main's code:                          port reads 2,909: 110 fail (102 "can't tell" 7, 7 DATABASE_ERROR 2, 1 SYNC_CONFLICT 6)
+  with family_now (its first version):  port reads 2,909: 0 fail
+  both:                                 PASS: no write lost, doubled or left by a failed command; integrity_check ok
+mixed_check.py, 32 x 200, seed 2, join-149's program:
+                                        PASS; port reads 1,220: 1 fails (SYNC_CONFLICT 6)
+```
+
+One read of the port ended with `SYNC_CONFLICT` (6) in three of the four mixed runs (a `blocked` and a `count` among them), and
+none of `br`'s 9,768 reads in them did. Open: the runs kept only the code, and `mixed_check.py` keeps each failure's message now.
+
+These commit onto the sweep's 9797aac to 4cfc9e8, which Rattle doesn't build. The sweep committed 35 files of `shell/src` of the
+other session's work, and not its `lib.rt` and `syncpath.rt`: so the committed files call `locked_out`, `note_lacking`, `pin_fault`,
+`is_resolved` and `written_fault`, which only those two define, and `lib.rt` at HEAD still calls `diagnose_close_policy_violation`,
+`is_plain_nodb_fallback` and `has_close_reason_regex`, which the committed files no longer have (join-150, 4cfc9e8 with
+`family_now`: the build failed. rustc's build of the same tree names 31 errors, all from that split: these 8 names, the module
+`regex`, which only the uncommitted `lib.rt` declares, and a type in `lib.rt` that the committed files changed; none in
+`family_now`). So what is proved is 5e938c7 with this change, and nothing on main since the sweep.
+
+join-148 had the same gates with a first version, which read all three files again while it waited for the index: beside a WAL
+whose index never comes (a damaged tracker, where both programs fail with 2) that opened the database 218 times for one `list`,
+where main opens it 20 times. Waiting by the size, join-149's program opens it 22 times, and takes 0.28 s there against main's 0.08.
+
+`store_check.py`, which AGENTS.md asks for after a change of `store.rt`, didn't run: its copies need more room than the build pool
+has (3.6 to 4.9 GB free while this ran, and its guard stops below 5 GB). The change reads again only where a database's files move
+during a read, or a WAL has no whole index; on copies of real trackers that nobody writes, only the second can happen.
+
+What `br` alone does, from the same seed: no status 2 in 5,786 reads and 9,709 writes, its slowest write 11.5 s, and `doctor`'s
+`base_jsonl` warns afterwards (the merge anchor is older than the file after writes without a sync), as in the mixed runs, so that
+warning is `br`'s own (`ALONE_JSON`). **Beside the port, `br`'s own commands fail with `DATABASE_LOCKED`: 20 of its 2,843 reads
+and 276 to 279 of its 5,157 writes in ab1**, the same with or without `family_now`, and the port's writes as often; their slowest
+waited 30 s. Alone `br` has none, so the port's presence brings them. Most likely through how the port writes (DISC-306), though
+no trace has shown which lock ran out: it replaces the whole file, so it waits, holding `.write.lock`, until no process has the
+database open, while readers come and go, and every writer and reader behind it waits too. Writing as `br` does, into the WAL,
+would end that: a decision for JE (bdr-ps9.2.6). The same on macOS, smaller (8 processes of 60 commands, the program of
+`macos/build.sh` with `family_now`): 0 of the port's reads fail, and 3 of `br`'s commands and 3 of the port's fail with
+`DATABASE_LOCKED`; `br` alone, 0. The port's slowest `list` took 0.8 s without the change and 13.5 s with its first version in
+ab1, and 8.3 s in join-149's run, where `br`'s took 30 s in each: a read that refused at once before may wait now.
+
 12-28 20:2x. **Rattle builds main again: answers for 5 goals of `panels.rt`.** Since a64233f gave `render_panel`'s spec the
 cutting of titles (`fit_title`, `panel_top_narrow`), the default tactic, which unfolds every `abbrev` on both sides, no longer closed
 the goals of `sync_status_rich`, `config_set_rich`, `graph_single_rich`, `count_rich` (its second return) and `lint_rich`, so neither

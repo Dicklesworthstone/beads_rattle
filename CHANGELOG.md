@@ -5,6 +5,19 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Reads among other processes, and a check of many at once (2026-12-28)
+
+Proved at join-149, 5e938c7 with this change (`bazel build //...` exit 0), where conform fails the same 6 cases as before. It
+lands on the sweep's 9797aac to 4cfc9e8, which Rattle doesn't build (docs/STATE.md).
+
+- A read of the port that another process's write met said "can't tell what br would answer" (status 7), where `br` answers:
+  116 of 2,920 reads among 16 processes of `br` and 16 of the port. It reads the database's files again now, while a write changes
+  them, as SQLite's reader does, and waits out the moment when `br` makes a WAL and its index anew. From the same seed at the same
+  time 110 of 2,909 reads failed without it, and none with its first version; join-149's own program failed 1 of 1,220, with
+  `SYNC_CONFLICT`, which `br`'s reads never say (open, docs/STATE.md).
+- `mixed_check.py`: many processes of `br` and of the port at once on one tracker, with random commands. No write is lost or
+  doubled, and none that failed leaves anything.
+
 ### Rattle builds main again (2026-12-28)
 
 `bazel build //...` exits with 0 on b11c2eb with five answers more in `proofs/Panels.antt`, and conform fails the same 17 cases
