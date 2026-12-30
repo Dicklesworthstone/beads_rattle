@@ -16,7 +16,7 @@ that differs, br does the `delete` again, up to 40 times, on a copy of what it h
 ends, and counts apart.
 
 A run ends early where the port refuses what br does (counted apart, and named). A difference ends it too, and its folder stays in WORK, a
-new one, best in a file system in memory. NUMBERs do those runs alone, and say each step.
+new one, best in a file system in memory. NUMBERs do those runs alone, say each step, and keep the port's tracker from before the last one in `before`.
 
 JOBS runs at a time (16). The last line is JSON. Exit status 1 if something differs, or the port refuses.
 """
@@ -74,7 +74,7 @@ def command(rng, ids, labels):
     def text():
         return rng.choice(["x", "two words", "ä\"\\", "line\nbreak"])
 
-    fields = [["--title", text()], ["--priority", str(rng.randint(0, 4))], ["--status", rng.choice(["open", "in_progress", "blocked", "deferred"])],
+    fields = [["--title", text()], ["--priority", str(rng.randint(0, 4))], ["--status", rng.choice(["open", "in_progress", "blocked", "deferred", "done", "Resolved"])],
               ["--claim"], ["--assignee", rng.choice(["", "ann", "bob"])], ["--owner", rng.choice(["", "ann"])], ["--notes", rng.choice(["", text()])],
               ["--description", rng.choice(["", text()])], ["--design", text()], ["--type", rng.choice(["bug", "epic", "task"])],
               ["--due", "2026-12-01"], ["--due", ""], ["--defer", "2027-01-01"], ["--estimate", str(rng.randint(1, 90))], ["--add-label", rng.choice(labels)],
@@ -82,7 +82,7 @@ def command(rng, ids, labels):
               ["--external-ref", rng.choice(["", f"r-{rng.randint(1, 3)}"])], ["--source-repo-path", "/elsewhere"], ["--append-notes", text()]]
     made = [[], [], ["--priority", "0"], ["--type", "epic"], ["--labels", rng.choice(labels)], ["--assignee", rng.choice(["", "ann"])], ["--parent", one()],
             ["--deps", f"{rng.choice(KINDS)}:{one()}"], ["--description", text()], ["--ephemeral"], ["--defer", "+3d"], ["--external-ref", f"r-{rng.randint(1, 3)}"],
-            ["--status", rng.choice(["in_progress", "deferred"])], ["--estimate", "5"]]
+            ["--status", rng.choice(["in_progress", "deferred", "done"])], ["--estimate", "5"]]
     ways = [
         (6, lambda: ["create", "--title", text(), "--slug", rng.choice("pqrst"), *sum(rng.sample(made, 2), [])]),
         (8, lambda: ["update", *some(), *sum(rng.sample(fields, rng.choice([1, 1, 2, 3])), [])]),
@@ -116,7 +116,9 @@ def command(rng, ids, labels):
 
 
 def by_others(rng, text, now):
-    """The file after somebody else's work: an issue changed later, a comment more, a new issue, or a line gone."""
+    """The file after somebody else's work: an issue changed later, a comment more, a new issue, a line gone, or a line that `br` doesn't
+    write so: of an ephemeral issue, which an import skips, with a change before the creation, with a status that an import reads as
+    `closed`, with a link twice, or with a path of another machine."""
     rows = [json.loads(line) for line in text.splitlines()]
     late = f"2026-09-{rng.choice([21, 22])}T15:00:00Z"
     for _ in range(rng.choice([1, 1, 2])):
@@ -131,8 +133,13 @@ def by_others(rng, text, now):
             number = max((said["id"] for other in rows for said in other.get("comments") or []), default=0) + 1
             row["comments"] = [*(row.get("comments") or []), {"id": number, "issue_id": row["id"], "author": "c", "text": "theirs", "created_at": late}]
             row["updated_at"] = late
-        else:
+        elif what < 0.93:
             rows.remove(rng.choice(rows))
+        else:
+            row = rng.choice(rows)
+            links = row.get("dependencies") or []
+            row.update(rng.choice([{"ephemeral": True}, {"updated_at": "2026-01-01T00:00:00Z"}, {"status": "done", "updated_at": late},
+                                   {"dependencies": [*links, *links[:1]], "updated_at": late}, {"source_repo_path": "/elsewhere", "updated_at": late}]))
     known = {}
     for row in rows:
         known.setdefault(row["id"], row)
@@ -291,6 +298,9 @@ def main():
             if alone:
                 print(shown, "->", theirs[0], theirs[2][:200].decode("utf-8", "replace").strip(), flush=True)
             is_over = False
+            if alone:
+                shutil.rmtree(place / "before", ignore_errors=True)
+                shutil.copytree(folders["port"], place / "before" / "t")
             for (name, was) in zip(("port", "mixed"), before):
                 who = "port" if name == "port" else rng.choice(["br", "port"])
                 ours = run(who, folders[name], words, now)

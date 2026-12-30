@@ -66,6 +66,15 @@ def play(command, args, given):
     return run.returncode, run.stdout
 
 
+def has_state(out):
+    """Whether OUT ends with the state after a write, as oracle_db.py gives it."""
+    at = out.rfind(b"\x1e")
+    try:
+        return at >= 0 and isinstance(json.loads(out[at + 1:]), list)
+    except ValueError:
+        return False
+
+
 kept, keeper, turn = {}, None, threading.Lock()
 if os.environ.get("DB_AFTER_KEPT"):
     place = pathlib.Path(os.environ["DB_AFTER_KEPT"])
@@ -92,7 +101,7 @@ def play_br(name, args, given):
     if key in kept:
         return kept[key]
     status, out = play([br, clock], args, given)
-    if keeper and status != "timeout":
+    if keeper and has_state(out):
         with turn:
             print(json.dumps([key, status, base64.b64encode(zlib.compress(out)).decode()]), file=keeper, flush=True)
     return status, out
@@ -148,6 +157,10 @@ def check(case):
     name, args, given = case
     a = play_br(name, args, given)
     b = play(["--port", port], args, given)
+    # Each case here has a state after its write. Without one oracle_db.py itself failed, and two such failures look equal
+    for who, (status, out) in (("br", a), ("the port", b)):
+        if not has_state(out):
+            return name, False, f"no state after {who}: status {status}"
     if a[0] != b[0]:
         return name, False, f"status {a[0]} and {b[0]}"
     at_a, at_b = a[1].rfind(b"\x1e"), b[1].rfind(b"\x1e")
