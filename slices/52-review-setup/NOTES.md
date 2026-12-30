@@ -94,6 +94,7 @@ All 22 differences uncovered by our `review_*` cases and `dbafter review_` were 
 3. **`default_type` Unicode scalar validation** (`S41.3` clause wrong — said "printable ASCII up to 50 bytes"; port wrong)
    - Failing case: `review_cfg_type_nonascii_fail` (`café` accepted and Unicode-lowercased by `br`'s `IssueValidator::validate_custom_issue_type`).
    - Fix: `validate_default_type` in `beads_rattle/specs/SetupMore.antt` & `beads_rattle/src/setup_more.rt` checks valid UTF-8, `1..=50` Unicode scalar values, no NUL, and lowercases with `edgetext::uni_lower`.
+   - Gone since slice 96: `br` takes an empty type too, and finds one that is too long only when it looks through the whole issue (S116.3, S116.4). The shell reads the setting now (`shell/src/newids.rt`), and the core checks the issue.
 4. **History-blocked auto-flush DB-only fallback** (`S13.5` clause missing behavior, port refused)
    - Failing cases: `review_cfg_history_enabled_beats_no_history` + 3 `DISC-020` cases (`add_setup_link_history`, `add_setup_mode_history_read`, `add_setup_history_file`).
    - `br` (`src/sync/mod.rs:11539`) commits DB mutation, warns non-fatally when `.br_history` backup fails (symlink, file, or read-only dir), leaves `issues.jsonl` unchanged, updates `last-touched`, and exits 0.

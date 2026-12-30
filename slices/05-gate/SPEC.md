@@ -2,11 +2,11 @@
 ## S25. `gate` and `epic`
 
 `gate list` and `epic status` are reads from the same text as `list` (S13.3), with `gate list` also reading `gate_result_history` and
-`gate_results` from `br`'s database. `epic close-eligible` writes as `close` does (S16), and `gate report` is refused. The definitions
+`gate_results` from `br`'s database. `epic close-eligible` writes as `close` does (S16). The definitions
 are in `beads_rattle/specs/Gate.antt` and `beads_rattle/specs/Epic.antt`.
 
 - **S25.1** `gate report` writes only to `br`'s SQLite database and `.beads/last-touched`, never to `issues.jsonl`. Wrong command-line
-  use ends with status 2; valid invocations are refused with status 7 (DISC-043).
+  use ends with status 2. S42.3, S95.3 and S110.4 say what it writes.
   Cases: gated_report_*
 - **S25.2** `gate list ID` looks up a single issue by exact case-insensitive id (tombstones included, wisps excluded, missing id
   refused with status 7). Without `--no-db`, scoped history rows from `gate_result_history` for that issue are sorted by `id` ascending,
@@ -21,14 +21,14 @@ are in `beads_rattle/specs/Gate.antt` and `beads_rattle/specs/Epic.antt`.
   gated_list_legacy_only_json, gated_list_hist_only_json, gated_list_edge_json, gated_list_import_keeps_json, gated_list_dirty_json, gated_list_newer_json,
   gated_list_no_file_json, gated_list_old_schema_json, gated_list_no_tracker
 - **S25.3** `gate list` with `--json` or `--robot` prints one JSON object with `issue_id`, `current_status`, `history`,
-  `legacy_results`, and `gated_transitions` (always `[]`, since non-empty `.beads/policy.yaml` is refused under DISC-025). Optional
+  `legacy_results`, and `gated_transitions` (`[]` where the policy has no gates; S95.2). Optional
   `note` and `recorded_by` fields are omitted only when `NULL` (empty strings are printed). `-q` changes nothing with `--json` or `--robot`.
   Cases: gated_list_quiet_json, gated_list_quiet_robot, gated_list_toon_json, gated_list_toon_robot, gated_list_tty_json
 - **S25.4** `gate list` without `--json` or `--robot` prints nothing with `-q`. Otherwise, if both lists are empty it prints
   `No gate results recorded for ID.`, and else `Scoped gate history for ID:`, each history line
   `  GATE [PROVIDER]: pass|fail (FROM -> TO, revision REV)` with ` — NOTE` if `note` is present, and if legacy results are non-empty,
   a warning on standard error followed by `  GATE [PROVIDER]: pass|fail (legacy, unscoped)` for each (without note). Control characters
-  are written as in S14.13. Routes are ignored; non-empty `policy.yaml` is refused (DISC-025). DISC-044: TOON/JSON env format or rich
+  are written as in S14.13. S95.2 says what follows where the policy has gates. DISC-044: TOON/JSON env format or rich
   terminal output.
   Cases: gated_list_text, gated_list_quiet, gated_list_no_db_text, gated_list_upper_text, gated_list_tombstone_text,
   gated_list_dotted_id_text, gated_list_rich_text, gated_list_rich_quiet, gated_list_full_text, gated_list_legacy_only_text,
@@ -50,8 +50,8 @@ are in `beads_rattle/specs/Gate.antt` and `beads_rattle/specs/Epic.antt`.
   Cases: gated_epic_status_quiet_json, gated_epic_status_toon_json, gated_epic_status_tty_json
 - **S25.7** `epic status` without `--json` prints nothing with `-q`, `No open epics found` when empty, and else for each epic
   `✓|○ ID TITLE`, `   Progress: CLOSED/TOTAL children closed (PCT%)` with `PCT = floor(min(CLOSED, TOTAL) * 100 / TOTAL)` (or 0 when
-  `TOTAL == 0`), `   Eligible for closure` when eligible, and a blank line. Control characters are written as in S14.13. Routes are
-  ignored; non-empty `policy.yaml` is refused (DISC-025). DISC-044: TOON/JSON env format or rich terminal output.
+  `TOTAL == 0`), `   Eligible for closure` when eligible, and a blank line. Control characters are written as in S14.13. The policy
+  changes nothing here. DISC-044: TOON/JSON env format or rich terminal output.
   Cases: gated_epic_status_text, gated_epic_status_eligible_text, gated_epic_status_eligible_none_text, gated_epic_status_empty_text,
   gated_epic_status_no_epics_text, gated_epic_status_one_text, gated_epic_status_all_fields_text, gated_epic_status_rounding_text,
   gated_epic_status_no_db_text, gated_epic_status_quiet_text, gated_epic_status_bad_line_text, gated_epic_status_toon_text,
@@ -62,7 +62,8 @@ are in `beads_rattle/specs/Gate.antt` and `beads_rattle/specs/Epic.antt`.
   ignores blank `--transition-comment` and `--no-db` beside wisps, and answers `{"closed":[],"count":0}` (JSON) or
   `No epics eligible for closure` (text). If one or more are eligible, it refuses atomically (status 7, nothing written) if any eligible
   epic has `created_at > now`, or if `--transition-comment` is blank/refused or the actor exceeds 200 bytes beside a comment. Blockers
-  and open dotted children do not stop it. Beside a wisp with `--no-db`, it copies the file into history before failing (S12.11).
+  and open dotted children do not stop it, but the policy does (S110.7). Beside a wisp with `--no-db`, it copies the file into history
+  before failing (S12.11).
   Cases: gated_epic_close_none_json, gated_epic_close_none_text, gated_epic_close_none_quiet, gated_epic_close_empty_json,
   gated_epic_close_empty_text, gated_epic_close_comment_blank_json, gated_epic_close_comment_blank_none_json,
   gated_epic_close_comment_actor_long_json, gated_epic_close_actor_long_no_comment_json, gated_epic_close_blocked_json,
@@ -81,7 +82,7 @@ are in `beads_rattle/specs/Gate.antt` and `beads_rattle/specs/Epic.antt`.
   gated_epic_close_deleted_with_at_json, gated_epic_close_clock_json, gated_epic_close_last_touched_stays
 - **S25.10** `epic close-eligible --dry-run` writes nothing, takes no locks with `--no-db`, allows `--no-auto-flush`, ignores blank
   `--transition-comment`, and prints the eligible epics as in S25.6 (`--json`) or `Would close N epic(s):` with `  - ID: TITLE` per
-  epic (text; nothing with `-q`). Routes are ignored; non-empty `policy.yaml` is refused (DISC-025); non-dry-run `--no-auto-flush` is
+  epic (text; nothing with `-q`), and what the policy has against them (S110.8); non-dry-run `--no-auto-flush` is
   refused (DISC-019); non-dry-run beside a diverged database is refused (DISC-022); TOON/JSON env format or rich terminal output is
   refused (DISC-044).
   Cases: gated_epic_close_dry_json, gated_epic_close_dry_text, gated_epic_close_dry_quiet_json, gated_epic_close_dry_quiet_text,

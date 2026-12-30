@@ -36,8 +36,8 @@ guards (DISC-025).
   names, then each of `require_if` whose condition the issue meets as the change leaves it (a label of the issue but for case in
   ASCII, and its priority among those listed, where given), each once. A named gate needs a reported pass: `transition 'FROM' ->
   'TO' requires gate 'NAME' to pass for ID, but no provider has reported a pass. Record a result with ...`; `min_reviewers: N`
-  above 0 needs N reviewers. Without `strict` no gate is checked. Gates come after the fields in the list. Where the database holds
-  results of gates for the issue, the port refuses the move (DISC-025): it doesn't weigh them against the issue's revision. A key
+  above 0 needs N reviewers. Without `strict` no gate is checked. Gates come after the fields in the list. S110.1 and S110.2 say how
+  results that were reported for the issue are weighed. A key
   written twice keeps its later rule, as `br`'s map does, though both are read; a key that is no move, such as `closed`, is no gate.
   Cases: viol_gate_*, viol_both_*
 - **S101.6** One requirement that fails is said alone: `Policy violation for ID: MESSAGE`. Several are `N workflow requirement(s)

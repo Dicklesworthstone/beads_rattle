@@ -1,5 +1,9 @@
 # Notes on slice 05, `gate` and `epic`
 
+Written when the port couldn't write `br`'s database or follow a policy. `gate report` writes since slice 23, terminals and formats are
+answered since the slices on them, and the rules of a policy for these commands are in S95, S101 and S110. Where this page says "refused"
+under DISC-025, DISC-043 or DISC-044, it tells what was so then.
+
 ## What the source says + what `lane 05-gate ask` confirmed (Rounds 1 & 2)
 
 ### `gate report` (`br-src/src/cli/commands/gate.rs`, `src/storage/sqlite.rs`)

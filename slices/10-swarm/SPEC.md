@@ -9,7 +9,7 @@ Reads use the same text as `list` (S13.3); `coordination status` and `scheduler`
   `assignee` is non-empty and whose status is not `closed`, `tombstone`, `deferred`, or `pinned` (a `pinned: true` flag with status `open`
   still counts). Claims are ordered by `updated_at` descending (including nanoseconds), then `id` ascending. Workspace counts give non-template
   totals for `open`, `in_progress`, `deferred`, `closed`, ready issues (`is_ready` with `database_second`), and all issues with any blocker
-  (`blockers`). Relations match S4.9 (`dependency_count`, `dependent_count`); `latest_comments` returns up to `--comments` (default 2)
+  in this tracker (`local_blockers`: a link to another project counts for neither, S114.5). Relations match S4.9 (`dependency_count`, `dependent_count`); `latest_comments` returns up to `--comments` (default 2)
   newest comments (`created_at` descending, then `id` descending).
   Cases: swarmed_coord_json, swarmed_coord_text, swarmed_coord_json_empty, swarmed_coord_text_empty, swarmed_coord_json_one,
   swarmed_coord_text_one, swarmed_coord_json_one_claim, swarmed_coord_text_one_claim, swarmed_coord_json_workspace,

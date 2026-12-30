@@ -4,7 +4,7 @@ This slice specifies what `br` 0.7.6 prints when standard output is a terminal a
 
 ## S52.1 Rich Mode and Color System Resolution
 - `OutputMode::Rich` applies on a terminal when none of `--json`, `--robot`, `-q`/`--quiet`, `--no-color`, structured env (`BR_OUTPUT_FORMAT` / `TOON_DEFAULT_FORMAT` = `json`/`toon`), non-empty `NO_COLOR`, or case-insensitive `TERM=dumb` is set.
-- Commands that check `config::should_use_color` (`show`, `list`, `ready`, `blocked`, `search`, `stats`, `query run`) also honor `display.color` from configuration (and check `TERM != "dumb"` case-sensitively for inline `crossterm` coloring, so `@TERM=DUMB` on a TTY renders plain-layout text with inline 256-color `crossterm` SGR escapes `\x1b[38;5;Nm`).
+- Commands that check `config::should_use_color` (`show`, `list`, `ready`, `blocked`, `search`, `stats`, `query run`, `dep list`, `epic status`) also honor `display.color` from configuration, off a terminal too (S116.1 says which of them how) (and check `TERM != "dumb"` case-sensitively for inline `crossterm` coloring, so `@TERM=DUMB` on a TTY renders plain-layout text with inline 256-color `crossterm` SGR escapes `\x1b[38;5;Nm`).
 - `rich_rust`'s color system emits 16-color SGR codes (`\x1b[{attrs};{fg}m...\x1b[0m`) when `NO_COLOR` is unset/empty and lowercased `TERM` is neither `"dumb"` nor `"unknown"`; under `@TERM=unknown` on a TTY, `OutputMode::Rich` draws full panels/tables/trees with no SGR escape sequences.
 - Every `Panels` rendering primitive takes explicit `color_on: bool` and `width: usize` (defaulting to terminal columns / 80 on an 80x24 PTY).
 

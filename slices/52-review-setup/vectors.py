@@ -6,7 +6,7 @@ from Rattle.beads_rattle.specs.SetupMore use
     check_typed_refs, collect_inherited, has_unchecked_ac, is_int_128_rejected,
     list_csv_with_statuses, list_text_with_statuses, optimal_hash_len, parse_prob_p12,
     pretty_json_or_raw, ready_text_with_statuses, show_no_db, show_no_db_text,
-    utf8_char_count, validate_default_type, yaml_plain_scalar, yaml_unescape_double
+    utf8_char_count, yaml_plain_scalar, yaml_unescape_double
 from Rattle.beads_rattle.types use Order
 from RattleGenerated.Prelude use Err, None, Ok, Some
 from std.Bool use false, true
@@ -64,13 +64,8 @@ def equation(name, arguments, text, case, is_agreed_refusal):
     if name == "review_yaml_double_esc_big_u":
         return 'yaml_unescape_double (bytes "a\\\\U00000042c") ≡ Some (bytes "aBc")'
 
-    # Group 2: default_type UTF-8 & hash length edge bounds
-    if name == "review_cfg_type_nonascii_fail":
-        return f"validate_default_type {listed('café'.encode('utf-8'))} ≡ Some {listed('café'.encode('utf-8'))}"
-    if name == "review_cfg_type_50_ok":
-        return f"validate_default_type {listed(b't' * 50)} ≡ Some {listed(b't' * 50)}"
-    if name == "review_cfg_type_51_fail":
-        return f"validate_default_type {listed(b't' * 51)} ≡ None"
+    # Group 2: hash length edge bounds. The type that the settings give (`review_cfg_type_*`) is checked with the issue's other fields,
+    # by the shell (`newids.rt`)
     if name == "review_cfg_hash_prob_zero":
         return "optimal_hash_len 1 3 8 0 ≡ 8"
     if name == "review_cfg_hash_prob_over_one":

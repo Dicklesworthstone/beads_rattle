@@ -20,4 +20,5 @@ _s92("status", "sync", "--status", "--json")
 _s92("merge", "sync", "--merge", "--json")
 _s92("rebuild", "sync", "--import-only", "--rebuild", "--json")
 _s92("delete", "delete", "a-1", "--force", "--json")
-_s92("create", "create", "New one", "--id", "a-2", "--json")
+_s92("create", "create", "New one", "--id", "a-2", "--json")  # there is no --id: only the error of that, and nothing of the rows
+_s92("create_new", "create", "New one", "--json")

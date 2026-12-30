@@ -17,7 +17,7 @@ Updates to earlier clauses (round 2):
 - **S15.2** `sync --status` and `sync --flush-only` resolve `metadata.json` (`database`, `jsonl_export`), `BEADS_JSONL`,
   `db:` sibling JSONL, `config.yaml` `no-db: true`, and tolerate `external:` dependencies when counting unique/outgoing JSONL IDs.
   Cases: setupx_sync_ext_*
-- **S17.2** `create` and `q` load `issue_prefix`/`prefix`, `default_priority`, `default_type`, `min_hash_length`, `max_hash_length`,
+- **S17.2** `create`, `create --file` and `q` load `issue_prefix`/`prefix`, `default_priority`, `default_type`, `min_hash_length`, `max_hash_length`,
   and `max_collision_prob` across all config layers and SQLite `config` rows, and allow creating the first issue when `issues.jsonl`
   does not exist yet.
   Cases: setupx_cfg_*, setupx_ws_no_file_create
@@ -36,10 +36,10 @@ New clauses:
 - **S41.2** Hash-length sizing (`optimal_hash_len`): given existing issue count `n`, `min_hash_length` (default 3), `max_hash_length`
   (default 8), and `max_collision_prob` (default `0.25`, fixed-point parts per `10^12`), pick the smallest length `L` in
   `min_len..=max_len` with birthday collision probability `1 - exp(-n^2 / (2 * 36^L)) < max_collision_prob`, computed in fixed-point
-  arithmetic scaled by `10^18`, falling back to `max_len`.
+  arithmetic scaled by `10^18`, falling back to `max_len`. What counts as a length and as a chance S116.2 says.
   Cases: setupx_cfg_hash_*
-- **S41.3** Default priority and default type validation: `default_priority` accepts `0..4` or `P0..P4`/`p0..p4` (trimmed) and errors
-  otherwise; `default_type` accepts non-empty printable ASCII up to 50 bytes (lowercased) and errors otherwise.
+- **S41.3** `default_priority` accepts `0..4` or `P0..P4`/`p0..p4` (trimmed) and errors otherwise; `default_type` takes any text of up to 50 characters.
+  S116.3 says both in full, and S116.4 in which order they are checked.
   Cases: setupx_cfg_priority_*, setupx_cfg_type_*, setupx_cfg_q_defaults
 - **S41.4** `.beads/policy.yaml` workflow rules: `workflow.status_groups.ready` (lowercased, trimmed, deduplicated; defaulting to
   `["open"]`) selects ready statuses; when `workflow.strict: true` and `workflow.statuses` is non-empty, `ready` rejects configured
@@ -67,8 +67,8 @@ New clauses:
   counts unique issue IDs, outgoing non-wisp count, and wisp absence directly from valid JSONL objects.
   Cases: setupx_sync_ext_*
 - **S41.10** `close_policy` gates on `br close`: evaluates all five close-policy gates in `.beads/policy.yaml` in `br`'s exact order —
-  `require_close_reason` (`min_length` in Unicode scalar values of trimmed `--reason`, default 20, `0` disables; optional `regex` remains
-  refused under DISC-025), `require_acceptance_criteria_satisfied` (unchecked `- [ ]`/`* [ ]`/`+ [ ]` items across `acceptance_criteria`,
+  `require_close_reason` (`min_length` in Unicode scalar values of trimmed `--reason`, default 20, `0` disables; optional `regex`,
+  S109), `require_acceptance_criteria_satisfied` (unchecked `- [ ]`/`* [ ]`/`+ [ ]` items across `acceptance_criteria`,
   `description`, `design`, `notes`, respecting `## Acceptance Criteria` sections and fenced code blocks),
   `forbid_self_close_after_in_progress` (rejecting when the closing actor matches the most recent `status_changed` to `in_progress`
   actor in SQLite `events` ordered by `(created_at DESC, id DESC)`), `require_typed_references` (`kind:value` tokens against

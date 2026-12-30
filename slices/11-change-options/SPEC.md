@@ -87,7 +87,8 @@ The options that S14 and S17 left out (`--type`, `--due`, `--defer`, `--estimate
   `Design`, `Acceptance Criteria`/`Acceptance`, `Assignee`, `Labels`, `Dependencies`/`Deps`, and
   `Agent Context`/`Agent-Context`/`Agent_Context` (stored raw without JSON parsing); unknown sections are ignored.
   Issues are hashed with empty creator (`created_by` omitted), incrementing the issue count after each created issue; invalid
-  individual issues and invalid labels are skipped (status 7 if zero issues are created). CLI `--assignee` and `--parent` act as
+  individual issues and invalid labels are skipped (status 7 if zero issues are created; S116.4). Where an item says no priority or type,
+  the settings' count (S116.3), and they say how long the ids are (S116.2). CLI `--assignee` and `--parent` act as
   fallbacks, `--owner`, `--estimate`, `--due`, `--defer`, `--status`, `--prerequisites`, `--ephemeral`, `--dry-run`, `--silent`
   apply, `--labels` and `--deps` append, and CLI `--type`, `--priority`, `--agent-context`, `--slug` are ignored.
   Backward intra-file parents yield hierarchical child ids (and fail per-issue under `--dry-run` because the parent is not

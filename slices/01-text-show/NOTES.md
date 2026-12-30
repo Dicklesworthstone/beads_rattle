@@ -86,4 +86,4 @@ Sources read:
 ## Open
 
 - `legacy/oracle.py`'s `ENVIRONMENT` regex does not include `COLUMNS`, so `@COLUMNS=...` directives are rejected by the oracle as unknown words (`exit 1`). `shell/src/saidshow.rt` honors `$COLUMNS` (`>= 20`, else `100`) to match `br`, and the six `astext_show_wrap_cols_*` cases test column-boundary wrapping at the default 100 columns instead.
-- `setup::has_display_color` refuses `show` text whenever `display.color` / `display-color` / `display_color` (or `BD_DISPLAY_COLOR`) is set without `--no-color`, `NO_COLOR`, or `TERM=dumb`, regardless of whether its value is `true` or `false` (not counted how often real configs explicitly set `display.color: false`).
+- `setup::has_display_color` refuses `show` text whenever `display.color` / `display-color` / `display_color` (or `BD_DISPLAY_COLOR`) is set without `--no-color`, `NO_COLOR`, or `TERM=dumb`, regardless of whether its value is `true` or `false` (not counted how often real configs explicitly set `display.color: false`). Answered since: `setup::has_display_color` is gone, and `panels::uses_color` does as the value says (S116.1).

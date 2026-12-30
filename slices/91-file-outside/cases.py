@@ -77,7 +77,8 @@ for _state, (_text, _before) in _S91_STATES.items():
         case(f"outfile_{_state}_{_name}", _text, [*_before, "--json", *_words])
         case(f"outfile_{_state}_declined_{_name}", _text, [*_before, "--no-auto-import", "--json", *_words])
 
-# Links to other projects make `ready`, `blocked`, `stats` and `scheduler` load it for every form of output; other links don't
+# Links to other projects beside an unusable prefix. The database is older than the file, so an import is due, and it ends all of these
+# before a link is looked at. What the links themselves do, `extproj_prefix_*` of slice 94 show
 for _name, _kind in (("blocks", "blocks"), ("related", "related")):
     _text = stored("clean", jsonl(issue("a-1"), issue("a-2", dependencies=[dep("a-2", "external:other:thing", _kind)])), **_S91_UNUSABLE)
     for _command in ("ready", "blocked", "stats", "scheduler", "count", "list"):

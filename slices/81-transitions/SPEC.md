@@ -58,8 +58,8 @@ by `update.rs` before the write and by storage's preflight of every status chang
   `from -> to` under `strict` alone (`gates_enforced`), a rule of `required_fields` that of its `from -> to` or of its bare target,
   with or without `strict`, but for case in ASCII. `br` refuses
   `required_fields` as it loads the policy, and every write fails, for an unknown field, an empty list or key, more than one `->`,
-  an empty side of it, or under `strict` with `statuses` a status that isn't declared. The port refuses a move that one guards
-  (DISC-025), since it doesn't evaluate them, and every write under `required_fields` that `br` refuses.
+  an empty side of it, or under `strict` with `statuses` a status that isn't declared. S101 says what they require, and S110 how a gate
+  is weighed against the results that were reported.
   Cases: trans_req_*, trans_gate_*
 - **S100.8** `close_policy.attribution` is `br`'s `Attribution`: `tier`, `off` (the default) or `capture` as written, and `fields`,
   a list of text. Another tier (`none`, `Capture`, `require`) fails the load ("close_policy.attribution.tier: unknown variant ...")
