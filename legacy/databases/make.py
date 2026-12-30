@@ -182,6 +182,45 @@ And three for links to another project, x, all made by `br list`:
                   a-6 for y by the two other types that block; a-7 is only related to y; a-8 waits for y in the project X; a-9 is a child of
                   the epic a-10, which waits for y itself
     related       a-1 with nothing but a link of type `related` to y, and a-2
+And two issues, a-1 with a label and two comments, in a database that has the number of the newest schema and lacks a part of it, as
+another program may leave it. `br` makes the part again where it opens the database to write, and some reads do without it:
+    lacking_comments, lacking_labels, lacking_metadata, lacking_occupancy   without that table (the last is `capacity_occupancy`)
+    lacking_index   without idx_issues_status
+    lacking_column  without the column `pinned` of `issues` and the two indexes that use it
+And DATED, three issues with every date, a link, two comments and an event, whose dates have another form than `br` writes, as other
+programs and older trackers left them. SQL puts them there, all of them for the first eight kinds:
+    odd_dates_seconds, odd_dates_millis, odd_dates_micros, odd_dates_nanos   so many since 1970, as a whole number
+    odd_dates_real      the seconds as a REAL with a quarter
+    odd_dates_offset, odd_dates_zulu, odd_dates_sqlite   texts with `+02:00`, with `.120Z`, and as SQLite's own functions write them
+    odd_dates_empty     nothing where one may be missing, and in the dates of the comments, the link, the event and of a-1's creation
+    odd_dates_early     a-1, a-2 and the comments long before 1970, and the link in the second of its beginning
+    odd_dates_word, odd_dates_blob, odd_dates_no_day, odd_dates_link_word   one date that `br` can't read: `soon` for the creation of a-1,
+                        a BLOB for its last change, 30 February for the end of a-3, `soon` in the link
+    odd_dates_comment_word, odd_dates_event_word, odd_dates_defer_word   the same: `soon` in both comments, in the event, and for the day
+                        until which a-1 is put off
+    odd_dates_defer_day, odd_dates_defer_days   that day as a text which only SQLite reads: a day alone, and a Julian day
+The same three issues, where what a database made anew takes over from the old one has such a date: a deleted issue, or one that waits for its
+export (a row in dirty_issues):
+    odd_gone_word, odd_gone_end   a-3 deleted, with `soon` for its creation, or for the day on which it was deleted
+    odd_gone_related    a-1 and a-2 deleted, with `soon` in the link and in both comments
+    odd_waiting_word, odd_waiting_related   a-1 waits, with `soon` for its creation; a-2 and a-1 wait, with `soon` in the link and in both comments
+    odd_waiting_all     a-3 deleted, a-2 and then a-1 wait, and each of the three has such a date
+And the same three, where the creation of one is `soon` that some queries of `br` leave out:
+    odd_shown_template, odd_shown_flagged, odd_shown_passing   a-1, a template, pinned, or ephemeral
+    odd_shown_waiting   a-2, open, which waits for a-1 by `br`'s own table
+    odd_shown_many      one of 62 more, with which there are 65: beyond 64 SQLite makes the groups of `count --by label`
+The same three and an a-9 that the file doesn't have, with such a date:
+    odd_alone_word, odd_alone_related   `soon` for the day on which a-9 is due, or in its link and its comment
+    odd_passing_word, odd_passing_related   the same, and a-9 is ephemeral, so that no export writes it
+    odd_passing_waiting, odd_passing_due   an ephemeral a-9 that waits for its export, or beside which all are to be exported (needs_flush)
+The same three, where a column has nothing in which `br` always writes something, as other programs leave it:
+    blank_size, blank_texts   no `original_size` in a-1, or none of nine texts in a-1 and a-2
+And two issues whose rows don't have the hash of their content, as `sync --merge` leaves those that it takes from the file:
+    unhashed, unhashed_one   both of them, or a-1 alone
+And a tracker whose issues are all gone, in a database of another schema, which `br` can't make anew without the file:
+    emptied_0, emptied_12, emptied_13, emptied_18, emptied_20   no row in the tables of issues and of what belongs to them
+    emptied_links, emptied_labels, emptied_marks, emptied_events   the same with schema 12, but for one row in the table of that name
+    emptied_tables  with schema 12, and without the table `issues`
 """
 import base64
 import gzip
@@ -482,6 +521,64 @@ def without_slot(table, columns):
 UNSLOTTED = (*without_slot("comments", ("issue_id", "author", "text", "created_at")),
              *without_slot("events", ("issue_id", "event_type", "actor", "old_value", "new_value", "comment", "created_at", "agent_name",
                                       "harness", "model")), "pragma schema_version = COOKIE")
+EMPTY = ("delete from export_hashes", "delete from issues")  # an import of one plain issue leaves no other table with rows of issues
+EMPTIED = {**{str(number): (*EMPTY, f"pragma user_version = {number}") for number in (0, 12, 13, 18, 20)},
+           **{name: (*EMPTY, order, "pragma user_version = 12") for name, order in {
+               "links": "insert into dependencies(issue_id, depends_on_id, type, created_at) values ('a-2', 'a-1', 'blocks', '2026-01-02T03:04:05Z')",
+               "labels": "insert into labels values ('a-1', 'l')", "marks": "insert into dirty_issues values ('a-1', '2026-01-02T03:04:05Z')",
+               "events": "insert into events(issue_id, event_type, actor, created_at) values ('a-1', 'created', 'x', '2026-01-02T03:04:05Z')",
+               "tables": "drop table issues"}.items()}}
+LACKING = {"comments":("drop table comments",), "labels": ("drop table labels",), "metadata": ("drop table metadata",),
+           "occupancy": ("drop table capacity_occupancy",), "index": ("drop index idx_issues_status",),
+           "column": ("drop index if exists idx_issues_pinned", "drop index if exists idx_issues_ready", "alter table issues drop column pinned")}
+DATE_COLUMNS = {"issues": ("created_at", "updated_at", "closed_at", "due_at", "defer_until"), "dependencies": ("created_at",),
+                "comments": ("created_at",), "events": ("created_at",)}
+SECONDS = "cast(strftime('%s', {0}) as integer)"
+DATE_FORMS = {"seconds": SECONDS, "millis": f"{SECONDS} * 1000 + 123", "micros": f"{SECONDS} * 1000000 + 123456",
+              "nanos": f"{SECONDS} * 1000000000 + 123456789", "real": f"{SECONDS} + 0.25",
+              "offset": "strftime('%Y-%m-%dT%H:%M:%S', {0}, '+2 hours') || '+02:00'", "zulu": "strftime('%Y-%m-%dT%H:%M:%S', {0}) || '.120Z'",
+              "sqlite": "datetime({0})"}
+DATES = {**{name: tuple(f"update {table} set " + ", ".join(f"{column} = {form.format(column)}" for column in columns)
+                        for table, columns in DATE_COLUMNS.items()) for name, form in DATE_FORMS.items()},
+         "empty": ("update issues set due_at = '', defer_until = '', deleted_at = '', compacted_at = ''",
+                   "update issues set created_at = '' where id = 'a-1'", "update dependencies set created_at = ''",
+                   "update comments set created_at = ''", "update events set created_at = ''"),
+         "early": ("update issues set created_at = -5 where id = 'a-1'", "update issues set created_at = -1500.5 where id = 'a-2'",
+                   "update dependencies set created_at = 0", "update comments set created_at = -10000000001"),
+         "word": ("update issues set created_at = 'soon' where id = 'a-1'",), "blob": ("update issues set updated_at = x'3031' where id = 'a-1'",),
+         "no_day": ("update issues set closed_at = '2026-02-30T03:04:05+00:00' where id = 'a-3'",),
+         "link_word": ("update dependencies set created_at = 'soon'",), "comment_word": ("update comments set created_at = 'soon'",),
+         "event_word": ("update events set created_at = 'soon'",), "defer_word": ("update issues set defer_until = 'soon' where id = 'a-1'",),
+         "defer_day": ("update issues set defer_until = '2026-01-02' where id = 'a-1'",),
+         "defer_days": ("update issues set defer_until = '2461000.25' where id = 'a-1'",)}
+ENDED = "update issues set status = 'tombstone', closed_at = null, deleted_at = '2026-01-07T08:09:10+00:00' where id = '{}'"
+WAITS = "insert into dirty_issues (issue_id, marked_at) values ('{}', '2026-01-07T08:09:{}+00:00')"
+TOLD = ("update dependencies set created_at = 'soon'", "update comments set created_at = 'soon'")
+LEFT = {"gone_word": (ENDED.format("a-3"), "update issues set created_at = 'soon' where id = 'a-3'"),
+        "gone_end": (ENDED.format("a-3"), "update issues set deleted_at = 'soon' where id = 'a-3'"),
+        "gone_related": (ENDED.format("a-1"), ENDED.format("a-2"), *TOLD),
+        "waiting_word": (*DATES["word"], WAITS.format("a-1", 10)), "waiting_related": (*TOLD, WAITS.format("a-2", 10), WAITS.format("a-1", 11)),
+        "waiting_all": (ENDED.format("a-3"), "update issues set deleted_at = 'soon' where id = 'a-3'", "update issues set updated_at = x'3031' where id = 'a-1'",
+                        *TOLD, WAITS.format("a-2", 10), WAITS.format("a-1", 11))}
+SHOWN = {"template": "update issues set is_template = 1, created_at = 'soon' where id = 'a-1'", "flagged": "update issues set pinned = 1, created_at = 'soon' where id = 'a-1'",
+         "passing": "update issues set ephemeral = 1, created_at = 'soon' where id = 'a-1'",
+         "waiting": "update issues set status = 'open', created_at = 'soon' where id = 'a-2'",
+         "many": "insert into issues (id, title, created_at, updated_at) with recursive n(i) as (select 10 union all select i + 1 from n where i < 71) "
+                 "select 'a-' || i, 'T', case i when 10 then 'soon' else '2026-01-02T03:04:05+00:00' end, '2026-01-02T03:04:05+00:00' from n"}
+ADDED = ("insert into issues (id, title, created_at, updated_at, original_size, ephemeral) values "
+         "('a-9', 'A-9', '2026-01-08T09:10:11+00:00', '2026-01-08T09:10:11+00:00', 0, {})")
+DUE = "update issues set due_at = 'soon' where id = 'a-9'"
+TOGETHER = ("insert into dependencies (issue_id, depends_on_id, type, created_at, created_by, metadata, thread_id) values "
+            "('a-9', 'a-1', 'related', 'soon', 'x', '{}', '')", "insert into comments (issue_id, author, text, created_at) values ('a-9', 'x', 'Word', 'soon')")
+MORE = {"alone_word": (ADDED.format(0), DUE), "alone_related": (ADDED.format(0), *TOGETHER), "passing_word": (ADDED.format(1), DUE),
+        "passing_related": (ADDED.format(1), *TOGETHER), "passing_waiting": (ADDED.format(1), DUE, WAITS.format("a-9", 10)),
+        "passing_due": (ADDED.format(1), DUE, *TOGETHER, *CHANGES["flush_needed"])}
+BLANK = {"size": "update issues set original_size = null where id = 'a-1'",
+         "texts": "update issues set owner = null, created_by = null, close_reason = null, closed_by_session = null, source_system = null, deleted_by = null, "
+                  "delete_reason = null, original_type = null, sender = null where id in ('a-1', 'a-2')"}
+DATED =(line("A-1", T, priority=1, labels=["l"], due_at=LATER, defer_until="2026-01-03T00:00:00Z")
+         + line("A-2", "2026-01-05T06:07:08Z", id="a-2", status="in_progress", assignee="x", dependencies=[link("a-2", "a-1", "blocks")])
+         + line("A-3", "2026-01-06T07:08:09Z", id="a-3", status="closed", closed_at="2026-01-06T07:08:09Z", close_reason="done"))
 HASHED = line("A-1", T, description="d", design="e", acceptance_criteria="c", notes="n", status="in_progress", priority=1, issue_type="bug",
               assignee="x", owner="o", created_by="y", source_system="s", pinned=True, is_template=True, prerequisites="p")
 
@@ -816,6 +913,16 @@ def main():
              "gated": (GATED, gated, ""), "unslotted": (line("A-1", T), changed(talked, UNSLOTTED), ""),
              "provider": (PROVIDER, clean, ""), "waiting": (WAITING, clean, ""),
              "related": (line("A-1", T, dependencies=[link("a-1", "external:x:y", "related")]) + line("A-2", T, id="a-2"), clean, ""),
+             **{f"lacking_{name}": (line("A-1", T, labels=["l"]) + line("A-2", T, id="a-2"), changed(talked, orders), "")
+                for name, orders in LACKING.items()},
+             **{f"odd_dates_{name}": (DATED, changed(talked, orders), "") for name, orders in DATES.items()},
+             **{f"odd_{name}": (DATED, changed(talked, orders), "") for name, orders in LEFT.items()},
+             **{f"odd_shown_{name}": (DATED, changed(talked, (order,)), "") for name, order in SHOWN.items()},
+             **{f"odd_{name}": (DATED, changed(talked, orders), "") for name, orders in MORE.items()},
+             **{f"blank_{name}": (DATED, changed(talked, (order,)), "") for name, order in BLANK.items()},
+             **{f"unhashed{name}": (line("A-1", T) + line("A-2", T, id="a-2"), changed(clean, (f"update issues set content_hash = null{which}",)), "")
+                for name, which in (("", ""), ("_one", " where id = 'a-1'"))},
+             **{f"emptied_{name}": (line("A-1", T), changed(clean, orders), "") for name, orders in EMPTIED.items()},
              "wide_older": (WIDE, changed(clean, (OLDER,)), ""), "loose_older": (LOOSE, changed(clean, (OLDER,)), ""),
              **{f"nobody{name}": (line("A-1", T) + line("A-2", T, id="a-2", dependencies=[link("a-2", "a-404", "blocks")]), steps, "")
                 for name, steps in (("", clean), ("_unimported", changed(clean, CHANGES["unimported"])))},
