@@ -2308,15 +2308,17 @@ fn wisps_to_keep(
 /// Puts back what the file lacks, as `restore_preserved_issues_with_omissions` does: each row as it was, and marked as not written
 /// yet, so that the next flush writes it. Not so the tombstones in `omitted`: the file had them, and somebody took them out. `beside`
 /// has the ephemeral ones, which no export writes and which are marked all the same. `preserved` comes in the order in which `br`
-/// stores them (`snapshot_unflushed_state`).
+/// stores them (`snapshot_unflushed_state`). `unread` names those whose links or comments couldn't be read (`moments::forget_unread`): they
+/// keep the ones that `db` has.
 #[unconfined]
 #[partial]
 fn restore_preserved_into_db(
     db: &mut Database,
     disk_jsonl: &[u8],
     preserved: &[crate::syncrest::RichIssue],
+    unread: &[(Vec<u8>, &'static str)],
     omitted: &BTreeSet<Vec<u8>>,
-    preserved_paths: &HashMap<Vec<u8>, Vec<u8>>,
+    unsaid: &HashMap<Vec<u8>, sqlwrite::Unsaid>,
     beside: sqlwrite::Beside,
     now_db: &[u8],
     now_secs: u64,
@@ -2340,7 +2342,15 @@ fn restore_preserved_into_db(
     let mut numbering = crate::syncrest::numbering_of(db);
     for it in preserved.iter() {
         let mut back = it.clone();
-        numbering.place(&back.id, &mut back.comments);
+        let is_unread = |table: &str| unread.iter().any(|(id, one)| *id == it.id && *one == table);
+        if is_unread("dependencies") {
+            back.dependencies = map.get(&it.id).map(|now| now.dependencies.clone()).unwrap_or_default();
+        }
+        if is_unread("comments") {
+            back.comments = map.get(&it.id).map(|now| now.comments.clone()).unwrap_or_default();
+        } else {
+            numbering.place(&back.id, &mut back.comments);
+        }
         map.insert(back.id.clone(), back);
     }
     let mut rows: Vec<crate::syncrest::RichIssue> = map.values().cloned().collect();
@@ -2365,13 +2375,8 @@ fn restore_preserved_into_db(
     sqlwrite::put_beside(db, beside, now_db);
     sqlwrite::db_set_rows(db, "export_hashes", exported);
     sqlwrite::db_set_rows(db, "child_counters", counted);
-    let mut keep_paths: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
-    for it in preserved.iter() {
-        if let Some(p) = preserved_paths.get(&it.id) {
-            keep_paths.insert(it.id.clone(), p.clone());
-        }
-    }
-    sqlwrite::apply_source_repo_paths(db, &keep_paths, &[], None);
+    let back: Vec<Vec<u8>> = preserved.iter().map(|it| it.id.clone()).collect();
+    sqlwrite::put_unsaid(db, &back, unsaid);
     let mut dirty_rows: Vec<store::Row> = Vec::new();
     let mut rid = 1u64;
     for id in ids.into_iter().filter(|id| !omitted.contains(id)) {
@@ -2403,7 +2408,7 @@ pub(crate) struct Kept {
     issues: Vec<crate::syncrest::RichIssue>,
     /// The deleted ones that the file had, and that somebody took out of it.
     pub(crate) omitted: BTreeSet<Vec<u8>>,
-    paths: HashMap<Vec<u8>, Vec<u8>>,
+    unsaid: HashMap<Vec<u8>, sqlwrite::Unsaid>,
     beside: sqlwrite::Beside,
     /// How many are deleted.
     pub(crate) gone: usize,
@@ -2464,16 +2469,16 @@ pub(crate) fn kept_of(db: &Database, parsed: &[crate::syncrest::RichIssue], at: 
     let waiting: Vec<Vec<u8>> =
         marked.iter().map(|(_, _, id)| id.clone()).filter(|id| !dead.contains(id) && is_kept(id)).collect();
     let gone = dead.iter().filter(|id| is_kept(id)).count();
-    let paths = sqlwrite::collect_existing_source_paths(db);
-    Some(Kept { issues, omitted, paths, beside, gone, waiting })
+    let unsaid = sqlwrite::unsaid_of(db);
+    Some(Kept { issues, omitted, unsaid, beside, gone, waiting })
 }
 
 /// Puts what was kept into `db`, which was made anew from the file `text`.
 #[unconfined]
 #[partial]
 pub(crate) fn put_kept(db: &mut Database, text: &[u8], kept: Kept, now_db: &[u8], at: write::Moment, prefix: &[u8]) -> bool {
-    let Kept { issues, omitted, paths, beside, .. } = kept;
-    restore_preserved_into_db(db, text, &issues, &omitted, &paths, beside, now_db, at.seconds, Some(prefix))
+    let Kept { issues, omitted, unsaid, beside, .. } = kept;
+    restore_preserved_into_db(db, text, &issues, &[], &omitted, &unsaid, beside, now_db, at.seconds, Some(prefix))
 }
 
 /// Handles `sync --import-only` when writing/creating/updating `beads.db` on disk (DISC-059).
@@ -2552,6 +2557,9 @@ pub fn run_import_db_write(
             let Some(mut fresh) = crate::dbmade::new_here(Some(text), &now_db) else {
                 return fail("error: failed to rebuild .beads/beads.db\n", 7);
             };
+            if let Err(err) = crate::doctordb::keep_family(setup::db_here().as_str(), write::now(asked_now)) {
+                return brerror::report(&err, err_json, false);
+            }
             if !sqlwrite::db_save(&mut fresh, "beads.db") {
                 return fail("error: failed to write .beads/beads.db\n", 7);
             }
@@ -2584,6 +2592,9 @@ pub fn run_import_db_write(
             return fail("error: failed to restore preserved issues during rebuild\n", 7);
         }
         let total_created = sqlwrite::db_rows(&fresh, "issues").len() as u64;
+        if let Err(err) = crate::doctordb::keep_family(setup::db_here().as_str(), write::now(asked_now)) {
+            return brerror::report(&err, err_json, false);
+        }
         if !sqlwrite::db_save(&mut fresh, "beads.db") {
             return fail("error: failed to write .beads/beads.db\n", 7);
         }
@@ -2656,7 +2667,8 @@ pub fn run_import_db_write(
                 jsonl_live_upd.insert(it.id.clone(), it.updated_at.clone());
             }
         }
-        let old_paths = sqlwrite::collect_existing_source_paths(&db);
+        let unread = sqlwrite::forget_unread(&mut db);
+        let unsaid = sqlwrite::unsaid_of(&db);
         let mut preserved_tombs: Vec<crate::syncrest::RichIssue> = Vec::new();
         let mut res_attempts = 0u64;
         let Some(old_map) = issues_in(&db, at) else {
@@ -2701,14 +2713,18 @@ pub fn run_import_db_write(
             &mut fresh,
             text,
             &preserved_tombs,
+            &unread,
             &BTreeSet::new(),
-            &old_paths,
+            &unsaid,
             beside,
             &now_db,
             at.seconds,
             eff_prefix.as_deref().or(Some(new_prefix.as_slice())),
         ) {
             return fail("error: failed to restore preserved tombstones\n", 7);
+        }
+        if let Err(err) = crate::doctordb::keep_family(setup::db_here().as_str(), write::now(asked_now)) {
+            return brerror::report(&err, err_json, false);
         }
         if !sqlwrite::db_save(&mut fresh, "beads.db") {
             return fail("error: failed to write .beads/beads.db\n", 7);

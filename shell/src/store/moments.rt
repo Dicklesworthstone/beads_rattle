@@ -1,0 +1,1274 @@
+//! S117: dates that stand in the database in another form than `br` writes. Older trackers and other programs have left there the seconds,
+//! milliseconds, microseconds or nanoseconds since 1970, nothing at all, and texts with an offset or a `Z`. `br` reads them all
+//! (`parse_datetime_value`, `parse_opt_datetime_value` and `datetime_from_epoch_auto`, `storage/sqlite.rs` 19818-20030), and leaves each as
+//! it is until it writes that column of that row anew.
+//!
+//! The rest of the shell knows only the form that `br` writes (`to_rfc3339`). So `settled` puts it in the place of the others once the
+//! tables are read, and `put_back` gives each its own form back before the database is written, wherever the moment is still the same.
+//!
+//! What `br` can't read ends only a command that reads it: `show` of another issue answers. The port reads all rows at once, so `reading_of`
+//! says for a command line whose dates `br` reads for it, and `is_hindered` whether one of those is such a date.
+
+use super::{
+    byte, date_shown, is_sqlite_date, pair_of, push_eight, push_sized, rows_of, text_of, Row, State, Table, Value, COMMENT_DATE, COMMENT_ISSUE,
+    ISSUE_ASSIGNEE, ISSUE_CLOSED, ISSUE_CREATED, ISSUE_DEFER, ISSUE_EPHEMERAL, ISSUE_HASH, ISSUE_ID, ISSUE_KIND, ISSUE_PINNED, ISSUE_PRIORITY,
+    ISSUE_REF, ISSUE_STATUS, ISSUE_TEMPLATE, ISSUE_UPDATED,
+};
+use crate::line::{Given, Key, Level, Line, More};
+use crate::{setup, write};
+use beads_rattle::dates::date_rfc3339;
+use beads_rattle::edgetext::{trimmed_edge, uni_lower};
+use beads_rattle::fields::text_in;
+use beads_rattle::issues::date_in;
+use beads_rattle::record::{after_line, first_line, parts_of_line};
+use beads_rattle::text::{contains, lowered};
+use beads_rattle::{Part, Token};
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+
+/// A date in another form than `br` writes.
+#[derive(Clone, Drop)]
+pub(crate) struct Odd {
+    table: &'static str,
+    column: usize,
+    /// The issue that the row is of, or has the link or the comment, and the number of the row.
+    issue: Vec<u8>,
+    number: u64,
+    /// The row, as `key_in` names it, and the column.
+    key: Vec<u8>,
+    /// What the port reads in its place.
+    read: Value,
+    /// What stands in the database.
+    stored: Value,
+    /// `br` can't read it, and what the port reads is only there for the row to have something.
+    is_unread: bool,
+}
+
+/// The columns that `br` reads as dates by these rules, and whether there has to be one (then nothing is 1970). Events have a reader of
+/// their own (`store::audit_events`), which takes nothing but texts.
+const COLUMNS: [(&str, usize, bool); 9] = [
+    ("issues", 13, true),
+    ("issues", ISSUE_UPDATED, true),
+    ("issues", ISSUE_CLOSED, false),
+    ("issues", 19, false),
+    ("issues", ISSUE_DEFER, false),
+    ("issues", 24, false),
+    ("issues", 29, false),
+    ("dependencies", 3, true),
+    ("comments", COMMENT_DATE, true),
+];
+
+/// A name for the date in COLUMN of ROW that it keeps while the command works: by the issue, by the link, or by the row's number.
+fn key_in(table: &str, row: &Row, column: usize) -> Vec<u8> {
+    let mut key: Vec<u8> = Vec::new();
+    push_eight(&mut key, u64::try_from(column).unwrap_or(u64::MAX));
+    if table == "issues" || table == "dependencies" {
+        let texts = if table == "issues" { 1usize } else { 3 };
+        for value in row.values.iter().take(texts) {
+            if let Value::Text(text) = value {
+                push_sized(&mut key, text);
+            }
+        }
+    } else {
+        push_eight(&mut key, row.number);
+    }
+    key
+}
+
+/// Whether TEXT is surely a date as `br` writes it: `2026-01-02T03:04:05+00:00`, with 3, 6 or 9 digits of the second if it needs them. Not
+/// each such date is one here, since the days of a month aren't counted.
+fn is_usual(text: &[u8]) -> bool {
+    let Some(body) = text.strip_suffix(b"+00:00") else {
+        return false;
+    };
+    let pair = |at: usize| -> u8 {
+        let (high, low) = (byte(body, at), byte(body, at.wrapping_add(1)));
+        if high.is_ascii_digit() && low.is_ascii_digit() {
+            high.wrapping_sub(48).wrapping_mul(10).wrapping_add(low.wrapping_sub(48))
+        } else {
+            255
+        }
+    };
+    let is_whole = pair(0) < 100
+        && pair(2) < 100
+        && byte(body, 4) == 45
+        && matches!(pair(5), 1..=12)
+        && byte(body, 7) == 45
+        && matches!(pair(8), 1..=28)
+        && byte(body, 10) == 84
+        && pair(11) < 24
+        && byte(body, 13) == 58
+        && pair(14) < 60
+        && byte(body, 16) == 58
+        && pair(17) < 60;
+    if !is_whole || body.len() == 19 {
+        return is_whole;
+    }
+    let part = body.get(20..).unwrap_or(b"");
+    let is_short = part.ends_with(b"000");
+    byte(body, 19) == 46 && matches!(part.len(), 3 | 6 | 9) && !is_short && part.iter().all(|one| one.is_ascii_digit())
+}
+
+/// The moment that TEXT says, as `br` writes it (`parse_datetime`). None where `br` can't read it.
+pub(super) fn from_text(text: &[u8]) -> Option<Vec<u8>> {
+    let read = if is_sqlite_date(text) {
+        let mut full = text.to_vec();
+        full.push(90);
+        date_rfc3339(&full)
+    } else {
+        date_rfc3339(text)
+    };
+    Some(crate::sqlwrite::rfc3339_to_db(&read?.shown))
+}
+
+/// The moment NUMBER since 1970, or before it if IS_BELOW, in the unit that so large a number must have (`datetime_from_epoch_auto`).
+fn from_number(is_below: bool, number: u64) -> Option<Vec<u8>> {
+    let unit = if number <= 10_000_000_000 {
+        1u64
+    } else if number <= 10_000_000_000_000 {
+        1_000
+    } else if number <= 10_000_000_000_000_000 {
+        1_000_000
+    } else {
+        1_000_000_000
+    };
+    let (mut seconds, mut rest) = (number.checked_div(unit)?, number.checked_rem(unit)?);
+    if is_below && rest != 0 {
+        // The second that the moment lies in began earlier
+        seconds = seconds.saturating_add(1);
+        rest = unit.saturating_sub(rest);
+    }
+    let nanos = rest.saturating_mul(1_000_000_000u64.checked_div(unit)?);
+    write::stamp_from_1970(is_below, seconds, u32::try_from(nanos).ok()?)
+}
+
+/// The moment that a REAL says, the seconds since 1970, from its eight BYTES (`datetime_from_epoch_seconds_f64`).
+fn from_real(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut bits = 0u64;
+    for &one in bytes.iter() {
+        bits = bits.wrapping_mul(256).wrapping_add(u64::from(one));
+    }
+    let (is_below, power, digits) = (bits >> 63 != 0, (bits >> 52) & 2047, bits & 4503599627370495);
+    // From 2^52 on such a number is whole, and lies far behind the year 9999
+    let behind = u32::try_from(1075u64.checked_sub(power)?).ok()?;
+    if behind == 0 {
+        return None;
+    }
+    if 97 <= behind {
+        // Nearer to 1970 than a nanosecond
+        return write::stamp_from_1970(false, 0, 0);
+    }
+    let all = u128::from(digits).wrapping_add(4503599627370496);
+    let one = 1u128 << behind;
+    let mut whole = u64::try_from(all >> behind).ok()?;
+    let mut part = all & one.wrapping_sub(1);
+    if is_below && part != 0 {
+        whole = whole.saturating_add(1);
+        part = one.wrapping_sub(part);
+    }
+    // `br` rounds twice: to the nearest number of eight bytes, then to the nanosecond
+    let nanos = write::rounded(write::rounded(part).wrapping_mul(1_000_000_000)).wrapping_add(1u128 << (behind - 1)) >> behind;
+    if nanos < 1_000_000_000 {
+        return write::stamp_from_1970(is_below, whole, u32::try_from(nanos).ok()?);
+    }
+    write::stamp_from_1970(is_below, if is_below { whole.saturating_sub(1) } else { whole.saturating_add(1) }, 0)
+}
+
+/// What the port reads for VALUE. None where `br` can't read it either.
+fn read_as(value: &Value, is_needed: bool) -> Option<Value> {
+    let moment = match value {
+        Value::Text(text) if !text.is_empty() => from_text(text)?,
+        Value::Null | Value::Text(_) => {
+            if !is_needed {
+                return Some(Value::Null);
+            }
+            write::stamp_from_1970(false, 0, 0)?
+        }
+        Value::Number(number) => from_number(false, *number)?,
+        Value::Below(number) => from_number(true, *number)?,
+        Value::Other(7, bytes) => from_real(bytes)?,
+        Value::Other(_, _) => return None,
+    };
+    Some(Value::Text(moment))
+}
+
+/// Puts the form that `br` writes in the place of every other that TABLES have, and says what was there. In the place of a date that `br`
+/// can't read comes 1970, or nothing where a date may be missing, and `is_hindered` has to be asked before anybody shows it.
+pub(crate) fn settled(tables: &mut [Table]) -> Vec<Odd> {
+    let mut found: Vec<Odd> = Vec::new();
+    for table in tables.iter_mut() {
+        for &(name, column, is_needed) in COLUMNS.iter() {
+            if table.name.as_slice() != name.as_bytes() {
+                continue;
+            }
+            for row in table.rows.iter_mut() {
+                let stored = match row.values.get(column) {
+                    Some(Value::Text(text)) if is_usual(text) => continue,
+                    // `br` writes its own comments so, and the port tells them by that (S6.4)
+                    Some(Value::Text(text)) if name == "comments" && is_sqlite_date(text) => continue,
+                    Some(Value::Null) if !is_needed => continue,
+                    None => continue,
+                    Some(value) => value.clone(),
+                };
+                let known = read_as(&stored, is_needed);
+                let is_unread = known.is_none();
+                // What is closed has to have an end, which isn't before its beginning
+                let last = if column == ISSUE_CLOSED { row.values.get(ISSUE_UPDATED).cloned() } else { None };
+                let read = known.or(last).or_else(|| read_as(&Value::Null, is_needed)).unwrap_or(Value::Null);
+                if is_equal(&read, &stored) {
+                    continue;
+                }
+                let key = key_in(name, row, column);
+                let issue = text_of(&row.values, if name == "comments" { COMMENT_ISSUE } else { ISSUE_ID }).unwrap_or(b"").to_vec();
+                if let Some(slot) = row.values.get_mut(column) {
+                    *slot = read.clone();
+                }
+                found.push(Odd { table: name, column, issue, number: row.number, key, read, stored, is_unread });
+            }
+        }
+    }
+    found
+}
+
+/// Whether two values, a text or nothing each, are the same.
+fn is_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Text(a), Value::Text(b)) => a == b,
+        (Value::Null, Value::Null) => true,
+        _ => false,
+    }
+}
+
+/// Gives each date in FOUND its own form back in the ROWS of the table NAME, unless another moment stands there by now.
+pub(crate) fn put_back(name: &str, rows: &mut [Row], found: &[Odd]) {
+    let mut known: HashMap<&[u8], &Odd> = HashMap::new();
+    for one in found.iter() {
+        if one.table == name {
+            known.insert(one.key.as_slice(), one);
+        }
+    }
+    if known.is_empty() {
+        return;
+    }
+    for &(table, column, _) in COLUMNS.iter() {
+        if table != name {
+            continue;
+        }
+        for row in rows.iter_mut() {
+            let key = key_in(name, row, column);
+            let Some(one) = known.get(key.as_slice()) else {
+                continue;
+            };
+            let is_same = match row.values.get(column) {
+                // An empty text is no date. Only what is closed may have one for its end (the table's CHECK), and a line without an end
+                // got the last change for it (S2.6.5)
+                Some(now) if name == "issues" && column == ISSUE_CLOSED && matches!(one.read, Value::Null) => {
+                    text_of(&row.values, ISSUE_STATUS) == Some(b"closed".as_slice())
+                        && (is_equal(now, &one.read) || row.values.get(ISSUE_UPDATED).is_some_and(|last| is_equal(now, last)))
+                }
+                Some(now) => is_equal(now, &one.read),
+                None => false,
+            };
+            if let (Some(slot), true) = (row.values.get_mut(column), is_same) {
+                *slot = one.stored.clone();
+            }
+        }
+    }
+}
+
+/// The dates in FOUND without those of the issues in WRITTEN, which `br` has written anew with all their columns.
+pub(crate) fn without(found: &[Odd], written: &HashSet<Vec<u8>>) -> Vec<Odd> {
+    let mut gone: HashSet<Vec<u8>> = HashSet::new();
+    for id in written.iter() {
+        gone.insert(pair_of(id, b""));
+    }
+    // Behind the column a key has the issue first
+    found.iter().filter(|one| one.table != "issues" || !one.key.get(8..).is_some_and(|id| gone.contains(id))).cloned().collect()
+}
+
+/// The names of the tables that `put_back` knows.
+pub(crate) const DATED: [&str; 3] = ["issues", "dependencies", "comments"];
+
+// ---- What `br` can't read, and who reads it
+
+/// The issues whose dates a command of `br` reads.
+#[derive(Clone, PartialEq, Eq, Drop)]
+enum Whose {
+    Everybodys,
+    Nobodys,
+    /// All but the deleted ones, which most queries leave out by themselves (`status != 'tombstone'`).
+    Living,
+    /// Those that are neither closed nor a tombstone, as `is_terminal` has it.
+    Open,
+    /// Open epics.
+    Epics,
+    /// Those that the query for ready ones finds at this second (`build_ready_issue_candidates_query`): open, and none that is put off to a
+    /// later day, is pinned, passes, or waits for another by the table `blocked_issues_cache` (`is_held`). None with `--include-deferred`,
+    /// which takes the deferred ones too, whatever the day. Beside a policy, which may count others among the ready ones, `is_hindered`
+    /// takes `Open`.
+    Ready(Option<u64>),
+    /// All but the deleted ones, as long as they are 64 at most. SQLite counts more by itself (`COUNT_SMALL_RESULT_THRESHOLD`).
+    Few,
+    /// Open ones that depend on something, which all that are blocked do.
+    Dependent,
+    /// Those with one of these for their status.
+    InState(Vec<Vec<u8>>),
+    /// Those that one of these words may mean (`is_meant`).
+    Of(Vec<Vec<u8>>),
+    /// These, so, and what has a link to one of them, or gets one from it.
+    Around(Vec<Vec<u8>>),
+    /// These, so, and all that they depend on, however many lie between.
+    Below(Vec<Vec<u8>>),
+    /// These, so, and all that depend on them.
+    Above(Vec<Vec<u8>>),
+    /// These, so, and all that links lead to from them, in either direction.
+    Joined(Vec<Vec<u8>>),
+    /// Those that a database made anew takes over from the one before: the deleted ones, and those that wait for their export (`unkept`).
+    Kept,
+    /// Those that a line of the file means and leaves as they are, each of which `sync --reconcile` compares with its line, once it has read
+    /// the last change of every row. `is_hindered` finds out which those are, and makes `These` of it.
+    Skipped,
+    /// Those with one of these ids.
+    These(Vec<Vec<u8>>),
+}
+
+/// A condition of the queries of `list` and `ready`.
+#[derive(Clone, PartialEq, Eq, Drop)]
+enum Only {
+    Assignee(Vec<u8>),
+    Priority(u64),
+    Label(Vec<u8>),
+}
+
+/// The comments that a command reads.
+#[derive(Clone, Copy, PartialEq)]
+enum Comments {
+    Nobodys,
+    /// Those of the issues that it reads.
+    Theirs,
+    /// Those of the ones among them that somebody has claimed (`is_coordination_claim`).
+    Claimed,
+}
+
+/// The links that a command reads with their dates: most name only the two issues and the kind in their query.
+#[derive(Clone, Copy, PartialEq)]
+enum Links {
+    Nobodys,
+    /// Those of the issues that it reads.
+    Theirs,
+    All,
+}
+
+/// Whether a command imports a changed file before it reads, for which it compares each issue.
+#[derive(Clone, Copy, PartialEq)]
+enum Import {
+    Never,
+    /// As most do, which leave the file alone as long as the database has changes that wait for their export.
+    IfSettled,
+    /// `sync --import-only`, whatever waits.
+    Always,
+}
+
+/// What a command of `br` reads of the dates in its database.
+#[derive(Clone, Drop)]
+struct Reading {
+    whose: Whose,
+    /// Whether templates are among them. Most queries leave them out (`is_template = 0 OR is_template IS NULL`).
+    has_templates: bool,
+    /// What its query asks of them besides.
+    only: Vec<Only>,
+    /// The columns of `issues` that its query names, if they aren't all.
+    columns: Option<&'static [usize]>,
+    comments: Comments,
+    links: Links,
+    /// Whether it writes to the file in the end, for which it reads issues with their links and comments. A change stays in the database if
+    /// that fails (`unexported`).
+    is_export: bool,
+    import: Import,
+}
+
+/// `created_at` and `updated_at`, which most queries for one command name (`ready_issue_from_row`, `command_summary_issue_from_row` ..).
+const BOTH: &[usize] = &[ISSUE_CREATED, ISSUE_UPDATED];
+/// Those of `stats_issue_from_row`.
+const COUNTED: &[usize] = &[ISSUE_CREATED, ISSUE_CLOSED, ISSUE_DEFER];
+/// The options of `count` that make groups (`resolve_count_grouping`).
+const GROUPS: [&str; 6] = ["--by", "--by-status", "--by-priority", "--by-type", "--by-assignee", "--by-label"];
+/// Those of `changelog_issue_from_row`.
+const LOGGED: &[usize] = &[ISSUE_CREATED, ISSUE_CLOSED];
+/// That of `get_all_issues_metadata`, which takes a creation that it can't read for none.
+const CHANGED: &[usize] = &[ISSUE_UPDATED];
+
+/// What the command at work reads. Nothing here where the port doesn't know, and then it is everything.
+static READING: Mutex<Option<Reading>> = Mutex::new(None);
+
+/// What `br` says of the date that `is_hindered` found last.
+static FAULT: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+/// Keeps what the command of LINE reads, for `is_hindered`.
+#[unconfined]
+#[partial]
+pub(crate) fn note_reading(line: &Line) {
+    *crate::host::taken(&READING) = reading_of(line, write::now(None).seconds);
+}
+
+/// `list` and `search`, whose LINE it is, read only two of the dates for their short lines of text: `list` without a filter
+/// (`list_text_issues_for_command_output`), `search` with one that its query can have, of which the port knows two here.
+#[unconfined]
+#[partial]
+pub(crate) fn note_short_lines(line: &Line) {
+    let is_search = line.level == Level::Search;
+    let is_plain = |one: &Given| is_common(one.opt.key) || is_search && (one.opt.name == "--all" || one.opt.name == "--status");
+    if let (Some(reading), true) = (crate::host::taken(&READING).as_mut(), line.given.iter().all(is_plain)) {
+        reading.columns = Some(BOTH);
+    }
+}
+
+/// Whether KEY is an option that any command may have, or one that changes nothing about what is read.
+fn is_common(key: Key) -> bool {
+    matches!(
+        key,
+        Key::Db | Key::Json | Key::NoDb | Key::NoDaemon | Key::NoFlush | Key::NoImport | Key::Stale | Key::Actor | Key::LockTimeout
+            | Key::Quiet | Key::Verbose | Key::NoColor | Key::Robot | Key::Format | Key::Limit | Key::Now
+    )
+}
+
+/// The issues with a status that LINE asks for, or, if it asks for none, DEFAULT. A word that `br` would have to look up stands for all.
+fn stated(line: &Line, default: Whose) -> Whose {
+    let mut known: Vec<Vec<u8>> = Vec::new();
+    for one in line.given.iter() {
+        if one.opt.name != "--status" {
+            continue;
+        }
+        for part in one.value.split(',') {
+            let low = part.trim().to_ascii_lowercase();
+            if !matches!(low.as_str(), "open" | "in_progress" | "blocked" | "deferred" | "draft" | "closed" | "tombstone" | "pinned") {
+                return Whose::Everybodys;
+            }
+            known.push(low.into_bytes());
+        }
+    }
+    if known.is_empty() { default } else { Whose::InState(known) }
+}
+
+/// The conditions that LINE has, of `list` or `ready`, as far as the port knows that `br` leaves them to SQLite: each has to hold. One
+/// given twice may mean either.
+fn asked_only(line: &Line) -> Vec<Only> {
+    let mut out = Vec::new();
+    for one in line.given.iter() {
+        let is_alone = line.given.iter().filter(|other| other.opt.name == one.opt.name).count() == 1;
+        match (one.opt.name, one.value.as_bytes()) {
+            ("--assignee", name) if is_alone && !name.is_empty() => out.push(Only::Assignee(name.to_vec())),
+            ("--priority", &[digit]) if is_alone && digit.is_ascii_digit() => out.push(Only::Priority(u64::from(digit.wrapping_sub(48)))),
+            ("--label", name) if is_alone && !name.is_empty() && !name.contains(&44) => out.push(Only::Label(name.to_vec())),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether WORD of a command line may mean the issue ID among those of ISSUES: a whole id means itself, and otherwise `br` looks for what
+/// stands between the last hyphen and the next dot (`beads_rattle::edgetext::resolve_id`).
+fn is_meant(word: &[u8], id: &[u8], issues: &[Row]) -> bool {
+    let low = uni_lower(trimmed_edge(word));
+    if issues.iter().any(|row| text_of(&row.values, ISSUE_ID) == Some(low.as_slice())) {
+        return low.as_slice() == id;
+    }
+    let behind = low.split(|one| *one == 45).last().unwrap_or(b"");
+    contains(behind.split(|one| *one == 46).next().unwrap_or(b""), id)
+}
+
+/// What the command of LINE reads at the second NOW, where `unread.lines` and the sources of `br` show it (S117.5). None for each other: it
+/// reads everything.
+fn reading_of(line: &Line, now: u64) -> Option<Reading> {
+    let has = |name: &str| line.given.iter().any(|one| one.opt.name == name);
+    let has_only = |known: &[&str]| line.given.iter().all(|one| is_common(one.opt.key) || known.contains(&one.opt.name));
+    let words = |count: usize| -> Vec<Vec<u8>> { line.words.iter().take(count).map(|one| one.as_bytes().to_vec()).collect() };
+    let valued = |name: &str| -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for one in line.given.iter().filter(|one| one.opt.name == name) {
+            out.extend(one.value.split(',').filter(|part| !part.trim().is_empty()).map(|part| part.as_bytes().to_vec()));
+        }
+        out
+    };
+    let read = |whose: Whose, columns: Option<&'static [usize]>| {
+        let import = Import::IfSettled;
+        let (comments, links) = (Comments::Nobodys, Links::Nobodys);
+        Reading { whose, has_templates: true, only: Vec::new(), columns, comments, links, is_export: false, import }
+    };
+    // The same for a query without templates
+    let listed = |whose: Whose, columns: Option<&'static [usize]>| Reading { has_templates: false, ..read(whose, columns) };
+    let written = |ids: Vec<Vec<u8>>| Reading { is_export: true, ..read(Whose::Of(ids), None) };
+    let ready = Whose::Ready(if has("--include-deferred") { None } else { Some(now) });
+    let is_by_label = has("--by-label") || valued("--by") == [b"label".to_vec()];
+    let all = line.words.len();
+    let is_named = all != 0;
+    Some(match line.level {
+        Level::Show | Level::Comments | Level::Said if is_named => Reading { comments: Comments::Theirs, ..read(Whose::Of(words(all)), None) },
+        Level::List => {
+            let whose = match (has("--all"), has("--status")) {
+                (false, _) => stated(line, Whose::Open),
+                (true, false) => Whose::Living,
+                (true, true) => Whose::Everybodys,
+            };
+            Reading { only: asked_only(line), ..listed(whose, None) }
+        }
+        // With another filter, or for words beyond ASCII, it counts the closed issues that it hides by reading them
+        Level::Search if has_only(&["--status"]) && line.words.iter().all(|one| one.is_ascii()) => listed(stated(line, Whose::Open), None),
+        Level::Search => listed(if has("--status") { Whose::Everybodys } else { Whose::Living }, None),
+        Level::Ready => Reading { only: asked_only(line), ..listed(ready, Some(BOTH)) },
+        Level::Blocked => read(Whose::Dependent, Some(BOTH)),
+        Level::Cycles => read(Whose::Nobodys, None),
+        Level::Sync if has_only(&["--status"]) && has("--status") => Reading { import: Import::Never, ..read(Whose::Nobodys, None) },
+        // A file that is as it was isn't imported again
+        Level::Sync if has_only(&["--import-only", "--rename-prefix"]) && has("--import-only") => {
+            Reading { import: Import::Always, ..read(Whose::Nobodys, None) }
+        }
+        Level::Sync if has_only(&["--reconcile", "--dry-run"]) && has("--reconcile") && has("--dry-run") => {
+            Reading { import: Import::Never, ..read(Whose::Everybodys, Some(CHANGED)) }
+        }
+        Level::Sync if has_only(&["--reconcile"]) && has("--reconcile") => {
+            Reading { comments: Comments::Theirs, links: Links::Theirs, import: Import::Never, ..read(Whose::Skipped, None) }
+        }
+        // The database is made anew. What a forced import can't read of the old one is left behind without a word (`forget_unread`)
+        Level::Sync if has("--import-only") && has("--rebuild") && has_only(&["--import-only", "--force", "--rebuild"]) => {
+            Reading { comments: Comments::Theirs, links: Links::Theirs, import: Import::Never, ..read(Whose::Kept, None) }
+        }
+        Level::Sync
+            if has("--import-only")
+                && (has("--force") || has("--rebuild"))
+                && has_only(&["--import-only", "--force", "--rebuild", "--rename-prefix"]) =>
+        {
+            Reading { import: Import::Never, ..read(Whose::Nobodys, None) }
+        }
+        Level::Sync if has_only(&["--flush-only", "--force"]) && has("--flush-only") => written(Vec::new()),
+        Level::Add if is_named => written(words(1)),
+        Level::Update if is_named => written([words(all), valued("--parent")].concat()),
+        Level::Close if is_named && has("--suggest-next") => Reading { whose: Whose::Around(words(all)), ..written(Vec::new()) },
+        Level::Close if is_named => written(words(all)),
+        Level::Reopen | Level::Link if is_named => written(words(all)),
+        Level::Unlink if is_named => Reading { links: Links::Theirs, ..written(words(all)) },
+        Level::Create if !has("--file") => written([valued("--parent"), valued("--deps")].concat()),
+        Level::More(more) => match more {
+            // Without groups SQLite counts them, whatever the filter (`count_issues_with_filters`)
+            More::Count if !GROUPS.iter().any(|name| has(name)) => read(Whose::Nobodys, None),
+            More::Count if has_only(&["--by", "--by-label"]) && is_by_label => read(Whose::Nobodys, None),
+            More::Count if has_only(&["--by", "--by-label", "--include-closed", "--include-templates"]) && has("--include-closed") && is_by_label => {
+                Reading { has_templates: has("--include-templates"), ..read(Whose::Few, None) }
+            }
+            More::Count
+                if has_only(&["--by", "--by-status", "--by-priority", "--by-type", "--by-assignee", "--include-closed"])
+                    && !is_by_label =>
+            {
+                read(Whose::Everybodys, Some(COUNTED))
+            }
+            More::Stats | More::Status if has_only(&["--no-activity"]) => read(Whose::Everybodys, Some(COUNTED)),
+            // It reads those that it has chosen by what stands there, and `changed_as_stored` has what is wrong with them
+            More::Stale => read(Whose::Nobodys, None),
+            More::Lint if is_named => read(Whose::Of(words(all)), None),
+            More::Lint => {
+                let is_all = matches!(valued("--status").as_slice(), [one] if trimmed_edge(&lowered(one)) == b"all".as_slice());
+                listed(if is_all { Whose::Living } else { stated(line, Whose::InState(vec![b"open".to_vec()])) }, Some(BOTH))
+            }
+            More::Orphans if !is_named => listed(Whose::InState(vec![b"open".to_vec(), b"in_progress".to_vec()]), Some(BOTH)),
+            More::Scheduler if !is_named => listed(ready, Some(BOTH)),
+            More::CoordinationStatus => Reading { comments: Comments::Claimed, ..listed(Whose::Open, None) },
+            More::Graph if has("--all") => Reading { links: Links::All, ..listed(Whose::Open, Some(BOTH)) },
+            More::DepTree if is_named => match valued("--direction").as_slice() {
+                [] => read(Whose::Below(words(all)), None),
+                [way] if way.as_slice() == b"down" => read(Whose::Below(words(all)), None),
+                [way] if way.as_slice() == b"up" => read(Whose::Above(words(all)), None),
+                [way] if way.as_slice() == b"both" => read(Whose::Joined(words(all)), None),
+                _ => read(Whose::Everybodys, None),
+            },
+            More::DepTree => read(Whose::Everybodys, None),
+            More::Graph | More::DepList | More::LabelList | More::AuditLog if is_named => read(Whose::Of(words(all)), None),
+            // Without an issue `graph` ends with its error, and `label list` reads the labels alone
+            More::Graph | More::LabelList => read(Whose::Nobodys, None),
+            More::LabelListAll | More::AuditSummary | More::QueryList => read(Whose::Nobodys, None),
+            More::LabelRename => written(Vec::new()),
+            More::Q => written([valued("--parent"), valued("--deps")].concat()),
+            More::EpicStatus => listed(Whose::Epics, None),
+            More::EpicCloseEligible => Reading { whose: Whose::Epics, has_templates: false, ..written(Vec::new()) },
+            More::Changelog => listed(Whose::InState(vec![b"closed".to_vec()]), Some(LOGGED)),
+            // The label stands behind the ids
+            More::LabelAdd | More::LabelRemove if 1 < all && has_only(&[]) => written(words(all.saturating_sub(1))),
+            More::Defer | More::Undefer if is_named => written(words(all)),
+            More::Delete if is_named && has_only(&["--force", "--reason", "--hard"]) => written(words(all)),
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+impl Reading {
+    /// Whether the command reads the issue ID in STATE.
+    fn is_of(&self, id: &[u8], state: &State) -> bool {
+        let issues = rows_of(b"issues", &state.tables).unwrap_or(&[]);
+        let links = rows_of(b"dependencies", &state.tables).unwrap_or(&[]);
+        let own = issues.iter().find(|row| text_of(&row.values, ISSUE_ID) == Some(id));
+        let field = |column: usize| own.and_then(|row| text_of(&row.values, column));
+        let is_ended = || matches!(field(ISSUE_STATUS), Some(b"closed" | b"tombstone"));
+        let is_so = |one: &Only| match one {
+            Only::Assignee(name) => field(ISSUE_ASSIGNEE).unwrap_or(b"") == name.as_slice(),
+            Only::Priority(level) => !matches!(own.and_then(|row| row.values.get(ISSUE_PRIORITY)), Some(Value::Number(own)) if own != level),
+            Only::Label(name) => {
+                let is_it = |row: &Row| text_of(&row.values, 0) == Some(id) && text_of(&row.values, 1) == Some(name.as_slice());
+                rows_of(b"labels", &state.tables).map_or(true, |rows| rows.iter().any(is_it))
+            }
+        };
+        if !self.only.iter().all(is_so) || !self.has_templates && own.is_some_and(|row| is_set(row, ISSUE_TEMPLATE)) {
+            return false;
+        }
+        match &self.whose {
+            Whose::Everybodys => true,
+            Whose::Few => {
+                let is_deleted = |row: &Row| text_of(&row.values, ISSUE_STATUS) == Some(b"tombstone".as_slice());
+                let is_counted = |row: &&Row| !is_deleted(row) && (self.has_templates || !is_set(row, ISSUE_TEMPLATE));
+                field(ISSUE_STATUS) != Some(b"tombstone".as_slice()) && issues.iter().filter(is_counted).count() <= 64
+            }
+            Whose::Nobodys | Whose::Skipped => false,
+            Whose::These(ids) => ids.iter().any(|one| one.as_slice() == id),
+            Whose::Living => field(ISSUE_STATUS) != Some(b"tombstone".as_slice()),
+            Whose::Open => !is_ended(),
+            Whose::Ready(second) => {
+                let odd = state.odd.iter().find(|one| one.table == "issues" && one.column == ISSUE_DEFER && one.issue.as_slice() == id);
+                let day = odd.map(|one| &one.stored).or(own.and_then(|row| row.values.get(ISSUE_DEFER)));
+                let is_asked = match (field(ISSUE_STATUS), second) {
+                    (Some(b"open"), Some(now)) => day.map_or(true, |day| matches!(day, Value::Null) || is_past(day, *now)),
+                    (Some(b"open" | b"deferred"), None) => true,
+                    _ => false,
+                };
+                is_asked && !is_passing(id, state) && !own.is_some_and(|row| is_set(row, ISSUE_PINNED)) && !is_held(id, state)
+            }
+            Whose::Epics => !is_ended() && field(ISSUE_KIND) == Some(b"epic".as_slice()),
+            Whose::Dependent => !is_ended() && links.iter().any(|row| text_of(&row.values, 0) == Some(id)),
+            Whose::InState(known) => known.iter().any(|one| field(ISSUE_STATUS).map_or(true, |own| lowered(own) == *one)),
+            Whose::Of(words) => words.iter().any(|word| is_meant(word, id, issues)),
+            Whose::Kept => {
+                let marked = rows_of(b"dirty_issues", &state.tables).unwrap_or(&[]);
+                field(ISSUE_STATUS) == Some(b"tombstone".as_slice()) || marked.iter().any(|row| text_of(&row.values, 0) == Some(id))
+            }
+            // From the issue back to those that the command names, against its way along the links
+            Whose::Around(words) | Whose::Below(words) | Whose::Above(words) | Whose::Joined(words) => {
+                let (is_down, is_up) = (!matches!(self.whose, Whose::Above(_)), !matches!(self.whose, Whose::Below(_)));
+                let mut near: HashSet<&[u8]> = HashSet::new();
+                near.insert(id);
+                loop {
+                    let mut found: Vec<&[u8]> = Vec::new();
+                    for row in links.iter() {
+                        let (Some(from), Some(to)) = (text_of(&row.values, 0), text_of(&row.values, 1)) else {
+                            continue;
+                        };
+                        match (near.contains(from), near.contains(to)) {
+                            (true, false) if is_up => found.push(to),
+                            (false, true) if is_down => found.push(from),
+                            _ => {}
+                        }
+                    }
+                    let is_done = found.is_empty() || matches!(self.whose, Whose::Around(_));
+                    near.extend(found);
+                    if is_done {
+                        break;
+                    }
+                }
+                near.iter().any(|one| words.iter().any(|word| is_meant(word, one, issues)))
+            }
+        }
+    }
+
+    /// Whether the command reads the date ONE of STATE.
+    fn is_reading(&self, one: &Odd, state: &State) -> bool {
+        let is_asked = match one.table {
+            "issues" => self.columns.map_or(true, |known| known.contains(&one.column)),
+            "comments" => match self.comments {
+                Comments::Nobodys => false,
+                Comments::Theirs => true,
+                Comments::Claimed => is_claimed(&one.issue, state),
+            },
+            // `graph --all` reads the links only where it has found an issue (`graph_all`)
+            _ if self.links == Links::All => {
+                let is_there = |row: &Row| {
+                    let is_ended = matches!(text_of(&row.values, ISSUE_STATUS), Some(b"closed" | b"tombstone"));
+                    !is_ended && (self.has_templates || !is_set(row, ISSUE_TEMPLATE))
+                };
+                return rows_of(b"issues", &state.tables).unwrap_or(&[]).iter().any(is_there);
+            }
+            _ => self.links == Links::Theirs,
+        };
+        is_asked && self.is_of(&one.issue, state)
+    }
+}
+
+/// Whether the flag in COLUMN of ROW stands, as `br`'s queries see it: nothing there is as good as 0.
+fn is_set(row: &Row, column: usize) -> bool {
+    !matches!(row.values.get(column), None | Some(Value::Null) | Some(Value::Number(0)))
+}
+
+/// Whether the issue ID of STATE is one that passes, by its flag or by its id, which neither the query for ready ones nor a whole export finds.
+fn is_passing(id: &[u8], state: &State) -> bool {
+    let own = rows_of(b"issues", &state.tables).unwrap_or(&[]).iter().find(|row| text_of(&row.values, ISSUE_ID) == Some(id));
+    contains(b"-wisp-", &lowered(id)) || own.is_some_and(|row| is_set(row, ISSUE_EPHEMERAL))
+}
+
+/// Whether the issue ID waits for another one by the table that `br` keeps for that, and so is none that its query for ready ones finds. Where
+/// the table is marked as stale, `br` reads all of them, and sees only then who waits.
+fn is_held(id: &[u8], state: &State) -> bool {
+    let is_stale = rows_of(b"metadata", &state.tables).unwrap_or(&[]).iter().any(|row| {
+        text_of(&row.values, 0) == Some(b"blocked_cache_state".as_slice()) && text_of(&row.values, 1) == Some(b"stale".as_slice())
+    });
+    let held = rows_of(b"blocked_issues_cache", &state.tables).unwrap_or(&[]);
+    !is_stale && held.iter().any(|row| text_of(&row.values, 0) == Some(id))
+}
+
+/// Whether the issue ID in STATE is one that somebody works on, as `coordination status` sees it: in progress, or open with an assignee.
+fn is_claimed(id: &[u8], state: &State) -> bool {
+    let issues = rows_of(b"issues", &state.tables).unwrap_or(&[]);
+    let Some(own) = issues.iter().find(|row| text_of(&row.values, ISSUE_ID) == Some(id)) else {
+        return false;
+    };
+    match text_of(&own.values, ISSUE_STATUS) {
+        Some(b"in_progress") => true,
+        Some(b"closed" | b"tombstone" | b"deferred" | b"pinned") => false,
+        _ => !trimmed_edge(text_of(&own.values, ISSUE_ASSIGNEE).unwrap_or(b"")).is_empty(),
+    }
+}
+
+/// The ids of the issues in STATE that the lines of the file leave as they are: the row isn't older than its line, or is a tombstone
+/// (`determine_action`, `sync/mod.rs`). A line means the issue with its reference, or else that with its id, or else one that says the same.
+/// None for a file that can't be read, of which `br` says so before it reads an issue.
+#[unconfined]
+#[partial]
+fn skipped(state: &State) -> Vec<Vec<u8>> {
+    let text = std::fs::read(setup::issues_file()).unwrap_or_default();
+    let Some((lines, _)) = crate::syncrest::parse_rich_jsonl_list(&text, true, true, true) else {
+        return Vec::new();
+    };
+    let is_deleted = |row: &Row| text_of(&row.values, ISSUE_STATUS) == Some(b"tombstone".as_slice());
+    let mut by_id: HashMap<&[u8], &Row> = HashMap::new();
+    let mut by_reference: HashMap<&[u8], &Row> = HashMap::new();
+    let mut by_hash: HashMap<&[u8], &Row> = HashMap::new();
+    for row in rows_of(b"issues", &state.tables).unwrap_or(&[]).iter() {
+        if let Some(id) = text_of(&row.values, ISSUE_ID) {
+            by_id.insert(id, row);
+        }
+        if let Some(reference) = text_of(&row.values, ISSUE_REF).filter(|own| !own.is_empty()) {
+            by_reference.entry(reference).or_insert(row);
+        }
+        if let Some(hash) = text_of(&row.values, ISSUE_HASH).filter(|_| !is_deleted(row)) {
+            by_hash.entry(hash).or_insert(row);
+        }
+    }
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for line in lines.iter().filter(|line| !line.ephemeral) {
+        let hash = crate::syncrest::rich_content_hash(line);
+        let referred = line.external_ref.as_ref().and_then(|own| by_reference.get(own.as_slice()));
+        let Some(row) = referred.or(by_id.get(line.id.as_slice())).or(by_hash.get(hash.as_slice())) else {
+            continue;
+        };
+        let last = text_of(&row.values, ISSUE_UPDATED).and_then(date_shown).and_then(|shown| beads_rattle::dates::date(&shown));
+        let is_older = last.is_some_and(|last| (last.at, last.nanos) < (line.updated_at.at, line.updated_at.nanos));
+        if let (Some(id), true) = (text_of(&row.values, ISSUE_ID), is_deleted(row) || !is_older) {
+            out.push(id.to_vec());
+        }
+    }
+    out
+}
+
+/// Whether the command at work reads a date in STATE that `br` can't read, so that `br` ends with an error (`fault`), or the port doesn't know
+/// whether it does.
+#[unconfined]
+#[partial]
+pub(crate) fn is_hindered(state: &State) -> bool {
+    *crate::host::taken(&FAULT) = None;
+    if !state.odd.iter().any(|one| one.is_unread) {
+        return false;
+    }
+    let mut reading = crate::host::taken(&READING).clone();
+    if let Some(known) = reading.as_ref().filter(|known| matches!(known.whose, Whose::Kept)) {
+        // For a number beyond every year `br` says the number itself, and the port doesn't have its words
+        if state.odd.iter().any(|one| one.is_unread && said_of(&one.stored).is_none() && known.is_reading(one, state)) {
+            return true;
+        }
+        let lost = unkept(state);
+        if lost.is_empty() {
+            return false;
+        }
+        *crate::host::taken(&FAULT) = Some(lost);
+        return true;
+    }
+    let is_importing = |known: &Reading| known.import == Import::Always || known.import == Import::IfSettled && !state.is_newer;
+    if reading.as_ref().is_some_and(is_importing) {
+        let is_same = std::fs::read(setup::issues_file()).is_ok_and(|text| state.hash == Some(super::file_hash(&text)));
+        if !is_same {
+            reading = None;
+        }
+    }
+    if let Some(known) = reading.as_mut() {
+        if matches!(known.whose, Whose::Ready(_)) && std::path::Path::new(setup::beads_dir()).join("policy.yaml").exists() {
+            known.whose = Whose::Open;
+        }
+        if matches!(known.whose, Whose::Skipped) {
+            let is_change = |one: &&Odd| one.is_unread && one.table == "issues" && one.column == ISSUE_UPDATED;
+            if let Some(one) = state.odd.iter().find(is_change) {
+                *crate::host::taken(&FAULT) = fault_of(one);
+                return true;
+            }
+            known.whose = Whose::These(skipped(state));
+        }
+    }
+    for one in state.odd.iter().filter(|one| one.is_unread) {
+        if reading.as_ref().map_or(true, |known| known.is_reading(one, state)) {
+            *crate::host::taken(&FAULT) = fault_of(one);
+            return true;
+        }
+    }
+    if reading.is_some_and(|known| known.is_export) {
+        let links = rows_of(b"dependencies", &state.tables).unwrap_or(&[]);
+        for one in state.odd.iter().filter(|one| one.is_unread) {
+            let link = if one.table == "dependencies" { links.iter().find(|row| row.number == one.number) } else { None };
+            let target = link.and_then(|row| text_of(&row.values, 1)).map(|target| target.to_vec());
+            let change = match &one.read {
+                Value::Text(text) if one.table == "issues" && one.column == ISSUE_UPDATED => date_shown(text),
+                _ => None,
+            };
+            let is_passing = is_passing(&one.issue, state);
+            let marked = rows_of(b"dirty_issues", &state.tables).unwrap_or(&[]);
+            let is_marked = marked.iter().any(|row| text_of(&row.values, 0) == Some(one.issue.as_slice()));
+            let is_set_aside = is_passing && one.table == "issues" && is_marked;
+            let is_left_out = is_passing && !is_set_aside;
+            let issue = one.issue.clone();
+            let unread = Unexported { issue, table: one.table, target, change, said: fault_of(one), is_left_out, is_set_aside };
+            crate::host::taken(&UNEXPORTED).push(unread);
+        }
+    }
+    false
+}
+
+/// A date of an issue, of a link or of a comment that the command at work hasn't read, but its export to the file would.
+#[derive(Clone, Drop)]
+pub(crate) struct Unexported {
+    pub(crate) issue: Vec<u8>,
+    table: &'static str,
+    /// Where the link leads, if it is one.
+    target: Option<Vec<u8>>,
+    /// If it is the last change of an issue, what the port reads in its place, as the file would have it. A write puts its own time there.
+    change: Option<Vec<u8>>,
+    /// What `br` says of it.
+    pub(crate) said: Option<Vec<u8>>,
+    /// Whether no whole export reads it, as the issue passes (`get_all_issues_for_export`). Such an issue's own row it does read where the
+    /// issue waits for its export, to set it aside (`intentionally_excluded_dirty_metadata`).
+    is_left_out: bool,
+    /// Whether it is of such a row.
+    is_set_aside: bool,
+}
+
+static UNEXPORTED: Mutex<Vec<Unexported>> = Mutex::new(Vec::new());
+
+/// All of them, for the export behind a write (`crate::unread_in_export`).
+#[unconfined]
+#[partial]
+pub(crate) fn unexported() -> Vec<Unexported> {
+    crate::host::taken(&UNEXPORTED).clone()
+}
+
+impl Unexported {
+    /// Whether an export of all issues comes to it, where LINE is what it writes of its issue: nothing for one that passes.
+    pub(crate) fn is_met(&self, line: &[u8]) -> bool {
+        self.is_set_aside || self.is_in(line)
+    }
+
+    /// Whether LINE of the file still has it: what is deleted for good has no line, one without the link isn't read for it, and a write has
+    /// put another last change in its place.
+    pub(crate) fn is_in(&self, line: &[u8]) -> bool {
+        let is_linked = |target: &Vec<u8>| contains(&[b"\"depends_on_id\":\"".as_slice(), target, b"\""].concat(), line);
+        let is_as_read = |date: &Vec<u8>| text_in(b"updated_at", &parts_of_line(line)) == date.as_slice();
+        !line.is_empty() && self.target.as_ref().map_or(true, is_linked) && self.change.as_ref().map_or(true, is_as_read)
+    }
+}
+
+/// Whether TEXT, about to become the file at PATH, has another line than it for an issue with such a date.
+#[unconfined]
+#[partial]
+pub(crate) fn is_made_up(text: &[u8], path: &str) -> bool {
+    let unread = unexported();
+    if unread.is_empty() {
+        return false;
+    }
+    let old = std::fs::read(path).unwrap_or_default();
+    unread.iter().any(|one| {
+        let line = crate::line_with(&one.issue, text);
+        one.is_in(line) && line != crate::line_with(&one.issue, &old)
+    })
+}
+
+/// What `br sync --flush-only` says of the first one, if there is one. It writes the whole file: first it reads all issues, then for each
+/// its links and its comments, and only there it names the part (`sync/mod.rs` 3567).
+#[unconfined]
+#[partial]
+pub(crate) fn export_fault() -> Option<Vec<u8>> {
+    said_of_whole(&unexported())
+}
+
+/// What `br` says of the first one of UNREAD that it comes to when it writes the whole file: the rows that it sets aside come first.
+pub(crate) fn said_of_whole(unread: &[Unexported]) -> Option<Vec<u8>> {
+    let asked = || unread.iter().filter(|one| !one.is_left_out);
+    let first = asked().find(|one| one.is_set_aside).or(asked().find(|one| one.table == "issues")).or(asked().next())?;
+    let said = first.said.as_deref().unwrap_or(b"unparseable datetime");
+    let part: &[u8] = match first.table {
+        "issues" => b"",
+        "comments" => b"Export error: Comment export: Configuration error: ",
+        _ => b"Export error: Dependency export: Configuration error: ",
+    };
+    Some([part, said].concat())
+}
+
+/// What `br` says of STORED, a date that it can't read. Each whole number is a moment between the years 1653 and 2286, so a number that is
+/// none is a REAL beyond the year 9999.
+fn said_of(stored: &Value) -> Option<Vec<u8>> {
+    match stored {
+        Value::Text(text) => Some([b"unparseable datetime: ".as_slice(), text].concat()),
+        Value::Other(kind, _) if *kind != 7 => Some(b"unexpected BLOB storage class for datetime column".to_vec()),
+        _ => None,
+    }
+}
+
+/// What `br` says where it reads ONE.
+fn fault_of(one: &Odd) -> Option<Vec<u8>> {
+    let said = said_of(&one.stored)?;
+    if one.table != "comments" {
+        return Some(said);
+    }
+    let mut out = b"invalid comment timestamp for ".to_vec();
+    beads_rattle::answer::push_number(&mut out, one.number);
+    out.extend_from_slice(b": ");
+    out.extend_from_slice(&said);
+    Some(out)
+}
+
+/// `br`'s words for the date that ended the last look at a database, if one did (`is_hindered`). Beside `is_rebuild` they are all that
+/// `unkept` found.
+#[unconfined]
+#[partial]
+pub(crate) fn fault() -> Option<Vec<u8>> {
+    crate::host::taken(&FAULT).clone()
+}
+
+/// Whether the command makes the database anew and takes from the old one only what `Whose::Kept` says.
+#[unconfined]
+#[partial]
+pub(crate) fn is_rebuild() -> bool {
+    crate::host::taken(&READING).as_ref().is_some_and(|known| matches!(known.whose, Whose::Kept))
+}
+
+/// Takes the deleted issues out of TABLES, a database's by their names, that a date among FOUND keeps `br` from reading, and the links or
+/// the comments of each other deleted issue where it can't read one of them. A forced import, which takes over only the deleted ones,
+/// leaves these behind without a word (`snapshot_tombstones`, `sync/mod.rs` 18756). Gives back whose links and whose comments are gone so,
+/// each with the name of the table: such an issue keeps those that the file has.
+pub(crate) fn forget_unread(tables: &mut HashMap<String, Vec<Row>>, found: &[Odd]) -> Vec<(Vec<u8>, &'static str)> {
+    let mut parts: Vec<(Vec<u8>, &'static str)> = Vec::new();
+    let mut gone: HashSet<Vec<u8>> = HashSet::new();
+    for row in tables.get("issues").map_or(&[] as &[Row], |rows| rows.as_slice()) {
+        if let (Some(id), Some(b"tombstone")) = (text_of(&row.values, ISSUE_ID), text_of(&row.values, ISSUE_STATUS)) {
+            gone.insert(id.to_vec());
+        }
+    }
+    for one in found.iter().filter(|one| one.is_unread && gone.contains(&one.issue)) {
+        if !parts.iter().any(|(id, table)| *id == one.issue && *table == one.table) {
+            parts.push((one.issue.clone(), one.table));
+        }
+    }
+    for (id, name) in parts.iter() {
+        if let Some(rows) = tables.get_mut(*name) {
+            let place = if *name == "comments" { COMMENT_ISSUE } else { ISSUE_ID };
+            rows.retain(|row| text_of(&row.values, place) != Some(id.as_slice()));
+        }
+    }
+    parts
+}
+
+/// Why a rebuild can't take over what only the database STATE has, a line for each issue, as `br` lists it (`snapshot_unflushed_state`,
+/// `sync/mod.rs` 18691): first the deleted issues by their ids, then the others that wait, in the order in which they were marked. Empty if
+/// it can.
+fn unkept(state: &State) -> Vec<u8> {
+    let issues = rows_of(b"issues", &state.tables).unwrap_or(&[]);
+    let mut gone: Vec<&[u8]> = Vec::new();
+    for row in issues.iter() {
+        if let (Some(id), Some(b"tombstone")) = (text_of(&row.values, ISSUE_ID), text_of(&row.values, ISSUE_STATUS)) {
+            gone.push(id);
+        }
+    }
+    gone.sort_unstable();
+    let mut marked: Vec<(&[u8], u64, &[u8])> = Vec::new();
+    for row in rows_of(b"dirty_issues", &state.tables).unwrap_or(&[]).iter() {
+        if let Some(id) = text_of(&row.values, 0) {
+            marked.push((text_of(&row.values, 1).unwrap_or(b""), row.number, id));
+        }
+    }
+    marked.sort_unstable();
+    let mut asked: Vec<(&[u8], &[u8])> = Vec::new();
+    for id in gone.iter() {
+        asked.push((b"tombstone ", id));
+    }
+    for (_, _, id) in marked.iter() {
+        if !gone.contains(id) {
+            asked.push((b"dirty issue ", id));
+        }
+    }
+    let mut out: Vec<u8> = Vec::new();
+    for (kind, id) in asked.into_iter() {
+        let Some(why) = unkept_of(state, id) else {
+            continue;
+        };
+        if !out.is_empty() {
+            out.extend_from_slice(b"\n- ");
+        }
+        for part in [kind, id, why.as_slice()] {
+            out.extend_from_slice(part);
+        }
+    }
+    out
+}
+
+/// What keeps the issue ID of STATE from being taken over: a date of its own, or else its links and its comments, each for the first that
+/// `br` comes to.
+fn unkept_of(state: &State, id: &[u8]) -> Option<Vec<u8>> {
+    let mut mine: Vec<&Odd> = state.odd.iter().filter(|one| one.is_unread && one.issue.as_slice() == id).collect();
+    mine.sort_by_key(|one| order_read(one, state));
+    let first = |table: &str| mine.iter().find(|one| one.table == table).and_then(|one| fault_of(one));
+    if let Some(said) = first("issues") {
+        let tail: &[u8] = b"); preservation of its unflushed state could not be established";
+        return Some([b" could not be read before the rebuild (Configuration error: ".as_slice(), &said, tail].concat());
+    }
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    for table in ["dependencies", "comments"] {
+        if let Some(said) = first(table) {
+            parts.push([table.as_bytes(), b" (Configuration error: ".as_slice(), &said, b")".as_slice()].concat());
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let head: &[u8] = b" could not be completely snapshotted before the rebuild: unreadable ";
+    let tail: &[u8] = b"; preservation of these relationships could not be established";
+    Some([head, &parts.join(b", ".as_slice()), tail].concat())
+}
+
+/// Where the date ONE stands in the order in which `br` reads those of an issue of STATE: its own by their columns, its links by their
+/// targets, and its comments by the stored dates (`ORDER BY created_at ASC, id ASC`), numbers before texts and those before BLOBs.
+fn order_read(one: &Odd, state: &State) -> (usize, u8, Vec<u8>, u64) {
+    let (class, text): (u8, Vec<u8>) = match &one.stored {
+        _ if one.table == "dependencies" => {
+            let links = rows_of(b"dependencies", &state.tables).unwrap_or(&[]);
+            let link = links.iter().find(|row| row.number == one.number);
+            (0, link.and_then(|row| text_of(&row.values, 1)).unwrap_or(b"").to_vec())
+        }
+        Value::Text(text) => (1, text.clone()),
+        Value::Other(kind, bytes) if *kind != 7 => (2, bytes.clone()),
+        _ => (0, Vec::new()),
+    };
+    if one.table == "issues" { (one.column, 0, Vec::new(), 0) } else { (0, class, text, one.number) }
+}
+
+// ---- What `br` asks its database about dates, which compares what stands there
+
+/// A date of an issue that stands in the database in another form, for the queries of `br` that compare what stands there: the issue, its
+/// last change as the port reads it, by which a row is known that no import has written anew, the column, and what stands there.
+#[derive(Clone, Drop)]
+struct Noted {
+    id: Vec<u8>,
+    last: Vec<u8>,
+    column: usize,
+    stored: Value,
+    is_unread: bool,
+}
+
+static NOTED: Mutex<Vec<Noted>> = Mutex::new(Vec::new());
+
+/// Keeps those of a tracker, once it is read, for `as_queried` and `changed_as_stored`.
+#[unconfined]
+#[partial]
+pub(crate) fn note_odd(state: &State) {
+    let mut stored: HashMap<&[u8], &Odd> = HashMap::new();
+    for one in state.odd.iter() {
+        // SQLite's `datetime` reads each other text as `br` does
+        let is_misread = match &one.stored {
+            Value::Text(text) => one.is_unread || text.is_empty() || byte(text, 10) == 116,
+            Value::Null => false,
+            _ => true,
+        };
+        let is_asked = match one.column {
+            ISSUE_CREATED => one.is_unread,
+            ISSUE_DEFER => is_misread,
+            _ => one.column == ISSUE_UPDATED,
+        };
+        if one.table == "issues" && is_asked {
+            stored.insert(one.key.as_slice(), one);
+        }
+    }
+    if stored.is_empty() {
+        return;
+    }
+    for row in rows_of(b"issues", &state.tables).unwrap_or(&[]).iter() {
+        for column in [ISSUE_CREATED, ISSUE_UPDATED, ISSUE_DEFER] {
+            let key = key_in("issues", row, column);
+            let Some(&one) = stored.get(key.as_slice()) else {
+                continue;
+            };
+            let last = text_of(&row.values, ISSUE_UPDATED).and_then(date_shown).unwrap_or_default();
+            let noted = Noted { id: one.issue.clone(), last, column, stored: one.stored.clone(), is_unread: one.is_unread };
+            crate::host::taken(&NOTED).push(noted);
+        }
+    }
+}
+
+/// An issue that `stale` can't choose by what the port has read: it lets SQLite compare the last changes as they stand in the database
+/// (`updated_at <= ?`, `ORDER BY updated_at ASC`), where a number comes before each text, a BLOB behind it, and texts go by their bytes.
+/// Then it reads the creation and the last change of those that it has chosen.
+#[derive(Clone, Drop)]
+pub(crate) struct Changed {
+    pub(crate) id: Vec<u8>,
+    pub(crate) last: Vec<u8>,
+    /// The place of the last change in that order, as `order_of_text` gives one, if it stands there in another form than `br` writes.
+    pub(crate) order: Option<Vec<u8>>,
+    /// What `br` says if it reads the issue, and can't.
+    pub(crate) fault: Option<Vec<u8>>,
+}
+
+/// The place of TEXT in SQLite's order of the values of a column.
+pub(crate) fn order_of_text(text: &[u8]) -> Vec<u8> {
+    let mut key = Vec::new();
+    crate::sqlwrite::push_order(&mut key, &Value::Text(text.to_vec()));
+    key
+}
+
+/// The same for the dates of comments that stand in the database in another form than `br` writes, each by the comment's number: `br`
+/// lets SQLite sort the comments of an issue (`ORDER BY created_at ASC, id ASC`).
+pub(crate) fn comments_as_stored(state: &State) -> HashMap<u64, Vec<u8>> {
+    let mut orders = HashMap::new();
+    for one in state.odd.iter().filter(|one| one.table == "comments") {
+        let mut key = Vec::new();
+        crate::sqlwrite::push_order(&mut key, &one.stored);
+        orders.insert(one.number, key);
+    }
+    orders
+}
+
+/// The issues for which `stale` needs that, one or two entries for each, the creation first.
+#[unconfined]
+#[partial]
+pub(crate) fn changed_as_stored() -> Vec<Changed> {
+    let mut out = Vec::new();
+    for one in crate::host::taken(&NOTED).iter().filter(|one| one.column != ISSUE_DEFER) {
+        let mut order = None;
+        if one.column == ISSUE_UPDATED {
+            let mut key = Vec::new();
+            crate::sqlwrite::push_order(&mut key, &one.stored);
+            order = Some(key);
+        }
+        let fault = if one.is_unread { said_of(&one.stored) } else { None };
+        out.push(Changed { id: one.id.clone(), last: one.last.clone(), order, fault });
+    }
+    out
+}
+
+/// Whether TEXT, a number of days in digits, perhaps with a point, is a Julian day that isn't behind the second NOW since 1970. None if it
+/// is no such number.
+fn is_past_day(text: &[u8], now: u64) -> Option<bool> {
+    let mut parts = text.splitn(2, |one| *one == 46);
+    let (whole, part) = (parts.next()?, parts.next().unwrap_or(b"0"));
+    let is_number = |digits: &[u8]| !digits.is_empty() && digits.len() < 10 && digits.iter().all(|one| one.is_ascii_digit());
+    if !is_number(whole) || !is_number(part) {
+        return None;
+    }
+    let (mut days, mut size) = (0u64, 1u64);
+    for one in whole.iter().chain(part.iter()) {
+        days = days.saturating_mul(10).saturating_add(u64::from(one.saturating_sub(48)));
+    }
+    for _ in part.iter() {
+        size = size.saturating_mul(10);
+    }
+    Some(u128::from(days).saturating_mul(86400) <= u128::from(now.saturating_add(210866760000)).saturating_mul(u128::from(size)))
+}
+
+/// The second since 1970 that `datetime` of SQLite reads in TEXT, which `br` can't read: a day alone, or a time without the seconds or
+/// with a part of one, and no zone. SQLite takes any day up to 31 for one of the month, and counts on into the next.
+fn queried_second(text: &[u8]) -> Option<u64> {
+    if byte(text, 10) == 116 {
+        return None;
+    }
+    let mut full = text.to_vec();
+    if full.len() == 10 {
+        full.extend_from_slice(b"T00:00");
+    }
+    if full.len() == 16 {
+        full.extend_from_slice(b":00");
+    }
+    if !matches!(full.last(), Some(90 | 122)) && !full.iter().skip(11).any(|one| matches!(one, 43 | 45)) {
+        full.push(90);
+    }
+    let day = full.get(8..10).and_then(|one| std::str::from_utf8(one).ok()).and_then(|one| one.parse::<u64>().ok()).filter(|day| *day <= 31)?;
+    for (slot, digit) in full.iter_mut().skip(8).zip(b"01".iter()) {
+        *slot = *digit;
+    }
+    let first = date_rfc3339(&full)?;
+    first.at.checked_add(day.checked_sub(1)?.wrapping_mul(86400))?.checked_sub(write::TO_1970)
+}
+
+/// Whether `datetime(VALUE) <= datetime('now')` holds in SQLite at the second NOW since 1970: a number is a Julian day there, from which
+/// 1970 is 2440587.5 days away, and one below 0 or behind the year 9999 is nothing, as a text is that it can't read.
+fn is_past(value: &Value, now: u64) -> bool {
+    let seconds = now.saturating_add(210866760000);
+    match value {
+        Value::Number(days) => days.saturating_mul(86400) <= seconds,
+        Value::Other(7, bytes) => {
+            let mut bits = 0u64;
+            for &one in bytes.iter() {
+                bits = bits.wrapping_mul(256).wrapping_add(u64::from(one));
+            }
+            let (is_below, power, digits) = (bits >> 63 != 0, (bits >> 52) & 2047, bits & 4503599627370495);
+            let size = u128::from(digits).wrapping_add(4503599627370496).wrapping_mul(86400);
+            // From 2^43 days on the first is false, and below 2^-7 days the second is true
+            !is_below && power < 1066 && (power < 1016 || size.checked_shr(u32::try_from(1075u64.saturating_sub(power)).unwrap_or(0)).unwrap_or(0) <= u128::from(seconds))
+        }
+        // It reads a BLOB as if it were a text
+        Value::Text(text) | Value::Other(_, text) => match is_past_day(text, now) {
+            Some(is_past) => is_past,
+            None => queried_second(text).is_some_and(|second| second <= now),
+        },
+        _ => false,
+    }
+}
+
+/// TEXT, the issues, as `br`'s query for the ready ones sees them at the second NOW (`datetime(defer_until) <= datetime('now')`): what
+/// `NOTED` has, and isn't past, is put off for good, and what is past isn't put off. None where that changes no issue.
+#[unconfined]
+#[partial]
+pub(crate) fn as_queried(text: &[u8], now: u64) -> Option<Vec<u8>> {
+    let waiting: Vec<Noted> = crate::host::taken(&NOTED).iter().filter(|one| one.column == ISSUE_DEFER).cloned().collect();
+    if waiting.is_empty() {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (line, next) = (first_line(rest), after_line(rest));
+        let size = rest.len().saturating_sub(next.len());
+        let mut parts = parts_of_line(line);
+        let last = date_in(b"updated_at", &parts).shown;
+        match waiting.iter().find(|one| one.id.as_slice() == text_in(b"id", &parts) && one.last == last) {
+            Some(one) => {
+                parts.retain(|part| part.key.as_slice() != b"defer_until");
+                if !is_past(&one.stored, now) {
+                    parts.push(Part { key: b"defer_until".to_vec(), value: vec![Token::Text(b"9999-12-31T23:59:59Z".to_vec())] });
+                }
+                crate::dbread::push_json_obj_raw(&mut out, &parts);
+                if line.len() < size {
+                    out.push(10);
+                }
+            }
+            None => out.extend_from_slice(rest.get(..size).unwrap_or(line)),
+        }
+        rest = next;
+    }
+    Some(out)
+}

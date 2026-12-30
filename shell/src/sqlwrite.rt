@@ -1292,6 +1292,11 @@ pub fn db_from_state(state: &State) -> Database {
     db
 }
 
+/// Leaves behind what `br` can't read of the deleted issues in DB, which a forced import is about to replace (`moments::forget_unread`).
+pub(crate) fn forget_unread(db: &mut Database) -> Vec<(Vec<u8>, &'static str)> {
+    store::moments::forget_unread(&mut db.tables, &db.odd)
+}
+
 pub fn db_rows<'a>(db: &'a Database, name: &str) -> &'a [Row] {
     match db.tables.get(name) {
         Some(r) => r.as_slice(),
@@ -2065,12 +2070,22 @@ pub(crate) fn rebuild_blocked(db: &mut Database, now_db: &[u8]) {
 /// What a database had of an issue before it is made from the file again.
 #[derive(Drop)]
 struct Stood {
-    hash: Vec<u8>,
+    /// The hash of its content as the row has it: none where `sync --merge` took the issue from the file, and another one than that of its
+    /// content where an older `br` or somebody's own SQL left it so. A write of `br` that says no field of the issue leaves it (S118.7).
+    hash: Value,
+    /// The place of the row among those of `issues`.
+    place: usize,
     /// `updated_at`, as the file writes it.
     shown: Vec<u8>,
     status: Vec<u8>,
-    /// Whether the row has no hash, as `sync --merge` leaves an issue that it takes from the file. `hash` is what it would be then.
-    is_unhashed: bool,
+}
+
+impl Stood {
+    /// Whether the content of the row, one of ROWS, has the hash HASH.
+    fn is_of(&self, hash: &[u8], rows: &[Row]) -> bool {
+        matches!(&self.hash, Value::Text(own) if is_same(own, hash))
+            || rows.get(self.place).is_some_and(|row| is_same(&crate::dbmade::content_hash_from_row(&row.values), hash))
+    }
 }
 
 /// `populate_from_jsonl`, where the issues named in `merge_tombs` keep the `closed_at` of their line, also when it has none.
@@ -2109,7 +2124,8 @@ pub fn populate_from_jsonl_keeping(
     // What the database has of each issue, to see which lines are as they were
     let mut stood: HashMap<Vec<u8>, Stood> = HashMap::new();
     let mut kept_ids: HashSet<Vec<u8>> = HashSet::new();
-    for row in db_rows(db, "issues").iter() {
+    let rows_before = db_rows(db, "issues");
+    for (place, row) in rows_before.iter().enumerate() {
         let (Some(id), Some(updated)) = (text_of(&row.values, store::ISSUE_ID), text_of(&row.values, 15)) else {
             continue;
         };
@@ -2119,14 +2135,9 @@ pub fn populate_from_jsonl_keeping(
         if text_of(&row.values, store::ISSUE_STATUS) == Some(b"tombstone".as_slice()) && matches!(row.values.get(16), Some(Value::Null)) {
             open_tombs.insert(id.to_vec(), shown.clone());
         }
-        let is_unhashed = matches!(row.values.get(1), Some(Value::Null));
-        let hash = if is_unhashed {
-            crate::dbmade::content_hash_from_row(&row.values)
-        } else {
-            text_of(&row.values, 1).unwrap_or(b"").to_vec()
-        };
+        let hash = row.values.get(1).cloned().unwrap_or(Value::Null);
         let status = text_of(&row.values, store::ISSUE_STATUS).unwrap_or(b"").to_vec();
-        stood.insert(id.to_vec(), Stood { hash, shown, status, is_unhashed });
+        stood.insert(id.to_vec(), Stood { hash, place, shown, status });
     }
 
     let mut issue_rows: Vec<Row> = Vec::new();
@@ -2182,17 +2193,25 @@ pub fn populate_from_jsonl_keeping(
         if let Some(was) = stood.get(&it.id) {
             let is_dated = is_same(&was.shown, updated_shown);
             is_as_said = is_dated && is_same(&was.status, &said) && !is_same(&said, &status);
-            is_kept = is_as_said || (is_dated && is_same(&was.hash, &chash)) || changed.touched.contains(&it.id);
+            is_kept = is_as_said || changed.touched.contains(&it.id) || (is_dated && was.is_of(&chash, rows_before));
         }
         if is_kept {
             kept_ids.insert(it.id.clone());
         }
         // What a line made from a row says stands as it is (S2.15)
         let is_row = beads_rattle::issues::is_row(&parts);
-        let (chash, status) = match stood.get(&it.id) {
-            Some(was) if is_as_said => (was.hash.clone(), said),
-            _ => (chash, status),
+        // The hash that the row had, unless the content is another one by now, or `br` has said a field and so stored it anew
+        let is_hashed = changed.is_hashing && changed.touched.contains(&it.id);
+        let stored_hash = match stood.get(&it.id) {
+            Some(was) if is_as_said || (is_kept && !is_hashed && was.is_of(&chash, rows_before)) => was.hash.clone(),
+            _ => Value::Text(chash.clone()),
         };
+        // An export notes the row's own hash, and that of the content where the row has none. An import notes that of the line
+        let chash = match &stored_hash {
+            Value::Text(own) if mark_exported => own.clone(),
+            _ => chash,
+        };
+        let status = if is_as_said { said } else { status };
         let is_open_tomb = is_same(&status, b"tombstone")
             && text_in(b"closed_at", &parts).is_empty()
             && match open_tombs.get(&it.id) {
@@ -2216,12 +2235,9 @@ pub fn populate_from_jsonl_keeping(
         let ext_ref = reference_in(&parts);
         let ext_ref_val = if ext_ref.is_empty() { Value::Null } else { Value::Text(ext_ref) };
 
-        let is_unhashed = is_kept
-            && !(changed.is_hashing && changed.touched.contains(&it.id))
-            && stood.get(&it.id).is_some_and(|was| was.is_unhashed && is_same(&was.hash, &chash));
-        let vals = vec![
+        let mut vals = vec![
             Value::Text(it.id.clone()),
-            if is_unhashed { Value::Null } else { Value::Text(chash.clone()) },
+            stored_hash,
             Value::Text(it.title.clone()),
             Value::Text(text_in(b"description", &parts).to_vec()),
             Value::Text(text_in(b"design", &parts).to_vec()),
@@ -2261,6 +2277,16 @@ pub fn populate_from_jsonl_keeping(
             opt_text_val(b"agent_context", &parts),
             Value::Text(text_in(b"prerequisites", &parts).to_vec()),
         ];
+        // A write of `br` names only the columns that it changes. So nothing stays nothing in a row, as older programs left it there, where
+        // the line has no text for it either; an import writes all of them (S118.10)
+        let row_before = stood.get(&it.id).filter(|_| is_kept).and_then(|was| rows_before.get(was.place));
+        if let Some(row) = row_before {
+            for (new, old) in vals.iter_mut().zip(row.values.iter()) {
+                if matches!((&*new, old), (Value::Text(text), Value::Null) if text.is_empty()) {
+                    *new = Value::Null;
+                }
+            }
+        }
         issue_rows.push(Row { number: issue_rowid, values: vals });
         issue_rowid = issue_rowid.saturating_add(1);
 
@@ -2677,7 +2703,7 @@ pub fn export_db_jsonl(db: &Database, now_secs: u64, retention_days: Option<u64>
         if !push_db_field_int(&mut out, b"compaction_level", v, 28, true) { return None; }
         if !push_db_field_date(&mut out, b"compacted_at", v, 29, false) { return None; }
         push_db_field_given(&mut out, b"compacted_at_commit", v, 30);
-        if !push_db_field_int(&mut out, b"original_size", v, 31, true) { return None; }
+        if !push_db_field_int(&mut out, b"original_size", v, 31, false) { return None; }
         push_db_field_text(&mut out, b"sender", v, 32);
         push_db_field_flag(&mut out, b"pinned", v, 34);
         push_db_field_flag(&mut out, b"is_template", v, 35);
@@ -2769,6 +2795,46 @@ pub(crate) fn collect_existing_source_paths(db: &Database) -> HashMap<Vec<u8>, V
     map
 }
 
+/// What a row of `issues` has that no line of the file says: the hash of its content, and `source_repo_path`.
+#[derive(Clone, Drop)]
+pub(crate) struct Unsaid {
+    hash: Value,
+    path: Option<Vec<u8>>,
+}
+
+/// Those of each issue in DB.
+pub(crate) fn unsaid_of(db: &Database) -> HashMap<Vec<u8>, Unsaid> {
+    let mut out: HashMap<Vec<u8>, Unsaid> = HashMap::new();
+    for row in db_rows(db, "issues").iter() {
+        if let Some(id) = text_of(&row.values, store::ISSUE_ID) {
+            let hash = row.values.get(1).cloned().unwrap_or(Value::Null);
+            out.insert(id.to_vec(), Unsaid { hash, path: text_of(&row.values, 36).map(|path| path.to_vec()) });
+        }
+    }
+    out
+}
+
+/// Gives the issues IDS of DB, which have come back from an older database, what KNOWN has of them.
+pub(crate) fn put_unsaid(db: &mut Database, ids: &[Vec<u8>], known: &HashMap<Vec<u8>, Unsaid>) {
+    let back: HashSet<&[u8]> = ids.iter().map(|id| id.as_slice()).collect();
+    let mut rows = db_rows(db, "issues").to_vec();
+    for row in rows.iter_mut() {
+        let own = text_of(&row.values, store::ISSUE_ID).filter(|id| back.contains(id)).and_then(|id| known.get(id));
+        let Some(own) = own.cloned() else {
+            continue;
+        };
+        if let Some(slot) = row.values.get_mut(1) {
+            *slot = own.hash.clone();
+        }
+        if let (Some(slot), Some(path)) = (row.values.get_mut(36), &own.path) {
+            if matches!(slot, Value::Null) {
+                *slot = Value::Text(path.clone());
+            }
+        }
+    }
+    db_set_rows(db, "issues", rows);
+}
+
 /// The `source_repo_path` of each issue of `jsonl` that has one: what br's import keeps in a database that it makes new from the
 /// file, whose next export leaves the path out (add_db_rich_aged_12_open_write: br's next `list` had a-1's "/w").
 #[unconfined]
@@ -2832,13 +2898,13 @@ fn keep_unimported_paths(
                 if !is_target {
                     let kept = match old.get(&id_vec) {
                         Some(Some(path)) => Some(path.clone()),
-                        Some(None) => {
-                            if rewritten.contains(&id_vec) {
-                                before.get(&id_vec).cloned()
-                            } else {
-                                None
-                            }
-                        }
+                        // The line that the import stored in this row may have another id, where it says the same (db_steps_check, seed
+                        // 9303, run 158): then the row that the import made has its path, and no line of the row's own id
+                        Some(None) => match (rewritten.contains(&id_vec), text_of(&r.values, 36)) {
+                            (true, Some(path)) => Some(path.to_vec()),
+                            (true, None) => before.get(&id_vec).cloned(),
+                            (false, _) => None,
+                        },
                         None => match text_of(&r.values, 36) {
                             Some(path) => Some(path.to_vec()),
                             None => before.get(&id_vec).cloned(),
@@ -3147,7 +3213,7 @@ pub(crate) fn children_in(ids: &HashSet<Vec<u8>>) -> HashMap<Vec<u8>, u64> {
 
 /// The ids of the issues that a database gets from `text`: the file's ephemeral ones only where it takes such lines (`is_taking`).
 #[partial]
-fn ids_said(text: &[u8], is_taking: bool) -> HashSet<Vec<u8>> {
+pub(crate) fn ids_said(text: &[u8], is_taking: bool) -> HashSet<Vec<u8>> {
     let mut ids: HashSet<Vec<u8>> = HashSet::new();
     if let Some(all) = crate::dbread::own_issues(text) {
         for one in all.iter() {
@@ -4154,6 +4220,13 @@ pub(crate) fn note_flushed(db: &mut Database, exported_jsonl: &[u8], now_db: &[u
             was.insert(id.to_vec(), row.clone());
         }
     }
+    // The hash that its row has, whether or not it is the one of its content
+    let mut own: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    for row in db_rows(db, "issues").iter() {
+        if let (Some(id), Some(hash)) = (text_of(&row.values, store::ISSUE_ID), text_of(&row.values, 1)) {
+            own.insert(id.to_vec(), hash.to_vec());
+        }
+    }
     let mut hashes: Vec<Row> = Vec::new();
     for line in exported_jsonl.split(|byte| *byte == 10) {
         let line = write::trimmed(line);
@@ -4165,7 +4238,7 @@ pub(crate) fn note_flushed(db: &mut Database, exported_jsonl: &[u8], now_db: &[u
             continue;
         }
         pairs.push((id.clone(), write::sha256(line)));
-        let hash = content_hash_of_parts(&parts);
+        let hash = own.get(&id).cloned().unwrap_or_else(|| content_hash_of_parts(&parts));
         let mut row = match was.get(&id) {
             Some(before) if text_of(&before.values, 1) == Some(hash.as_slice()) => before.clone(),
             _ => Row {

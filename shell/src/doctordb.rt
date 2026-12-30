@@ -5097,14 +5097,18 @@ pub(crate) fn write_failure_err(
     if let Some(err) = crate::conflict::try_write_conflict(name, jsonl, no_db, add_issue_id, now) {
         return Some(err);
     }
-    classify_write_failure(name, jsonl, no_db, is_flush).or_else(|| if no_db { None } else { date_err() })
+    classify_write_failure(name, jsonl, no_db, is_flush).or_else(|| if no_db { None } else { date_err(name) })
 }
 
-/// What `br` says of a date in its database that it can't read, where the port stopped at one (`moments::is_hindered`).
+/// What `br` says of a date in its database NAME that it can't read, where the port stopped at one (`moments::is_hindered`).
 #[unconfined]
 #[partial]
-fn date_err() -> Option<BrError> {
-    Some(brerror::config(&store::moments::fault()?))
+pub(crate) fn date_err(name: &str) -> Option<BrError> {
+    let said = store::moments::fault()?;
+    if store::moments::is_rebuild() {
+        return Some(crate::conflict::auto_recovery_refused(&canonical_db_path(name), &String::from_utf8_lossy(&said)));
+    }
+    Some(brerror::config(&said))
 }
 
 /// `br`'s recovery after a write that its database refused, where it succeeds (`create`, `update`, `close`: their storage has
@@ -5186,17 +5190,7 @@ fn move_family(name: &str, jsonl: &str, now: write::Moment) -> Option<PathBuf> {
         return None;
     }
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for suffix in [
-        "",
-        "-wal",
-        "-shm",
-        "-journal",
-        "-wal-cert",
-        "-wal-cert-head",
-        "-fsqlite-ns-gate",
-        "-fsqlite-ns-use",
-        ".fsqlite-migration-state",
-    ] {
+    for &suffix in FAMILY.iter() {
         let from = sidecar_path(&db, suffix);
         if fs::symlink_metadata(&from).is_err() {
             continue;
@@ -5211,6 +5205,84 @@ fn move_family(name: &str, jsonl: &str, now: write::Moment) -> Option<PathBuf> {
         moved.push((from, to));
     }
     Some(rec)
+}
+
+/// What a database's files have behind its name (`database_family_paths`).
+const FAMILY: [&str; 9] = [
+    "",
+    "-wal",
+    "-shm",
+    "-journal",
+    "-wal-cert",
+    "-wal-cert-head",
+    "-fsqlite-ns-gate",
+    "-fsqlite-ns-use",
+    ".fsqlite-migration-state",
+];
+
+/// Keeps the database's family as `.br_recovery/NAME.STAMP.bak` before another database, made anew from the file, is put in its
+/// place, as `br` does (`backup_database_family_for_recovery`: `sync --import-only --force` and `--rebuild`, `doctor
+/// migrate-schema heal`). What only the old database held, a change that was never exported or its history, is nowhere else
+/// after that, and the port kept nothing (12-30, S119.6). `br` moves the family, and a stop right after it leaves no database.
+/// Here the old one stays in its place until the new one is whole: the database and what belongs to its WAL get a second name,
+/// and the engine's own small files, which are written in place and may have one name only, a copy.
+///
+/// `br`'s error where a name is taken, as by the heal of the same command under a clock that stands still, or where the folder
+/// or a file can't be made. What was made until then goes again, as `br` moves its files back.
+#[unconfined]
+#[partial]
+pub(crate) fn keep_family(name: &str, now: write::Moment) -> Result<(), BrError> {
+    let db = canonical_db_path(name);
+    if fs::symlink_metadata(&db).is_err() {
+        return Ok(());
+    }
+    let (Some(stamp), Some(base), Some(parent)) = (
+        crate::syncrest::format_backup_stamp(now),
+        db.file_name().map(|b| b.to_string_lossy().into_owned()),
+        db.parent(),
+    ) else {
+        return Err(brerror::config(b"the clock doesn't give a date for the database's backup"));
+    };
+    let rec = parent.join(".br_recovery");
+    if let Err(err) = fs::create_dir_all(&rec) {
+        return Err(brerror::io_error(err.to_string().as_bytes()));
+    }
+    let mut made: Vec<PathBuf> = Vec::new();
+    let mut wrong: Option<BrError> = None;
+    for &suffix in FAMILY.iter() {
+        let from = sidecar_path(&db, suffix);
+        let Ok(info) = fs::symlink_metadata(&from) else {
+            continue;
+        };
+        // A folder or a pipe has no second name and no copy. It's in the way of the new database, or belongs to nothing
+        if !info.is_file() && !info.file_type().is_symlink() {
+            continue;
+        }
+        let to = rec.join(format!("{base}{suffix}.{stamp}.bak"));
+        if fs::symlink_metadata(&to).is_ok() {
+            let said = format!("Refusing to replace recovery namespace target '{}' while moving '{}'", to.display(), from.display());
+            wrong = Some(brerror::sync_conflict(said.as_bytes()));
+            break;
+        }
+        let is_own = suffix.contains("fsqlite");
+        let done = if is_own {
+            fs::copy(&from, &to).map(|_| ())
+        } else {
+            fs::hard_link(&from, &to).or_else(|_| fs::copy(&from, &to).map(|_| ()))
+        };
+        made.push(to);
+        if let Err(err) = done {
+            wrong = Some(brerror::io_error(err.to_string().as_bytes()));
+            break;
+        }
+    }
+    let Some(err) = wrong else {
+        return Ok(());
+    };
+    for path in made.iter() {
+        let _ = fs::remove_file(path);
+    }
+    Err(err)
 }
 
 /// `br`'s quarantine of a torn WAL at its start (`main.rs` 123–160, `quarantine_torn_wal_for_startup`), before each command that
@@ -5334,15 +5406,26 @@ pub(crate) fn heal_refusal_at_start(name: &str, jsonl: &Path) -> Option<BrError>
         return None;
     }
     let jsonl_text = jsonl.to_str()?;
-    if is_audit_refused {
+    let refusal = if is_audit_refused {
         // The audit refuses a rebuild that would lose rows of the database; `br` takes the file's lock before it audits, and
         // the openers' lease and `.br_recovery` only to rebuild (`schema_heal.rs` 1115–1122; 12-25: db_list_aged_schema_root_*,
         // dbread_v18_dirty_list_text and revshow_db_v12_dirty_text, where the port said nothing)
-        return check_jsonl_family_lock_err(jsonl_text).or(unread).or_else(|| stale_heal_audit_refusal(&db, jsonl));
+        check_jsonl_family_lock_err(jsonl_text).or(unread).or_else(|| stale_heal_audit_refusal(&db, jsonl))
+    } else {
+        check_jsonl_family_lock_err(jsonl_text)
+            .or_else(|| check_opener_lease_err(name, true))
+            .or_else(|| check_unmakeable_err(name, true, true).map(|(_, e)| e))
+    };
+    // Up to there `br` has taken the writers' locks and the file's, and their own files stay (`main.rs` 186; `capture_jsonl`,
+    // `schema_heal.rs` 1213; add_db_version_18_dirty). Where it doesn't come to a heal (add_db_version_0_index_column), they don't
+    if refusal.is_some() {
+        drop(crate::write::workspace_locked(0));
+        drop(crate::write::database_locked(0));
+        if jsonl.is_file() {
+            let _ = crate::write::takes_jsonl(jsonl_text, 0);
+        }
     }
-    check_jsonl_family_lock_err(jsonl_text)
-        .or_else(|| check_opener_lease_err(name, true))
-        .or_else(|| check_unmakeable_err(name, true, true).map(|(_, e)| e))
+    refusal
 }
 
 /// The refusal of `br`'s heal of an older database that the port's reader of the whole database can't read (`check_automatic_stale_heal`
@@ -5726,7 +5809,7 @@ pub(crate) fn report_read_failure_ex(
                 }
             }
             if !no_db && !is_sync_status {
-                if let Some(err) = date_err() {
+                if let Some(err) = date_err(name) {
                     return brerror::report(&err, json_mode, false);
                 }
             }
