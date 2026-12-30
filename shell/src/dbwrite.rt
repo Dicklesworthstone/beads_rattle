@@ -36,13 +36,25 @@ fn write_out(out: &[u8]) -> u8 {
 }
 
 /// For a command that writes only what no file has: what others did to the file is stored first, by itself. Where that can't be done, the
-/// command takes it in on its own way.
+/// command takes it in on its own way. Where `br` can't load the configuration for that, it says so and ends with the status.
 #[unconfined]
 #[partial]
-fn import_before(it: &Asked, wait: u64) {
-    if !it.no_db && !it.no_import {
-        let _ = crate::store_import(setup::issues_file().as_str(), wait, write::now(it.now));
+fn import_before(it: &Asked, wait: u64) -> Option<u8> {
+    if it.no_db || it.no_import || crate::is_import_declined() {
+        return None;
     }
+    // Its start opens the storage for the import, which ends at a policy that it refuses, before the command looks at its words. So does
+    // a file that it can't take in
+    let jsonl = setup::issues_file();
+    let outside = || if Path::new(jsonl.as_str()).exists() { crate::doctordb::diagnose_jsonl_path_err(jsonl.as_str(), false) } else { None };
+    if let Some(err) = crate::opening_err(false).or_else(outside).or_else(crate::import_prefix_err) {
+        return Some(crate::report_it(it, &err));
+    }
+    if let Some(status) = crate::say_start_err() {
+        return Some(status);
+    }
+    let _ = crate::store_import(setup::issues_file().as_str(), wait, write::now(it.now));
+    None
 }
 
 #[unconfined]
@@ -52,6 +64,7 @@ fn hydrate_db_with_import(
     state: Option<&mut store::State>,
     file_opt: Option<&[u8]>,
     no_import: bool,
+    is_bare: bool, // with --no-db
     now_db: &[u8],
     cfg_prefix: Option<&[u8]>,
 ) -> Result<Database, u8> {
@@ -77,7 +90,8 @@ fn hydrate_db_with_import(
         _ => {
             match crate::dbmade::new_here(file_opt, now_db) {
                 Some(fresh) => Ok(fresh),
-                None => Err(jsonlerr::report_jsonl_err(line, setup::issues_file().as_str(), file_opt.unwrap_or(b""), true, 1)),
+                // Only the making of a missing database looks through the whole file first
+                None => Err(jsonlerr::report_jsonl_err(line, setup::issues_file().as_str(), file_opt.unwrap_or(b""), !is_bare, 1)),
             }
         }
     }
@@ -841,8 +855,12 @@ pub fn run_flush_only_ex(
             return report_retention_conflict_err(&bad_id, err_json);
         }
         if !no_db {
-            if let Some(mut fresh) = crate::dbmade::new_here(Some(text), &now_db) {
-                let _ = sqlwrite::db_save(&mut fresh, "beads.db");
+            // It makes the missing database before it exports: in a folder that takes no file it gets no further
+            let mut fresh = crate::dbmade::new_here(Some(text), &now_db);
+            let is_made = fresh.as_mut().is_some_and(|db| sqlwrite::db_save(db, "beads.db"));
+            let folder = crate::doctordb::canonical_db_path(db_name.as_str()).parent().map(|folder| folder.to_path_buf());
+            if !is_made && folder.is_some_and(|folder| store::is_folder_shut_path(&folder)) {
+                return brerror::report(&brerror::io_error(b"Permission denied (os error 13)"), err_json, false);
             }
         }
         if !write::keep_base(text, wait) {
@@ -1371,7 +1389,9 @@ pub fn run_gate_report(line: &Line) -> u8 {
         return crate::cannot_write(&it, SHUT);
     }
     let wait = it.lock_timeout.unwrap_or(30000);
-    import_before(&it, wait);
+    if let Some(status) = import_before(&it, wait) {
+        return status;
+    }
     let Some(workspace) = write::workspace_locked(wait) else {
         return crate::cannot_write(&it, LOCKED);
     };
@@ -1424,6 +1444,7 @@ pub fn run_gate_report(line: &Line) -> u8 {
         locks.state.as_mut(),
         file_opt.as_deref(),
         it.no_import,
+        it.no_db,
         &now_db,
         cfg_prefix.as_deref(),
     ) {
@@ -1522,7 +1543,9 @@ pub(crate) fn run_query_mutate(
     has_no_color: bool,
 ) -> u8 {
     let wait = it.lock_timeout.unwrap_or(30000);
-    import_before(it, wait);
+    if let Some(status) = import_before(it, wait) {
+        return status;
+    }
     let Some(workspace) = write::workspace_locked(wait) else {
         return crate::cannot_write(it, LOCKED);
     };
@@ -1532,9 +1555,16 @@ pub(crate) fn run_query_mutate(
     let Some(mut locks) = write::locked(workspace, wait, it.no_db, it.no_import, false, true) else {
         return crate::cannot_write(it, LOCKED);
     };
+    // Where nothing was to be imported, the command opens the storage itself, which ends at a policy that it refuses
+    if let Some(err) = crate::opening_err(it.no_db) {
+        return crate::report_for(line, &err);
+    }
     if it.no_db {
         // As for `query list` and `query run` (`query_source`): `br`'s storage without a database reads the file before
         // `query` refuses --no-db, and the file's error comes first (`query.rs` 258–297; told_q_save_no_db_dup)
+        if let Some(err) = crate::doctordb::merged_config_err() {
+            return crate::report_for(line, &err);
+        }
         if let Ok(path) = setup::jsonl_path() {
             if let Ok(bytes) = fs::read(path.as_str()) {
                 if let Some(jerr) = jsonlerr::diagnose_jsonl(&bytes, path.as_str(), false) {
@@ -1875,6 +1905,64 @@ fn diagnose_capacity_mutate(
 
 // ---- 4. `capacity exempt` / `renew` / `revoke` (DISC-055)
 
+/// The capacity that the command's words name (whether it is a group, and its name), and when the exemption ends; or the status, with
+/// what is wrong with them said (`resolve_capacity_flags`, `parse_expires`).
+#[unconfined]
+#[partial]
+fn capacity_words(
+    it: &Asked,
+    line: &Line,
+    action: u64,
+    state: &Option<Vec<u8>>,
+    group: &Option<Vec<u8>>,
+    ends: &Option<Vec<u8>>,
+) -> Result<(bool, Vec<u8>, Option<Date>), u8> {
+    let (is_group, name) = match (state, group) {
+        (Some(s), None) => (false, s.clone()),
+        (None, Some(g)) => (true, g.clone()),
+        _ => {
+            return Err(crate::report_for(
+                line,
+                &crate::brerror::validation(
+                    b"capacity",
+                    b"pass exactly one of --status <name> or --group <name> to identify the capacity",
+                ),
+            ));
+        }
+    };
+    if action == 2 {
+        return Ok((is_group, name, None));
+    }
+    let Some(clock) = write::clock_of(write::now(it.now)) else {
+        return Err(fail("error: the clock doesn't give a date\n", 7));
+    };
+    if beads_rattle::auditing::expires_class(&clock, ends) == 0 {
+        if let Some(raw) = ends {
+            if let Err(err) = crate::changing::check_flexible_date(&clock, crate::zone::is_utc(), raw, b"expires") {
+                return Err(crate::report_for(line, &err));
+            }
+        }
+        return Err(fail("error: invalid --expires timestamp\n", 7));
+    }
+    let raw = match ends {
+        Some(raw) if !is_blank(raw) => raw,
+        _ => return Ok((is_group, name, None)),
+    };
+    // Slice 56 resolves a local date in the local zone (zone::resolve_local_date), where the base refused unless UTC (DISC-068);
+    // slice 66 answers a date that isn't one with br's error
+    match crate::zone::resolve_local_date(clock.at, raw) {
+        Ok(Some(found)) => Ok((is_group, name, Some(found))),
+        Ok(None) => match beads_rattle::changing::flexible_date(&clock, true, raw) {
+            Some(found) => Ok((is_group, name, Some(found))),
+            None => match crate::changing::check_flexible_date(&clock, true, raw, b"expires") {
+                Err(err) => Err(crate::report_for(line, &err)),
+                Ok(_) => Err(fail("error: invalid --expires timestamp\n", 7)),
+            },
+        },
+        Err(()) => Err(fail("error: local-time --expires could not resolve local timezone (DISC-068)\n", 7)),
+    }
+}
+
 #[unconfined]
 #[partial]
 pub(crate) fn run_capacity_mutate(
@@ -1902,8 +1990,19 @@ pub(crate) fn run_capacity_mutate(
             }
         }
     }
+    // It looks at its words before it locks and opens the tracker (`mutation_setup`), but `br`'s start has opened it for the import by then
+    let words = || capacity_words(it, line, action, &status_opt, &group_opt, &expires_raw);
+    let mut early = None;
+    if it.no_db || it.no_import || crate::is_import_declined() {
+        match words() {
+            Ok(found) => early = Some(found),
+            Err(status) => return status,
+        }
+    }
     let wait = it.lock_timeout.unwrap_or(30000);
-    import_before(&it, wait);
+    if let Some(status) = import_before(&it, wait) {
+        return status;
+    }
     let Some(workspace) = write::workspace_locked(wait) else {
         return crate::cannot_write(&it, LOCKED);
     };
@@ -1913,18 +2012,9 @@ pub(crate) fn run_capacity_mutate(
     let Some(mut locks) = write::locked(workspace, wait, it.no_db, it.no_import, false, it.no_db) else {
         return crate::cannot_write(&it, LOCKED);
     };
-    let (is_group, cap_name) = match (status_opt, group_opt) {
-        (Some(s), None) => (false, s),
-        (None, Some(g)) => (true, g),
-        _ => {
-            return crate::report_for(
-                line,
-                &crate::brerror::validation(
-                    b"capacity",
-                    b"pass exactly one of --status <name> or --group <name> to identify the capacity",
-                ),
-            );
-        }
+    let (is_group, cap_name, expires_date) = match early.map_or_else(words, Ok) {
+        Ok(found) => found,
+        Err(status) => return status,
     };
     let at = write::now(it.now);
     let Some(clock) = write::clock_of(at) else {
@@ -1934,39 +2024,6 @@ pub(crate) fn run_capacity_mutate(
         return fail("error: the clock doesn't give a date\n", 7);
     };
     let now_sql = sqlwrite::db_current_timestamp(&clock.shown);
-    let expires_date = if action == 2 {
-        None
-    } else {
-        let is_utc = crate::zone::is_utc();
-        let cls = beads_rattle::auditing::expires_class(&clock, &expires_raw);
-        if cls == 0 {
-            if let Some(ref raw) = expires_raw {
-                if let Err(err) = crate::changing::check_flexible_date(&clock, is_utc, raw, b"expires") {
-                    return crate::report_for(line, &err);
-                }
-            }
-            return fail("error: invalid --expires timestamp\n", 7);
-        }
-        // Slice 56 resolves a local date in the local zone (zone::resolve_local_date), where the base refused unless UTC (DISC-068);
-        // slice 66 answers a date that isn't one with br's error
-        match &expires_raw {
-            None => None,
-            Some(raw) if is_blank(raw) => None,
-            Some(raw) => match crate::zone::resolve_local_date(clock.at, raw) {
-                Ok(Some(d)) => Some(d),
-                Ok(None) => match beads_rattle::changing::flexible_date(&clock, true, raw) {
-                    Some(d) => Some(d),
-                    None => {
-                        if let Err(err) = crate::changing::check_flexible_date(&clock, true, raw, b"expires") {
-                            return crate::report_for(line, &err);
-                        }
-                        return fail("error: invalid --expires timestamp\n", 7);
-                    }
-                },
-                Err(()) => return fail("error: local-time --expires could not resolve local timezone (DISC-068)\n", 7),
-            },
-        }
-    };
     crate::note_missing(it.no_db, &locks, setup::issues_file().as_str());
     let Ok(pol) = load_capacity_policy() else {
         // br's words for the policy it refuses (review_cap_policy_*: a provider twice, a TTL of 0, soft above hard), where
@@ -1976,6 +2033,10 @@ pub(crate) fn run_capacity_mutate(
         }
         return fail("error: failed to parse .beads/policy.yaml\n", 7);
     };
+    // For the actor and the ID (`mutation_setup`), before it looks whether exemptions are allowed at all
+    if let Some(err) = crate::doctordb::merged_config_err() {
+        return crate::report_for(line, &err);
+    }
     let Some(raw_id) = it.ids.first() else {
         return fail(USAGE, 2);
     };

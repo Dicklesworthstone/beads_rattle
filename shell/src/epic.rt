@@ -30,6 +30,113 @@ fn own_value(line: &Line, name: &str) -> Option<Vec<u8>> {
     found
 }
 
+/// The ids of the epics that `close-eligible` closes, in the core's order.
+#[unconfined]
+#[partial]
+fn eligible_ids(text: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let issues = beads_rattle::issues::kept(beads_rattle::fast::read(text).ok()?);
+    Some(beads_rattle::epic::sorted_epics(true, &issues).iter().filter_map(|item| issues.get(item.at).map(|x| x.id.clone())).collect())
+}
+
+/// For each of IDS what its close breaks of `close_policy` (`close_policy_refusals_for_epics`), or nothing if none of its rules is on.
+/// Err(()) where the port can't tell who began the work last.
+#[unconfined]
+#[partial]
+fn refusals(
+    pol: &setup::Policy, text: &[u8], ids: &[Vec<u8>], actor: &[u8], state: Option<&store::State>,
+) -> Result<Vec<changing::Broken>, ()> {
+    if !pol.has_close_rules() {
+        return Ok(Vec::new());
+    }
+    let mut beginners: Vec<Option<Vec<u8>>> = Vec::new();
+    if pol.forbid_self_close {
+        for id in ids {
+            beginners.push(match state {
+                Some(state) => store::last_in_progress_actor(state, id)?,
+                None => None,
+            });
+        }
+    }
+    let reason = Some(b"All children completed".to_vec());
+    let wrong_reason = changing::regex_fault(pol, &reason);
+    Ok(changing::close_violations(pol, &reason, wrong_reason.as_ref(), actor, ids, &beginners, text))
+}
+
+/// ROWS, the JSON of the dry run, with `policy_summary` and `policy_violations` at the end of each epic whose close breaks the policy.
+#[unconfined]
+#[partial]
+fn with_verdicts(rows: &[u8], broken: &[changing::Broken]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let (mut depth, mut is_text, mut is_escaped) = (0usize, false, false);
+    let mut verdicts = broken.iter();
+    for &byte in rows {
+        if is_text {
+            if is_escaped {
+                is_escaped = false;
+            } else if byte == b'\\' {
+                is_escaped = true;
+            } else if byte == b'"' {
+                is_text = false;
+            }
+        } else if byte == b'"' {
+            is_text = true;
+        } else if byte == b'[' || byte == b'{' {
+            depth = depth.saturating_add(1);
+        } else if byte == b']' || byte == b'}' {
+            // The list is the first level, and an epic's row the second
+            if byte == b'}' && depth == 2 {
+                if let Some(one) = verdicts.next().filter(|one| !one.messages.is_empty()) {
+                    out.extend_from_slice(b",\"policy_summary\":");
+                    out.extend_from_slice(&brerror::jtext(&changing::format_policy_summary(&one.messages)));
+                    out.extend_from_slice(b",\"policy_violations\":");
+                    out.extend_from_slice(&brerror::jlist(&one.objects));
+                }
+            }
+            depth = depth.saturating_sub(1);
+        }
+        out.push(byte);
+    }
+    out
+}
+
+/// Prints what the dry run says (`emit_close_eligible_dry_run`): OUT, as the core made it, and what the policy has against the close of
+/// each of IDS.
+#[unconfined]
+#[partial]
+fn tell_dry_run(out: Vec<u8>, ids: &[Vec<u8>], broken: &[changing::Broken], it: &crate::Asked, tty: &crate::panels::TtyInfo) -> u8 {
+    if it.toon {
+        return crate::toon::print_plain(&with_verdicts(&out, broken));
+    }
+    if it.quiet && !it.json {
+        return 0;
+    }
+    let is_rich = !it.json && tty.is_rich;
+    let mut told = if is_rich {
+        beads_rattle::panels::epic_close_rich(tty.color_on, tty.width, true, &out)
+    } else if it.json {
+        with_verdicts(&out, broken)
+    } else {
+        out
+    };
+    if !it.json && broken.iter().any(|one| !one.messages.is_empty()) {
+        let start = if is_rich { b"close policy would refuse ".to_vec() } else { b"Close policy would refuse ".to_vec() };
+        for (id, one) in ids.iter().zip(broken.iter()).filter(|(_, one)| !one.messages.is_empty()) {
+            let what = [start.as_slice(), id, b": ", &changing::format_policy_summary(&one.messages)].concat();
+            if is_rich {
+                told.extend_from_slice(&beads_rattle::panels::rich_warning(tty.color_on, &what));
+            } else {
+                beads_rattle::update::push_clean(&mut told, &what);
+                told.push(10);
+            }
+        }
+        told.extend_from_slice(b"The real run would refuse the whole batch; nothing would be closed.\n");
+    }
+    match io::stdout().write_all(&told) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
 /// `None` if the line asks for another command.
 #[unconfined]
 #[partial]
@@ -96,20 +203,19 @@ where
         let Some(clock) = write::clock_of(at) else {
             return Some(fail("error: the clock doesn't give a date\n", 7));
         };
+        let Ok(layer) = write::layer_actor(bytes_of(&it.actor)) else {
+            return Some(fail(ODD_ACTOR, 7));
+        };
+        let ids = eligible_ids(&text).unwrap_or_default();
+        let broken = match setup::load_policy() {
+            Ok(pol) => match refusals(&pol, &text, &ids, &write::actor_of(bytes_of(&layer)), None) {
+                Ok(broken) => broken,
+                Err(()) => return Some(fail(RULED, 7)),
+            },
+            Err(()) => Vec::new(),
+        };
         return Some(match epic_close_eligible(&clock, true, it.json || it.toon || is_rich, true, b"unknown", &comment, &text) {
-            Ok(_) if it.quiet && !it.json && !it.toon => 0,
-            Ok(updated) if it.toon => crate::toon::print_plain(&updated.out),
-            Ok(updated) => {
-                let bytes = if is_rich {
-                    beads_rattle::panels::epic_close_rich(tty.color_on, tty.width, true, &updated.out)
-                } else {
-                    updated.out
-                };
-                match io::stdout().write_all(&bytes) {
-                    Ok(()) => 0,
-                    Err(_) => 1,
-                }
-            }
+            Ok(updated) => tell_dry_run(updated.out, &ids, &broken, &it, &tty),
             Err(at) => crate::jsonlerr::report_read_jsonl_err(line, crate::setup::issues_file().as_str(), &text, true, true, at),
         });
     }
@@ -140,7 +246,7 @@ where
         return Some(crate::cannot_write(&it, LOCKED));
     };
     crate::note_missing(it.no_db, &locks, jpath.as_str());
-    let is_refused = setup::is_jsonl_unusable(jpath.as_str()) && !setup::is_jsonl_passed_over(Path::new(jpath.as_str()), it.no_db, it.no_import);
+    let is_refused = setup::is_jsonl_unusable(jpath.as_str()) && !setup::is_jsonl_passed_over(Path::new(jpath.as_str()), it.no_db, it.no_import, true);
     if (it.no_db && setup::is_jsonl_dead_link(jpath.as_str())) || is_refused {
         return Some(crate::cannot_write(&it, SET_UP_OTHERWISE));
     }
@@ -158,6 +264,7 @@ where
         return Some(fail("error: the clock doesn't give a date\n", 7));
     };
     if dry_run {
+        let state = locks.state.take();
         drop(locks);
         let found = source(file.as_deref(), store::Use::Read, it.no_import, it.is_fixed && it.no_flush);
         let text = match found {
@@ -165,20 +272,19 @@ where
             Ok(Source::Rows(text, _)) => text,
             Err(why) => return Some(fail(why, 7)),
         };
+        let Ok(layer) = write::layer_actor(bytes_of(&it.actor)) else {
+            return Some(fail(ODD_ACTOR, 7));
+        };
+        let ids = eligible_ids(&text).unwrap_or_default();
+        let broken = match setup::load_policy() {
+            Ok(pol) => match refusals(&pol, &text, &ids, &write::actor_of(bytes_of(&layer)), state.as_ref()) {
+                Ok(broken) => broken,
+                Err(()) => return Some(fail(RULED, 7)),
+            },
+            Err(()) => Vec::new(),
+        };
         return Some(match epic_close_eligible(&clock, false, it.json || it.toon || is_rich, true, b"unknown", &comment, &text) {
-            Ok(_) if it.quiet && !it.json && !it.toon => 0,
-            Ok(updated) if it.toon => crate::toon::print_plain(&updated.out),
-            Ok(updated) => {
-                let bytes = if is_rich {
-                    beads_rattle::panels::epic_close_rich(tty.color_on, tty.width, true, &updated.out)
-                } else {
-                    updated.out
-                };
-                match io::stdout().write_all(&bytes) {
-                    Ok(()) => 0,
-                    Err(_) => 1,
-                }
-            }
+            Ok(updated) => tell_dry_run(updated.out, &ids, &broken, &it, &tty),
             Err(at) => crate::jsonlerr::report_read_jsonl_err(line, jpath.as_str(), &text, it.no_db, true, at),
         });
     }
@@ -223,12 +329,18 @@ where
             guests = Some(found);
         }
     }
-    // S100.1, S100.3: storage's check of each eligible epic's close before it writes (the core's own choice of them)
     let mut warnings = Vec::new();
-    if let (Ok(pol), Ok(all)) = (setup::load_policy(), beads_rattle::fast::read(&text)) {
-        let issues = beads_rattle::issues::kept(all);
-        let ids: Vec<Vec<u8>> =
-            beads_rattle::epic::sorted_epics(true, &issues).iter().filter_map(|item| issues.get(item.at).map(|x| x.id.clone())).collect();
+    if let (Ok(pol), Some(ids)) = (setup::load_policy(), eligible_ids(&text)) {
+        // S110.5: first `close_policy`, as for `close`, but nothing passes it over
+        match refusals(&pol, &text, &ids, &actor, if it.no_db { None } else { locks.state.as_ref() }) {
+            Ok(broken) => {
+                if let Some(e) = changing::close_policy_err(&ids, &broken) {
+                    return Some(brerror::report(&e, it.err_json, false));
+                }
+            }
+            Err(()) => return Some(fail(RULED, 7)),
+        }
+        // S100.1, S100.3: storage's check of each eligible epic's close before it writes (the core's own choice of them)
         // S101: then for each its required fields and gates, with the command's transition comment (epic.rs 375-390)
         let db = !it.no_db;
         match setup::status_move_err(&pol, &text, &ids, b"closed", None, true, db, true, &comment, None) {
@@ -248,12 +360,7 @@ where
     }
     Some(match epic_close_eligible(&clock, core_no_db, it.json || it.toon || is_rich, false, &actor, &comment, &text) {
         Ok(updated) => {
-            if let (Some(new), false, Ok(all)) = (&updated.file, it.no_db, beads_rattle::fast::read(&text)) {
-                let issues = beads_rattle::issues::kept(all);
-                let ids: Vec<Vec<u8>> = beads_rattle::epic::sorted_epics(true, &issues)
-                    .iter()
-                    .filter_map(|item| issues.get(item.at).map(|x| x.id.clone()))
-                    .collect();
+            if let (Some(new), false, Some(ids)) = (&updated.file, it.no_db, eligible_ids(&text)) {
                 crate::events::tell_epics(&actor, at, &text, new, &ids, &comment);
             }
             let out = if is_rich {

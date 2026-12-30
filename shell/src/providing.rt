@@ -1,0 +1,391 @@
+//! S114: links to other projects. An issue may wait for `external:PROJECT:CAPABILITY`, and `external_projects.PROJECT` names the folder of
+//! that project. It provides the capability where its tracker has a closed issue with the label `provides:CAPABILITY`.
+//!
+//! `br` asks the other trackers as it reads (`auto_import_external_projects_if_stale`, `external_project_db_paths`,
+//! `resolve_external_dependency_statuses`), and keeps nothing of it in the database here: `blocked_issues_cache` leaves such links out. The
+//! core takes each of them for one that blocks. So it gets a text of the issues here in which those that are met don't block any more
+//! (`settled`), and `dep tree` gets the targets that are met (`targets_met`): it sorts by the status and the title that these have.
+
+use crate::brerror::BrError;
+use crate::dbpath::Loads;
+use crate::{dbread, doctordb, events, examining, host, jsonlerr, setting, setup, store, write};
+use beads_rattle::fields::text_in;
+use beads_rattle::issues::{is_blocking, is_passing, status_in};
+use beads_rattle::json::{parts_of, split};
+use beads_rattle::record::{after_line, first_line, parts_of_line};
+use beads_rattle::text::{contains, is_external_exact, is_same};
+use beads_rattle::update::push_clean;
+use beads_rattle::{Issue, Order, Token};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+/// The targets in other projects of all links of ISSUES, and whether one of these links blocks (`has_external_dependencies`).
+fn targets_of(issues: &[Issue]) -> (HashSet<Vec<u8>>, bool) {
+    let mut found: HashSet<Vec<u8>> = HashSet::new();
+    let mut is_blocked = false;
+    for it in issues.iter() {
+        for bond in it.bonds.iter() {
+            if is_external_exact(&bond.target) {
+                found.insert(bond.target.clone());
+            }
+        }
+        for edge in it.edges.iter() {
+            is_blocked = is_blocked || (!edge.parent && is_external_exact(&edge.target));
+        }
+    }
+    (found, is_blocked)
+}
+
+/// The targets in other projects that TEXT, the issues, has links to, if one of these links blocks. `br` asks nobody else otherwise.
+fn asked_of(text: &[u8]) -> Option<HashSet<Vec<u8>>> {
+    if !contains(b"external:", text) {
+        return None;
+    }
+    let issues = beads_rattle::fast::read(text).ok()?;
+    let (found, is_blocked) = targets_of(&issues);
+    if is_blocked { Some(found) } else { None }
+}
+
+/// LINE, an issue, where its links that block and lead to a target in MET don't block any more. None where it has none.
+fn line_settled(line: &[u8], met: &HashSet<Vec<u8>>) -> Option<Vec<u8>> {
+    if !contains(b"external:", line) {
+        return None;
+    }
+    let mut parts = parts_of_line(line);
+    let mut is_changed = false;
+    for part in parts.iter_mut() {
+        if !is_same(&part.key, b"dependencies") {
+            continue;
+        }
+        let mut links: Vec<u8> = vec![91];
+        let mut is_first = true;
+        for item in parts_of(&part.value).iter() {
+            if !is_first {
+                links.push(44);
+            }
+            is_first = false;
+            let Some(mut link) = split(item.value.clone()) else {
+                dbread::push_raw_tokens(&mut links, &item.value);
+                continue;
+            };
+            if met.contains(text_in(b"depends_on_id", &link)) {
+                for one in link.iter_mut() {
+                    if is_same(&one.key, b"type") && !is_parent(&one.value) {
+                        one.value = vec![Token::Text(b"related".to_vec())];
+                        is_changed = true;
+                    }
+                }
+            }
+            dbread::push_json_obj_raw(&mut links, &link);
+        }
+        links.push(93);
+        part.value = beads_rattle::json::scan(&links)?;
+    }
+    if !is_changed {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    dbread::push_json_obj_raw(&mut out, &parts);
+    Some(out)
+}
+
+/// Whether the type of a link, as its VALUE says it, is that of a child. Such a link to another project holds nobody up here.
+fn is_parent(value: &[Token]) -> bool {
+    matches!(value.first(), Some(Token::Text(kind)) if is_same(kind, b"parent-child"))
+}
+
+/// TEXT, the issues, where the links to the targets in MET don't block any more. Each issue keeps its line.
+fn text_settled(text: &[u8], met: &HashSet<Vec<u8>>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (line, next) = (first_line(rest), after_line(rest));
+        let size = rest.len().saturating_sub(next.len());
+        match line_settled(line, met) {
+            Some(settled) => {
+                out.extend_from_slice(&settled);
+                if line.len() < size {
+                    out.push(10);
+                }
+            }
+            None => out.extend_from_slice(rest.get(..size).unwrap_or(line)),
+        }
+        rest = next;
+    }
+    out
+}
+
+/// The folder of the tracker of the project at PATH (`external_project_beads_dir`), if it is there.
+#[unconfined]
+#[partial]
+fn folder_of(path: &Path) -> Option<PathBuf> {
+    let under = path.join("_beads");
+    let folder = if path.file_name().is_some_and(setup::is_beads_dir_name) {
+        path.to_path_buf()
+    } else if under.is_dir() {
+        under
+    } else {
+        path.join(".beads")
+    };
+    if folder.is_dir() { Some(folder) } else { None }
+}
+
+/// Stores what others did to the file of the tracker that the program is at, and makes its database where there is none, as `br` does
+/// before it asks another project. FOLDER is the tracker's, as the settings name it. What goes wrong is no matter of the command.
+#[unconfined]
+#[partial]
+fn import_here(folder: &Path, now: Option<write::Moment>) {
+    // Without the settings there it looks whether there is anything to open, and with them it opens it
+    let is_tracked = setting::paths_in_metadata(folder).is_some_and(|(db, jsonl)| db.is_file() || jsonl.is_file());
+    let (Some(db), Some(jsonl), true) = (setup::database_name(), setup::jsonl_here(), is_tracked) else {
+        return;
+    };
+    // It takes both locks of the writers there before it looks at the settings, by the way that the settings here name: a link on that
+    // way is refused (`reject_symlinked_database_route_components`)
+    let wait = *host::taken(&crate::ROUTE_WAIT);
+    if examining::writers_locked(folder, &folder.join(db.as_str()), wait).is_err() {
+        return;
+    }
+    let is_no_db = setup::load_config(None).is_ok_and(|config| config.no_db);
+    // An empty file is given its schema, as a tracker's that a route leads to (`takes_routed`)
+    if !is_no_db && store::is_empty_db_file(db.as_str()) {
+        let _ = crate::fill_empty(db.as_str(), write::now(now));
+    }
+    // It takes no file by a way with `..` (`validate_sync_path`), as where the settings name `../other`: then it only sees what the
+    // database there has already
+    let is_traversing = jsonl.is_relative() && folder.components().any(|part| part == Component::ParentDir);
+    let usable = jsonl.to_str().filter(|path| !is_traversing && !crate::is_never_stored(path));
+    if let (Some(path), false) = (usable, is_no_db) {
+        let _ = crate::store_import(path, wait, write::now(now));
+    }
+    let _ = write::held_err();
+    // `br` reads the policy there once the tracker is open, and says which of its keys it doesn't know
+    let is_open = if is_no_db {
+        usable.is_some_and(|path| fs::read(path).is_ok_and(|text| jsonlerr::diagnose_jsonl(&text, path, true).is_none()))
+    } else {
+        store::is_there(db.as_str())
+    };
+    if is_open {
+        examining::warn_policy_keys_in(folder);
+    }
+}
+
+/// Which of CAPS the tracker that the program is at provides (`query_external_project_capabilities`).
+#[unconfined]
+#[partial]
+fn provided_here(caps: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let Some(name) = setup::database_in_metadata() else {
+        return Vec::new();
+    };
+    if caps.is_empty() || !store::is_there(name.as_str()) {
+        return Vec::new();
+    }
+    let Some(state) = store::facts_fixed(name.as_str(), store::Use::Read, true) else {
+        return Vec::new();
+    };
+    let Some(entries) = store::merge::entries_of(&state, store::Use::Show) else {
+        return Vec::new();
+    };
+    let mut found: Vec<Vec<u8>> = Vec::new();
+    for entry in entries.iter() {
+        for label in entry.labels.iter() {
+            let Some(cap) = label.strip_prefix(b"provides:") else {
+                continue;
+            };
+            if !caps.iter().any(|one| is_same(one, cap)) {
+                continue;
+            }
+            let mut shown = entry.shown.clone();
+            shown.push(125);
+            if is_same(&status_in(&parts_of_line(&shown)), b"closed") {
+                found.push(cap.to_vec());
+            }
+        }
+    }
+    found
+}
+
+/// Which of the targets in ASKED other projects provide. With IMPORTS, each project that the settings name first stores what others did
+/// to its file, unless the command or the settings say that nothing is to be imported.
+#[unconfined]
+#[partial]
+fn met_of(asked: &HashSet<Vec<u8>>, imports: bool, now: Option<write::Moment>) -> HashSet<Vec<u8>> {
+    let mut met: HashSet<Vec<u8>> = HashSet::new();
+    let projects = setup::external_projects();
+    if projects.is_empty() {
+        return met;
+    }
+    let Some(way) = setting::gone() else {
+        return met;
+    };
+    let is_importing = imports && !crate::is_import_declined() && !setup::load_config(None).is_ok_and(|config| config.no_db);
+    for (project, path) in projects.iter() {
+        let Some(folder) = folder_of(path) else {
+            continue;
+        };
+        if setting::go_by_route(&folder).is_none() {
+            continue;
+        }
+        setting::note_far();
+        if is_importing {
+            import_here(&folder, now);
+        }
+        let mut caps: Vec<Vec<u8>> = Vec::new();
+        for target in asked.iter() {
+            if let Some((name, cap)) = dbread::parse_ext_dep_parts(target) {
+                if is_same(name, project) {
+                    caps.push(cap.to_vec());
+                }
+            }
+        }
+        for cap in provided_here(&caps).iter() {
+            met.insert([b"external:".as_slice(), project.as_slice(), b":".as_slice(), cap.as_slice()].concat());
+        }
+    }
+    events::forget();
+    let _ = setting::go_again(way);
+    met
+}
+
+/// TEXT, the issues, as if other projects provided all that these wait for. None where none waits for another project. `ready`,
+/// `scheduler` and `stats` ask the other projects only where they find an issue without them.
+pub(crate) fn as_if_met(text: &[u8]) -> Option<Vec<u8>> {
+    Some(text_settled(text, &asked_of(text)?))
+}
+
+/// TEXT, the issues, where what other projects provide holds nobody up any more. Before `br` asks them it loads its merged configuration,
+/// for their folders: a read that hasn't needed it until then (LOADS) ends with what is wrong there.
+#[unconfined]
+#[partial]
+pub(crate) fn settled(text: &[u8], loads: Loads, no_db: bool, now: Option<write::Moment>) -> Result<Option<Vec<u8>>, BrError> {
+    let Some(asked) = asked_of(text) else {
+        return Ok(None);
+    };
+    if loads != Loads::Always && !no_db {
+        if let Some(err) = doctordb::merged_config_err() {
+            return Err(err);
+        }
+    }
+    let met = met_of(&asked, !no_db, now);
+    Ok(if met.is_empty() { None } else { Some(text_settled(text, &met)) })
+}
+
+/// `settled` for a read that asks the other projects only where an issue of TEXT is ready without them: at the SECOND, with one of STATUSES,
+/// and a deferred one with DEFERRED_TOO. Whatever they provide, no other issue gets ready.
+#[unconfined]
+#[partial]
+pub(crate) fn settled_if_ready(
+    text: &[u8],
+    second: u64,
+    deferred_too: bool,
+    statuses: &[Vec<u8>],
+    loads: Loads,
+    no_db: bool,
+    now: Option<write::Moment>,
+) -> Result<Option<Vec<u8>>, BrError> {
+    let Some(free) = as_if_met(text) else {
+        return Ok(None);
+    };
+    match beads_rattle::setup_more::ready_with_statuses(second, 1, Order::Hybrid, deferred_too, statuses, &free) {
+        Ok(found) if !is_same(&found, b"[]\n") => settled(text, loads, no_db, now),
+        _ => Ok(None),
+    }
+}
+
+/// Whether an issue of TEXT could be ready at the second NOW, if nothing held it up (`has_potential_ready_candidates`).
+pub(crate) fn has_candidate(text: &[u8], now: u64) -> bool {
+    let Ok(issues) = beads_rattle::fast::read(text) else {
+        return false;
+    };
+    issues.iter().any(|it| is_same(&it.status, b"open") && !it.pinned && !it.template && !is_passing(it) && it.defer <= now)
+}
+
+/// Which targets of the links in TEXT, the issues, other projects provide, for the answers that show whom a link leads to: links of every
+/// type, but without one that blocks `br` asks nobody, and shows all of them as pending
+/// (`external_project_db_paths_after_auto_import_if_needed`).
+#[unconfined]
+#[partial]
+pub(crate) fn targets_met(text: &[u8], no_db: bool, now: Option<write::Moment>) -> HashSet<Vec<u8>> {
+    match asked_of(text) {
+        Some(asked) => met_of(&asked, !no_db, now),
+        None => HashSet::new(),
+    }
+}
+
+/// LINE of the text of `dep list` for a link to TARGET, as it is once another project provides that. None where it is another one's: only
+/// a target of another project begins with `external:`.
+fn line_met(line: &[u8], target: &[u8]) -> Option<Vec<u8>> {
+    let kind = line.strip_prefix(b"  -> ")?.strip_prefix(target)?;
+    if !kind.starts_with(b" (") {
+        return None;
+    }
+    let mut pending: Vec<u8> = b"): ".to_vec();
+    push_clean(&mut pending, &dbread::format_ext_dep_title(target, false));
+    pending.extend_from_slice(b" [P2] [blocked]");
+    let mut out = line.strip_suffix(pending.as_slice())?.to_vec();
+    out.extend_from_slice(b"): ");
+    push_clean(&mut out, &dbread::format_ext_dep_title(target, true));
+    out.extend_from_slice(b" [P2] [closed]");
+    Some(out)
+}
+
+/// ANSWER of `dep list`, its rows as JSON (IS_ROWS) or its text, where other projects provide the targets MET.
+pub(crate) fn listed(answer: Vec<u8>, is_rows: bool, met: &HashSet<Vec<u8>>) -> Vec<u8> {
+    if met.is_empty() {
+        return answer;
+    }
+    if is_rows {
+        return dbread::with_met_listed(&answer, met);
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(answer.len());
+    let mut rest = answer.as_slice();
+    while !rest.is_empty() {
+        let line = first_line(rest);
+        match met.iter().find_map(|target| line_met(line, target)) {
+            Some(settled) => out.extend_from_slice(&settled),
+            None => out.extend_from_slice(line),
+        }
+        if line.len() < rest.len() {
+            out.push(10);
+        }
+        rest = after_line(rest);
+    }
+    out
+}
+
+/// Whether a link in the database here blocks, and leads to another project.
+#[unconfined]
+#[partial]
+fn is_linked_here() -> bool {
+    let Some(name) = setup::database_name() else {
+        return false;
+    };
+    let Some(state) = store::facts_fixed(name.as_str(), store::Use::Read, true) else {
+        return false;
+    };
+    let Some(entries) = store::merge::entries_of(&state, store::Use::Read) else {
+        return false;
+    };
+    entries.iter().any(|entry| entry.links.iter().any(|link| is_external_exact(&link.target) && is_blocking(&link.kind)))
+}
+
+/// ANSWER, the JSON of `show`, with what other projects provide. TEXT is the issues that it was made of, or None where it comes from the
+/// database itself. With NO_DB, `br` asks the other projects whatever the links' types, and stores nothing there.
+#[unconfined]
+#[partial]
+pub(crate) fn shown(answer: Vec<u8>, text: Option<&[u8]>, no_db: bool, now: Option<write::Moment>) -> Vec<u8> {
+    if setup::external_projects().is_empty() {
+        return answer;
+    }
+    let is_asked = no_db
+        || match text {
+            Some(text) => asked_of(text).is_some(),
+            None => is_linked_here(),
+        };
+    if !is_asked {
+        return answer;
+    }
+    let met = met_of(&dbread::ext_ids_shown(&answer), !no_db, now);
+    if met.is_empty() { answer } else { dbread::with_met_shown(&answer, &met) }
+}
