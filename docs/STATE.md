@@ -1,5 +1,22 @@
 # State of the port of beads_rattle
 
+12-30 16:1x. **Main builds again (join-155b).** The automatic commits of 12-30 (16105bf to 4a54b68) took files of a change set
+that was still being written, and pushed b209cae, which `rustc` doesn't compile (30 errors in the shell). At 4a54b68 `rustc`
+compiles it, and Rattle refused one function: `unsaid_err` (`shell/src/syncrest.rt`) calls `brerror::validation` without
+`#[unconfined]`. With `#[unconfined] #[partial]` on it, as on its two callers:
+
+```
+join-155b = 4a54b68 + those two lines
+  spec   check-spec: {"verdict": "ADMITTED", "status": 0, "modules": 157, "declarations": 17759, "not_admitted": 0, ...}
+  build  bazel build //... exit 0 (Elapsed time: 448.844s; the core's theorem checked again)
+  effect_lint.py shell/src shell/src/store: {"found": 0, "notes": 2} (3 before)
+```
+
+The join's cases step can't pass at 4a54b68: its `databases.json` lacks 8 kinds that slice 98's cases use (made again in the join by
+the commit's own `legacy/databases/make.py`), and 14 cases `keptrow_*_reconcile_json` of slice 98, which its NOTES.md calls not
+captured yet, print the path of the case's folder, which changes from run to run. So conform runs with join-154's goldens, and the
+cases new since then have none.
+
 12-29 23:4x. **bdr-ps9.2.5: the reads after each write, on main (join-154).** `legacy/db_after_check.py`: of 16,660 writes, 16,524
 leave a tracker whose next reads are the same, 136 don't (join-93: 100 of 15,702). Of the 136, 51 weren't there at join-93, and 15
 of join-93's are gone: 5 `lived_agreed` (a title, counts), the order of two links (`revwr_crt_deps_multi_*`), 2 of a settled

@@ -226,6 +226,9 @@ docs/                    SPEC.md, DISCREPANCIES.md, PARITY.md, REPORT.md, STATE.
 ## Before You Commit
 
 - The gates that the change touches, with their last lines in `docs/STATE.md`
+- Changed `.rt` files and no Rattle build (on the Mac): `python3 -I $SKILL/scripts/effect_lint.py shell/src shell/src/store` with
+  `found: 0`. It finds in seconds a function without `#[unconfined]` that calls one with it, which `rustc` takes and Rattle refuses
+  (12-30: one in `syncrest.rt` kept main from building)
 - `ubs` on the changed Python files
 - `git diff --cached --name-only`: name the files, never `git add .` on a tree that others work in
 - No private data (see Privacy)
