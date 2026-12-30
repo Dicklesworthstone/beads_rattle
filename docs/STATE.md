@@ -1,5 +1,19 @@
 # State of the port of beads_rattle
 
+12-29 21:0x. **bdr-ps9.4.6: the YAML reader in use, checked.** `legacy/yamlwords` compares `shell/src/yaml.rt` with `br`'s
+library: values, and the errors' words. It hadn't been run on this tree, and its `assemble.sh` no longer made one that compiles
+(`yaml/policy.rt`, `jtext`); it does now, and ends with an error where a function that it takes is gone (7d6aa2b). Its texts
+lacked `NULL`, `True`, `TRUE` and `FALSE`, so a reader that took `TRUE` for a text wasn't caught; they have them now. No change of
+the port. `legacy/yamldiff` tested the readers before `yaml.rt`; whether it may go is the owner's to say.
+
+```
+legacy/yamlwords on 50af81d with this change, built with a nightly rustc (on 2293abf the same, whose yaml.rt is the same):
+  4,000,000 made-up texts, seed 20261229:   56 kinds of answers, 0 on which the library panics, 0 differ, exit 0 (120 s)
+  205 real files (195 config.yaml, 10 policy.yaml, of one build host's trackers): 0 that br can't read, 0 differ, exit 0
+  planted on 2293abf, 400,000 texts each:   `~` not null: 920 differ; `TRUE` not true: 137 differ (0 before the new words); exit 1
+  assemble.sh's tree before:                doesn't compile: no src/port/policy.rs, no jtext in brerror.rs
+```
+
 12-29 01:4x. **bdr-ps9.2.6: the port's SHUT beside writers of both, answered.** In the run of 6a0e082 one read of the port
 (`search`) ended with SHUT (7), where `br` answers. Lab builds that tell which test refused (a line at each `return` of
 `is_shut_to_import`, `source_named_for`, `is_shut_to_a_read_at`, and later `opened`) caught it twice in 32,500 reads of

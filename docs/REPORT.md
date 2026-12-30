@@ -3,7 +3,8 @@
 **Version**: this report is of e52763c (2026-12-22), when the port had 16 of `br`'s commands. Since then two rounds of slices have
 answered all 101 commands in their cases (`docs/SURFACE.tsv` has each one's state, worked out from the cases), and each round's gates
 are in `CHANGELOG.md` and `docs/STATE.md`. The checks below that only this report has (random runs, real trackers, planted wrong
-versions) were run on that version; it will be written again when they have run on the last. What it says of the database and of the systems is
+versions) were run on that version; it will be written again when they have run on the last. That of the YAML reader has: its
+counts on the reader that is in use now, `shell/src/yaml.rt`, are in `docs/PARITY.md`. What it says of the database and of the systems is
 out of date: the port writes `br`'s database, with its history (DISC-018, S12.13), and there is a program for macOS on Apple silicon,
 compiled from the same sources, tested and not proved (`README.md`, Building).
 
@@ -108,6 +109,6 @@ Peak memory for `ready` on the three: the port 122, 162 and 31 MiB, `br` with it
 | Field table, random files | `compare_random.py --may-refuse 7` with `field_cases.py` and `random_cases.py` | `docs/PARITY.md` |
 | Real trackers | `corpus_check.py` | `docs/PARITY.md`. The files are private |
 | `br`'s database | `store_check.py` on copies of the real ones | `docs/DISCREPANCIES.md`, DISC-022 |
-| The YAML reader | `legacy/yamldiff` | `docs/DISCREPANCIES.md`, DISC-020 |
+| The YAML reader | `legacy/yamldiff`; since `shell/src/yaml.rt` (12-27), `legacy/yamlwords` | `docs/DISCREPANCIES.md`, DISC-020; `docs/PARITY.md` for the last run |
 | Planted bugs | `plant-bugs.sh` with `bugs.toml`, `code-bugs.toml` and `shell-bugs.toml` | `docs/STATE.md` |
 | Times | `bench.sh` of rattle-mega-skill | `docs/perf/2026-12-19.json` |

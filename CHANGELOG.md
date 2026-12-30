@@ -5,6 +5,19 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### The check of the YAML reader on the reader in use (2026-12-29)
+
+No change of the port. `legacy/yamldiff` tested the readers of YAML in `setup.rt` and `write.rt`; since 12-27 `shell/src/yaml.rt`
+reads YAML, and `legacy/yamlwords` compares it with `br`'s library (serde_norway 0.9.42): the same value, or the same words of the
+error (bdr-ps9.4.6).
+
+- Its `assemble.sh` no longer made a tree that compiles: `yaml.rt` has had a module, `yaml/policy.rt`, since, and calls `jtext`.
+  It copies both now, and ends with an error where a function that it takes isn't there (7d6aa2b).
+- Its texts had `~`, `null`, `Null`, `true` and `False`, and `false` only in one line, but no `NULL`, `True`, `TRUE` or `FALSE`:
+  a reader that took `TRUE` for a text differed on 0 of 400,000 texts. They have all of them now, and that reader differs on 137.
+- 4,000,000 made-up texts, 56 kinds of answers: 0 differ. 205 real files, 195 `config.yaml` and 10 `policy.yaml`: none that `br`
+  can't read, 0 differ. A reader that takes `~` for a text differs on 920 of 400,000.
+
 ### Reads beside the writers of both: the index that br is making waited for (2026-12-29)
 
 Proved at join-152, 5e938c7 with this change, `settled_wal` and `family_now` (`bazel build //...` exit 0), where conform fails the

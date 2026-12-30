@@ -61,7 +61,10 @@ command lines:       13,719 random ones, the port's reader against br's parser: 
 real trackers:       462 real trackers, 20,952 questions: no wrong answer, and no refusal without a number
 br's database:       copies of 151, nothing wrong: `list` answered on 95, `show` 88, `comments add` 54, `create` 54, `update` 45, `close` 27
 merge of a file:     500 random pairs, no answer differs, and could_answer is empty. Before: 2,000, the same
-YAML reader:         legacy/yamldiff: 2,000,000 made-up files, 2,000,000 with an actor and 4,000,000 with a prefix, and 443 real ones: 0 dangerous
+YAML reader:         legacy/yamldiff: 2,000,000 made-up files, 2,000,000 with an actor and 4,000,000 with a prefix, and 443 real ones: 0 dangerous.
+                     That was of the readers in setup.rt and write.rt; shell/src/yaml.rt took their place on 12-27. On 12-29 legacy/yamlwords,
+                     yaml.rt against br's library: 4,000,000 made-up texts and 205 real files, 0 differ; 2 planted wrong readers caught,
+                     1 only after new words
 plant-bugs (spec):   690 of 690 caught, 2 only after new cases
 plant-bugs (code):   367 of 367 caught
 plant-bugs (shell):  987 of 987 caught, 12 only after new cases (round 33)
