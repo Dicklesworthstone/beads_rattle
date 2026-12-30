@@ -4,7 +4,8 @@ and after it.
 The oracle leaves the database out of the state after a write (DISC-018: the port had no writer then). Where the next call imports the
 changed file again that is no loss; where a write goes only into the database (saved queries, gate results, capacity), nothing else
 carries it, and no check sees it lost. This loads ORACLE as a module and changes nothing of it on `br`'s side but two names: its `subprocess`, so that just before the command
-runs the same reads run on a copy of the folder, and `files_in`, so that after it they run in the folder itself. On `--port` it also wraps
+runs the same reads run on a copy of the folder (its locks named for the copy's path: relock), and `files_in`, so that after it they run
+in the folder itself. On `--port` it also wraps
 `terminal` and captures standard output so the port's status and output are taken by the oracle's own rules for `br` (matching
 legacy/oracle_port.py), while keeping the files after and all reads intact.
 The reads are `list --json --all`, `show --json` of every id listed, `query list --json` and `config list --json`, by the same program
@@ -30,6 +31,7 @@ import tempfile
 BEFORE = []
 HOME = [""]
 RUNS = []
+ORACLE = [None]  # the oracle, as main() loads it
 
 
 class Out:
@@ -142,6 +144,20 @@ def reads(folder, home, now, label, shown):
     return found
 
 
+def relock(place, folder):
+    """Renames the locks in FOLDER, a copy of PLACE, for FOLDER's path: a lock's name holds the hash of its folder's path (the oracle's
+    lock_names), so in a copy at another path each program would take it for somebody else's lock, or none, and the reads before
+    would see another state than the command does. A name that has no hash of PLACE in it stays as it is."""
+    if ORACLE[0] is None:
+        return
+    there, here = ORACLE[0].lock_names(place), ORACLE[0].lock_names(folder)
+    if len(there) != len(here):
+        return
+    for (old, form), (new, same) in zip(there.items(), here.items()):
+        if form == same and old != new and os.path.lexists(os.path.join(folder, old)) and not os.path.lexists(os.path.join(folder, new)):
+            os.rename(os.path.join(folder, old), os.path.join(folder, new))
+
+
 def place_of(start):
     """The oracle's folder for the case: the one below its ORACLE_WS that holds `start`."""
     ws = os.path.realpath(os.environ.get("ORACLE_WS", ""))
@@ -167,6 +183,7 @@ class Before:
                 folder = os.path.join(copy, "p")
                 try:
                     shutil.copytree(place, folder, symlinks=True)
+                    relock(place, folder)
                     BEFORE.extend(reads(folder, HOME[0], NOW, "<reads before>", place))
                 except (OSError, shutil.Error) as e:
                     BEFORE.append(["<reads before>", [], "copy failed", str(e)[:200]])
@@ -190,6 +207,7 @@ def main():
     spec = importlib.util.spec_from_file_location("oracle", path)
     oracle = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(oracle)
+    ORACLE[0] = oracle
     files_in = oracle.files_in
     NOW = oracle.NOW
     for word in sys.argv[2:]:

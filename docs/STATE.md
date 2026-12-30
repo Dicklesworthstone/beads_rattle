@@ -1,5 +1,36 @@
 # State of the port of beads_rattle
 
+12-29 23:4x. **bdr-ps9.2.5: the reads after each write, on main (join-154).** `legacy/db_after_check.py`: of 16,660 writes, 16,524
+leave a tracker whose next reads are the same, 136 don't (join-93: 100 of 15,702). Of the 136, 51 weren't there at join-93, and 15
+of join-93's are gone: 5 `lived_agreed` (a title, counts), the order of two links (`revwr_crt_deps_multi_*`), 2 of a settled
+certificate. Each kind left was looked at by hand, in the case's folder with both programs; none is a bug of the port's own that a
+change could fix without a decision that isn't this session's:
+
+```
+db_after_check.py on join-154's beads.o3, all writes of the cases:  16,660; 16,524 the same, 136 not
+  50  br's next read refuses after its write, the port's answers: br's write leaves a damage that the port's rebuild heals, or
+      br's refused write runs its recovery (DISC-022, DISC-115)
+   5  the other way
+  18  `show` of other ids: an issue that only the database has (`A-9` beside the file's `a-9`), as at join-93
+  18  one read more after the port's: beside a damaged private snapshot br's plain `list` (with its import) fails, exit 1, and the
+      port's answers. That is a writable open, part 2 of bdr-ps9.2.11, for the owner (an extension of DISC-018)
+  18  rows of `events`: 4 that br's refused write loses; 6 `status_changed` that the port writes for a status that br keeps as a
+      word (dbread_worded, bdr-ps9.2.8); 3 cascade deletes, the order and counts of the rows (bdr-ps9.2.4); 5 whose table has
+      its columns in another order, which br keeps and the port's rebuild doesn't
+  10  `config list`: DISC-304 (in a few other cases each run), and 2 as at join-93
+  17  `list` and `show`: 11 an index page that the case damaged, which br keeps and the port rebuilds (DISC-115: writing in
+      place, DISC-306); 6 where br's refused write recovers the database (an older schema beside a transition lock), after
+      which br reads the database and the port, as both did before, the file
+the check's reads before, in a copy, with the locks named for the copy (this change), on the 224 writes whose bundle names one:
+  12 differ, the same 12 in the same words as without it
+```
+
+The reads before a write run in a copy of the folder at another path, where the locks whose names hold the hash of the folder's
+path (`.br-db-openers-HASH.transition.lock` and the others) were nobody's: in the 224 writes whose bundle has one, those reads saw
+another state than the command did. In `add_db_version_0_lock_transition_*` both programs' reads before seemed to read the
+database, where in the folder itself both read the file, as `br` says ("another br process has the database open"). A difference
+there would have been taken for the write's. `oracle_db.py` now names them for the copy (`relock`).
+
 12-29 23:2x. **bdr-ps9.3.3: Linux on arm64 and on x86-64 without AVX2, built by `rustc` and tested.** Rattle's program needs
 x86-64-v3, and nothing checks for it. On a Xeon E3-1245 V2 (no AVX2, no BMI2) `beads` and `beads.o3` of join-154 end with status
 132 even for `--version`: an illegal instruction, `shrx` (BMI2), in `heap::local::fill_segment` under `allocate_generic`, the
