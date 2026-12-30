@@ -634,8 +634,9 @@ spec in AnTT has none of them, and only the goldens test them.
   setup_list_no_file, setup_ready_no_file, setup_show_no_file, add_setup_no_file, setup_list_file_folder, setup_file_pipe_*
 - **S13.5** The rules of the project. `.beads/policy.yaml` is read by every command, and `.beads/routes.jsonl` by those that take an id,
   as are the routes of a town: a folder with `mayor/town.json`, this one or one above. Blank lines and comments are no rules, and
-  a folder in the place of `routes.jsonl` or `town.json` isn't there. Anything else is refused, status 7 (DISC-025), after a write has
-  taken its locks. `br` itself refuses a policy or a route that it can't read, or that isn't UTF-8, there too.
+  a folder in the place of `routes.jsonl` or `town.json` isn't there. A policy or a route that `br` can't read, that isn't UTF-8 or that says
+  something it can't take ends the command with 7, after a write has taken its locks. What the rules of a policy do say S41.4, S99 and S110; keys
+  that nobody knows S115.4; where a route leads S41.5, S114 and S115.5.
   Cases: setup_ready_policy_*, setup_list_policy_*, setup_blocked_policy_group, setup_list_status_policy, setup_show_policy_*,
   add_setup_policy_*, setup_show_routes_*, setup_comments_routes_*, setup_list_routes_*, add_setup_routes_*, setup_show_town,
   setup_show_town_*, setup_list_town_above_broken, add_setup_town_above_broken
@@ -986,11 +987,11 @@ As in S14, the answer is standard output, the status, and the files after the co
   table `blocked_issues_cache`, which has none of these, so an issue that still waits for another project is named too, and `ready`
   leaves it out all the same. With `--json` an object with `closed`, the list of S16.7, and `unblocked`, each with `id`,
   `title` and `priority`. Without it, after an empty line `Unblocked N issue(s):` and a line `  ID: TITLE` for each, or nothing if there
-  is none. Refused for two ids. Cases: close_next, close_next_*
+  is none. Refused for two ids. Cases: close_next, close_next_*, closerule_next_*
 - **S16.9** The options, the locks, the setup and the rules are as for `update` (S14.14), and there is `--robot`. `--agent-name`,
   `--harness` and `--model`, and the variables for them, change neither the file nor the answer. `--bypass-policy` needs a
-  `--bypass-reason` that isn't blank, and the other way round; without a policy (DISC-025) the two change nothing.
-  A terminal changes the plain answer: refused there, unless `NO_COLOR` or `TERM=dumb` says that it is to be plain (DISC-021).
+  `--bypass-reason` that isn't blank, and the other way round; without a policy the two change nothing, and S110.5 says what they do
+  with one. A terminal changes the plain answer as S52.6 says, unless `NO_COLOR` or `TERM=dumb` says that it is to be plain.
   What holds an issue open `br` reads from the database, which can say more than the file does (S13.3.5).
   Cases: close_opt_*, close_attribution, close_attribution_*, close_bypass, close_bypass_*, close_env_*, close_tty, close_tty_*,
   close_policy, close_policy_*, close_inherited, close_below, close_no_file, close_db_*
