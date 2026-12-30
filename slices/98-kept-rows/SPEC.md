@@ -50,12 +50,28 @@ beside the goldens.
   Cases: keptrow_odd_gone_*, keptrow_odd_waiting_*
 
 - **S118.10** `br` always writes a text into the columns `owner`, `created_by`, `close_reason`, `closed_by_session`, `source_system`, `deleted_by`, `delete_reason`, `original_type` and `sender`, and a
-  number into `original_size`. Where another program has left nothing there (NULL), answers show the same as for an empty text or 0. A write leaves it so in the rows and the columns that
-  it doesn't change, and an import that takes the line writes them all. Only one command tells the two apart: for `sync --reconcile` a row without `original_size` isn't the same as its line, so that
-  it marks the database for the next export, and `sync --merge` without `beads.base.jsonl` ends as in S118.7.
+  number into `original_size`. Where another program has left nothing there (NULL), a text shows as an empty one does, not at all, and the file gets 0 for the size. A write leaves it so in the rows
+  and the columns that it doesn't change, and an import that takes the line writes them all. Three commands tell a missing size from 0: `list --json` and `show --json` leave `original_size` out, for
+  `sync --reconcile` such a row isn't the same as its line, so that it marks the database for the next export, and `sync --merge` without `beads.base.jsonl` ends as in S118.7.
   Cases: keptrow_blank_*
 
-- **S118.11** `sync --import-only` looks at the comments of all lines before it stores one, `sync --reconcile` only at those of a line that it stores, and `--dry-run` at none. By then each comment that
-  has the id of its line has the id of the issue that the line means, which may be another one (by its reference or its content). A comment of another issue, one without a text or an author, and a
-  number that a line has twice end the command with 4 and "Validation failed: comment…".
-  Cases: keptrow_said_*
+- **S118.11** An import looks at the comments of all lines before it stores one: a comment of another issue, and a number that a line has twice, end it there. Everything else about links and comments it
+  looks at only as it stores a line, first the links, then the comments. By then each link and comment that has the id of its line has the id of the issue that the line means, which may be another one
+  (by its reference or its content). `sync --reconcile` looks at both only then, and with `--dry-run` at none. These end the command with 4 and "Validation failed: …", a link of an issue to itself with
+  5: a link or a comment of another issue, `metadata` that isn't JSON, a parent in another project (`parent-child` to `external:…`), a comment without a text or without an author. An empty `metadata`
+  is none.
+  Cases: keptrow_said_*, keptrow_bond_*_newer_*, keptrow_bond_*_plan, keptrow_bond_no_metadata_*
+
+- **S118.12** A line that is left alone, because the row is as new, may have any such link, and each command answers from the row. The line isn't the same as the row then, so that an import and a reconcile
+  mark the database for the next export. An empty `metadata` where the row has `{}` is such a difference, too. The comments of such a line are put together with those of the row, and an import looks at them as they are stored. `sync --merge` without `beads.base.jsonl`
+  comes to neither (S118.7).
+  Cases: keptrow_bond_*_import, keptrow_bond_*_list, keptrow_bond_*_reconcile, keptrow_bond_*_merge
+
+- **S118.13** With `--no-db`, and where the database is missing and has to be made from the file, each line is stored. So one bad link or comment ends every command that opens the database, before the
+  command looks at its own words, with the text of S118.11. `show --no-db` reads the file itself, and answers. A command that only reads leaves no lock of `issues.jsonl` then, and a write does.
+  Cases: keptrow_bond_*_nodb_*, keptrow_bond_*_made_*
+
+- **S118.14** `doctor migrate-schema heal` reads the schema of the old database before it moves anything. Where a line of it can't be read, it ends with 2 and "Database error: database disk image is malformed: " with the
+  reason: "could not parse CREATE INDEX SQL for `NAME`", or for an index whose table is gone "index `NAME` refers to missing ordinary table `TABLE`". Then nothing is moved, no copy is kept, and the file's lock isn't taken.
+  A comment in the text of a table is no hindrance: the database is made anew, and the old one kept (S119.6).
+  Cases: keptrow_heal_*

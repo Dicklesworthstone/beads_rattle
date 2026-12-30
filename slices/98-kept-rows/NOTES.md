@@ -15,19 +15,31 @@
 - A rebuild beside a date that can't be read replaced the database where `br` refuses, or was refused for a date that nothing reads (S118.8).
 - A write turned each empty column (NULL) of a row into an empty text (S118.10). Two real trackers have such rows.
 - `sync --reconcile` was refused beside dates that it doesn't read (S117.5), and for the comment of a line whose issue it stores under another id (S118.11).
+- A line whose links name another issue, or its own, or have `metadata` that isn't JSON, ended every command, also where the row is as new and `br` leaves the line alone (S118.12).
+- A parent in another project was taken, by an import and by commands without a database, where `br` refuses it (S118.11, S118.13).
+- `list --json` and `show --json` said `"original_size":0` for a row that has nothing there (S118.10), but only where another value of the database sent them past the core
+  (`dbmade.rt`), such as a comment with a date in SQLite's form. The clause first said that no answer tells the two apart. The goldens showed that it was wrong.
 
 ## What is tested, and what isn't proved
 
 - The first 351 cases against `br` 0.7.6, with their error texts and warnings, and with `legacy/db_after_check.py` the next reads and the rows of `events` after each write.
 - 601 more for S118.7 to S118.9 and S117.5: 596 pass. The other five are `keptrow_odd_shown_template_own_ready`, `_own_ready_deferred`, `_own_blocked`, `_scheduler` and `_claims`, where `br`'s own table of who waits
   says something else than the links (bdr-ps9.1.18). They fail until that is ported.
-- **Not captured yet**: the cases of S118.10 and S118.11 (`keptrow_blank_*`, `keptrow_said_*`), and those of `sync --reconcile` and of issues that pass or that only the database has. What their clauses say
-  comes from runs of `br` beside single states, not from goldens. Read them again beside the goldens once these are there.
+- 360 more for S118.10 to S118.14, for `sync --reconcile`, and for issues that pass or that only the database has: all pass.
+- `sync --reconcile --json` that ends with 0 is no case. Its answer names a folder with a random name (`jsonl_path`), so that no two runs are the same. It is a case where it ends with an error.
+- What the goldens can't show was compared on lists of single states: 308 with links and comments that `br` refuses, 175 with a parent in another project, 163 and 111 for `sync --reconcile`. What is left there are
+  row numbers (below) and an empty `issues.jsonl.PID.tmp` that `br` leaves (DISC-315).
 - `merge_check.py` with 500 random pairs for each of four seeds (9709, 31337, 4242, 60606), and `legacy/db_steps_check.py` with 300 random runs for each of two (7101, 8202).
 - Nothing of this is proved. It lies in the shell.
 
 `legacy/db_after_check.py` had a hole: where its helper `oracle_db.py` couldn't start, both programs gave no state, and two missing states counted as the same. In a tree without
 `shell/src/sqlwrite.rt` it so passed anything. It now reports a missing state as a difference. The build from before these fixes shows 43 differences on the first 271 writes of this slice.
+
+## A rule that isn't in the core
+
+The core's reader takes a parent in another project (`is_dep_row` in `beads_rattle/src/issues.rt`). It reads files in step with a database, too, and a database of an older `br` may hold such a link, which `br` 0.7.6
+then reads. So the shell asks where a line is stored: `syncrest::has_far_parent` for an import, and `unmade_err` in `lib.rt` before each command that makes its database from the file. In 176 real trackers with
+423,288 links there is no such parent, no link of another issue and none of an issue to itself. 710 links in 5 of them have an empty `metadata`, which both programs read as none.
 
 ## What the cases can't show
 
@@ -36,6 +48,7 @@
 
 ## What still differs
 
-- A line whose links name another issue than its own (`issue_id`). `br` answers beside it, the port refuses each command. No program writes such a line.
-- The order of the rows of `issues` after `create` and a `sync --import-only --force` behind it, and the row numbers of labels after a rebuild that keeps rows. No answer shows either.
+- The order of the rows of `issues` after `create` and a `sync --import-only --force` behind it, the row numbers of labels after a rebuild that keeps rows, and those of links after a `sync --reconcile` that stores
+  a line. No answer shows any of them (bdr-ps9.2.16).
+- `br` first makes a missing database and then finds the bad line. It leaves what it made in `.beads/.br_recovery/`, as `beads.db.STAMP.rebuild-failed`. The port reads the file first and makes nothing.
 - `ready` and `blocked` beside an issue that waits for one with such a word are refused (DISC-022, bdr-ps9.2.8).

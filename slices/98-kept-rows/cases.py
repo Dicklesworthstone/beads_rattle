@@ -191,11 +191,20 @@ for _kind in ("template", "flagged", "passing", "waiting", "many"):
 # S117.5: `sync --reconcile` reads the last change of every row, and else only the issues whose lines it leaves alone
 _S98_RECONCILES = {"reconcile": ["sync", "--reconcile"], "reconcile_json": ["sync", "--reconcile", "--json"]}
 _S98_ALL_LATER = "".join(json.dumps(_row | {"updated_at": PAST}, separators=(",", ":")) + "\n" for _row in _S98_DATED)
+
+
+# The JSON of one that succeeds names the folder and the file's time, so it is asked as JSON only where it ends with an error
+_S98_FIRST_TWO = ("", "_later")
+_S98_REFUSED = {
+    "odd_dates_word": _S98_FIRST_TWO, "odd_dates_blob": ("", "_later", "_all_later"), "odd_dates_no_day": _S98_FIRST_TWO, "odd_dates_link_word": ("",), "odd_dates_comment_word": _S98_FIRST_TWO,
+    "odd_dates_defer_word": _S98_FIRST_TWO, "odd_gone_word": ("", "_later", "_all_later"), "odd_gone_end": ("", "_later", "_all_later"), "odd_gone_related": ("", "_later", "_all_later"),
+    "odd_waiting_word": _S98_FIRST_TWO, "odd_waiting_related": _S98_FIRST_TWO, "odd_waiting_all": ("", "_later", "_all_later")}
 for _kind in ("odd_dates_word", "odd_dates_blob", "odd_dates_no_day", "odd_dates_link_word", "odd_dates_comment_word", "odd_dates_defer_word", *(f"odd_{_name}" for _name in _S98_UNREAD),
               "odd_alone_word", "odd_alone_related", "odd_passing_word", "odd_passing_related", "odd_passing_waiting", "odd_passing_due"):
     for _name, _words in _S98_RECONCILES.items():
         for _late, _file in (("", None), ("_later", _S98_LATER), ("_all_later", _S98_ALL_LATER)):
-            case(f"keptrow_{_kind}_{_name}{_late}", stored(_kind, _file), ["@bundle", *_words])
+            if _name == "reconcile" or _late in _S98_REFUSED.get(_kind, ()):
+                case(f"keptrow_{_kind}_{_name}{_late}", stored(_kind, _file), ["@bundle", *_words])
 # and no export of all issues reads one that passes, but for the row of one that waits
 for _kind in ("alone_word", "alone_related", "passing_word", "passing_related", "passing_waiting", "passing_due"):
     for _name, _words in {
@@ -208,7 +217,7 @@ for _kind in ("alone_word", "alone_related", "passing_word", "passing_related", 
 # S118.10: a column with nothing in which `br` always writes something
 for _kind in ("size", "texts"):
     for _name, _words in {
-            **_S98_RECONCILES, "reconcile_plan": ["sync", "--reconcile", "--dry-run"], "merge": ["sync", "--merge"], "merge_db": ["sync", "--merge", "--force-db"], "flush": ["sync", "--flush-only"],
+            "reconcile": ["sync", "--reconcile"], "reconcile_plan": ["sync", "--reconcile", "--dry-run"], "merge": ["sync", "--merge"], "merge_db": ["sync", "--merge", "--force-db"], "flush": ["sync", "--flush-only"],
             "flush_force": ["sync", "--flush-only", "--force"], "import": ["sync", "--import-only"], "import_force": ["sync", "--import-only", "--force"], "rebuild": ["sync", "--import-only", "--rebuild"],
             "list": ["list", "--json"], "show": ["show", "a-1", "--json"], "update": ["update", "a-1", "--title", "New", "--json"], "other": ["update", "a-2", "--title", "New", "--json"],
             "label": ["label", "add", "a-1", "x", "--json"], "close": ["close", "a-1", "--json"]}.items():
@@ -223,7 +232,22 @@ for _state, _line in {
         "silent": {"comments": [_S98_SAID | {"text": " "}]}, "nobodys": {"comments": [_S98_SAID | {"author": ""}]}, "twice": {"comments": [_S98_SAID, _S98_SAID | {"text": "ho"}]}}.items():
     for _late, _more in (("", {}), ("_newer", {"updated_at": PAST})):
         for _name, _words in {**_S98_RECONCILES, "plan": ["sync", "--reconcile", "--dry-run"], "import": ["sync", "--import-only"]}.items():
-            case(f"keptrow_said_{_state}{_late}_{_name}", stored("rich", _s98_file(a_3={**_line, **_more})), ["@bundle", *_words])
+            if _name != "reconcile_json" or _late and not _state.startswith("renamed"):
+                case(f"keptrow_said_{_state}{_late}_{_name}", stored("rich", _s98_file(a_3={**_line, **_more})), ["@bundle", *_words])
+# nor at the links of one that it leaves alone, and in the order in which it stores them: labels, links, comments
+_S98_BOND = _S98_LINES[1]["dependencies"][0]
+for _state, _line in {
+        "elsewhere": {"dependencies": [_S98_BOND | {"issue_id": "a-7"}]}, "itself": {"dependencies": [_S98_BOND | {"depends_on_id": "a-2"}]}, "metadata": {"dependencies": [_S98_BOND | {"metadata": "{"}]},
+        "no_metadata": {"dependencies": [_S98_BOND | {"metadata": ""}]}, "parent": {"dependencies": [_S98_BOND | {"depends_on_id": "external:x:y", "type": "parent-child"}]},
+        "all": {"dependencies": [_S98_BOND | {"issue_id": "a-7"}], "comments": [_S98_SAID | {"issue_id": "a-7"}]}}.items():
+    for _late, _more in (("", {}), ("_newer", {"updated_at": PAST})):
+        for _name, _words in {**_S98_RECONCILES, "plan": ["sync", "--reconcile", "--dry-run"], "import": ["sync", "--import-only"], "merge": ["sync", "--merge"], "list": ["list", "--all"]}.items():
+            if _name != "reconcile_json" or _late and _state != "no_metadata":
+                case(f"keptrow_bond_{_state}{_late}_{_name}", stored("rich", _s98_file(a_2={**_line, **_more})), ["@bundle", *_words])
+    # Without a database, and where it is made from the file, each line is stored
+    for _name, _words in {"nodb_list": ["list", "--all", "--no-db"], "nodb_create": ["create", "New", "--no-db"], "nodb_import": ["sync", "--import-only", "--no-db"], "made_list": ["list", "--all"],
+                          "made_import": ["sync", "--import-only"], "made_status": ["sync", "--status"]}.items():
+        case(f"keptrow_bond_{_state}_{_name}", bundle(**{"issues.jsonl": _s98_file(a_2=_line)}), ["@bundle", *_words])
 # and a plan says what is wrong with the file before it says what is wrong with a date
 for _kind in ("word", "blob", "comment_word"):
     case(f"keptrow_odd_dates_{_kind}_plan_broken", stored(f"odd_dates_{_kind}", _S98_LATER.replace('"id":"a-3"', '"id":a-3')), ["@bundle", "sync", "--reconcile", "--dry-run"])
