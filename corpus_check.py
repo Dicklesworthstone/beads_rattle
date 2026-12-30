@@ -226,6 +226,8 @@ def by_br_query(place, words, br, env, ours, from_file=False):
     if from_file and not engine_loses_only(place, text, over_too, needle, ids, closed, br, env):
         return False
     page = json.loads(ours)
+    if "issues" not in page:  # an error, where br answers
+        return False
     shown = ids[:limit] if limit > 0 else ids
     if [one["id"] for one in page["issues"]] != shown or page["hidden_closed_count"] != hidden:
         return False
