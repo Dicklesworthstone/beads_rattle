@@ -5,11 +5,41 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### What a write keeps, and databases of other schemas: slices 98 and 99 (2026-12-30, not finished)
+
+Tested, not proved: Rattle hasn't seen these changes, all of which lie in the shell. 1,274 cases more. Five of them fail, `keptrow_odd_shown_template_*`,
+where `br`'s own table of who waits says something else than the links (bdr-ps9.1.18). The clauses are S118 and S119. S118.10, S118.11 and what S117.5 says
+of `sync --reconcile` have no goldens yet.
+
+What the port did otherwise than `br` before:
+
+- **Words for closed** (S118.1). `update --status done` stored `closed`. `br` stores the word, and only an import makes `closed` of it.
+- **Rows lost or changed beside a file that says something else** (S118.2 to S118.5). A write lost the ordinary row of an issue whose line is ephemeral, told
+  events that the import had caused, and took over the path of another machine or lost the row's own.
+- **What a write doesn't touch** (S118.7, S118.10). Each write calculated the hash of every issue anew and made empty texts of columns that had nothing. In
+  the 160 trackers looked at with the newest schema every stored hash was right, so that harmed none. Two trackers have such columns.
+- **The old database** (S119.6). `sync --import-only --force`, `--rebuild` and `doctor migrate-schema heal` replaced it and kept nothing. It stays in
+  `.beads/.br_recovery` now, as with `br`, so changes that were never exported and the history aren't lost.
+- **Databases of an older or a newer schema** (S119.1 to S119.5). An emptied older one was made anew where `br` refuses, and one of a newer schema was passed
+  over: reads answered from the file, and writes changed the file beside it.
+- **Dates that can't be read** (S117.5, S118.8). A rebuild that `br` refuses went ahead, and many commands were refused for a date that they don't read.
+- `legacy/db_after_check.py` passed anything in a tree without `shell/src/sqlwrite.rt`, since its helper couldn't start there and two missing answers counted as
+  the same. What it said in such a tree before 12-30 shows nothing. It reports a missing answer as a difference now.
+
+### Trackers in other states, defaults, and dates in other forms: slices 95 to 97 (2026-12-30)
+
+Proved as far as the core goes (`bazel build //...` exit 0 on the state after slice 97). The settings, the dates and the order of the faults lie in the shell, and are tested. 2,039
+cases more: 570 of slice 95, 366 of slice 96, and 1,103 of slice 97. The clauses are S115 to S117.
+
+- **Trackers in other states** (S115). The cases for what slices 89 to 94 changed there.
+- **Defaults** (S116). `create --file` passed over `default_priority`, `default_type` and the settings on the length of ids. `display.color: true` did nothing off a terminal.
+- **Dates** (S117). The port refused every command beside a date in another form than the one that `br` writes. It reads them now, leaves them as they stand, and refuses only where `br` does. The
+  writer of indexes left out rows whose key had a number below 0 or a REAL, which SQLite's `integrity_check` found and no answer showed.
+
 ### Links to other projects, the rules for closing, and the order of refusals: slices 89 to 94 (2026-12-29)
 
-Tested, not proved: the core and its specs changed too (`Tree`, `Figures`, `Coordination`, `Graph`, `Close`), and neither `antt` nor
-Rattle has seen it yet. What was tested, and where, is in `docs/STATE.md`. 1,217 cases more, whose goldens `br` 0.7.6 gave, and one
-of slice 92 that had asked nothing. The clauses are S109 to S114.
+Proved since (12-30), as far as the core goes: its specs changed too (`Tree`, `Figures`, `Coordination`, `Graph`, `Close`). What lies in the shell is tested. What was tested, and where, is in
+`docs/STATE.md`. 1,217 cases more, whose goldens `br` 0.7.6 gave, and one of slice 92 that had asked nothing. The clauses are S109 to S114.
 
 What the port did otherwise than `br` before:
 
@@ -32,10 +62,10 @@ What the port did otherwise than `br` before:
   toon` too.
 - **Trackers in other states.** Reads in a `.beads` that takes no new file, beside a database of 0 bytes, or beside one that lacks a
   table, a column or an index; `..` and links on the way to the file and the database; routes and redirects by the rules of `br`'s
-  reader. The cases for these are still to be made (bdr-ps9.4.8).
+  reader. Their cases are those of slice 95.
 
 Differences written down and still to be agreed to: DISC-310 to DISC-314. What is open has beads: bdr-ps9.1.14 to .17, bdr-ps9.2.12
-and .13, bdr-ps9.4.7 and .8.
+and .13, bdr-ps9.4.7.
 
 ### Linux on arm64 and on x86-64 without AVX2: a program built by rustc (2026-12-29)
 

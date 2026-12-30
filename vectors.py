@@ -29,11 +29,12 @@ OF_THE_FOLDER = ("setup_", "add_setup_", "add_format_", "add_tty", "db_", "add_d
                  "close_env_", "close_tty", "close_policy", "close_inherited", "close_below", "close_no_file", "close_db_",
                  "create_env_", "create_tty", "create_policy", "create_inherited", "create_below", "create_no_file", "create_db_",
                  "create_prefix_env", "create_prefix_home", "create_priority_env", "create_priority_home",
-                 # Slices 89 to 93 and 95 to 97: the policy's rules, a file outside, a database with other rows, what ends a command first, odd
-                 # states of the folder, what the settings give, and dates in other forms in the database. The closes with `--suggest-next` are the core's, but for the terminal's
-                 # form, and so are the ids whose length the settings say (slices/96-defaults/vectors.py)
+                 # Slices 89 to 93 and 95 to 99: the policy's rules, a file outside, a database with other rows, what ends a command first, odd
+                 # states of the folder, what the settings give, dates in other forms in the database, the rows that a write keeps, and a database of
+                 # another schema. The closes with `--suggest-next` are the core's, but for the terminal's form, and so are the ids whose length the
+                 # settings say (slices/96-defaults/vectors.py)
                  "closerx_", "closerule_epic_", "closerule_gate_", "closerule_over_", "closerule_next_far_tty", "outfile_", "unslotted_", "early_",
-                 "oddly_", "olddate_", "defaulted_color_", "defaulted_priority", "defaulted_type", "defaulted_both", "defaulted_wrong_", "defaulted_page_", "defaulted_q_labels_",
+                 "oddly_", "olddate_", "keptrow_", "otherschema_", "defaulted_color_", "defaulted_priority", "defaulted_type", "defaulted_both", "defaulted_wrong_", "defaulted_page_", "defaulted_q_labels_",
                  *(f"{command}_{state}" for command in ("link", "unlink", "reopen") for state in (
                      "db_", "env_", "tty", "policy", "configured", "inherited", "below", "no_file", "before", "last_touched")))
 # What the settings for `create` may be: a prefix as plain text. The shell refuses the others that count.
