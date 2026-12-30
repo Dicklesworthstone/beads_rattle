@@ -186,9 +186,10 @@ errors' words. There may be no difference. Run it after a change of `yaml.rt`. T
 - For subtle/complex changes: do them methodically yourself
 
 Generated files are the exception, and only their generators write them: `cases.tsv` (`cases.py`), `goldens.json`
-(`golden-capture.sh`), `beads_rattle/proofs/Vectors.antt` (`vectors.py`), `docs/SURFACE.tsv` (`surface.py`),
+(`golden-capture.sh`), `beads_rattle/proofs/Vectors*.antt` (`vectors.py`), `docs/SURFACE.tsv` (`surface.py`),
 `legacy/databases/databases.json` (`legacy/databases/make.py`, which has `br` make them), `shell/src/markdown/tables.rt`
-(`slices/88-markdown/tables.py`, from the sources of `br`'s Markdown library), `legacy/yamldiff/src/main.rs`
+(`slices/88-markdown/tables.py`, from the sources of `br`'s Markdown library), `shell/src/regex/tables.rt`
+(`slices/89-close-regex/tables.py`, from those of its library for regular expressions), `legacy/yamldiff/src/main.rs`
 (`legacy/yamldiff/assemble.sh`, ignored by git).
 
 ### No File Proliferation

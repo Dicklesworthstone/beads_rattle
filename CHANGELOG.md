@@ -5,6 +5,38 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Links to other projects, the rules for closing, and the order of refusals: slices 89 to 94 (2026-12-29)
+
+Tested, not proved: the core and its specs changed too (`Tree`, `Figures`, `Coordination`, `Graph`, `Close`), and neither `antt` nor
+Rattle has seen it yet. What was tested, and where, is in `docs/STATE.md`. 1,217 cases more, whose goldens `br` 0.7.6 gave, and one
+of slice 92 that had asked nothing. The clauses are S109 to S114.
+
+What the port did otherwise than `br` before:
+
+- **Links to other projects** (S114). `ready`, `blocked`, `scheduler`, `dep list` and `dep tree` never looked into the other project's
+  tracker, so an issue that waits for `external:PROJECT:CAPABILITY` was never ready, provided or not. `stats`, `status` and
+  `coordination status` counted it as blocked, which `br` doesn't. `close --suggest-next` left out what still has such a link (found by
+  another session). A project's name with capitals or hyphens was changed before it was looked up.
+- **The rules for closing** (S109, S110). `epic close-eligible` closed epics against every rule of `close_policy`. A `regex` in
+  `require_close_reason` was refused; `shell/src/regex.rt` is `br`'s library for that, written again in Rattle, and gave the same
+  answer on 1,009,693 random patterns and texts. A move behind a strict gate that has results was refused, and is weighed now. The
+  warning of `--bypass-policy` was missing. A close of several issues that stopped half way lost the record of the bypass.
+- **The issues' file outside `.beads`** (S111). With the import declined, some 40 reads that `br` answers were refused, and `changelog`
+  and three forms of `audit` ran where `br` refuses. `sync --allow-external-jsonl` was refused for such a file. Refused commands left
+  other locks than `br`'s.
+- **Rows without their own number** (S112). In trackers of older versions the author of a comment was taken for its issue, and `show`
+  had no comments at all. Another session found it: 9 of 94 real trackers have such rows.
+- **Which fault comes first** (S113). `query save` wrote its query where `br` refuses the tracker's policy. `capacity exempt`, `renew`
+  and `revoke` answered by their own words, or granted, where `br` first refuses the prefix, the file or the policy. `query` and `gate
+  report` stored a changed file that `br` doesn't take. Errors of `stats --format text` came as JSON, and those of `dep tree --format
+  toon` too.
+- **Trackers in other states.** Reads in a `.beads` that takes no new file, beside a database of 0 bytes, or beside one that lacks a
+  table, a column or an index; `..` and links on the way to the file and the database; routes and redirects by the rules of `br`'s
+  reader. The cases for these are still to be made (bdr-ps9.4.8).
+
+Differences written down and still to be agreed to: DISC-310 to DISC-314. What is open has beads: bdr-ps9.1.14 to .17, bdr-ps9.2.12
+and .13, bdr-ps9.4.7 and .8.
+
 ### Linux on arm64 and on x86-64 without AVX2: a program built by rustc (2026-12-29)
 
 No change of the port. Rattle's program needs x86-64-v3: on an older processor it ends with status 132 at its first allocation,
@@ -94,7 +126,7 @@ where it makes 25 cases pass and fails none. Rattle doesn't build 322f74f itself
 ### 9,841 lines of dead code out, and `ready` beside locks that can't be opened (2026-12-28)
 
 conform on macOS fails 47 cases for 58 before, all explained in `docs/STATE.md`, and no golden's answer changed. The gates of the
-errors' and warnings' words haven't run on it, and **Rattle hasn't built it yet**.
+errors' and warnings' words ran on it later the same day (`docs/STATE.md`, 12-29 21:2x), and **Rattle hasn't built it yet**.
 
 - `shell/src` lost its functions, types and constants that nothing used: the readers of YAML before `yaml.rt`, the readers of
   `policy.yaml` before `yaml/policy.rt`, and three engines for `workflow.capacity` beside the one in `capacity.rt`.
