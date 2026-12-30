@@ -1,0 +1,287 @@
+//! What the settings say of new issues: their priority and type, and how many digits their ids have (S41.2, S41.3). And what `br` finds
+//! wrong with the fields of a new issue before it stores it.
+
+use crate::brerror::{self, BrError};
+use crate::{char_count, field_last, has_nul, has_unicode_ws, parse_priority_str_or_err, setup, store, write};
+use beads_rattle::setup_more::{optimal_hash_len, parse_prob_p12};
+use beads_rattle::text::{is_same, lowered};
+use beads_rattle::{Creation, Issue};
+
+/// More digits than an id may have (`MAX_ID_HASH_LEN` is 40). From here on one number is as good as another.
+const TOO_MANY: u8 = 41;
+
+/// The digits of the ids that `br` tries when all others are taken (`FALLBACK_HASH_LENGTH`).
+const LAST_RESORT: u8 = 12;
+
+/// `br`'s own chance that two ids are alike, in millionths of a millionth, and all of them.
+const USUAL: u128 = 250_000_000_000;
+const CERTAIN: u128 = 1_000_000_000_000;
+
+/// How many digits a new id has: `min_hash_length`, `max_hash_length` and `max_collision_prob` (`id_config_from_layer`).
+#[derive(Clone, Copy)]
+pub(crate) struct Digits {
+    least: u64,
+    most: u64,
+    chance: u128,
+}
+
+/// What the settings say of new issues.
+#[derive(Clone, Drop)]
+pub(crate) struct Defaults {
+    pub(crate) level: Option<Vec<u8>>,
+    pub(crate) kind: Option<Vec<u8>>,
+    pub(crate) digits: Digits,
+}
+
+/// The settings of the tracker and of STATE, its database. An error without words is a configuration that can't be loaded.
+#[unconfined]
+#[partial]
+pub(crate) fn defaults(state: Option<&store::State>) -> Result<Defaults, Option<BrError>> {
+    let rows = match state {
+        Some(st) if !(st.olds.is_some() || st.is_replaced || st.has_dup_config || st.is_empty_db) => {
+            store::saved_queries(st).unwrap_or(Vec::new())
+        }
+        _ => Vec::new(),
+    };
+    let Ok(cfg) = setup::load_config(if rows.is_empty() { None } else { Some(&rows) }) else {
+        return Err(None);
+    };
+    let level = match &cfg.default_priority {
+        Some(raw) => match parse_priority_str_or_err(raw) {
+            Ok(level) => Some(format!("{level}").into_bytes()),
+            Err(why) => return Err(Some(why)),
+        },
+        None => None,
+    };
+    Ok(Defaults {
+        level,
+        // `IssueType::from_str` takes any text, also an empty one, and leaves the blanks around it
+        kind: cfg.default_type.as_ref().map(|raw| beads_rattle::edgetext::uni_lower(raw)),
+        digits: Digits {
+            least: cfg.min_hash_length.as_ref().and_then(|raw| length_in(raw)).unwrap_or(3),
+            most: cfg.max_hash_length.as_ref().and_then(|raw| length_in(raw)).unwrap_or(8),
+            chance: cfg.max_collision_prob.as_ref().and_then(|raw| chance_in(raw)).unwrap_or(USUAL),
+        },
+    })
+}
+
+/// RAW as `br` reads a length: `trim().parse::<usize>()`.
+#[unconfined]
+#[partial]
+fn length_in(raw: &[u8]) -> Option<u64> {
+    std::str::from_utf8(write::trimmed(raw)).ok()?.parse::<u64>().ok()
+}
+
+/// RAW as `br` reads a chance: `trim().parse::<f64>()`. None of the lengths is good enough for one that is no number, or not above 0,
+/// and the first is for one that is above all.
+#[unconfined]
+#[partial]
+fn chance_in(raw: &[u8]) -> Option<u128> {
+    let text = lowered(write::trimmed(raw));
+    let is_minus = text.first() == Some(&b'-');
+    let word = if is_minus || text.first() == Some(&b'+') { text.get(1..).unwrap_or(&[]) } else { text.as_slice() };
+    if is_same(word, b"nan") {
+        return Some(0);
+    }
+    if is_same(word, b"inf") || is_same(word, b"infinity") {
+        return Some(if is_minus { 0 } else { CERTAIN.saturating_add(1) });
+    }
+    let chance = parse_prob_p12(raw)?;
+    let is_above_none = !is_minus && word.iter().take_while(|byte| **byte != b'e').any(|byte| b'1' <= *byte && *byte <= b'9');
+    Some(if chance == 0 && is_above_none { 1 } else { chance })
+}
+
+impl Digits {
+    /// Whether they are `br`'s own, by which the core goes without being told.
+    pub(crate) fn is_usual(&self) -> bool {
+        self.least == 3 && self.most == 8 && self.chance == USUAL
+    }
+
+    /// How many digits the id of the next issue has beside COUNT others (`optimal_length`).
+    #[unconfined]
+    #[partial]
+    fn wanted(&self, count: u64) -> u64 {
+        let size = optimal_hash_len(count, capped(self.least), capped(self.most), self.chance);
+        if size < TOO_MANY {
+            return u64::from(size);
+        }
+        if self.most < self.least || self.chance == 0 { self.most } else { self.least.max(u64::from(TOO_MANY)) }
+    }
+
+    /// How many the next id has that begins with BEFORE, beside ISSUES, COUNT of which count: as many as `wanted`, or more where the ids
+    /// that NUMBERS make with those are taken. None if they are with all lengths. `br` refuses an id with 0 digits or more than 40.
+    #[unconfined]
+    #[partial]
+    fn free(&self, before: &[u8], issues: &[Issue], count: u64, numbers: &[u64]) -> Option<u64> {
+        let size = self.wanted(count);
+        if size == 0 || u64::from(TOO_MANY) <= size {
+            return Some(size);
+        }
+        let most = capped(self.most);
+        let most = if most < 255 { most } else { TOO_MANY };
+        let id = beads_rattle::create::free_from_to(issues, before, capped(size), most, numbers)?;
+        u64::try_from(id.len().saturating_sub(before.len())).ok()
+    }
+
+    /// The same for the prefix PREFIX and SLUG, which goes where all ids with it are taken. Where those without it are taken too, an id has
+    /// 12 digits (`generate_with_slug` and `generate` in `util/id.rs`). `br` tries 2,001 numbers there, and the port the ten of NUMBERS.
+    #[unconfined]
+    #[partial]
+    pub(crate) fn next(&self, prefix: &[u8], slug: &mut Option<Vec<u8>>, issues: &[Issue], count: u64, numbers: &[u64]) -> NextId {
+        let before = before_digits(prefix, slug);
+        if let Some(size) = self.free(&before, issues, count, numbers) {
+            return NextId { size, before: before.len() };
+        }
+        *slug = None;
+        let before = before_digits(prefix, slug);
+        let size = self.free(&before, issues, count, numbers).unwrap_or(u64::from(LAST_RESORT));
+        NextId { size, before: before.len() }
+    }
+
+    /// The same for one new issue beside those of TEXT. SEEN is what the core sees, which may have more. PREFIX is the configured one. An
+    /// error is the line that can't be read.
+    #[unconfined]
+    #[partial]
+    pub(crate) fn next_beside(
+        &self, text: &[u8], seen: &[u8], prefix: &Option<Vec<u8>>, slug: &mut Option<Vec<u8>>, numbers: &[u64],
+    ) -> Result<NextId, usize> {
+        let count = beads_rattle::issues::kept(beads_rattle::fast::read(text)?).len();
+        let all = beads_rattle::fast::read(seen)?;
+        let prefix = beads_rattle::create::prefix_for(prefix, seen, &all);
+        Ok(self.next(&prefix, slug, &beads_rattle::issues::kept(all), u64::try_from(count).unwrap_or(u64::MAX), numbers))
+    }
+}
+
+fn capped(n: u64) -> u8 {
+    if n < 41 { n as u8 } else { TOO_MANY }
+}
+
+#[unconfined]
+#[partial]
+fn before_digits(prefix: &[u8], slug: &Option<Vec<u8>>) -> Vec<u8> {
+    beads_rattle::create::front(prefix, &beads_rattle::create::slug_of(prefix, slug))
+}
+
+/// How long the next id is: its digits, and what stands before them.
+#[derive(Clone, Copy)]
+pub(crate) struct NextId {
+    size: u64,
+    before: usize,
+}
+
+impl NextId {
+    /// The digits, if `br` takes the id.
+    pub(crate) fn size(&self) -> Option<u8> {
+        if self.size == 0 || 40 < self.size { None } else { Some(capped(self.size)) }
+    }
+
+    /// What `br` says of the id.
+    #[unconfined]
+    #[partial]
+    pub(crate) fn faults(&self) -> Vec<&'static str> {
+        let mut faults: Vec<&'static str> = Vec::new();
+        if 105 < self.size.saturating_add(u64::try_from(self.before).unwrap_or(u64::MAX)) {
+            faults.push("exceeds 105 characters");
+        }
+        if self.size().is_none() {
+            faults.push("invalid format (expected prefix-hash)");
+        }
+        faults
+    }
+}
+
+/// The issue that `create` makes of NEW, in an id of SIZE digits, if the settings say how many.
+#[unconfined]
+#[partial]
+pub(crate) fn created(
+    clock: &beads_rattle::Date, no_db: bool, json: bool, new: &Creation, numbers: &[u64], text: &[u8], size: Option<u8>,
+) -> Result<beads_rattle::Created, usize> {
+    match size {
+        Some(size) => {
+            let size = if size < 255 { size } else { TOO_MANY };
+            beads_rattle::create::issue_create_sized(clock, no_db, json, new, numbers, text, size, size)
+        }
+        None => beads_rattle::create::issue_create(clock, no_db, json, new, numbers, text),
+    }
+}
+
+/// What `IssueValidator::validate` (`src/validation/mod.rs` 77) says of the new issue NEW, behind what it says of its id, IDS. LABELS is how
+/// many it has by then: `q` gives it its labels before, and `create` looks at each of them after.
+#[unconfined]
+#[partial]
+pub(crate) fn field_faults(ids: &[&'static str], new: &Creation, labels: usize) -> Option<BrError> {
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    let mut reasons: Vec<Vec<u8>> = Vec::new();
+    let mut fault = |name: &[u8], reason: &[u8]| {
+        names.push(name.to_vec());
+        reasons.push(reason.to_vec());
+    };
+    for reason in ids.iter() {
+        fault(b"id", reason.as_bytes());
+    }
+    if write::trimmed(&new.title).is_empty() {
+        fault(b"title", b"cannot be empty");
+    }
+    if 500 < char_count(&new.title) {
+        fault(b"title", b"exceeds 500 characters");
+    }
+    if has_nul(&new.title) {
+        fault(b"title", NUL);
+    }
+    for key in [b"description".as_slice(), b"design".as_slice(), b"acceptance_criteria".as_slice(), b"prerequisites".as_slice(), b"notes".as_slice()] {
+        if field_last(&new.texts, key).is_some_and(|text| has_nul(text)) {
+            fault(key, NUL);
+        }
+    }
+    if let Some(status) = &new.status {
+        if has_nul(status) {
+            fault(b"status", NUL);
+        }
+        if 50 < char_count(status) {
+            fault(b"status", b"custom status exceeds 50 characters");
+        }
+    }
+    if let Some(kind) = &new.kind {
+        if has_nul(kind) {
+            fault(b"issue_type", NUL);
+        }
+        if 50 < char_count(kind) {
+            fault(b"issue_type", b"custom issue type exceeds 50 characters");
+        }
+    }
+    for (key, text) in [
+        (b"assignee".as_slice(), field_last(&new.texts, b"assignee")),
+        (b"owner".as_slice(), field_last(&new.texts, b"owner")),
+        (b"created_by".as_slice(), Some(new.actor.as_slice())),
+    ] {
+        let Some(text) = text else {
+            continue;
+        };
+        if has_nul(text) {
+            fault(key, NUL);
+        }
+        if 200 < char_count(text) {
+            fault(key, b"exceeds 200 characters");
+        }
+    }
+    if let Some(text) = field_last(&new.texts, b"external_ref") {
+        if has_nul(text) {
+            fault(b"external_ref", NUL);
+        }
+        if 200 < text.len() {
+            fault(b"external_ref", b"exceeds 200 characters");
+        }
+        if has_unicode_ws(text) {
+            fault(b"external_ref", b"cannot contain whitespace");
+        }
+    }
+    if 64 < labels {
+        fault(b"labels", b"exceeds 64 labels");
+    }
+    if new.minutes.is_some_and(|minutes| 525_960 < minutes) {
+        fault(b"estimated_minutes", b"exceeds maximum (525960 minutes / ~1 year)");
+    }
+    if names.is_empty() { None } else { Some(brerror::validation_errors(&names, &reasons)) }
+}
+
+const NUL: &[u8] = b"cannot contain NUL bytes";
