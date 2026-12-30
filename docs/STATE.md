@@ -20,8 +20,15 @@ The join's cases step can't pass at 4a54b68: its `databases.json` lacks 8 kinds 
 the commit's own `legacy/databases/make.py`), and 14 cases `keptrow_*_reconcile_json` of slice 98, which its NOTES.md calls not
 captured yet, print the path of the case's folder, which changes from run to run. So conform runs with join-154's goldens, and the
 3,669 cases new since then have none (unclear). Its passes and failures are join-154's: the 10 are the same cases, each asked again
-with `--only` (6 `cfg_path`, a config of the build host's; 4 `ready --json` of main). The errors gate's 33 were 44 on 12-27
-(bdr-ps9.1.10).
+with `--only`. None is a fault of the port:
+
+- 6 `cfg_path`: a file of 3 bytes that some case wrote on 12-24 into the oracle's shared home, `$ORACLE_WS/home/.config/beads/
+  config.yaml`, which every case without a `~/` path in its bundle uses (bdr-ps9.4.3).
+- 4 `ready --json`: the oracle asks br of each `ready` with `--no-db`, and the port without. Asked as `@bundle --json ready`, br
+  beside its database gives the port's answer in all 4 (setup_list_prefix_db_ready_json 0 with the same bytes; the other three 7).
+  They are cases of `legacy/without_database.tsv`'s kind, a list that a person agrees to (bdr-ps9.3.1).
+
+The errors gate's 33 were 44 on 12-27 (bdr-ps9.1.10).
 
 12-29 23:4x. **bdr-ps9.2.5: the reads after each write, on main (join-154).** `legacy/db_after_check.py`: of 16,660 writes, 16,524
 leave a tracker whose next reads are the same, 136 don't (join-93: 100 of 15,702). Of the 136, 51 weren't there at join-93, and 15
