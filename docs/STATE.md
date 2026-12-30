@@ -17,7 +17,12 @@ db_after_check.py on join-154's beads.o3, all writes of the cases:  16,660; 16,5
   18  rows of `events`: 4 that br's refused write loses; 6 `status_changed` that the port writes for a status that br keeps as a
       word (dbread_worded, bdr-ps9.2.8); 3 cascade deletes, the order and counts of the rows (bdr-ps9.2.4); 5 whose table has
       its columns in another order, which br keeps and the port's rebuild doesn't
-  10  `config list`: DISC-304 (in a few other cases each run), and 2 as at join-93
+  10  `config list`: 3 DISC-304 (`issue_prefix` beside `prefix` or `issue-prefix`); 2 the check's own: each program reads in a
+      folder of a random name, and a prefix made of it isn't masked where it isn't the whole name (`tmpnu9aa94` of a folder
+      `tmpnu9aa94_`, `t6` of `tmpXX_6XXX`), the same in both programs beside the same name; 5 where br's read before it wrote
+      the database, which the port's reads never do: its import made the config rows anew (3, `issue_prefix` `a` where the rows
+      said `--` or `row`), or wrote into a damaged schema, after which its next read finds an index malformed and turns
+      automatic sync off (2)
   17  `list` and `show`: 11 an index page that the case damaged, which br keeps and the port rebuilds (DISC-115: writing in
       place, DISC-306); 6 where br's refused write recovers the database (an older schema beside a transition lock), after
       which br reads the database and the port, as both did before, the file
