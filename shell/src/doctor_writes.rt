@@ -2024,6 +2024,31 @@ pub(crate) fn report_migration_refusal(reason: &str, err_json: bool) -> u8 {
     brerror::report(&brerror::config(reason.as_bytes()), err_json, false)
 }
 
+/// `br`'s error for an older database that can't be rebuilt, since there is no file. `reason` says why its migration in place failed.
+#[unconfined]
+#[partial]
+fn unhealable_err(from_ver: u64, reason: Option<&str>) -> brerror::BrError {
+    let migration = match reason {
+        Some(reason) => format!("the reviewed migration did not complete ({reason})"),
+        None => format!("no reviewed migration exists for schema {from_ver}"),
+    };
+    let msg = format!(
+        "cannot heal the schema-{from_ver} database: there is no issues.jsonl to rebuild from and {migration}. Export it with the br release that wrote it (`br sync --flush-only`), then rerun `br doctor migrate-schema heal`"
+    );
+    brerror::config(msg.as_bytes())
+}
+
+/// `unhealable_err` for the database `db_path`. None where `br` migrates it in place, which needs no file.
+#[unconfined]
+#[partial]
+pub(crate) fn unhealable(db_path: &Path, from_ver: u64) -> Option<brerror::BrError> {
+    if !heal_is_reviewed(from_ver) {
+        return Some(unhealable_err(from_ver, None));
+    }
+    let reason = check_v13_18_migration_refusal(&read_doctor_db(db_path)?)?;
+    Some(unhealable_err(from_ver, Some(reason.as_str())))
+}
+
 #[unconfined]
 #[partial]
 pub(crate) fn check_v13_18_migration_refusal(db: &DoctorDb) -> Option<String> {
@@ -2058,10 +2083,14 @@ pub(crate) fn check_v13_18_migration_refusal(db: &DoctorDb) -> Option<String> {
             }
         }
     }
-    if !dep_sql_ok || dep_idx_count != 6 {
-        return Some(
-            "Configuration error: reviewed schema migration refused: unsupported historical shape for core table dependencies; its columns, constraints, or operator indexes require an explicit data/schema decision. Preserve the source database and resolve that table before planning again; no migration token was issued".to_string()
-        );
+    // `br` names the first table that it can't migrate, and `issues` is the first that it looks at
+    let from_ver = u64::from(db.effective_user_version);
+    let is_issues_odd = from_ver != 15 && is_surely_odd(db, b"issues", from_ver);
+    if is_issues_odd || !dep_sql_ok || dep_idx_count != 6 {
+        let table = if is_issues_odd { "issues" } else { "dependencies" };
+        return Some(format!(
+            "Configuration error: reviewed schema migration refused: unsupported historical shape for core table {table}; its columns, constraints, or operator indexes require an explicit data/schema decision. Preserve the source database and resolve that table before planning again; no migration token was issued"
+        ));
     }
     None
 }
@@ -2150,8 +2179,8 @@ fn is_column_constraint_word(word: &[u8]) -> bool {
 }
 
 /// The columns of a `CREATE TABLE`, each with the type that it declares, as `PRAGMA table_xinfo` gives them, where the text is
-/// plain enough to be sure: each name a plain word, each type one plain word or none. None where it isn't: a comment, a quoted name,
-/// a type of several words or with a size. Quotes and brackets after the type (a `DEFAULT ''`, a `CHECK (...)`) are passed over.
+/// plain enough to be sure: each name a plain word, each type one plain word or none. None where it isn't: a comment in `/*`, a quoted
+/// name, a type of several words or with a size. Quotes and brackets after the type (a `DEFAULT ''`, a `CHECK (...)`) are passed over.
 #[unconfined]
 #[partial]
 fn plain_column_types(sql: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -2174,8 +2203,16 @@ fn plain_column_types(sql: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
             part.push(b);
             continue;
         }
-        if (b == 45 && byte_at(body, i) == 45) || (b == 47 && byte_at(body, i) == 42) {
+        if b == 47 && byte_at(body, i) == 42 {
             return None;
+        }
+        // A comment to the end of its line, as `br`'s own text of `issues` has them, stands for a blank
+        if b == 45 && byte_at(body, i) == 45 {
+            while i < body.len() && byte_at(body, i) != 10 {
+                i = i.saturating_add(1);
+            }
+            part.push(32);
+            continue;
         }
         if b == 39 || b == 34 || b == 96 {
             quote = b;
@@ -2237,14 +2274,22 @@ fn plain_column_types(sql: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
 #[unconfined]
 #[partial]
 fn reviewed_source_surely_refused(db: &DoctorDb, from_ver: u64) -> bool {
-    if from_ver == 15 {
-        return false;
-    }
+    from_ver != 15
+        && db
+            .schema_rows
+            .iter()
+            .any(|entry| entry.obj_type.as_slice() == b"table" && is_surely_odd(db, entry.name.as_slice(), from_ver))
+}
+
+/// Whether the core table `table` surely isn't as `br` expects it of schema `from_ver` (`reviewed_source_surely_refused`).
+#[unconfined]
+#[partial]
+fn is_surely_odd(db: &DoctorDb, table: &[u8], from_ver: u64) -> bool {
     for entry in &db.schema_rows {
-        if entry.obj_type.as_slice() != b"table" {
+        if entry.obj_type.as_slice() != b"table" || entry.name.as_slice() != table {
             continue;
         }
-        let Some(expected) = core_types_of(entry.name.as_slice(), from_ver) else {
+        let Some(expected) = core_types_of(table, from_ver) else {
             continue;
         };
         let Some(sql) = entry.sql.as_ref() else {
@@ -2724,17 +2769,8 @@ pub(crate) fn run_doctor_migrate_heal(f: &examining::DoctorFlags, discard_db_onl
     }
 
     let Some(orig_jsonl) = jsonl_bytes else {
-        let migration = match &fallback_reason {
-            Some(reason) => format!(
-                "the reviewed migration did not complete ({})",
-                String::from_utf8_lossy(reason)
-            ),
-            None => format!("no reviewed migration exists for schema {from_ver}"),
-        };
-        let msg = format!(
-            "cannot heal the schema-{from_ver} database: there is no issues.jsonl to rebuild from and {migration}. Export it with the br release that wrote it (`br sync --flush-only`), then rerun `br doctor migrate-schema heal`"
-        );
-        return brerror::report(&brerror::config(msg.as_bytes()), err_json, false);
+        let reason = fallback_reason.as_ref().map(|reason| String::from_utf8_lossy(reason).into_owned());
+        return brerror::report(&unhealable_err(from_ver, reason.as_deref()), err_json, false);
     };
     if let Some(reason_bytes) = heal_refuse_rebuild_reason(&audit, discard_db_only, &sorted_rest_ids) {
         let reason_str = String::from_utf8_lossy(&reason_bytes);

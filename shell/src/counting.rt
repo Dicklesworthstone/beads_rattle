@@ -2,9 +2,14 @@
 
 use crate::brerror;
 use crate::line::{Key, Level, Line, More};
+use crate::sqlwrite::rfc3339_to_db;
+use crate::store::moments::{order_of_text, Changed};
 use crate::toon::{self, Format};
 use crate::{amount, asked, fail, issues, parse_priority_filter_or_err, report_for, setup, store, write};
 use beads_rattle::counting::{CountAsk, GroupBy};
+use beads_rattle::fields::text_in;
+use beads_rattle::issues::date_in;
+use beads_rattle::record::{after_line, first_line, parts_of_line};
 use beads_rattle::Date;
 use std::io::{self, Write as _};
 
@@ -189,6 +194,84 @@ where
     }
 }
 
+/// What `stale` prints where ODD, last changes, stand in the database in another form than `br` writes (S117.7): `br` lets SQLite choose and
+/// sort the issues by what stands there. So this asks the core about each issue by itself, at a time that makes it stale, and puts the
+/// answers in that order. Err with `br`'s words where it reads a date that it can't read, and with nothing where the clock has none.
+#[partial]
+fn stale_as_stored(
+    clock: &Date,
+    now: write::Moment,
+    is_json: bool,
+    days: u64,
+    states: &[Vec<u8>],
+    text: &[u8],
+    odd: &[Changed],
+) -> Result<Vec<u8>, Option<Vec<u8>>> {
+    let back = days.saturating_mul(86400);
+    let is_before = now.seconds < back;
+    let second = if is_before { back.saturating_sub(now.seconds) } else { now.seconds.saturating_sub(back) };
+    let most = order_of_text(&write::stamp_from_1970(is_before, second, now.nanos).ok_or(None)?);
+    // Of each issue that is stale by it the line, when it was changed, and what is wrong with that
+    let mut picked: Vec<(&[u8], Date, Option<Vec<u8>>)> = Vec::new();
+    let mut order: Vec<(Vec<u8>, usize)> = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let one = first_line(rest);
+        rest = after_line(rest);
+        let parts = parts_of_line(one);
+        let (id, last) = (text_in(b"id", &parts), date_in(b"updated_at", &parts));
+        let known = || odd.iter().filter(|known| known.id.as_slice() == id && known.last == last.shown);
+        let mut key = match known().find_map(|known| known.order.clone()) {
+            Some(order) => order,
+            None => order_of_text(&rfc3339_to_db(&last.shown)),
+        };
+        if key <= most {
+            // No order is the beginning of another one
+            key.extend_from_slice(id);
+            order.push((key, picked.len()));
+            let fault = known().find_map(|known| known.fault.clone());
+            picked.push((one, last, fault));
+        }
+    }
+    order.sort_unstable();
+    let mut rows: Vec<Vec<u8>> = Vec::new();
+    for (_, at) in order.iter() {
+        let Some((one, last, fault)) = picked.get(*at) else {
+            continue;
+        };
+        let is_later = clock.at < last.at || clock.at == last.at && clock.nanos < last.nanos;
+        let Ok(out) = beads_rattle::counting::stale(if is_later { last } else { clock }, is_json, 0, false, states, one) else {
+            return Err(None);
+        };
+        // Between the brackets, or behind the heading and the number
+        let row = if is_json {
+            out.strip_prefix(b"[").and_then(|row| row.strip_suffix(b"]\n")).unwrap_or(b"")
+        } else {
+            after_line(&out).strip_prefix(b"1").unwrap_or(b"")
+        };
+        if row.is_empty() {
+            continue;
+        }
+        if let Some(said) = fault {
+            return Err(Some(said.clone()));
+        }
+        rows.push(row.to_vec());
+    }
+    let mut out = if is_json { b"[".to_vec() } else { format!("Stale issues ({} not updated in {days}+ days):\n", rows.len()).into_bytes() };
+    for (at, row) in rows.iter().enumerate() {
+        if !is_json {
+            out.extend_from_slice(at.saturating_add(1).to_string().as_bytes());
+        } else if at != 0 {
+            out.push(44);
+        }
+        out.extend_from_slice(row);
+    }
+    if is_json {
+        out.extend_from_slice(b"]\n");
+    }
+    Ok(out)
+}
+
 #[unconfined]
 #[partial]
 fn run_stale<S>(line: &Line, stale: S) -> u8
@@ -237,7 +320,16 @@ where
         return fail("error: the clock doesn't give a date\n", 7);
     };
     let is_json = mode == OutputMode::Json || mode == OutputMode::Toon || mode == OutputMode::Rich;
-    match stale(&clock, is_json, days, negative, &states, &text) {
+    let odd = if it.no_db { Vec::new() } else { store::moments::changed_as_stored() };
+    let found = match stale(&clock, is_json, days, negative, &states, &text) {
+        Ok(_) if !odd.is_empty() => match stale_as_stored(&clock, write::now(it.now), is_json, days, &states, &text, &odd) {
+            Ok(out) => Ok(out),
+            Err(Some(said)) => return report_for(line, &brerror::config(&said)),
+            Err(None) => return fail("error: the clock doesn't give a date\n", 7),
+        },
+        found => found,
+    };
+    match found {
         Ok(_) if mode == OutputMode::Quiet => 0,
         Ok(out) if mode == OutputMode::Toon => toon::print_plain(&out),
         Ok(out) => {
