@@ -1,0 +1,61 @@
+## S118. Rows that a write keeps, and what it tells of them (slice 98-kept-rows)
+
+A write reads the rows of the database and the lines of `issues.jsonl`, and the two may say different things of one issue. These clauses say which of them stands in the
+database and in the file afterwards, and which events the write adds. Half of it shows only in the next command, so `legacy/db_after_check.py` has to run on these cases
+beside the goldens.
+
+- **S118.1** An import reads the words `done`, `complete`, `completed`, `finished` and `resolved`, in any case, as the status `closed` (S2.6). `update --status` and `create --status`
+  don't: they store the word in small letters, and the issue isn't closed by it, gets no `closed_at`, and still blocks what waits for it. The file's line has the word as well. A
+  later write on such an issue starts from the word, also where the import of a changed line of another issue comes first, and `sync --import-only --force`, which takes the line,
+  makes it `closed`.
+  Cases: keptrow_word_*, keptrow_worded_*
+
+- **S118.2** An import skips a line with `"ephemeral": true`, whatever else it says. The ordinary row of that issue, if there is one, stays as it was, links and labels too, and
+  answers come from it. The line stays in the file until a command changes the issue or `sync --flush-only --force` exports all: then the row's line comes in its place. A plain
+  `sync --flush-only` ends with 7 while the line was changed after the last export. An ephemeral issue that the command makes itself goes to the database alone.
+  Cases: keptrow_passing_*
+
+- **S118.3** A link that the file has twice is one row, and so is a label. The import behind a command adds and takes links and labels without an event. `dep add` and `dep remove` tell one
+  event each, `dependency_added` or `dependency_removed`, of the link that they are asked for, also where the import has just added or taken others. `update --set-labels` tells one
+  event `updated` with the labels that went and those that came, each once, also where the file had one twice.
+  Cases: keptrow_twice_*
+
+- **S118.4** A line whose `updated_at` lies before its `created_at` is read as if it was last changed when it was made. Beside a row that is as new or newer, the row wins, and the next export
+  of a command that changes any issue writes the row's line in its place. Without a row, the new row gets the creation for its last change, answers show that, and the line itself stays
+  as it is until the issue changes. `sync --import-only`, with `--force` too, and a write with `--no-auto-flush` leave the file alone.
+  Cases: keptrow_early_*
+
+- **S118.5** `source_repo_path` of a row stays where it has one, an empty text too. A row without one takes the line's, and a new row always does. This holds for each import,
+  `sync --import-only --force` and `--rebuild` included. The line keeps its path until the issue changes or all is exported by force: the line that comes then has none.
+  Cases: keptrow_path_*, keptrow_no_path_*
+
+- **S118.6** The whole file is read before any rule on a status has a word: beside a line that can't be read, `update --status` ends with that line's error and 7, with `--no-db` and with
+  the database, and not with the refusal of a policy, of a missing issue or of a missing comment.
+  Cases: keptrow_day_*
+
+- **S118.7** A row's `content_hash` is stored anew only by a write that says a field of the issue, and by an import that takes its line. Labels, links and comments leave it as it stands, none at
+  all included. An export notes in `export_hashes` the row's own hash, or that of its content where it has none; an import notes that of the line. One answer shows it: without `beads.base.jsonl`,
+  `sync --merge` goes on only where both sides are the same, and `br` compares the hash too, which a line doesn't have. So it goes on only where no row has a hash, as an earlier merge from the
+  file leaves them, and each line says all that the row says. Else it ends with 6 and "beads.base.jsonl is missing and the database differs from JSONL".
+  Cases: keptrow_unhashed_*, keptrow_unhashed_one_*
+
+- **S118.8** `sync --import-only --rebuild`, also with `--force`, takes over from the old database the deleted issues and those that wait for their export. If `br` can't read a date of one of these (S117.5), or of its links or
+  comments, the command ends with 6 and "Automatic database recovery refused because unflushed-state preservation could not be established:", with a line for each such issue behind it, the
+  deleted ones by their ids, then the others in the order in which they came to wait, and the database stays. `--force` alone, and both with `--rename-prefix`, take over only the deleted
+  ones, and what can't be read of these is left behind without a word: the issue, or its links, or its comments. A date of an issue that isn't taken over ends none of them.
+  Cases: keptrow_odd_*_rebuild, keptrow_odd_*_rebuild_later, keptrow_odd_*_rebuild_force*, keptrow_odd_*_rebuild_rename*, keptrow_odd_*_import_force*, keptrow_odd_*_force_rename*
+
+- **S118.9** While an issue waits for its export, only `sync --import-only` imports a changed file. Every other command answers from the database as it is, and a date that it doesn't read ends nothing
+  there either (S117.5).
+  Cases: keptrow_odd_gone_*, keptrow_odd_waiting_*
+
+- **S118.10** `br` always writes a text into the columns `owner`, `created_by`, `close_reason`, `closed_by_session`, `source_system`, `deleted_by`, `delete_reason`, `original_type` and `sender`, and a
+  number into `original_size`. Where another program has left nothing there (NULL), answers show the same as for an empty text or 0. A write leaves it so in the rows and the columns that
+  it doesn't change, and an import that takes the line writes them all. Only one command tells the two apart: for `sync --reconcile` a row without `original_size` isn't the same as its line, so that
+  it marks the database for the next export, and `sync --merge` without `beads.base.jsonl` ends as in S118.7.
+  Cases: keptrow_blank_*
+
+- **S118.11** `sync --import-only` looks at the comments of all lines before it stores one, `sync --reconcile` only at those of a line that it stores, and `--dry-run` at none. By then each comment that
+  has the id of its line has the id of the issue that the line means, which may be another one (by its reference or its content). A comment of another issue, one without a text or an author, and a
+  number that a line has twice end the command with 4 and "Validation failed: comment…".
+  Cases: keptrow_said_*

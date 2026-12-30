@@ -23,17 +23,26 @@ a rule of their own (S117.6).
 - **S117.5** Any other text, a day that no month has, and a BLOB can't be read. That ends a command that reads this date, with 7 and `Configuration error: unparseable datetime: TEXT`,
   or `Configuration error: unexpected BLOB storage class for datetime column`; for a comment, `Configuration error: invalid comment timestamp for ID: ` stands before that text.
   A command that doesn't read it answers as ever:
-  - `show`, `comments list`, `dep list`, `label list`, `audit log` and `graph ID` read the issues that they name, `dep tree` those that hang on it too, and `list` and `ready` those that their conditions let
-    through; a plain `list` as text and `ready` only when they were made and last changed.
-  - `blocked` reads the issues that depend on another one, `epic status` and `epic close-eligible` the epics, `changelog` the closed ones, `lint`, `orphans`, `scheduler` and `graph --all` the open ones.
-  - `stats` and `count --by` read when issues were made, closed and put off. A plain `count`, `dep cycles`, `label list-all`, `audit summary` and `sync --status` read none.
+  - `show`, `comments list`, `dep list`, `label list`, `lint`, `audit log` and `graph` read the issues that they name. `dep tree` reads those that hang on it too: what it depends on, or with
+    `--direction up` what depends on it, or with `both` whatever links lead to. `list` and `ready` read those that their conditions let through; a plain `list` as text and `ready` only when they
+    were made and last changed. With `--all`, `list` and `search` leave out the deleted ones, unless `--status` asks for them.
+  - `blocked` reads the issues that depend on another one, `epic status` and `epic close-eligible` the epics, `changelog` the closed ones, `lint`, `orphans`, `scheduler` and `graph --all` the open ones,
+    `lint --status all` all but the deleted ones.
+  - Templates aren't among those that `list`, `search`, `ready`, `scheduler`, `orphans`, `coordination status`, `changelog`, `epic status`, `graph --all`, and `lint` without an id read. `ready` and `scheduler` read none
+    that is pinned, ephemeral, put off to a later day (S117.8), or waits for another by the table that `br` keeps for that.
+  - `stats` and `count --by` read when issues were made, closed and put off, the deleted ones' and the templates' too. `count --by label` reads none, but with `--include-closed` whole issues as long as
+    there are 64 at most that it counts. A plain `count`, `dep cycles`, `label list-all`, `audit summary`, `graph` and `label list` without an id, and `sync --status` read none.
   - Of a comment only `show`, `comments list` and `coordination status` read the date, the last for an issue in progress or open with an assignee. Of a link only
     `graph --all` and `dep remove` do.
   - A write reads the issues that it names, `label rename` none. If the export behind it meets such a date, the write stays in the database and waits for the next export, the file stays
     as it was, and the command ends with 0 and a warning, `Warning: Mutation succeeded, but automatic JSONL export failed.` with the error behind it. A last change that
     can't be read is none any more by then: the write has put its own time there.
-  - `sync --flush-only` with something to export reads all, and ends with 7. `sync --import-only --force` reads none, and mends the dates of the issues that it takes.
-  Cases: olddate_word_*, olddate_blob_*, olddate_no_day_*, olddate_link_word_*, olddate_comment_word_*, olddate_defer_word_*
+  - `sync --flush-only` with something to export reads all, and ends with 7, and so does a write behind which all are to be exported, with its warning. For a link or a comment "Export error: Dependency export: " or
+    "Export error: Comment export: " stands before the text then. Ephemeral issues aren't among them, but for the row of one that waits for its export.
+  - `sync --import-only --force` reads none, and mends the dates of the issues that it takes. What `--rebuild` reads is in S118.8. `sync --reconcile` reads the last change of all issues, and then, whole, with its links
+    and comments, each one whose line it leaves alone, because the row is as new or a tombstone. An issue that a newer line replaces isn't read, nor is one that the file doesn't have.
+    With `--dry-run` it reads only the last changes. What is wrong with the file comes first.
+  Cases: olddate_word_*, olddate_blob_*, olddate_no_day_*, olddate_link_word_*, olddate_comment_word_*, olddate_defer_word_*, keptrow_odd_*
 
 - **S117.6** The date of an event has to be a text, one with an offset or SQLite's. Another text, an empty one too, ends `audit log` with 7 and `Configuration error: Invalid event timestamp: TEXT`,
   and a number, a BLOB or NULL with `events row missing created_at for ID`. Only the events of the issue that is asked about count, and `audit summary` reads no date.

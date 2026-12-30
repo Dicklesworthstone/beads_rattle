@@ -1,0 +1,237 @@
+# S118: slice 98-kept-rows: what a write leaves in the rows of the database where the file, or the command itself, says something that a row and a
+# line read in two ways. No answer of these commands shows most of it: the next command does, and `legacy/db_after_check.py`, which reads after each
+# write of these cases. All of it was found by `merge_check.py`, which compares the rows.
+
+_S98_LINES = [json.loads(_line) for _line in BYTES[DATABASES["rich"]["issues.jsonl"]].decode().splitlines()]
+
+
+def _s98_file(**changed):
+    """The file of `rich`, with CHANGED (`a_2={..}`) put into the lines of these issues."""
+    return "".join(json.dumps(_row | changed.get(_row["id"].replace("-", "_"), {}), separators=(",", ":"), ensure_ascii=False) + "\n" for _row in _S98_LINES)
+
+
+def _s98_links(at, *more):
+    """The links of the issue at AT, and MORE behind them."""
+    return [*(_S98_LINES[at].get("dependencies") or []), *more]
+
+
+_S98_READS = {
+    "list": ["list", "--all"], "show": ["show", "a-1", "a-2"], "ready": ["ready"], "blocked": ["blocked"], "count": ["count", "--by", "status"],
+    "log": ["audit", "log", "a-2"], "deps": ["dep", "list", "a-2"], "status": ["sync", "--status"], "stats": ["stats", "--no-activity"]}
+_S98_WRITES = {
+    "title": ["update", "a-1", "--title", "New"], "second": ["update", "a-2", "--title", "New"], "other": ["update", "a-3", "--title", "New"],
+    "unflushed": ["update", "a-3", "--title", "New", "--no-auto-flush"], "nothing": ["update", "a-2"], "move": ["update", "a-1", "--status", "in_progress"],
+    "comment": ["comments", "add", "a-2", "more"], "label": ["label", "add", "a-2", "x"], "close": ["close", "a-1", "--reason", "why"],
+    "close_second": ["close", "a-2", "--force"], "reopen": ["reopen", "a-5"], "create": ["create", "New"], "link": ["dep", "add", "a-2", "a-8"],
+    "unlink": ["dep", "remove", "a-2", "a-1"], "defer": ["defer", "a-2"], "delete": ["delete", "a-2", "--force"], "purge": ["delete", "a-4", "--hard", "--force"],
+    "flush": ["sync", "--flush-only"], "flush_force": ["sync", "--flush-only", "--force"], "import": ["sync", "--import-only"],
+    "import_force": ["sync", "--import-only", "--force"]}
+
+# S118.1: a status that an import reads as `closed`, given to the command itself, which stores the word
+for _word in ("done", "Complete", "completed", "finished", "RESOLVED"):
+    _small = _word.lower()
+    case(f"keptrow_word_{_small}_update", stored("rich", None), ["@bundle", "--json", "update", "a-1", "--status", _word])
+    case(f"keptrow_word_{_small}_update_text", stored("rich", None), ["@bundle", "--no-color", "update", "a-1", "--status", _word])
+    case(f"keptrow_word_{_small}_create", stored("rich", None), ["@bundle", "--json", "create", "New", "--status", _word])
+    case(f"keptrow_word_{_small}_unflushed", stored("rich", None), ["@bundle", "--json", "update", "a-1", "--status", _word, "--no-auto-flush"])
+    case(f"keptrow_word_{_small}_no_db", stored("rich", None), ["@bundle", "--json", "update", "a-1", "--status", _word, "--no-db"])
+for _name, _words in {
+        "two": ["update", "a-2", "a-3", "--status", "done"], "closed": ["update", "a-5", "--status", "done"], "with": ["update", "a-1", "--status", "done", "--title", "New"],
+        "force": ["update", "a-2", "--status", "done", "--force"], "said": ["update", "a-1", "--status", "done", "--transition-comment", "why"],
+        "parent": ["update", "a-3", "--status", "done"], "create_child": ["create", "New", "--status", "done", "--parent", "a-3"],
+        "create_needing": ["create", "New", "--status", "done", "--deps", "blocks:a-1"]}.items():
+    case(f"keptrow_word_{_name}", stored("rich", None), ["@bundle", "--json", *_words])
+for _name, _words in {
+        "again": ["update", "a-1", "--status", "done"], "open": ["update", "a-1", "--status", "open"], "to_closed": ["update", "a-1", "--status", "closed"],
+        "comment": ["comments", "add", "a-1", "more"], "label": ["label", "add", "a-1", "x"], "link": ["dep", "add", "a-1", "a-2", "--type", "related"],
+        "unlink": ["dep", "remove", "a-2", "a-1"], "close_other": ["close", "a-2"], "create": ["create", "New", "--deps", "blocks:a-1"], "defer": ["defer", "a-1"],
+        "delete": ["delete", "a-1", "--force"], "claim_other": ["update", "a-2", "--claim"], "import_force": ["sync", "--import-only", "--force"],
+        "log": ["audit", "log", "a-1"], "tree": ["dep", "tree", "a-2"], "epics": ["epic", "status"], "stale": ["stale", "--days", "1"]}.items():
+    case(f"keptrow_worded_{_name}", stored("worded_done", None), ["@bundle", "--json", *_words])
+
+# and where somebody else has changed the other line of the file since
+_file = "".join(_line.replace('"title":"A-2"', '"title":"Later"').replace('"updated_at":"2026-01-02T03:04:05Z"', f'"updated_at":"{PAST}"') if '"id":"a-2"' in _line else _line
+                for _line in BYTES[DATABASES["worded_done"]["issues.jsonl"]].decode().splitlines(True))
+for _name, _words in {
+        "claim": ["update", "a-1", "--claim"], "title": ["update", "a-1", "--title", "New"], "start": ["update", "a-1", "--status", "in_progress"], "both": ["update", "a-1", "a-2", "--title", "New"],
+        "other": ["update", "a-2", "--title", "New"], "comment": ["comments", "add", "a-1", "more"], "list": ["list", "--all"], "import": ["sync", "--import-only"]}.items():
+    case(f"keptrow_worded_later_{_name}", stored("worded_done", _file), ["@bundle", "--json", *_words])
+
+# S118.2: a line that says that its issue is ephemeral, which an import skips, beside the ordinary row of that issue
+for _which in ("a_1", "a_2", "a_4"):
+    for _late in ("same", "later"):
+        _line = {"ephemeral": True} | ({"updated_at": PAST, "title": "Later"} if _late == "later" else {})
+        for _name, _words in {**_S98_READS, **_S98_WRITES}.items():
+            if _late == "later" or _name in ("list", "title", "second", "other", "close", "create", "flush", "import"):
+                case(f"keptrow_passing_{_which}_{_late}_{_name}", stored("rich", _s98_file(**{_which: _line})), ["@bundle", "--json", *_words])
+_file = _s98_file(a_1={"ephemeral": True}, a_2={"ephemeral": True}, a_3={"ephemeral": True, "updated_at": PAST})
+for _name in ("list", "show", "ready", "status", "title", "other", "unlink", "create", "flush", "flush_force", "import", "import_force"):
+    case(f"keptrow_passing_three_{_name}", stored("rich", _file), ["@bundle", "--json", *{**_S98_READS, **_S98_WRITES}[_name]])
+for _name in ("list", "title", "other"):
+    _file = _s98_file(a_2={"ephemeral": True, "updated_at": PAST})
+    case(f"keptrow_passing_declined_{_name}", stored("rich", _file), ["@bundle", "--no-auto-import", "--json", *{**_S98_READS, **_S98_WRITES}[_name]])
+    case(f"keptrow_passing_no_db_{_name}", stored("rich", _file), ["@bundle", "--no-db", "--json", *{**_S98_READS, **_S98_WRITES}[_name]])
+# and an ephemeral issue that the command makes itself, which no file has, beside a line that isn't imported
+_file = _s98_file(a_2={"updated_at": PAST, "title": "Later"})
+for _name, _words in {
+        "create": ["create", "New", "--ephemeral"], "create_declined": ["create", "New", "--ephemeral", "--no-auto-import"],
+        "create_unflushed": ["create", "New", "--ephemeral", "--no-auto-import", "--no-auto-flush"], "create_as_flag": ["--no-auto-import", "create", "New", "--ephemeral", "--parent", "a-1"]}.items():
+    case(f"keptrow_passing_own_{_name}", stored("rich", _file), ["@bundle", "--json", *_words])
+
+# S118.3: a link or a label that the file has twice, one that it has no more, and one that only it has: which events a write tells
+_S98_AGAIN = _s98_links(1, _S98_LINES[1]["dependencies"][0])
+_S98_FRESH = _s98_links(1, dict(_S98_LINES[1]["dependencies"][1], depends_on_id="a-4"))
+_S98_STATES = {
+    "again": _s98_file(a_2={"dependencies": _S98_AGAIN}), "again_later": _s98_file(a_2={"dependencies": _S98_AGAIN, "updated_at": PAST}),
+    "lost": _s98_file(a_2={"dependencies": _s98_links(1)[:1], "updated_at": PAST}), "fresh": _s98_file(a_2={"dependencies": _S98_FRESH, "updated_at": PAST}),
+    "skipped": _s98_file(a_2={"updated_at": PAST}, a_3={"ephemeral": True}), "labels": _s98_file(a_1={"labels": ["m", "l", "m"], "updated_at": PAST})}
+for _state, _file in _S98_STATES.items():
+    for _name, _words in {
+            "link": ["dep", "add", "a-2", "a-8"], "unlink": ["dep", "remove", "a-2", "a-1"], "unlink_second": ["dep", "remove", "a-2", "a-3"], "log": ["audit", "log", "a-2"],
+            "deps": ["dep", "list", "a-2"], "parent": ["update", "a-2", "--parent", "a-3"], "second": ["update", "a-2", "--title", "New"], "import": ["sync", "--import-only"],
+            "set": ["update", "a-1", "--set-labels", "l,x"], "set_same": ["update", "a-1", "--set-labels", "l,m"], "add": ["update", "a-1", "--add-label", "x"],
+            "take": ["update", "a-1", "--remove-label", "m"], "label": ["label", "remove", "a-1", "m"]}.items():
+        if _state == "labels" or _name not in ("set", "set_same", "add", "take", "label"):
+            case(f"keptrow_twice_{_state}_{_name}", stored("rich", _file), ["@bundle", "--json", *_words])
+
+# S118.4: a last change before the creation: the database gets the creation, and the file's line stays as it is
+for _which in ("a_2", "a_4"):
+    _file = _s98_file(**{_which: {"updated_at": "2025-06-01T00:00:00Z", "title": "Early"}})
+    for _name, _words in {**_S98_READS, **_S98_WRITES}.items():
+        case(f"keptrow_early_{_which}_{_name}", stored("rich", _file), ["@bundle", "--json", *_words])
+    for _name in ("list", "second", "other", "link", "close"):
+        case(f"keptrow_early_{_which}_new_{_name}", bundle(**{"issues.jsonl": _file}), ["@bundle", "--json", *{**_S98_READS, **_S98_WRITES}[_name]])
+
+# S118.5: the path of another machine, and an empty one, in a line that the import takes
+for _state, _path in (("path", "/somewhere"), ("no_path", "")):
+    _file = _s98_file(a_2={"source_repo_path": _path, "updated_at": PAST}, a_1={"source_repo_path": _path, "updated_at": PAST})
+    for _name in ("show", "title", "second", "other", "unflushed", "link", "close", "create", "flush", "flush_force", "import", "import_force"):
+        case(f"keptrow_{_state}_{_name}", stored("rich", _file), ["@bundle", "--json", *{**_S98_READS, **_S98_WRITES}[_name]])
+
+# S118.6: `br` has read the whole file before a rule for a move of the status has a word
+_S98_BAD = _s98_file(a_3={"status": "in_progress"}, a_8={"dependencies": [dict(_S98_LINES[1]["dependencies"][1], issue_id="a-8", created_at="2026-02-29T03:04:05Z")]})
+for _name, _words in {
+        "same": ["update", "a-3", "--status", "in_progress", "--transition-comment", "why"], "two": ["update", "a-1", "a-3", "--status", "in_progress", "--transition-comment", "why"],
+        "gone": ["update", "a-9", "--status", "in_progress"], "plain": ["update", "a-1", "--title", "New"]}.items():
+    case(f"keptrow_day_{_name}", bundle(**{"issues.jsonl": _S98_BAD}), ["@bundle", "--json", *_words, "--no-db"])
+    case(f"keptrow_day_{_name}_db", stored("rich", _S98_BAD), ["@bundle", "--json", *_words])
+for _name, _policy in {
+        "statuses": "workflow:\n  statuses: [open, closed]\n", "moves": "workflow:\n  statuses: [open, in_progress, closed]\n  transitions:\n    open: [closed]\n"}.items():
+    case(f"keptrow_day_policy_{_name}", bundle(**{"issues.jsonl": _S98_BAD, "policy.yaml": _policy}),
+         ["@bundle", "--json", "update", "a-1", "--status", "in_progress", "--no-db"])
+
+# S118.7: rows without the hash of their content. The merge without `beads.base.jsonl` is the one command whose answer shows it: `br` compares whole issues there, and a line has none
+_S98_TWO = [json.loads(_line) for _line in BYTES[DATABASES["unhashed"]["issues.jsonl"]].decode().splitlines()]
+
+
+def _s98_two(**changed):
+    """The file of `unhashed`, with CHANGED put into the lines of these issues. A value None takes the field out."""
+    rows = [{key: value for key, value in (_row | changed.get(_row["id"].replace("-", "_"), {})).items() if value is not None} for _row in _S98_TWO]
+    return "".join(json.dumps(_row, separators=(",", ":"), ensure_ascii=False) + "\n" for _row in rows)
+
+
+_S98_SIDES = {
+    "same": None, "later": _s98_two(a_2={"title": "Later", "updated_at": PAST}), "blank": _s98_two(a_1={"description": ""}), "flag": _s98_two(a_1={"pinned": False}),
+    "labels": _s98_two(a_1={"labels": []}), "label": _s98_two(a_1={"labels": ["l"]}), "unknown": _s98_two(a_1={"more": 1}), "zone": _s98_two(a_1={"updated_at": "2026-01-02T05:04:05+02:00"}),
+    "path": _s98_two(a_1={"source_repo_path": "/somewhere"}), "repo": _s98_two(a_1={"source_repo": "other"}), "no_repo": _s98_two(a_1={"source_repo": None}),
+    "level": _s98_two(a_1={"compaction_level": 0}), "size": _s98_two(a_1={"original_size": 0}), "both": _s98_two(a_1={"compaction_level": 0, "original_size": 0}, a_2={"compaction_level": 0, "original_size": 0}),
+    "one": _s98_two().splitlines(True)[0], "more": _s98_two() + _s98_two().splitlines(True)[0].replace('"id":"a-1"', '"id":"a-3"'), "empty": "",
+    "turned": "".join(reversed(_s98_two().splitlines(True)))}
+for _kind in ("unhashed", "unhashed_one"):
+    for _side, _file in _S98_SIDES.items():
+        case(f"keptrow_{_kind}_{_side}_merge", stored(_kind, _file), ["@bundle", "sync", "--merge"])
+    for _name, _words in {
+            "merge_json": ["sync", "--merge", "--json"], "merge_dry": ["sync", "--merge", "--dry-run"], "merge_db": ["sync", "--merge", "--force-db"], "merge_jsonl": ["sync", "--merge", "--force-jsonl"],
+            "list": ["list", "--json"], "title": ["update", "a-1", "--title", "New", "--json"], "label": ["label", "add", "a-1", "x", "--json"], "flush": ["sync", "--flush-only"],
+            "flush_force": ["sync", "--flush-only", "--force"], "import": ["sync", "--import-only"], "import_force": ["sync", "--import-only", "--force"], "reconcile": ["sync", "--reconcile"],
+            "status": ["sync", "--status", "--json"]}.items():
+        case(f"keptrow_{_kind}_{_name}", stored(_kind, None), ["@bundle", *_words])
+
+# S118.8: a database made anew takes over the deleted issues and those that wait for their export, and one of these has a date that `br` can't read
+_S98_ANEW = {
+    "rebuild": ["sync", "--import-only", "--rebuild"], "rebuild_force": ["sync", "--import-only", "--rebuild", "--force"], "import_force": ["sync", "--import-only", "--force"],
+    "rebuild_rename": ["sync", "--import-only", "--rebuild", "--rename-prefix"], "force_rename": ["sync", "--import-only", "--force", "--rename-prefix"]}
+_S98_DATED = [json.loads(_line) for _line in BYTES[DATABASES["odd_gone_word"]["issues.jsonl"]].decode().splitlines()]
+_S98_LATER = "".join(json.dumps(_row | ({"title": "Later", "updated_at": PAST} if _row["id"] == "a-2" else {}), separators=(",", ":")) + "\n" for _row in _S98_DATED)
+_S98_UNREAD = ("gone_word", "gone_end", "gone_related", "waiting_word", "waiting_related", "waiting_all")
+for _kind in _S98_UNREAD:
+    for _name, _words in _S98_ANEW.items():
+        case(f"keptrow_odd_{_kind}_{_name}", stored(f"odd_{_kind}", None), ["@bundle", *_words])
+        case(f"keptrow_odd_{_kind}_{_name}_later", stored(f"odd_{_kind}", _S98_LATER), ["@bundle", "--json", *_words])
+
+# S118.9 and S117.5: which of the commands reads such a date of a deleted issue, and that none looks at a changed file while an issue waits
+_S98_LOOKS = {
+    "list": ["list"], "all": ["list", "--all"], "tombs": ["list", "--status", "tombstone"], "show": ["show", "a-1"], "show_gone": ["show", "a-3"], "search": ["search", "A", "--all"],
+    "search_tombs": ["search", "A", "--status", "tombstone"], "count": ["count", "--include-closed"], "count_by": ["count", "--by", "priority", "--include-closed"],
+    "count_label": ["count", "--by", "label", "--include-closed"], "lint": ["lint", "--status", "all"], "lint_one": ["lint", "a-1"], "lint_gone": ["lint", "a-3"], "changelog": ["changelog"],
+    "graph": ["graph"], "graph_all": ["graph", "--all"], "tree": ["dep", "tree", "a-1"], "tree_up": ["dep", "tree", "a-1", "--direction", "up"], "tree_both": ["dep", "tree", "a-2", "--direction", "both"],
+    "tree_gone": ["dep", "tree", "a-3", "--direction", "both"], "labels": ["label", "list"], "labels_all": ["label", "list-all"],
+    # Behind an option, as `legacy/oracle.py` asks `br` with `--no-db` where `ready` or `blocked` is the first word
+    "own_ready": ["--no-color", "ready"], "own_ready_deferred": ["--no-color", "ready", "--include-deferred"], "own_blocked": ["--no-color", "blocked"],
+    "stats": ["stats", "--no-activity"], "status": ["sync", "--status"], "plan": ["sync", "--reconcile", "--dry-run"], "import": ["sync", "--import-only"],
+    "import_rename": ["sync", "--import-only", "--rename-prefix"], "flush": ["sync", "--flush-only"], "update": ["update", "a-2", "--title", "New"], "update_gone": ["update", "a-3", "--title", "New"],
+    "create": ["create", "New"], "comment": ["comments", "add", "a-2", "more"], "delete": ["delete", "a-2", "--force"]}
+for _kind in _S98_UNREAD:
+    for _name, _words in _S98_LOOKS.items():
+        # An export of every line that fails leaves a file whose name changes from run to run (DISC-315)
+        if (_kind, _name) != ("waiting_related", "flush"):
+            case(f"keptrow_odd_{_kind}_{_name}", stored(f"odd_{_kind}", None), ["@bundle", *_words])
+    for _name in ("list", "all", "count", "count_by", "lint", "tree_both", "show", "import", "update"):
+        case(f"keptrow_odd_{_kind}_{_name}_later", stored(f"odd_{_kind}", _S98_LATER), ["@bundle", "--json", *_S98_LOOKS[_name]])
+    case(f"keptrow_odd_{_kind}_plan_later", stored(f"odd_{_kind}", _S98_LATER), ["@bundle", *_S98_LOOKS["plan"]])
+
+# S117.5: most queries leave out templates, and `ready` also what is pinned, passes or waits, so that their dates end nothing
+for _kind in ("template", "flagged", "passing", "waiting", "many"):
+    for _name in ("list", "all", "search", "count", "count_by", "count_label", "count_templates", "lint", "changelog", "graph_all", "own_ready", "own_ready_deferred", "own_blocked", "stats", "plan", "show"):
+        _words = ["count", "--by", "label", "--include-closed", "--include-templates"] if _name == "count_templates" else _S98_LOOKS[_name]
+        case(f"keptrow_odd_shown_{_kind}_{_name}", stored(f"odd_shown_{_kind}", None), ["@bundle", *_words])
+    for _name, _words in {"scheduler": ["scheduler"], "orphans": ["orphans"], "epics": ["epic", "status"], "claims": ["coordination", "status"], "count_open": ["count", "--status", "open"]}.items():
+        case(f"keptrow_odd_shown_{_kind}_{_name}", stored(f"odd_shown_{_kind}", None), ["@bundle", *_words])
+
+# S117.5: `sync --reconcile` reads the last change of every row, and else only the issues whose lines it leaves alone
+_S98_RECONCILES = {"reconcile": ["sync", "--reconcile"], "reconcile_json": ["sync", "--reconcile", "--json"]}
+_S98_ALL_LATER = "".join(json.dumps(_row | {"updated_at": PAST}, separators=(",", ":")) + "\n" for _row in _S98_DATED)
+for _kind in ("odd_dates_word", "odd_dates_blob", "odd_dates_no_day", "odd_dates_link_word", "odd_dates_comment_word", "odd_dates_defer_word", *(f"odd_{_name}" for _name in _S98_UNREAD),
+              "odd_alone_word", "odd_alone_related", "odd_passing_word", "odd_passing_related", "odd_passing_waiting", "odd_passing_due"):
+    for _name, _words in _S98_RECONCILES.items():
+        for _late, _file in (("", None), ("_later", _S98_LATER), ("_all_later", _S98_ALL_LATER)):
+            case(f"keptrow_{_kind}_{_name}{_late}", stored(_kind, _file), ["@bundle", *_words])
+# and no export of all issues reads one that passes, but for the row of one that waits
+for _kind in ("alone_word", "alone_related", "passing_word", "passing_related", "passing_waiting", "passing_due"):
+    for _name, _words in {
+            "flush": ["sync", "--flush-only"], "flush_force": ["sync", "--flush-only", "--force"], "purge": ["delete", "a-3", "--hard", "--force"], "update": ["update", "a-1", "--title", "New"],
+            "update_own": ["update", "a-9", "--title", "New"], "comment_own": ["comments", "add", "a-9", "more"], "show_own": ["show", "a-9"], "create": ["create", "New"], "status": ["sync", "--status"]}.items():
+        # An export of every line that fails leaves a file whose name changes from run to run (DISC-315)
+        if not (_kind.startswith("alone") and _name in ("flush_force", "purge")):
+            case(f"keptrow_odd_{_kind}_{_name}", stored(f"odd_{_kind}", None), ["@bundle", *_words])
+
+# S118.10: a column with nothing in which `br` always writes something
+for _kind in ("size", "texts"):
+    for _name, _words in {
+            **_S98_RECONCILES, "reconcile_plan": ["sync", "--reconcile", "--dry-run"], "merge": ["sync", "--merge"], "merge_db": ["sync", "--merge", "--force-db"], "flush": ["sync", "--flush-only"],
+            "flush_force": ["sync", "--flush-only", "--force"], "import": ["sync", "--import-only"], "import_force": ["sync", "--import-only", "--force"], "rebuild": ["sync", "--import-only", "--rebuild"],
+            "list": ["list", "--json"], "show": ["show", "a-1", "--json"], "update": ["update", "a-1", "--title", "New", "--json"], "other": ["update", "a-2", "--title", "New", "--json"],
+            "label": ["label", "add", "a-1", "x", "--json"], "close": ["close", "a-1", "--json"]}.items():
+        case(f"keptrow_blank_{_kind}_{_name}", stored(f"blank_{_kind}", None), ["@bundle", *_words])
+    for _name in ("reconcile", "import", "list"):
+        case(f"keptrow_blank_{_kind}_{_name}_later", stored(f"blank_{_kind}", _S98_LATER), ["@bundle", *{**_S98_RECONCILES, "import": ["sync", "--import-only"], "list": ["list", "--json"]}[_name]])
+
+# S118.11: `sync --reconcile` looks at the comments of a line only as it stores it, when they have the id that the line means
+_S98_SAID = _S98_LINES[2]["comments"][0]
+for _state, _line in {
+        "renamed": {"id": "a-30"}, "renamed_both": {"id": "a-30", "comments": [_S98_SAID | {"issue_id": "a-30"}]}, "elsewhere": {"comments": [_S98_SAID | {"issue_id": "a-7"}]},
+        "silent": {"comments": [_S98_SAID | {"text": " "}]}, "nobodys": {"comments": [_S98_SAID | {"author": ""}]}, "twice": {"comments": [_S98_SAID, _S98_SAID | {"text": "ho"}]}}.items():
+    for _late, _more in (("", {}), ("_newer", {"updated_at": PAST})):
+        for _name, _words in {**_S98_RECONCILES, "plan": ["sync", "--reconcile", "--dry-run"], "import": ["sync", "--import-only"]}.items():
+            case(f"keptrow_said_{_state}{_late}_{_name}", stored("rich", _s98_file(a_3={**_line, **_more})), ["@bundle", *_words])
+# and a plan says what is wrong with the file before it says what is wrong with a date
+for _kind in ("word", "blob", "comment_word"):
+    case(f"keptrow_odd_dates_{_kind}_plan_broken", stored(f"odd_dates_{_kind}", _S98_LATER.replace('"id":"a-3"', '"id":a-3')), ["@bundle", "sync", "--reconcile", "--dry-run"])
+
+# `doctor migrate-schema heal` where `br` can't read the schema, and a rebuild beside a date that stays behind
+for _kind in ("version_0_index_none", "version_0_index_open", "version_0_index_number", "version_0_schema_comment", "version_0_schema_table_gone"):
+    case(f"keptrow_heal_{_kind}", stored(_kind, None), ["@bundle", "doctor", "migrate-schema", "heal"])
+    case(f"keptrow_heal_{_kind}_json", stored(_kind, None), ["@bundle", "--json", "doctor", "migrate-schema", "heal"])
+for _kind in ("word", "blob", "no_day", "link_word", "comment_word", "event_word", "defer_word"):
+    case(f"keptrow_odd_dates_{_kind}_rebuild", stored(f"odd_dates_{_kind}", None), ["@bundle", *_S98_ANEW["rebuild"]])
+    case(f"keptrow_odd_dates_{_kind}_import_force", stored(f"odd_dates_{_kind}", None), ["@bundle", *_S98_ANEW["import_force"]])
