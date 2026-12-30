@@ -5,6 +5,18 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
+### Linux on arm64 and on x86-64 without AVX2: a program built by rustc (2026-12-29)
+
+No change of the port. Rattle's program needs x86-64-v3: on an older processor it ends with status 132 at its first allocation,
+even for `--version`, and Rattle has no target for arm64 (bdr-ps9.3.3).
+
+- `linux/build.sh [--target aarch64-unknown-linux-musl]` builds one static file from the same `.rt` files with a nightly `rustc`, as
+  `macos/build.sh` does: for any x86-64, or for arm64, the latter also on an x86-64 machine. It changes a copy of `shell/src/host.rt`
+  in five places, and two more on arm64 (`O_NOFOLLOW`, `O_TMPFILE`), and stops where one of them has changed.
+- Tested, not proved. On all 27,949 cases the x86-64 program fails where the proved one does, and in the 40 cases that print the
+  target, which it names as `br`'s own musl programs do; the arm64 program the same, under qemu-aarch64. On a Xeon without AVX2 it
+  runs, where Rattle's program doesn't.
+
 ### The check of the YAML reader on the reader in use (2026-12-29)
 
 No change of the port. `legacy/yamldiff` tested the readers of YAML in `setup.rt` and `write.rt`; since 12-27 `shell/src/yaml.rt`

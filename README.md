@@ -120,14 +120,14 @@ proved. They are short so that a person can read every line, and the goldens tes
 | Storage | SQLite, exported to JSONL | The JSONL file, and `br`'s database beside it. A read answers from both, as `br` does after its import. A write changes the file as `br` does, and the database where `br` writes there: the same rows, the history in `events` included, written by the port's own SQLite writer into a new file, which takes the old one's place under `br`'s own locks. Whenever it is stopped, the old database or the new one is there, whole |
 | Correctness | Tests | The core is proved equal to its spec; the spec is tested against `br` |
 | Ends without a panic | Tested | Proved for the core (`#![total]`) |
-| Platforms | Linux, macOS, Windows | x86-64-v3 Linux: proved, as Rattle has no other target. macOS on Apple silicon: the same sources, compiled by `rustc`, tested and not proved ([Building](#building)) |
+| Platforms | Linux, macOS, Windows | x86-64-v3 Linux: proved, as Rattle has no other target. macOS on Apple silicon, arm64 Linux and x86-64 Linux without AVX2: the same sources, compiled by `rustc`, tested and not proved ([Building](#building)) |
 | Speed | Its database answers fast once it is filled | Reads the file, and `br`'s database if there is one, anew each time: faster than `br --no-db`, slower than `br` with its database on large trackers ([docs/REPORT.md](docs/REPORT.md)) |
 
 ---
 
 ## Building
 
-There are no released binaries. The program is built on the system on which it runs.
+There are no released binaries. The program is built from the sources, in one of three ways.
 
 ### Linux: the proved program
 
@@ -165,6 +165,23 @@ what only Linux has. Nobody edits the copies: the `.rt` files are the only sourc
 **No proof covers this program.** The proofs are about the sources as Rattle reads them, and about the Linux program. This one trusts
 `rustc`, Rust's library and `as_rust.py` as well, so it is tested instead: `macos/cases.py` plays all the cases on the Mac, against what
 `br`'s own macOS program prints there ([How It Is Checked](#how-it-is-checked)).
+
+### Linux on arm64, or on x86-64 without AVX2: the tested program
+
+Rattle's program needs x86-64-v3, and nothing checks for it: on an older processor it ends with status 132 (an illegal instruction)
+at its first allocation, even for `--version`. And Rattle doesn't compile for arm64. There `rustc` compiles the same sources, as on
+a Mac, into one static file:
+
+```bash
+rustup toolchain install nightly
+rustup +nightly target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+bash linux/build.sh                                       # any x86-64; the program is build/linux-x86_64-unknown-linux-musl/beads
+bash linux/build.sh --target aarch64-unknown-linux-musl   # arm64, also from an x86-64 machine
+```
+
+`linux/build.sh` changes a copy of `shell/src/host.rt` in five places, for `rustc` and for the target, two more on arm64, and stops if
+one of them has changed. What was said of the macOS program holds here too: no proof covers it, and it is tested on the cases.
+`br version` names the target, as `br`'s own musl programs do, so the 40 cases that print it differ in that word.
 
 ---
 
@@ -440,7 +457,8 @@ then the proofs. Never weaken a contract to close a goal.
 ### It doesn't build at all
 
 `bazel build` works only on x86-64-v3 Linux, and needs Rattle's compiler built at `3237c149`. Check the path in `.bazelrc`. On a Mac
-use `bash macos/build.sh` ([Building](#building)).
+use `bash macos/build.sh`, and on arm64 Linux or an older x86-64 `bash linux/build.sh` ([Building](#building)). Where the program
+ends with status 132 at once, even for `--version`, the processor lacks AVX2 or BMI2: build it with `linux/build.sh`.
 
 ---
 
@@ -477,8 +495,8 @@ use `bash macos/build.sh` ([Building](#building)).
   `gates` or `required_fields` with words that the text alone doesn't decide, 2 write a gate as a flow map, `{require_if: x}`, and
   3 a key as a flow collection, `[a]: x`, where `br`'s serde says why and the port only that it doesn't follow the policy (DISC-025)
 - Only the core's meaning is proved. The shell's safety is proved and its meaning tested. Nothing about time or memory is proved
-- Proved on x86-64-v3 Linux alone. The program for macOS is tested. None for Windows, for ARM Linux or for a Mac with an Intel
-  processor. Rattle is a research preview, pinned at `3237c149`
+- Proved on x86-64-v3 Linux alone. The programs for macOS and the other Linux systems, which `rustc` builds, are tested. None for
+  Windows or for a Mac with an Intel processor. Rattle is a research preview, pinned at `3237c149`
 - On large trackers `br search` loses some issues, through a bug in its SQL engine (DISC-017). The port doesn't, so there they
   differ
 

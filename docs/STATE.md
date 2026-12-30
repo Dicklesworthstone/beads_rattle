@@ -1,5 +1,34 @@
 # State of the port of beads_rattle
 
+12-29 23:2x. **bdr-ps9.3.3: Linux on arm64 and on x86-64 without AVX2, built by `rustc` and tested.** Rattle's program needs
+x86-64-v3, and nothing checks for it. On a Xeon E3-1245 V2 (no AVX2, no BMI2) `beads` and `beads.o3` of join-154 end with status
+132 even for `--version`: an illegal instruction, `shrx` (BMI2), in `heap::local::fill_segment` under `allocate_generic`, the
+first allocation after `beads::main` begins. `linux/build.sh` builds a static program from the same `.rt` files with a nightly
+`rustc`, for `x86_64-unknown-linux-musl` (any x86-64) or `aarch64-unknown-linux-musl` (also from an x86-64 machine, linked by
+`rust-lld`), as `macos/build.sh` does. `host.rt` is changed in a copy, in 5 places and 2 more on arm64 (the numbers of
+`O_NOFOLLOW` and `O_TMPFILE`), each of which has to be there once, or it stops with exit 1. `br version` names the program's own
+target, as `br`'s musl programs do, so the 40 cases that print it differ in that word. Nothing proves these programs.
+
+```
+all 27,949 cases, conform as in the gates, in a copy of join-154's tree (e6d53eb and the line of vectors.py):
+  join-154's beads.o3, on the build host:        27,928 pass, 11 refused as agreed, 10 fail (6 cfg_path: a config of the host's;
+                                                 4 `ready --json` of main, as there)
+  rustc, x86_64-unknown-linux-musl, gnu's name:  the same 10 on the build host; 2 unclear, of the copy of the tree (beads.o3's too)
+    the same, on the Xeon (no AVX2):             27,932 pass, 11 agreed, 4 fail (main's 4; no such config there), 2 unclear
+  linux/build.sh, x86_64-unknown-linux-musl:     27,886 pass, 11 agreed, 50 fail: the 10, and the 40 cases that print the target,
+                                                 each first at that word; 2 unclear
+    the same, on the Xeon:                       27,892 pass, 11 agreed, 44 fail: main's 4, and the 40; 2 unclear
+  linux/build.sh, aarch64-unknown-linux-musl:    under qemu-aarch64 on the build host: the same 50, at aarch64-unknown-linux-musl
+    in an arm64 container (Docker on a Mac):     version, init, create, list, ready and an error, by hand
+  beads and beads.o3 of join-154, on the Xeon:   status 132 for each command, --version too
+  linux/build.sh with a changed line of host.rt: exit 1, "has 0 times, not once"; a wrong option, target or OUT: exit 2
+```
+
+A message on an old processor, before the first such instruction, is the third criterion of the bead and is not done: Rattle's
+program can't ask the processor. An `asm fn` computes on its arguments alone, beside a reference in Rattle with the one same
+answer, and an extern is outside the verdict; adding one is the owner's to decide. A launcher outside the proved program could
+choose between the two programs (bdr-ps9.4.5).
+
 12-29 21:0x. **bdr-ps9.4.6: the YAML reader in use, checked.** `legacy/yamlwords` compares `shell/src/yaml.rt` with `br`'s
 library: values, and the errors' words. It hadn't been run on this tree, and its `assemble.sh` no longer made one that compiles
 (`yaml/policy.rt`, `jtext`); it does now, and ends with an error where a function that it takes is gone (7d6aa2b). Its texts
