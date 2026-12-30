@@ -166,6 +166,22 @@ And two issues in a database without the three rows of rich_older, where the imp
     older_ephemeral  an ephemeral issue, which it leaves out: that alone doesn't matter
     older_passing  the same, and a third that links to it: the write exports nothing, and ends with 0
     older_tomb    a tombstone, which doesn't matter either
+And one with what only the database has of gates, as `br gate report` recorded it under GATES:
+    gated         issues in each standing before a move that a gate guards: a-1 passed; a-2 failed by two providers, whose names and
+                  gate stand in other letters; a-3 passed for a status that it has left and come back to; a-4 without a result; a-5
+                  reviewed by one person under two spellings; a-6 by two; a-7 passed and then failed by the same provider; a-8 failed
+                  by one and passed by another; a-9 closed and passed for the way back; a-10 closed without a result; a-11 passed for
+                  a deferral; the epic a-12 passed and a-13 failed, each with its child closed
+And one whose rows leave out their own number, as tables hold them that an older `br` wrote or changed. SQLite never writes them so:
+    unslotted     two comments and the events of a-1, each row without the column `id`, so that each value stands one place before its
+                  column. The number is the row's key alone
+And three for links to another project, x, all made by `br list`:
+    provider      the tracker of that project: closed issues that provide y and, by one of two labels, "a:b" and Big; an open one that
+                  would provide z; and a closed one with the label y alone
+    waiting       issues that wait for it: a-1 for y; a-2 for y and for a-3, which is in progress; a-4 for z, which nobody provides; a-5 and
+                  a-6 for y by the two other types that block; a-7 is only related to y; a-8 waits for y in the project X; a-9 is a child of
+                  the epic a-10, which waits for y itself
+    related       a-1 with nothing but a link of type `related` to y, and a-2
 """
 import base64
 import gzip
@@ -425,6 +441,47 @@ CHANGES_OF_OLD = {
     "id_blank": ("pragma foreign_keys = off", "update issues set id = ' ' where id = 'a-2'"),
     "said_nobody": ("update comments set issue_id = 'a-404'",), "said_date_blank": ("update comments set created_at = ' '",),
     "said_date_broken": ("update comments set created_at = 'x'",), "said_date_other": ("update comments set created_at = '2026-01-02 03:04:05'",)}
+GATES = ("workflow:\n  strict: true\n  statuses: [open, in_progress, deferred, closed]\n  gates:\n"
+         "    \"open -> closed\":\n      require_all: [ci]\n    \"in_progress -> closed\":\n      require_all: [{min_reviewers: 2}]\n"
+         "    \"closed -> open\":\n      require_all: [ci]\n    \"open -> deferred\":\n      require_all: [ci]\n")
+GATED = "".join((
+    line("A-1", T), line("A-2", T, id="a-2"), line("A-3", T, id="a-3"), line("A-4", T, id="a-4"),
+    line("A-5", T, id="a-5", status="in_progress"), line("A-6", T, id="a-6", status="in_progress"), line("A-7", T, id="a-7"),
+    line("A-8", T, id="a-8"), line("A-9", T, id="a-9", status="closed", closed_at=T), line("A-10", T, id="a-10", status="closed", closed_at=T),
+    line("A-11", T, id="a-11"), line("A-12", T, id="a-12", issue_type="epic"), line("A-13", T, id="a-13", issue_type="epic"),
+    line("Child", T, id="a-14", status="closed", closed_at=T, dependencies=[link("a-14", "a-12", "parent-child")]),
+    line("Child", T, id="a-15", status="closed", closed_at=T, dependencies=[link("a-15", "a-13", "parent-child")])))
+PROVIDER = "".join((
+    line("Y", T, id="b-1", status="closed", closed_at=T, labels=["provides:y"]), line("Z", T, id="b-2", labels=["provides:z"]),
+    line("Label", T, id="b-3", status="closed", closed_at=T, labels=["y"]),
+    line("Two", T, id="b-4", status="closed", closed_at=T, labels=["provides:Big", "provides:a:b"])))
+WAITING = "".join((
+    line("A-1", T, dependencies=[link("a-1", "external:x:y", "blocks")]),
+    line("A-2", T, id="a-2", priority=1, dependencies=[link("a-2", "external:x:y", "blocks"), link("a-2", "a-3", "blocks")]),
+    line("A-3", T, id="a-3", status="in_progress"), line("A-4", T, id="a-4", labels=["l"], dependencies=[link("a-4", "external:x:z", "blocks")]),
+    line("A-5", T, id="a-5", priority=0, labels=["l"], dependencies=[link("a-5", "external:x:y", "conditional-blocks")]),
+    line("A-6", T, id="a-6", priority=3, dependencies=[link("a-6", "external:x:y", "waits-for")]),
+    line("A-7", T, id="a-7", priority=4, dependencies=[link("a-7", "external:x:y", "related")]),
+    line("A-8", T, id="a-8", dependencies=[link("a-8", "external:X:y", "blocks")]),
+    line("A-9", T, id="a-9", dependencies=[link("a-9", "a-10", "parent-child")]),
+    line("A-10", T, id="a-10", issue_type="epic", dependencies=[link("a-10", "external:x:y", "blocks")])))
+
+
+def without_slot(table, columns):
+    """The orders that write the rows of TABLE again without their number: under the table's text without its first column."""
+    names = ", ".join(columns)
+    return (f"create temp table text_of_{table} as select sql from sqlite_master where type = 'table' and name = '{table}'",
+            f"create temp table rows_of_{table} as select id as number, {names} from {table}", f"delete from {table}",
+            "pragma writable_schema = on",
+            f"update sqlite_master set sql = 'CREATE TABLE {table} ({names})' where type = 'table' and name = '{table}'",
+            "pragma writable_schema = reset", f"insert into {table} (rowid, {names}) select number, {names} from rows_of_{table} order by number",
+            "pragma writable_schema = on",
+            f"update sqlite_master set sql = (select sql from text_of_{table}) where type = 'table' and name = '{table}'")
+
+
+UNSLOTTED = (*without_slot("comments", ("issue_id", "author", "text", "created_at")),
+             *without_slot("events", ("issue_id", "event_type", "actor", "old_value", "new_value", "comment", "created_at", "agent_name",
+                                      "harness", "model")), "pragma schema_version = COOKIE")
 HASHED = line("A-1", T, description="d", design="e", acceptance_criteria="c", notes="n", status="in_progress", priority=1, issue_type="bug",
               assignee="x", owner="o", created_by="y", source_system="s", pinned=True, is_template=True, prerequisites="p")
 
@@ -570,6 +627,38 @@ def main():
                 f.write("close_policy:\n  require_close_reason: {enabled: true, min_length: 5}\n")
             br_in(place, "close", "a-1", "--reason", *args)
         return steps
+
+    def gated(place):
+        clean(place)
+        with open(os.path.join(place, ".beads", "policy.yaml"), "w", encoding="utf-8") as f:
+            f.write(GATES)
+
+        def report(id_, to, provider, status, gate="ci"):
+            br_in(place, "gate", "report", id_, "--gate", gate, "--provider", provider, "--status", status, "--to", to)
+        report("a-1", "closed", "gh", "pass")
+        report("a-2", "closed", "b", "fail")
+        report("a-2", "closed", "A", "fail", gate="CI")
+        report("a-3", "closed", "gh", "pass")
+        br_in(place, "update", "a-3", "--status", "in_progress")
+        br_in(place, "update", "a-3", "--status", "open")
+        report("a-5", "closed", "reviewer:ann", "pass", gate="min_reviewers")
+        report("a-5", "closed", "Reviewer:Ann", "pass", gate="min_reviewers")
+        report("a-6", "closed", "reviewer:ann", "pass", gate="min_reviewers")
+        report("a-6", "closed", "reviewer-bob", "pass", gate="min_reviewers")
+        report("a-7", "closed", "gh", "pass")
+        report("a-7", "closed", "gh", "fail")
+        report("a-8", "closed", "x", "fail")
+        report("a-8", "closed", "y", "pass")
+        report("a-9", "open", "gh", "pass")
+        report("a-11", "deferred", "gh", "pass")
+        report("a-12", "closed", "gh", "pass")
+        report("a-13", "closed", "gh", "fail")
+
+    def talked(place):
+        clean(place)
+        br_in(place, "comments", "add", "a-1", "hi")
+        br_in(place, "comments", "add", "a-1", "ho")
+        br_in(place, "update", "a-1", "--priority", "1")
 
     def rich(place):
         clean(place)
@@ -724,6 +813,9 @@ def main():
                  "pragma writable_schema = on", *orders, "pragma user_version = 0")), "") for name, orders in FITTING.items()},
              **{f"version_{number}_in_wal": (line("A-1", T), in_wal(clean, f"pragma user_version = {number}"), "") for number in (12, 18, 20)},
              "freed_wal_big": (line("A-1", T), stored_then("freed", 600), ""),
+             "gated": (GATED, gated, ""), "unslotted": (line("A-1", T), changed(talked, UNSLOTTED), ""),
+             "provider": (PROVIDER, clean, ""), "waiting": (WAITING, clean, ""),
+             "related": (line("A-1", T, dependencies=[link("a-1", "external:x:y", "related")]) + line("A-2", T, id="a-2"), clean, ""),
              "wide_older": (WIDE, changed(clean, (OLDER,)), ""), "loose_older": (LOOSE, changed(clean, (OLDER,)), ""),
              **{f"nobody{name}": (line("A-1", T) + line("A-2", T, id="a-2", dependencies=[link("a-2", "a-404", "blocks")]), steps, "")
                 for name, steps in (("", clean), ("_unimported", changed(clean, CHANGES["unimported"])))},
