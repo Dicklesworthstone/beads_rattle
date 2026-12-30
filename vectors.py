@@ -29,6 +29,9 @@ OF_THE_FOLDER = ("setup_", "add_setup_", "add_format_", "add_tty", "db_", "add_d
                  "close_env_", "close_tty", "close_policy", "close_inherited", "close_below", "close_no_file", "close_db_",
                  "create_env_", "create_tty", "create_policy", "create_inherited", "create_below", "create_no_file", "create_db_",
                  "create_prefix_env", "create_prefix_home", "create_priority_env", "create_priority_home",
+                 # Slices 89 to 93: the policy's rules, a file outside, a database with other rows, and what ends a command first. The
+                 # closes with `--suggest-next` are the core's, but for the terminal's form
+                 "closerx_", "closerule_epic_", "closerule_gate_", "closerule_over_", "closerule_next_far_tty", "outfile_", "unslotted_", "early_",
                  *(f"{command}_{state}" for command in ("link", "unlink", "reopen") for state in (
                      "db_", "env_", "tty", "policy", "configured", "inherited", "below", "no_file", "before", "last_touched")))
 # What the settings for `create` may be: a prefix as plain text. The shell refuses the others that count.
