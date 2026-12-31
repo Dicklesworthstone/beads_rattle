@@ -521,6 +521,8 @@ def standing(files, no_db, at):
                 return None
             finally:
                 rows.close()
+        if text is not None and not ids and int.from_bytes(sides[""][60:64], "big") != 19:
+            return standing(files, True, at)  # S119.2: beside a database of another schema without any issue, br reads the file alone
         it |= {"owes": known.get(b"needs_flush") == b"true", "rows": len(ids), "exported": known.get(b"last_export_time"),
                "outgoing": sum(short == 0 and not WISP.search(id_) for id_, short in ids), "imported": known.get(b"last_import_time"),
                "hash": known.get(b"jsonl_content_hash")}
