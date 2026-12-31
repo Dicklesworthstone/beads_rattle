@@ -42,6 +42,7 @@ a rule of their own (S117.6).
   - `sync --import-only --force` reads none, and mends the dates of the issues that it takes. What `--rebuild` reads is in S118.8. `sync --reconcile` reads the last change of all issues, and then, whole, with its links
     and comments, each one whose line it leaves alone, because the row is as new or a tombstone. An issue that a newer line replaces isn't read, nor is one that the file doesn't have.
     With `--dry-run` it reads only the last changes. What is wrong with the file comes first.
+  - A command that begins with an import of a changed file, and `sync --import-only`, meet the dates of S118.15 first.
   Cases: olddate_word_*, olddate_blob_*, olddate_no_day_*, olddate_link_word_*, olddate_comment_word_*, olddate_defer_word_*, keptrow_odd_*
 
 - **S117.6** The date of an event has to be a text, one with an offset or SQLite's. Another text, an empty one too, ends `audit log` with 7 and `Configuration error: Invalid event timestamp: TEXT`,

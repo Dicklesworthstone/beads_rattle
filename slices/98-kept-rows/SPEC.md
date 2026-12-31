@@ -27,7 +27,8 @@ beside the goldens.
 
 - **S118.5** `source_repo_path` of a row stays where it has one, an empty text too. A row without one takes the line's, and a new row always does. This holds for each import,
   `sync --import-only --force` and `--rebuild` included. The line keeps its path until the issue changes or all is exported by force: the line that comes then has none.
-  Cases: keptrow_path_*, keptrow_no_path_*
+  A line that is left alone gives its path too, and so do all others beside it, also where `br` would refuse its links (S118.12).
+  Cases: keptrow_path_*, keptrow_no_path_*, keptrow_bond_elsewhere_path_*, keptrow_bond_metadata_path_*
 
 - **S118.6** The whole file is read before any rule on a status has a word: beside a line that can't be read, `update --status` ends with that line's error and 7, with `--no-db` and with
   the database, and not with the refusal of a policy, of a missing issue or of a missing comment.
@@ -75,3 +76,14 @@ beside the goldens.
   reason: "could not parse CREATE INDEX SQL for `NAME`", or for an index whose table is gone "index `NAME` refers to missing ordinary table `TABLE`". Then nothing is moved, no copy is kept, and the file's lock isn't taken.
   A comment in the text of a table is no hindrance: the database is made anew, and the old one kept (S119.6).
   Cases: keptrow_heal_*
+
+- **S118.15** A command that begins with an import of a changed file, and `sync --import-only`, end with 7 and the words of S117.5 at the first of these dates that `br` can't read, whatever the command itself would read:
+  - the last change of any issue. A creation that can't be read is taken for none here, and then no line of that id is taken for another issue ("ID collision");
+  - of the issues that a line replaces, the comments;
+  - of those that a line leaves alone, the comments, where the line has some; and then the whole issue with its links and comments, before the next line is stored, or at the end;
+  - the row of each issue to which a link of a stored line leads, if no line is stored for it, but not that issue's links and comments.
+  The other dates of an issue that a line replaces aren't read, and are right afterwards. An issue without a line is read only for such a link, or by the command itself. `--rename-prefix` gives the lines their
+  new ids first. So most of them replace nothing and leave nothing alone, and of an older issue only its last change is read, or its row for a link.
+  `sync --flush-only` takes nothing in: beside a changed file with nothing to export it ends with 7, "Refusing a no-op flush because the JSONL changed since its last certified sync", or, if the
+  file has an issue that the database lacks, "Refusing to export stale database that would lose issues". `sync --reconcile` doesn't read the row to which a link leads.
+  Cases: keptrow_taken_*

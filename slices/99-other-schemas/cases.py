@@ -52,6 +52,60 @@ for _kind in ("version_0", "version_12", "version_18", "version_12_dirty"):
     for _name in _S99_FEW:
         case(f"otherschema_{_kind}_{_name}", _s99_alone(_kind), ["@bundle", *{**_S99_READS, **_S99_WRITES}[_name]])
 
+# S119.7: a file of the database's name that is none, short or with room for a header, beside `issues.jsonl` and without it
+_S99_ALL = {**_S99_READS, **_S99_WRITES, "reconcile": ["sync", "--reconcile"], "import_rename": ["sync", "--import-only", "--rename-prefix"], "repair_indexes": ["doctor", "--repair-indexes"]}
+_S99_SOME = ("list", "show", "count", "as_is", "status", "status_text", "create", "update", "flush", "import", "import_force", "rebuild", "merge", "reconcile", "config_set", "query_save", "init", "init_json",
+             "init_force", "agents", "prune", "heal", "where", "repair_indexes")
+for _state, _data in {"text": "no database\n", "long": "no database\n" * 20}.items():
+    for _name in _S99_SOME:
+        case(f"otherschema_{_state}_{_name}", bundle(**{"issues.jsonl": ONE, "beads.db": _data}), ["@bundle", *_S99_ALL[_name]])
+        case(f"otherschema_{_state}_alone_{_name}", bundle(**{"beads.db": _data}), ["@bundle", *_S99_ALL[_name]])
+
+# S119.8: a log with rows that a write committed, beside a database that has lost its header, is a text, or is whole, where the log's index is gone
+_S99_LOG = DATABASES["clean"]["beads.db-wal"]
+for _state, _files in {
+        "empty": {"beads.db": "", "beads.db-wal": _S99_LOG}, "text": {"beads.db": "no database\n", "beads.db-wal": _S99_LOG},
+        "whole": {_path: _data for _path, _data in DATABASES["gated"].items() if _path != "beads.db-shm"}}.items():
+    for _name in _S99_SOME:
+        case(f"otherschema_log_{_state}_{_name}", bundle(**{"issues.jsonl": ONE} | _files), ["@bundle", *_S99_ALL[_name]])
+    for _name, _words in {"repair": ["doctor", "--repair"], "repair_json": ["doctor", "--repair", "--json"], "doctor": ["doctor"], "quick": ["doctor", "--quick", "--json"]}.items():
+        # A repair that begins leaves a folder with a name of its own in each run; only the one that is refused before that is the same each time
+        if _state == "whole" or not _name.startswith("repair"):
+            case(f"otherschema_log_{_state}_{_name}", bundle(**{"issues.jsonl": ONE} | _files), ["@bundle", *_words])
+
+# S119.9, S119.10: the forms of `sync` that go on where the database is lost, the one that no start recovers for, and those that only look: beside
+# a text, a log whose database is gone, and a log without its index, also without the engine's record of the file, which names no copy. The second
+# file has a link from an issue to itself, so that an import fails once the old database has been moved away
+_S99_ZERO = "0" * 64
+_S99_LOST = {
+    "rename": ["sync", "--import-only", "--rename-prefix"], "rename_json": ["sync", "--import-only", "--rename-prefix", "--json"],
+    "rename_force": ["sync", "--import-only", "--rename-prefix", "--force", "--json"], "rename_rebuild": ["sync", "--import-only", "--rename-prefix", "--rebuild", "--json"],
+    "salvage": ["sync", "--import-only", "--skip-invalid-records"], "salvage_json": ["sync", "--import-only", "--skip-invalid-records", "--json"],
+    "paths": ["sync", "--migrate-source-repo-path"], "paths_json": ["sync", "--migrate-source-repo-path", "--json"],
+    "paths_apply": ["sync", "--migrate-source-repo-path", "--apply", "--expect-plan-sha256", _S99_ZERO], "plan": ["sync", "--reconcile", "--dry-run"],
+    "additive": ["sync", "--reconcile-additive", "--json"], "additive_apply": ["sync", "--reconcile-additive", "--apply", "--expect-plan-sha256", _S99_ZERO]}
+_S99_WHOLE = {_path: _data for _path, _data in DATABASES["gated"].items() if _path != "beads.db-shm"}
+
+
+def _s99_varies(state, end, name):
+    """Whether `br` says something else in each run: a salvage that goes on leaves a file named after its process, a plan of the paths has a
+    checksum of the new database's inode, a line about a missing file names the oracle's folder, and an additive plan names inodes."""
+    if state == "plain":
+        return name == "additive"
+    if state not in ("text", "long", "gone") or (state == "text" and end == "_alone"):
+        return False
+    return name in ("salvage", "paths", "paths_json") or (name == "salvage_json" and end != "_alone") or (name == "rename" and end == "_alone")
+
+
+for _state, _files in {
+        "text": {"beads.db": "no database\n"}, "long": {"beads.db": "no database\n" * 20}, "gone": {"beads.db-wal": _S99_LOG},
+        "empty": {"beads.db": "", "beads.db-wal": _S99_LOG}, "both": {"beads.db": "no database\n", "beads.db-wal": _S99_LOG}, "whole": _S99_WHOLE,
+        "plain": {_path: _data for _path, _data in _S99_WHOLE.items() if "-fsqlite-ns-" not in _path}}.items():
+    for _name, _words in _S99_LOST.items():
+        for _end, _file in {"": {"issues.jsonl": ONE}, "_bad": {"issues.jsonl": jsonl(issue("a-1", dependencies=[dep("a-1", "a-1")]))}, "_alone": {}}.items():
+            if (_end == "" or _state in ("text", "gone", "plain")) and not _s99_varies(_state, _end, _name):
+                case(f"otherschema_lost_{_state}{_end}_{_name}", bundle(**_file | _files), ["@bundle", *_words])
+
 # S119.5: a schema that this `br` doesn't know yet, with and without issues
 for _name, _words in {**_S99_READS, **_S99_WRITES}.items():
     case(f"otherschema_version_20_{_name}", stored("version_20", ONE), ["@bundle", *_words])

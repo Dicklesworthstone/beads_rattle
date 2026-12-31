@@ -33,3 +33,19 @@ what each command does where it can't, and beside a database of a schema that it
   moment, to the nanosecond. If there is a file of that name, the command ends with 6, "Refusing to replace recovery namespace target '…' while moving '…'", and the database is as before. The cases
   show that where the heal at the start of the same command has just made such a copy, as their clock stands still.
   Cases: otherschema_emptied_12_blank_import_force, otherschema_emptied_12_blank_rebuild, otherschema_emptied_12_file_import_force, otherschema_emptied_12_file_rebuild, otherschema_emptied_18_file_import_force, otherschema_emptied_18_file_rebuild
+
+- **S119.7** A file of the database's name that isn't one. FAULT is "database file too small for header: N bytes (< 100)", or for a longer one "invalid database header: invalid database header magic".
+  Beside `issues.jsonl` each command that opens the database, to read or to write, `sync --import-only --force` and `--rebuild` too, ends with 6, "Automatic database recovery refused because unflushed-state preservation
+  could not be established: - the original database could not be opened (Database error: database disk image is malformed: FAULT) …". Without `issues.jsonl` there is nothing to recover from, and they end with 2,
+  "Database error: database disk image is malformed: FAULT". A read warns first that a pending merge can't be ruled out. `where`, `config set`, `agents --add`, `history prune` and `doctor migrate-schema heal`
+  answer. `init` ends with 2, "Already initialized", with `--force` with FAULT and 2, and so does `doctor --repair-indexes`. The file stays as it is.
+  Cases: otherschema_text_*, otherschema_long_*
+
+- **S119.8** A log (`beads.db-wal`) that is longer than its own header, without its index (`beads.db-shm`). `br` can't tell whether it holds rows that the database lacks, and so each command that takes the writers' locks or
+  may import, `where`, `init` and `agents --add` too, ends with 6, "engine recovery refused before opening: WAL contains frames that may hold committed, uncheckpointed changes; …", whether the database is whole, empty or a text.
+  The locks of the writers stay behind. `doctor migrate-schema heal` says that no heal is needed. A read with `--no-auto-import --no-auto-flush`, and `sync --status`, warn that a pending merge can't be ruled out and go on to open the database:
+  - it is whole: "Database error: unable to open database file: 'PATH'", with 2. `doctor --repair` and `--repair-indexes` end with 4, "could not prove that no sync merge is pending (…)";
+  - it is empty or a text: "Refusing writable database open because committed WAL frames exist without a stable readable main-database header", with 6. `doctor --repair-indexes` does nothing for an empty one, with 0, and ends
+    with S119.7's FAULT and 2 for a text. `doctor --repair` makes the database anew from the file, says what it couldn't keep, and ends with 2; its answer names a folder of its own in each run, and so it has no case.
+  `doctor` names all of this and ends with 1. For a text SQLite's own shell says "Error: in prepare, file is not a database (26)".
+  Cases: otherschema_log_*

@@ -252,6 +252,34 @@ for _state, _line in {
 for _kind in ("word", "blob", "comment_word"):
     case(f"keptrow_odd_dates_{_kind}_plan_broken", stored(f"odd_dates_{_kind}", _S98_LATER.replace('"id":"a-3"', '"id":a-3')), ["@bundle", "sync", "--reconcile", "--dry-run"])
 
+# S118.15: a command that begins with an import of a changed file reads only some of the dates, and those that a newer line replaces are gone.
+# The issue with the date has a newer line, only the others have one, a line was added, or it has none any more
+_S98_WHOSE = {"word": "a-1", "blob": "a-1", "no_day": "a-3", "link_word": "a-2", "comment_word": "a-1", "defer_word": "a-1"}
+for _kind, _own in _S98_WHOSE.items():
+    for _side, _rows in {
+            "own": [_row | ({"updated_at": PAST} if _row["id"] == _own else {}) for _row in _S98_DATED],
+            "other": [_row | ({} if _row["id"] == _own else {"updated_at": PAST}) for _row in _S98_DATED],
+            "more": [*_S98_DATED, issue("a-9")], "less": [_row for _row in _S98_DATED if _row["id"] != _own]}.items():
+        _file = "".join(json.dumps(_row, separators=(",", ":")) + "\n" for _row in _rows)
+        for _name, _words in {
+                "list": ["list"], "show": ["show", _own], "count": ["count"], "create": ["create", "New"], "update": ["update", "a-2", "--title", "New"], "comment": ["comments", "add", "a-1", "more"],
+                "import": ["sync", "--import-only"], "import_rename": ["sync", "--import-only", "--rename-prefix"], "flush": ["sync", "--flush-only"]}.items():
+            case(f"keptrow_taken_{_kind}_{_side}_{_name}", stored(f"odd_dates_{_kind}", _file), ["@bundle", "--json", *_words])
+# and in the end the row to which a stored line's link leads, where no line replaces it: a-1 has none, and a-2, which it blocks, a newer one
+for _kind in (_kind for _kind, _own in _S98_WHOSE.items() if _own == "a-1"):
+    _file = "".join(json.dumps(_row | {"updated_at": PAST}, separators=(",", ":")) + "\n" for _row in _S98_DATED if _row["id"] != "a-1")
+    for _name, _words in {
+            "list": ["list"], "show": ["show", "a-2"], "create": ["create", "New"], "import": ["sync", "--import-only"], "import_rename": ["sync", "--import-only", "--rename-prefix"],
+            "flush": ["sync", "--flush-only"]}.items():
+        case(f"keptrow_taken_{_kind}_linked_{_name}", stored(f"odd_dates_{_kind}", _file), ["@bundle", "--json", *_words])
+    # A reconcile looks for links that lead nowhere without reading an issue. With `--json` it names a folder of its own in each run
+    case(f"keptrow_taken_{_kind}_linked_reconcile", stored(f"odd_dates_{_kind}", _file), ["@bundle", "sync", "--reconcile"])
+# S118.5: the paths of the file are taken over, also beside a line whose links `br` would refuse and which it leaves alone
+for _state, _link in {"elsewhere": {"issue_id": "a-7"}, "metadata": {"metadata": "{"}}.items():
+    for _name, _words in {"update": ["update", "a-1", "--title", "New"], "create": ["create", "New"], "import": ["sync", "--import-only"], "label": ["label", "add", "a-3", "x"]}.items():
+        _file = _s98_file(a_1={"source_repo_path": "/one"}, a_2={"dependencies": [_S98_BOND | _link], "source_repo_path": "/two"}, a_3={"source_repo_path": "/three"})
+        case(f"keptrow_bond_{_state}_path_{_name}", stored("rich", _file), ["@bundle", *_words])
+
 # `doctor migrate-schema heal` where `br` can't read the schema, and a rebuild beside a date that stays behind
 for _kind in ("version_0_index_none", "version_0_index_open", "version_0_index_number", "version_0_schema_comment", "version_0_schema_table_gone"):
     case(f"keptrow_heal_{_kind}", stored(_kind, None), ["@bundle", "doctor", "migrate-schema", "heal"])
