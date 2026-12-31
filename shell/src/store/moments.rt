@@ -367,6 +367,8 @@ enum Import {
     IfSettled,
     /// `sync --import-only`, whatever waits.
     Always,
+    /// The same with `--rename-prefix`, which gives each line of another prefix a new id first.
+    Renaming,
 }
 
 /// What a command of `br` reads of the dates in its database.
@@ -521,7 +523,8 @@ fn reading_of(line: &Line, now: u64) -> Option<Reading> {
         Level::Sync if has_only(&["--status"]) && has("--status") => Reading { import: Import::Never, ..read(Whose::Nobodys, None) },
         // A file that is as it was isn't imported again
         Level::Sync if has_only(&["--import-only", "--rename-prefix"]) && has("--import-only") => {
-            Reading { import: Import::Always, ..read(Whose::Nobodys, None) }
+            let import = if has("--rename-prefix") { Import::Renaming } else { Import::Always };
+            Reading { import, ..read(Whose::Nobodys, None) }
         }
         Level::Sync if has_only(&["--reconcile", "--dry-run"]) && has("--reconcile") && has("--dry-run") => {
             Reading { import: Import::Never, ..read(Whose::Everybodys, Some(CHANGED)) }
@@ -540,7 +543,8 @@ fn reading_of(line: &Line, now: u64) -> Option<Reading> {
         {
             Reading { import: Import::Never, ..read(Whose::Nobodys, None) }
         }
-        Level::Sync if has_only(&["--flush-only", "--force"]) && has("--flush-only") => written(Vec::new()),
+        // It takes nothing in, and refuses beside a changed file where nothing waits
+        Level::Sync if has_only(&["--flush-only", "--force"]) && has("--flush-only") => Reading { import: Import::Never, ..written(Vec::new()) },
         Level::Add if is_named => written(words(1)),
         Level::Update if is_named => written([words(all), valued("--parent")].concat()),
         Level::Close if is_named && has("--suggest-next") => Reading { whose: Whose::Around(words(all)), ..written(Vec::new()) },
@@ -733,16 +737,44 @@ fn is_claimed(id: &[u8], state: &State) -> bool {
     }
 }
 
-/// The ids of the issues in STATE that the lines of the file leave as they are: the row isn't older than its line, or is a tombstone
-/// (`determine_action`, `sync/mod.rs`). A line means the issue with its reference, or else that with its id, or else one that says the same.
-/// None for a file that can't be read, of which `br` says so before it reads an issue.
+/// The ids of the issues that were made on a day which `br` can't read, by what is ODD in a database.
+pub(crate) fn unmade(odd: &[Odd]) -> HashSet<Vec<u8>> {
+    let mut out: HashSet<Vec<u8>> = HashSet::new();
+    for one in odd.iter() {
+        if one.is_unread && one.table == "issues" && one.column == ISSUE_CREATED {
+            out.insert(one.issue.clone());
+        }
+    }
+    out
+}
+
+/// What an import does with a line of the file.
+#[derive(Drop)]
+struct Planned {
+    /// The issue of the database that the line means, by its id there, if there is one.
+    own: Option<Vec<u8>>,
+    /// The line leaves it as it is.
+    is_left: bool,
+    has_comments: bool,
+    /// The line would be stored, and `br` refuses its links or comments.
+    is_wrong: bool,
+    /// The id that the issue has afterwards.
+    id: Vec<u8>,
+    /// Where the line's links lead afterwards.
+    targets: Vec<Vec<u8>>,
+}
+
+/// What an import into STATE does with the lines of TEXT, but the ephemeral ones. An issue stays as it is where its row isn't older than its
+/// line, or is a tombstone (`determine_action`, `sync/mod.rs`). A line means the issue with its reference, or else that with its id, or else
+/// one that says the same; IS_RENAMING gives those of another prefix their new ids before. `None` for a file that can't be read, of which `br`
+/// says so before it reads an issue.
 #[unconfined]
 #[partial]
-fn skipped(state: &State) -> Vec<Vec<u8>> {
-    let text = std::fs::read(setup::issues_file()).unwrap_or_default();
-    let Some((lines, _)) = crate::syncrest::parse_rich_jsonl_list(&text, true, true, true) else {
-        return Vec::new();
-    };
+fn planned(state: &State, text: &[u8], is_renaming: bool) -> Option<Vec<Planned>> {
+    let (mut lines, _) = crate::syncrest::parse_rich_jsonl_list(text, true, true, true, true)?;
+    if is_renaming {
+        crate::dbwrite::renamed_by_prefix(state, text, &mut lines)?;
+    }
     let is_deleted = |row: &Row| text_of(&row.values, ISSUE_STATUS) == Some(b"tombstone".as_slice());
     let mut by_id: HashMap<&[u8], &Row> = HashMap::new();
     let mut by_reference: HashMap<&[u8], &Row> = HashMap::new();
@@ -758,17 +790,124 @@ fn skipped(state: &State) -> Vec<Vec<u8>> {
             by_hash.entry(hash).or_insert(row);
         }
     }
-    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut renames: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    let mut out: Vec<Planned> = Vec::new();
     for line in lines.iter().filter(|line| !line.ephemeral) {
+        let has_comments = !line.comments.is_empty();
         let hash = crate::syncrest::rich_content_hash(line);
         let referred = line.external_ref.as_ref().and_then(|own| by_reference.get(own.as_slice()));
         let Some(row) = referred.or(by_id.get(line.id.as_slice())).or(by_hash.get(hash.as_slice())) else {
+            out.push(Planned { own: None, is_left: false, has_comments, is_wrong: false, id: line.id.clone(), targets: Vec::new() });
             continue;
         };
+        let id = text_of(&row.values, ISSUE_ID).unwrap_or(b"");
+        if id != line.id.as_slice() {
+            renames.insert(line.id.clone(), id.to_vec());
+        }
         let last = text_of(&row.values, ISSUE_UPDATED).and_then(date_shown).and_then(|shown| beads_rattle::dates::date(&shown));
         let is_older = last.is_some_and(|last| (last.at, last.nanos) < (line.updated_at.at, line.updated_at.nanos));
-        if let (Some(id), true) = (text_of(&row.values, ISSUE_ID), is_deleted(row) || !is_older) {
-            out.push(id.to_vec());
+        let is_left = is_deleted(row) || !is_older;
+        out.push(Planned { own: Some(id.to_vec()), is_left, has_comments, is_wrong: false, id: id.to_vec(), targets: Vec::new() });
+    }
+    // Whether a link is right, and where it leads, depends on all that is renamed
+    for (one, line) in out.iter_mut().zip(lines.iter().filter(|line| !line.ephemeral)) {
+        let line = crate::syncrest::renamed(line, &renames);
+        one.is_wrong = !one.is_left && crate::syncrest::unrelated_err(&line, true).is_some();
+        one.targets = line.dependencies.iter().map(|link| link.depends_on_id.clone()).collect();
+    }
+    Some(out)
+}
+
+/// The ids of the issues in STATE that the lines of the file leave as they are. `sync --reconcile` reads them as it goes from line to line, and
+/// so none behind a line whose links or comments it refuses.
+#[unconfined]
+#[partial]
+fn skipped(state: &State) -> Vec<Vec<u8>> {
+    let text = std::fs::read(setup::issues_file()).unwrap_or_default();
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for one in planned(state, &text, false).unwrap_or_default().into_iter() {
+        if one.is_wrong {
+            break;
+        }
+        if let (true, Some(id)) = (one.is_left, one.own) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// The ids of the issues that PLAN replaces by their lines, whose old dates are gone after the import.
+fn replaced(plan: &[Planned]) -> HashSet<Vec<u8>> {
+    let mut out: HashSet<Vec<u8>> = HashSet::new();
+    for one in plan.iter() {
+        if let (false, Some(id)) = (one.is_left, &one.own) {
+            out.insert(id.clone());
+        }
+    }
+    out
+}
+
+/// The first date in STATE that `br` can't read among those of the issues IDS that stand in TABLE, in the order in which it reads them.
+fn first_in<'a>(table: &str, ids: &HashSet<Vec<u8>>, state: &'a State) -> Option<&'a Odd> {
+    let mut mine: Vec<&'a Odd> = state.odd.iter().filter(|one| one.is_unread && one.table == table && ids.contains(&one.issue)).collect();
+    mine.sort_by_key(|one| (one.issue.clone(), order_read(one, state)));
+    mine.first().copied()
+}
+
+/// The same for whole issues, which `br` reads one table after the other (`get_issues_for_import_comparison`).
+fn first_whole<'a>(ids: &HashSet<Vec<u8>>, state: &'a State) -> Option<&'a Odd> {
+    first_in("issues", ids, state).or(first_in("dependencies", ids, state)).or(first_in("comments", ids, state))
+}
+
+/// The first date in STATE that `br` can't read and comes to while it imports what PLAN says (`import_from_jsonl_tx`): the last change of any
+/// issue; the comments of those that a line replaces, all before the first line; then line by line the comments of an issue that a line
+/// with comments leaves as it is, and whole issues so left, as soon as a line changes something, or at the end; and then the rows to which the
+/// stored lines' links lead. A line that `br` refuses ends it.
+fn met_by_import<'a>(plan: &[Planned], state: &'a State) -> Option<&'a Odd> {
+    for one in state.odd.iter() {
+        if one.is_unread && one.table == "issues" && one.column == ISSUE_UPDATED {
+            return Some(one);
+        }
+    }
+    let changed = replaced(plan);
+    if let Some(met) = first_in("comments", &changed, state) {
+        return Some(met);
+    }
+    let mut left: HashSet<Vec<u8>> = HashSet::new();
+    for one in plan.iter() {
+        if !one.is_left {
+            if let Some(met) = first_whole(&left, state) {
+                return Some(met);
+            }
+            if one.is_wrong {
+                return None;
+            }
+            left = HashSet::new();
+            continue;
+        }
+        let Some(id) = &one.own else {
+            continue;
+        };
+        if one.has_comments && !changed.contains(id) {
+            let mut alone: HashSet<Vec<u8>> = HashSet::new();
+            alone.insert(id.clone());
+            if let Some(met) = first_in("comments", &alone, state) {
+                return Some(met);
+            }
+        }
+        left.insert(id.clone());
+    }
+    first_whole(&left, state).or_else(|| first_in("issues", &led_to(plan), state))
+}
+
+/// The issues outside of what PLAN stores to which its lines' links lead. `br` reads the row of each in the end, to find links that lead nowhere
+/// (`dangling_dependency_targets`).
+fn led_to(plan: &[Planned]) -> HashSet<Vec<u8>> {
+    let stored: HashSet<&[u8]> = plan.iter().filter(|one| !one.is_left).map(|one| one.id.as_slice()).collect();
+    let mut out: HashSet<Vec<u8>> = HashSet::new();
+    for one in plan.iter().filter(|one| !one.is_left) {
+        for target in one.targets.iter().filter(|target| !stored.contains(target.as_slice())) {
+            out.insert(target.clone());
         }
     }
     out
@@ -796,11 +935,27 @@ pub(crate) fn is_hindered(state: &State) -> bool {
         *crate::host::taken(&FAULT) = Some(lost);
         return true;
     }
-    let is_importing = |known: &Reading| known.import == Import::Always || known.import == Import::IfSettled && !state.is_newer;
+    let is_renaming = reading.as_ref().is_some_and(|known| known.import == Import::Renaming);
+    let is_importing = |known: &Reading| match known.import {
+        Import::Never => false,
+        Import::IfSettled => !state.is_newer,
+        Import::Always | Import::Renaming => true,
+    };
+    // Whose dates the file's lines replace before the command reads them
+    let mut gone: HashSet<Vec<u8>> = HashSet::new();
     if reading.as_ref().is_some_and(is_importing) {
-        let is_same = std::fs::read(setup::issues_file()).is_ok_and(|text| state.hash == Some(super::file_hash(&text)));
-        if !is_same {
-            reading = None;
+        let text = std::fs::read(setup::issues_file()).ok();
+        let is_same = text.as_ref().is_some_and(|text| state.hash == Some(super::file_hash(text)));
+        match text.filter(|_| !is_same).and_then(|text| planned(state, &text, is_renaming)) {
+            Some(plan) => {
+                if let Some(one) = met_by_import(&plan, state) {
+                    *crate::host::taken(&FAULT) = fault_of(one);
+                    return true;
+                }
+                gone = replaced(&plan);
+            }
+            None if is_same => {}
+            None => reading = None,
         }
     }
     if let Some(known) = reading.as_mut() {
@@ -816,7 +971,7 @@ pub(crate) fn is_hindered(state: &State) -> bool {
             known.whose = Whose::These(skipped(state));
         }
     }
-    for one in state.odd.iter().filter(|one| one.is_unread) {
+    for one in state.odd.iter().filter(|one| one.is_unread && !gone.contains(&one.issue)) {
         if reading.as_ref().map_or(true, |known| known.is_reading(one, state)) {
             *crate::host::taken(&FAULT) = fault_of(one);
             return true;
@@ -824,7 +979,7 @@ pub(crate) fn is_hindered(state: &State) -> bool {
     }
     if reading.is_some_and(|known| known.is_export) {
         let links = rows_of(b"dependencies", &state.tables).unwrap_or(&[]);
-        for one in state.odd.iter().filter(|one| one.is_unread) {
+        for one in state.odd.iter().filter(|one| one.is_unread && !gone.contains(&one.issue)) {
             let link = if one.table == "dependencies" { links.iter().find(|row| row.number == one.number) } else { None };
             let target = link.and_then(|row| text_of(&row.values, 1)).map(|target| target.to_vec());
             let change = match &one.read {
@@ -958,6 +1113,13 @@ pub(crate) fn fault() -> Option<Vec<u8>> {
 #[partial]
 pub(crate) fn is_rebuild() -> bool {
     crate::host::taken(&READING).as_ref().is_some_and(|known| matches!(known.whose, Whose::Kept))
+}
+
+/// Whether the command is a `sync --reconcile`, which plans all lines before it stores one.
+#[unconfined]
+#[partial]
+pub(crate) fn is_reconcile() -> bool {
+    crate::host::taken(&READING).as_ref().is_some_and(|known| matches!(known.whose, Whose::Skipped))
 }
 
 /// Takes the deleted issues out of TABLES, a database's by their names, that a date among FOUND keeps `br` from reading, and the links or

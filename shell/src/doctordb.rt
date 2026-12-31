@@ -2470,6 +2470,11 @@ fn check_by_sqlite3(db_path: &Path, own: &[String], checks: &mut Vec<CheckItem>)
     const NAME: &str = "sqlite3.integrity_check";
     let absent = "sqlite3 not available; skipping orthogonal integrity validation".to_string();
     if !host::CAN_START && has_sqlite3() {
+        // It takes an empty file for a database without tables, and any other without SQLite's first bytes for none (SQLITE_NOTADB)
+        if !begins_as_database(db_path) && fs::metadata(db_path).is_ok_and(|info| info.len() > 0) {
+            push_check_fid(checks, NAME, 2, Some("Configuration error: Error: in prepare, file is not a database (26)".to_string()), None);
+            return;
+        }
         push_integrity(checks, NAME, own);
         return;
     }
@@ -3333,6 +3338,7 @@ use crate::brerror::{self, BrError};
 use crate::setup;
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
+use std::sync::Mutex;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 
@@ -4168,7 +4174,7 @@ pub(crate) fn diagnose_base_leaf_err(for_witness: bool) -> Option<BrError> {
 /// where IS_ASKED says `--allow-external-jsonl`. With LOCKS its start has taken the writers' locks before.
 #[unconfined]
 #[partial]
-pub(crate) fn diagnose_sync_path_err(no_db: bool, is_asked: bool, locks: bool) -> Option<BrError> {
+pub(crate) fn diagnose_sync_path_err(no_db: bool, is_asked: bool, locks: bool, recovers: bool) -> Option<BrError> {
     if let Some(err) = setup_err(&canonical_beads_dir()) {
         return Some(err);
     }
@@ -4178,8 +4184,10 @@ pub(crate) fn diagnose_sync_path_err(no_db: bool, is_asked: bool, locks: bool) -
         }
         let err = if no_db {
             diagnose_db_leaf_err(setup::database_name()?.as_str(), true)
-        } else {
+        } else if recovers {
             crate::setting::recovery_refusal_here()
+        } else {
+            None
         };
         if err.is_some() {
             return err;
@@ -4816,6 +4824,16 @@ pub(crate) fn classify_read_failure(
         }
         return (Some(ns_err.clone()), None, Some(ns_err));
     }
+    // An empty file or a text beside a log that holds the rows: of no schema for the look at a pending merge, and then not opened
+    // (db_list_nothing_read, db_list_text_read: before that it has to be one that can be written)
+    if !begins_as_database(&db) && store::has_lone_frames(name) {
+        let refused = check_workspace_lock_err()
+            .or_else(|| check_db_family_lock_err(name))
+            .or_else(|| check_db_write_authority_err(name))
+            .or_else(|| check_opener_lease_err(name, false))
+            .unwrap_or_else(|| brerror::sync_conflict(crate::conflict::WRITABLE_WAL_NO_HEADER_MSG.as_bytes()));
+        return (Some(schema_unknown(&db)), None, Some(refused));
+    }
     if let Ok(meta) = fs::symlink_metadata(&db) {
         if meta.nlink() != 1 {
             let e = brerror::database(format!("unable to open database file: '{}'", db.display()).as_bytes());
@@ -5190,6 +5208,14 @@ fn move_family(name: &str, jsonl: &str, now: write::Moment) -> Option<PathBuf> {
     if !db.is_file() || !Path::new(jsonl).is_file() {
         return None;
     }
+    moved_family(&db, now)?;
+    Some(db.parent()?.join(".br_recovery"))
+}
+
+/// Moves the files that belong to the database DB there, which itself may be missing. Each with its new place.
+#[unconfined]
+#[partial]
+fn moved_family(db: &Path, now: write::Moment) -> Option<Vec<(PathBuf, PathBuf)>> {
     let stamp = crate::syncrest::format_backup_stamp(now)?;
     let base = db.file_name()?.to_string_lossy().into_owned();
     let rec = db.parent()?.join(".br_recovery");
@@ -5201,7 +5227,7 @@ fn move_family(name: &str, jsonl: &str, now: write::Moment) -> Option<PathBuf> {
     }
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
     for &suffix in FAMILY.iter() {
-        let from = sidecar_path(&db, suffix);
+        let from = sidecar_path(db, suffix);
         if fs::symlink_metadata(&from).is_err() {
             continue;
         }
@@ -5214,7 +5240,7 @@ fn move_family(name: &str, jsonl: &str, now: write::Moment) -> Option<PathBuf> {
         }
         moved.push((from, to));
     }
-    Some(rec)
+    Some(moved)
 }
 
 /// What a database's files have behind its name (`database_family_paths`).
@@ -5293,6 +5319,121 @@ pub(crate) fn keep_family(name: &str, now: write::Moment) -> Result<(), BrError>
         let _ = fs::remove_file(path);
     }
     Err(err)
+}
+
+/// A database whose files `opened_past_loss` moved away.
+#[derive(Drop)]
+struct Lost {
+    db: PathBuf,
+    /// Each of the files with its new place.
+    moved: Vec<(PathBuf, PathBuf)>,
+    /// What the engine says of the database, unless it's missing.
+    fault: Option<String>,
+}
+
+static AWAY: Mutex<Option<Lost>> = Mutex::new(None);
+
+/// Opens the database for `sync --import-only --rename-prefix` or `--skip-invalid-records`, or with IS_PLAN for
+/// `--migrate-source-repo-path`. Where `br` refuses to recover a lost database by itself, these go on: what is left of it moves to
+/// `.br_recovery`, and the file goes into a new one (`should_defer_jsonl_recovery`, `prepare_fresh_storage_for_deferred_import`;
+/// S119.9). `None` as for the locks.
+#[unconfined]
+#[partial]
+pub(crate) fn opened_past_loss(workspace: File, wait: u64, is_plan: bool, asked_now: Option<write::Moment>) -> Option<write::Locks> {
+    let found = locked_as(workspace, wait, is_plan);
+    if found.is_some() {
+        return found;
+    }
+    let (name, jsonl) = (setup::db_here(), setup::issues_file());
+    let refused = write_failure_err(name.as_str(), jsonl.as_str(), false, false, asked_now, None)?;
+    if !refused.message.starts_with(b"Sync conflict: Automatic database recovery refused") {
+        return None;
+    }
+    let at = write::now(asked_now);
+    let now_db = write::stamp_of(at)?;
+    {
+        let (_workspace, _family) = (write::workspace_locked(wait)?, write::database_locked(wait)?);
+        let db = canonical_db_path(name.as_str());
+        if store::is_there(name.as_str()) && !crate::lease::alone(&db, wait) {
+            return None;
+        }
+        let said = String::from_utf8_lossy(&refused.message).into_owned();
+        let fault = said.split_once("the original database could not be opened (").and_then(|(_, rest)| rest.split_once("); unflushed"));
+        let fault = fault.map(|(fault, _)| fault.to_string());
+        let moved = moved_family(&db, at)?;
+        *host::taken(&AWAY) = Some(Lost { db, moved, fault });
+        let mut fresh = crate::dbmade::new_here(None, &now_db)?;
+        if !crate::sqlwrite::db_save(&mut fresh, "beads.db") {
+            settled_loss(7);
+            return None;
+        }
+    }
+    locked_as(write::workspace_locked(wait)?, wait, is_plan)
+}
+
+#[unconfined]
+#[partial]
+fn locked_as(workspace: File, wait: u64, is_plan: bool) -> Option<write::Locks> {
+    if is_plan { write::locked_for(workspace, wait, false, true, false, false, store::Use::Migrate) } else { write::locked_import(workspace, wait) }
+}
+
+/// STATUS, with which the command ends. Where it failed, what `opened_past_loss` moved away comes back, as in `br`
+/// (`restore_pending_recovery_backup`). The locks are held until then, as each is until the process ends.
+#[unconfined]
+#[partial]
+pub(crate) fn settled_loss(status: u8) -> u8 {
+    if status == 0 {
+        *host::taken(&AWAY) = None;
+    } else {
+        let _ = brought_back();
+    }
+    status
+}
+
+/// The database whose files are back in their places, in place of the new one's.
+#[unconfined]
+#[partial]
+fn brought_back() -> Option<Lost> {
+    let lost = host::taken(&AWAY).take()?;
+    for &suffix in FAMILY.iter() {
+        let _ = fs::remove_file(sidecar_path(&lost.db, suffix));
+    }
+    for (from, to) in lost.moved.iter().rev() {
+        let _ = fs::rename(to, from);
+    }
+    Some(lost)
+}
+
+/// What `br` says where the command failed with ERR after `opened_past_loss`: it brings the old files back, opens the database again,
+/// which fails as before, and tells of both (`finalize_sync_result`). `None` where there was no database to open, or nothing moved.
+#[unconfined]
+#[partial]
+pub(crate) fn lost_err(err: &BrError) -> Option<BrError> {
+    let lost = brought_back()?;
+    let fault = lost.fault.as_ref()?;
+    let kept = lost.db.parent()?.join(".br_recovery");
+    let failed = String::from_utf8_lossy(&err.message).into_owned();
+    let context = format!(
+        "sync command failed after deferred database recovery ({failed}); original database restore from '{}' also failed",
+        kept.display()
+    );
+    let said = format!("Restored the original database family at '{}' but failed to reopen it: {fault}", lost.db.display());
+    Some(brerror::with_context_of("DATABASE_ERROR", context.as_bytes(), said.as_bytes()))
+}
+
+/// `br` keeps the new database too before a `--force` or `--rebuild` fills it, under a name with the moment in it. Where the clock stands
+/// still since `opened_past_loss`, the old one has that name.
+#[unconfined]
+#[partial]
+pub(crate) fn kept_twice_err(asked_now: Option<write::Moment>) -> Option<BrError> {
+    let stamp = crate::syncrest::format_backup_stamp(write::now(asked_now))?;
+    let away = host::taken(&AWAY);
+    let (from, to) = away.as_ref()?.moved.first()?;
+    if !to.to_string_lossy().ends_with(format!(".{stamp}.bak").as_str()) {
+        return None;
+    }
+    let said = format!("Refusing to replace recovery namespace target '{}' while moving '{}'", to.display(), from.display());
+    Some(brerror::sync_conflict(said.as_bytes()))
 }
 
 /// `br`'s quarantine of a torn WAL at its start (`main.rs` 123–160, `quarantine_torn_wal_for_startup`), before each command that
