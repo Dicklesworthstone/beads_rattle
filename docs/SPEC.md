@@ -431,12 +431,26 @@ read the file writes. The answer is standard output, the status, and the files a
   `events` what happened, in `br`'s words and order (`shell/src/events.rt`). Rows keep their numbers, and new ones come last. What
   only the database has stays: old events, `close_metadata`, `capacity_occupancy`, ephemeral issues, an index that somebody else
   made (DISC-308), and in a row that the command doesn't change a REAL or a BLOB, which `br` never writes. No case shows this; `legacy/db_after_check.py` and `legacy/db_index_check.py` compare it with `br`.
-- **S12.14** The port writes the whole database into a new file and puts that in the old one's place (`put_in_place` in
-  `shell/src/sqlwrite.rt`). Before that it is alone: it has `br`'s lease of the database's openers (`shell/src/lease.rt`) and the two
-  locks of `br`'s engine, so that nobody has the old file open (DISC-306). What the WAL holds goes into the old file first, then the
-  WAL and what belongs to it go, then the new file comes. So at each moment either the old database or the new one is there, whole.
-  At last the engine's record of the database's identity gets the new file's inode, without which `br doctor` calls it foreign.
-  Tested by `legacy/db_crash_check.py`, which kills the port before each step, and by the wrong orders of `crash-bugs.toml`.
+- **S12.14** The port writes into the database's own file, as `br` and SQLite do, since others may have it open (`shell/src/inplace.rt`):
+  - **S12.14.1** Before the command changes anything it takes SQLite's lock of the one that writes. If somebody has written since the
+    command read the database, it begins anew. Where somebody else has the lock for too long, it ends with 2, "database is busy".
+    `sync --flush-only` asks for the lock only once it has something to export, and says without it that there is nothing.
+  - **S12.14.2** The pages that change go behind the last frame of the WAL, and are on the disk before the WAL's index says so. A page
+    that stays as it was keeps its number, a tree its first page, and the database never gets shorter.
+  - **S12.14.3** Who is the first to have the WAL's index open counts the frames in the WAL itself: after the machine stopped, the
+    index may be from before the last commits.
+  - **S12.14.4** If nobody reads just then, and no `br` has the database open, the WAL's pages go into the file, then the index says that
+    no frame counts, and then the frames go, in this order: beside frames and an index of other salts `br` refuses the database, and who
+    has it open looks for the frames that the index names. A WAL of its header alone stays, and the index.
+  - **S12.14.5** Where the database is made anew (`--force`, `--rebuild`, none there, an older schema) a new file takes the old one's
+    place (`put_in_place` in `shell/src/sqlwrite.rt`), as with `br`. Before that the port is alone: it has `br`'s lease of the database's
+    openers (`shell/src/lease.rt`) and the two locks of `br`'s engine (DISC-306). What the WAL holds goes into the old file first, then
+    the WAL and what belongs to it go, then the new file comes, and then its WAL and index. The engine's record of the database's
+    identity gets the new file's inode, without which `br doctor` calls it foreign.
+
+  So at each moment either the old database or the new one is there, whole. No case shows this, since a case runs one program at a time:
+  `legacy/db_beside_check.py` has plain SQLite beside the port, and `legacy/db_crash_check.py` kills the port before each step, also in
+  the wrong orders of `crash-bugs.toml`.
 
 ## S13. The folder around the file
 
