@@ -56,11 +56,15 @@ import sys
 source, made, target = sys.argv[1:4]
 text = pathlib.Path(source).read_text(encoding="utf-8")
 changes = [
-    ("use std::os::linux;\n", 'unsafe extern "C" { fn ioctl(fd: i32, request: u64, ...) -> i32; }\n'),
+    ("use std::os::linux;\n",
+     'unsafe extern "C" { fn ioctl(fd: i32, request: u64, ...) -> i32; fn fcntl(fd: i32, command: i32, ...) -> i32; }\n'),
     ("use std::sync::{Mutex, MutexGuard};\n", "use std::sync::{Mutex, MutexGuard, PoisonError};\n"),
     ("    it.lock()\n", "    it.lock().unwrap_or_else(PoisonError::into_inner)\n"),
     ("linux::ioctl_tiocgwinsz(descriptor, ASK_SIZE, &mut size) == 0",
      "unsafe { ioctl(descriptor as i32, u64::from(ASK_SIZE), size.as_mut_ptr()) } == 0"),
+    ("match linux::fcntl_ofd_setlk(descriptor, SET_RANGE, Some(&ask)) {",
+     "match if unsafe { fcntl(descriptor as i32, SET_RANGE as i32, ask.as_ptr()) } == 0 { 0 } "
+     "else { -io::Error::last_os_error().raw_os_error().unwrap_or(1) } {"),
     ('pub const TARGET: &[u8] = b"x86_64-unknown-linux-gnu";', f'pub const TARGET: &[u8] = b"{target}";'),
 ]
 if target.startswith("aarch64-"):
