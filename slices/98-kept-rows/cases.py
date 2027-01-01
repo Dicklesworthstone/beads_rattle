@@ -362,3 +362,30 @@ for _form, _more in (("", []), ("_json", ["--json"]), ("_unimported", ["--no-aut
     case(f"keptrow_unmade_query_delete{_form}", bundle(**{"issues.jsonl": ONE}), ["@bundle", "query", "delete", "nope", *_more])
 for _form, _more in (("", []), ("_json", ["--json"]), ("_unflushed", ["--no-auto-flush"])):
     case(f"keptrow_same_title{_form}", bundle(**{"issues.jsonl": jsonl(issue("a-1", updated_at="2026-09-21T14:13:20Z"))}), ["@bundle", "update", "a-1", "--title", "A-1", *_more])
+# S118.22: `br`'s own table of who waits says something else than the links. `--no-color` is first, or the oracle asks `br` without its database
+for _kind in ("none", "done", "more", "other", "odd"):
+    for _name, _words in {
+            "ready": ["ready"], "ready_one": ["ready", "--limit", "1"], "ready_json": ["ready", "--json"], "ready_priority": ["ready", "--priority", "2", "--json"],
+            "blocked": ["blocked"], "blocked_detailed": ["blocked", "--detailed"], "blocked_json": ["blocked", "--json"], "blocked_priority": ["blocked", "--priority", "1", "--json"],
+            "stats": ["stats", "--no-activity"], "stats_json": ["stats", "--no-activity", "--json"], "scheduler": ["scheduler"], "scheduler_json": ["scheduler", "--json"],
+            "claims": ["coordination", "status"], "claims_json": ["coordination", "status", "--json"],
+            "close": ["close", "a-2"], "start": ["update", "a-2", "--status", "in_progress"], "claim": ["update", "a-5", "--claim"], "other": ["update", "a-1", "--priority", "1", "--json"]}.items():
+        case(f"keptrow_waits_{_kind}_{_name}", stored(f"waits_{_kind}", None), ["@bundle", "--no-color", *_words])
+# S118.23: b-1 says the same as the database's a-1, and c-1 and c-2 the same as its a-2, so the import takes each pair for one issue. A line
+# that names both of a pair has the same link twice by then
+_S98_SAME = [issue("a-1", title="A-1"), issue("a-2", title="A-2"), issue("b-1", title="A-1")]
+_S98_BOTH = [dep("a-3", "a-1", created_at="2026-01-05T00:00:00Z"), dep("a-3", "b-1", created_at="2026-01-04T00:00:00Z")]
+_S98_ONE_OF = {"id": "c-1", "title": "A-2", "updated_at": PAST, "dependencies": [dep("c-1", "a-1"), dep("c-1", "b-1")]}
+_S98_JOINED = {
+    "new": [issue("a-3", dependencies=_S98_BOTH)], "parents": [issue("a-3", dependencies=[dep("a-3", "a-1", "parent-child"), dep("a-3", "b-1", "parent-child")])],
+    "kinds": [issue("a-3", dependencies=[dep("a-3", "a-1", "related"), dep("a-3", "b-1")])], "doubled": [issue("a-3", dependencies=[dep("a-3", "b-1"), dep("a-3", "b-1", created_at=PAST)])],
+    "old": [issue("c-1", title="A-2", dependencies=[dep("c-1", "a-1"), dep("c-1", "b-1")])], "newer": [issue("c-1", **{k: v for k, v in _S98_ONE_OF.items() if k != "id"})],
+    "last": [issue("c-2", title="A-2", updated_at=PAST), issue("c-1", **{k: v for k, v in _S98_ONE_OF.items() if k != "id"})],
+    "first": [issue("c-1", **{k: v for k, v in _S98_ONE_OF.items() if k != "id"}), issue("c-2", title="A-2", updated_at=PAST)],
+    "itself": [issue("c-1", title="A-2", updated_at=PAST, dependencies=[dep("c-1", "a-2")])], "two": [issue("a-4", dependencies=[dep("a-4", "a-1")]), issue("a-3", dependencies=_S98_BOTH)]}
+for _state, _lines in _S98_JOINED.items():
+    for _name, _words in {
+            "list": ["list", "--json"], "deps": ["dep", "list", "a-3" if _state in ("new", "parents", "kinds", "doubled", "two") else "a-2", "--json"], "other": ["update", "a-1", "--title", "New", "--json"],
+            "create": ["create", "New"], "import": ["sync", "--import-only", "--json"], "import_force": ["sync", "--import-only", "--force"], "reconcile": ["sync", "--reconcile"], "merge": ["sync", "--merge"],
+            "status": ["sync", "--status", "--json"]}.items():
+        case(f"keptrow_joined_{_state}_{_name}", stored("passers", jsonl(*_S98_SAME, *_lines)), ["@bundle", *_words])

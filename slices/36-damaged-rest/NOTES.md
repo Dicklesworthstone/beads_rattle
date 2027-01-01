@@ -74,8 +74,21 @@ All 40 remaining `DISC-026` cases (39 in `differences-base.tsv` + `damaged_page_
   - `shell/src/sifting.rt`: wire `labels_table_broken_nonempty` and `patch_json_labels`.
   - `shell/src/labels.rt`: wire `issues_seek` (`Corrupt` -> fail, `NotFound` -> `preserve_updated_at`).
 
+## Damaged indexes that a command doesn't need (2027-01-01, `S56.8` and `S56.9`, bdr-ps9.1.7)
+
+Each of 55 indexes of a small tracker was damaged, with its first page unreadable (`root`), without its last entry (`gone`) or without its first (`lost`), and `br` and the port ran the same command on a copy
+of each. What `br` does follows from how its engine looks things up: it finds the first matching entry by the index's first column, takes only the row number from it, and reads the rest from the table. So an
+index counts for a command only if the command searches by it, and for a write only if one of its entries changes.
+
+- **Writes** (23 forms, build `n187`): of 1,265 pairs with an unreadable page 1,124 end as `br`'s, but for times and sizes, and 16 are refused where `br` answers. Of 690 with a missing last entry 624 and 45, with a
+  missing first entry 610 and 48. Nearly all of those refused are beside `sqlite_autoindex_issues_1` and `idx_metadata_key`.
+- **Reads** (97 forms, build `n181`): of 5,335 pairs with an unreadable page 5,271 answer as `br`, and 53 are refused. Of 3,007 with a missing first entry 2,868 and 128. No answer of these was another than `br`'s.
+- **What `br` loses without a word**: where the page of the index that it searches by is unreadable with a type other than 0, it finds nothing and goes on, and `label remove`, `dep remove` and 14 reads say
+  that something isn't there which is. The port says that the database is damaged. 16 cases fail for it.
+- **A fault of the port itself, until build `n176`**: a write took the rows that an index of `labels` shows for all rows of the table, and deleted the others.
+
 ## OPEN
-None.
+The 16 cases, and the writes beside an index of ids or of `metadata` that lacks an entry: bdr-ps9.1.25.
 
 ## Gate Results (join-23 rebase)
 - `cases`: `92 cases of the slice; 77 are answered by br` (`92 captured, each 3 times with equal results; 20447 in all`)

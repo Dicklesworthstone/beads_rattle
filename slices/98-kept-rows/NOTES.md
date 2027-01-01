@@ -25,19 +25,32 @@
 - `delete --hard` of an ephemeral child made the table of blocked issues while the child was still there, so that its epic stayed held up, and `br` refused to close it. With `--no-auto-flush` it also marked each
   issue with the word `done`: the line that the core writes again has no mark that it was a row, and the word was read as an import reads it (S118.1). Both from `legacy/db_steps_check.py`, seed 12311.
 - An import left some values of a row that it stored again in their older form: nothing in `original_size` and in empty texts, and the offset in a comment's date. `br` writes the whole row anew.
+- `sync --merge` stored a deleted issue again where only its comments had been put together (seed 12314), and a claim named the issues it waits for in another order than `br` (S118.20; `store_check.py`, one real tracker).
+- A write, and a reconcile, dropped a link to an ephemeral issue (S118.19; seed 12319), and `blocked --json` cut the reference of another project short (S118.20).
+- `label add` with several issues lost what it had stored before the one that was refused, and a refused `query delete` didn't make the missing database (S118.21).
+- A title that was the same again had no event (S118.21), an import at the start of a write left the issue without a hash (S118.7; seed 12324), and `delete --hard` without ids marked an issue that only lost a link.
+- `coordination status` gave a wrong number of blocked issues where the table lacked the row of a closed issue, or had one more: the comparison that should have refused left closed issues out (S118.22). A grid of 48 states
+  of that table and 23 forms of the commands found it. Of its 1,104 pairs 963 are the same now (521 before), 141 are refused (579), and none has another answer (4).
+- Saves of the database whose failure nobody looked at. An import that the database couldn't take ended with 0, and so did a write on a full disk (`legacy/db_full_check.py`).
 
 ## What is tested, and what isn't proved
 
 - The first 351 cases against `br` 0.7.6, with their error texts and warnings, and with `legacy/db_after_check.py` the next reads and the rows of `events` after each write.
-- 601 more for S118.7 to S118.9 and S117.5: 596 pass. The other five are `keptrow_odd_shown_template_own_ready`, `_own_ready_deferred`, `_own_blocked`, `_scheduler` and `_claims`, where `br`'s own table of who waits
-  says something else than the links (bdr-ps9.1.18). They fail until that is ported.
+- 601 more for S118.7 to S118.9 and S117.5: all pass, the last five since S118.22.
+- 90 more for S118.22, and the six that every stored database gets: all pass. The build before it fails 50 of the 120. That the links which the shell gives the core say what the table does is measured by the core's own
+  `local_blockers` in each run, and the shell refuses where they don't. That they change nothing else is tested only.
 - 360 more for S118.10 to S118.14, for `sync --reconcile`, and for issues that pass or that only the database has: all pass.
 - 244 more for S118.16 to S118.18: all pass. Four of them, `keptrow_lost_*_later_gates`, ask for `gate status`, which `br` doesn't have, and so show only its usage error.
-- `sync --import-only --skip-invalid-records`, and an export that ends at the date of a link, are no cases: `br` leaves a file there that has the number of its process in its name (DISC-315).
+- 224 more for S118.19 to S118.21: 217 pass. The other seven are `keptrow_toward_wisp_{add,add_json,remove}` and `keptrow_toward_capital_{blocks,related,parent_child,new}_reconcile` (bdr-ps9.1.24). The port can't lend its
+  core an issue with `-wisp-` in its id. The reconcile of `External:` worked for a while. But then the port's next commands refused the file that it left, so it was taken back: a refusal changes nothing, and that did.
+- An export that ends at the date of a link is no case: `br` leaves a file there that has the number of its process in its name (DISC-315). `sync --import-only --skip-invalid-records` leaves it where no line goes or none stays,
+  and its answer names a random folder, so its cases are in slice 39 and ask with `-q`.
 - `sync --reconcile --json` that ends with 0 is no case. Its answer names a folder with a random name (`jsonl_path`), so that no two runs are the same. It is a case where it ends with an error.
 - What the goldens can't show was compared on lists of single states: 308 with links and comments that `br` refuses, 175 with a parent in another project, 163 and 111 for `sync --reconcile`. What is left there are
   row numbers (below) and an empty `issues.jsonl.PID.tmp` that `br` leaves (DISC-315).
-- `merge_check.py` with 500 random pairs for each of four seeds (9709, 31337, 4242, 60606), and `legacy/db_steps_check.py` with 300 random runs for each of several (7101, 8202, 9303, 12311).
+- `merge_check.py` with 500 random pairs for each of four seeds (9709, 31337, 4242, 60606), and `legacy/db_steps_check.py` with 300 random runs for each of several (7101, 8202, 9303, 12311 to 12326). Since
+  12-31 it also runs with every command that `random_cases.py` knows (`WIDE=1`, seeds 1 to 16). These found what no case had shown, because a case is one command: `query run` was refused in every tracker once an issue had
+  been deleted. Around each find a small grid of states and commands found more: 864 questions about links, 444 about salvage. The differences left in the seeds are the fixed clock's, which stands still within one `br`.
 - Nothing of this is proved. It lies in the shell.
 
 `legacy/db_after_check.py` had a hole: where its helper `oracle_db.py` couldn't start, both programs gave no state, and two missing states counted as the same. In a tree without

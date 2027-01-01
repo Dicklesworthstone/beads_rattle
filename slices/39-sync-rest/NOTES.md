@@ -2,7 +2,8 @@
 
 Prefix: `syncr_`
 Modules: `SyncRest` (`beads_rattle/specs/`, `beads_rattle/proofs/`), `syncrest` (`beads_rattle/src/`, `shell/src/`)
-Clauses: `S59.1`..`S59.6`
+Clauses: `S59.1`..`S59.6`. Since 2027-01-01 the shell decides which lines a salvage keeps (`syncrest::salvaged_from`, S59.1), as the
+core's `salvage_walk` below threw away lines that `br` keeps. That decision is tested, and no longer proved.
 Discrepancy numbers: answers `DISC-059` / `DISC-060` (reuses `DISC-021` for `@tty` rich box on `--merge` success; no new discrepancy number needed unless a genuinely new cause appears, which would be `DISC-139`).
 
 ## Step 1 & 2: Source reading & live `br` 0.7.6 probes (4 batches via `ask`)

@@ -154,3 +154,71 @@ case("dmgr_alias_show_later_json", _dr_bundle(_DR_SETTLED, newer(_DR_SETTLED_OWN
 case("dmgr_alias_add_same_json", _dr_bundle(_DR_SETTLED, _DR_SETTLED_OWN, **{MAIN: patched(_DR_SMAIN, _P_SCHEMA_ALIAS)}), ["@bundle", "comments", "add", "a-1", "hi", "--json"])
 case("dmgr_alias_nodb_add_json", _dr_bundle(_DR_SETTLED, _DR_SETTLED_OWN, **{MAIN: patched(_DR_SMAIN, _P_SCHEMA_ALIAS)}), ["@bundle", "comments", "add", "a-1", "hi", "--no-db", "--json"])
 case("dmgr_alias_status_later_json", _dr_bundle(_DR_SETTLED, newer(_DR_SETTLED_OWN), **{MAIN: patched(_DR_SMAIN, _P_SCHEMA_ALIAS)}), ["@bundle", "sync", "--status", "--json"])
+
+# The first pages of indexes of `rich`, by `select name, rootpage from sqlite_master`
+_DR_PAGES = {"issues_index": 3, "issues_status": 4, "issues_assignee": 7, "issues_updated": 9, "dependencies_index": 21, "dependencies_issue": 22,
+             "dependencies_on": 23, "dependencies_type": 24, "labels_index": 29, "labels_label": 30, "labels_issue": 31, "comments_issue": 33,
+             "comments_created": 34, "events_type": 38, "hashes_index": 49, "blocked_index": 51}
+
+
+def _dr_shut(page):
+    """`rich` with an index whose first page says that it is none."""
+    return _dr_bundle(_DR_RICH, _DR_RICH_OWN, **{MAIN: patched(_DR_RMAIN, ((_DR_PAGES[page] - 1) * 4096, b"\xff"))})
+
+
+# ---- S56.8: a write beside an index that can't be read, which it has something to change in or hasn't (bdr-ps9.1.7)
+_DR_WRITES = {"create": ["create", "t"], "title": ["update", "a-1", "--title", "y"], "assignee": ["update", "a-1", "--assignee", "z"],
+              "close": ["close", "a-4"], "reopen": ["reopen", "a-5"], "reopen_open": ["reopen", "a-1"], "label_add": ["label", "add", "a-1", "k"],
+              "label_remove": ["label", "remove", "a-1", "l"], "dep_add": ["dep", "add", "a-1", "a-3"], "dep_remove": ["dep", "remove", "a-2", "a-1"],
+              "comment": ["comments", "add", "a-3", "ho"]}
+for _verb, _words in _DR_WRITES.items():
+    for _page in ("issues_assignee", "dependencies_issue", "dependencies_on", "labels_index", "labels_issue", "comments_issue", "hashes_index",
+                  "blocked_index"):
+        case(f"dmgr_past_{_verb}_{_page}", _dr_shut(_page), ["@bundle", *_words, "--json"])
+# By this index `br` finds the issue whose date a comment changes, and the date stays
+case("dmgr_past_comment_issues_index", _dr_shut("issues_index"), ["@bundle", *_DR_WRITES["comment"], "--json"])
+# A WAL certificate that stops each write, and a command that has nothing to store. `undefer a-1` has: that issue has a date
+_DR_IDLE = {"reopen": ["reopen", "a-1"], "undefer": ["undefer", "a-1"], "undefer_open": ["undefer", "a-3"], "label_add": ["label", "add", "a-1", "l"],
+            "label_remove": ["label", "remove", "a-1", "nope"], "dep_add": ["dep", "add", "a-1", "a-9"], "dep_remove": ["dep", "remove", "a-1", "a-5"]}
+for _verb, _words in _DR_IDLE.items():
+    for _name, _over in (("cert_x", {CERT: "x" * 400}), ("head_x", {HEAD: "x"})):
+        case(f"dmgr_idle_{_verb}_{_name}", _dr_bundle(_DR_RICH, _DR_RICH_OWN, **_over), ["@bundle", *_words, "--json"])
+# A label that the index lacks: the write doesn't see it, and leaves it where it is
+for _verb in ("create", "title", "close", "label_add", "label_remove", "dep_add", "comment"):
+    case(f"dmgr_past_{_verb}_labels_fewer", _dr_bundle(_DR_RICH, _DR_RICH_OWN, **{MAIN: patched(_DR_RMAIN, _P_ODD_FEWER)}),
+         ["@bundle", *_DR_WRITES[_verb], "--json"])
+
+# ---- S56.9: a read beside an index that can't be read: each with the indexes that it asks, and one that it doesn't
+_DR_READS = (
+    ("count_label", ["count", "--by", "label", "--json"], "labels_index labels_issue issues_status"),
+    ("count_exclude", ["count", "--exclude-label", "l", "--json"], "labels_index labels_issue issues_status"),
+    ("label_list", ["label", "list", "a-1", "--json"], "labels_index labels_issue"),
+    ("label_list_all", ["label", "list-all", "--json"], "labels_index labels_label"),
+    ("lint", ["lint", "--json"], "labels_index issues_status"),
+    ("orphans", ["orphans", "--json"], "labels_index issues_status"),
+    ("changelog", ["changelog", "--json"], "issues_status issues_updated"),
+    ("stats", ["stats", "--json"], "issues_index issues_status dependencies_issue dependencies_type labels_index"),
+    ("ready", ["--json", "ready"], "issues_index dependencies_issue dependencies_on dependencies_type labels_index"),
+    ("ready_parent", ["--json", "ready", "--parent", "a-3"], "issues_index dependencies_type labels_issue"),
+    ("blocked", ["--json", "blocked"], "issues_index dependencies_on dependencies_type labels_index blocked_index"),
+    ("blocked_detailed", ["--json", "blocked", "--detailed"], "issues_index dependencies_on"),
+    ("dep_list", ["dep", "list", "a-2", "--json"], "issues_index dependencies_index dependencies_issue dependencies_on"),
+    ("dep_tree", ["dep", "tree", "a-2", "--json"], "issues_index dependencies_index dependencies_issue dependencies_type"),
+    ("dep_cycles", ["dep", "cycles", "--json"], "dependencies_issue dependencies_type"),
+    ("graph", ["graph", "a-3", "--json"], "issues_index dependencies_index dependencies_on dependencies_type"),
+    ("epic_status", ["epic", "status", "--json"], "issues_index dependencies_index dependencies_on dependencies_type"),
+    ("stale", ["stale", "--days", "1", "--json"], "issues_updated issues_status"),
+    ("scheduler", ["scheduler", "--json"], "dependencies_issue dependencies_type labels_index"),
+    ("coordination", ["coordination", "status", "--json"], "labels_index blocked_index issues_assignee"),
+    ("show_linked", ["show", "a-2", "--json"], "dependencies_index dependencies_issue dependencies_on labels_index"),
+    ("show_alone", ["show", "a-5", "--json"], "dependencies_index labels_index comments_issue"),
+    ("comments", ["comments", "a-3", "--json"], "issues_index comments_issue"),
+    ("search", ["search", "A", "--json"], "issues_status labels_index labels_issue"),
+    ("search_exclude", ["search", "A", "--exclude-label", "l", "--json"], "issues_status labels_index labels_issue"),
+    ("list_any", ["list", "--label-any", "l", "--json"], "labels_index labels_label"),
+    ("list_exclude", ["list", "--exclude-label", "l", "--json"], "labels_index labels_issue"),
+    ("list_assignee", ["list", "--assignee", "x", "--json"], "issues_assignee labels_issue"),
+)
+for _name, _words, _pages in _DR_READS:
+    for _page in _pages.split():
+        case(f"dmgr_read_{_name}_{_page}", _dr_shut(_page), ["@bundle", *_words])

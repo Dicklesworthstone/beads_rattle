@@ -3,7 +3,8 @@
 - Not planted (round 2 rules).
 - `run-all` is ON.
 - Prefix: `aftermerge_`
-- Clauses: `S78.1`..`S78.4`
+- Clauses: `S78.1`..`S78.5`. The fifth came on 2027-01-01 with the cases `aftermerge_asked_*`: `query run`, `list --format csv` and
+  `search --status tombstone` had been left out of what is said below, and `query run` was refused in every tracker with a tombstone.
 - Discrepancy numbers: none opened (0 differing in `dbafter syncr_merge_` and `dbafter syncr_`, 0 refusals in `aftermerge_`).
 
 ## Root Causes Found in `br` 0.7.6
