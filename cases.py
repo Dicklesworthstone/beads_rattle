@@ -3415,6 +3415,18 @@ for status, more in {"closed": {"closed_at": T}, "tombstone": {"deleted_at": T},
     close("dotted_" + status, jsonl(issue("a-1"), issue("a-1.1", status=status, **more)), "a-1", "--json")
 close("parent_of_template", jsonl(issue("a-1"), held("a-2", "a-1", "parent-child", is_template=True)), "a-1", "--json")
 close("parent_of_wisp", jsonl(issue("a-1"), held("a-2", "a-1", "parent-child", ephemeral=True)), "a-1", "--json")
+# A template is in neither number of "1/1 open children", also where it is closed (`get_epic_counts`, bdr-ps9.2.26). With another issue
+# that closes, since a close of some and not all counts apart from one that closes none
+close("parent_of_open_and_template", jsonl(issue("a-1"), held("a-2", "a-1", "parent-child"), held("a-3", "a-1", "parent-child", is_template=True),
+                                           issue("a-5")), "a-1", "a-5", "--json")
+close("parent_of_open_and_template_alone", jsonl(issue("a-1"), held("a-2", "a-1", "parent-child"),
+                                                 held("a-3", "a-1", "parent-child", is_template=True, status="closed", closed_at=T)), "a-1", "--json")
+close("parent_of_open_and_closed_template", jsonl(issue("a-1"), held("a-2", "a-1", "parent-child"),
+                                                  held("a-3", "a-1", "parent-child", is_template=True, status="closed", closed_at=T), issue("a-5")),
+      "a-1", "a-5", "--json")
+close("parent_of_open_closed_and_template", jsonl(issue("a-1"), held("a-2", "a-1", "parent-child"),
+                                                  held("a-3", "a-1", "parent-child", status="closed", closed_at=T),
+                                                  held("a-4", "a-1", "parent-child", is_template=True), issue("a-5")), "a-1", "a-5", "--json")
 close("child_of_blocked", jsonl(issue("a-0"), held("a-1", "a-0"), held("a-2", "a-1", "parent-child")), "a-2", "--json")
 close("child_of_blocked_and_blocked", jsonl(issue("a-0"), held("a-1", "a-0"), issue("a-2", dependencies=[dep("a-2", "a-1", "parent-child"), dep("a-2", "a-0", "blocks")])),
       "a-2", "--json")
@@ -3772,6 +3784,20 @@ for kind in ("prefixed", "prefixed_empty", "prefixed_unusable", "prefixed_again"
     case(f"db_ready_{kind}", text, ["@bundle", "--json", "ready"])
     case(f"db_comments_{kind}", text, ["@bundle", "comments", "a-3", "--json"])
     add(f"db_{kind}", text, "a-2", "hi", "--json", before=["@bundle"])
+    # `query list` loads no configuration, but where the file has changed since the database took it, as after a write with
+    # --no-db, its import checks the prefix as `list`'s does (bdr-ps9.2.5)
+    case(f"db_query_list_{kind}", text, ["@bundle", "query", "list", "--json"])
+    grown = stored(kind, jsonl(*BYTES[DATABASES[kind]["issues.jsonl"]].decode().splitlines(), issue("a-9", title="New")), **NONE)
+    case(f"db_query_list_{kind}_grown", grown, ["@bundle", "query", "list", "--json"])
+    if kind == "prefixed_unusable":
+        case(f"db_query_list_{kind}_grown_text", grown, ["@bundle", "query", "list"])
+        case(f"db_query_list_{kind}_grown_no_import", grown, ["@bundle", "query", "list", "--json", "--no-auto-import"])
+    if kind in ("prefixed_empty", "prefixed_unusable"):
+        # The other reads that load no configuration check the prefix only where they import, as `query list` does (S13.1.1)
+        for name, words in (("count", ["count"]), ("stale", ["stale"]), ("lint", ["lint"]), ("changelog", ["changelog"]),
+                            ("label_list_all", ["label", "list-all"])):
+            case(f"db_{name}_{kind}", text, ["@bundle", *words, "--json"])
+            case(f"db_{name}_{kind}_grown", grown, ["@bundle", *words, "--json"])
 for kind in ("rich", "rich_prefix", "prefixed", "prefixed_none", "prefixed_empty", "prefixed_unusable", "prefixed_again", "prefixed_twice",
              "prefixed_short", "defaulted"):
     # With two keys that name a prefix, chance picks one in each run of `br`: no golden can hold that. (Three equal runs came out once

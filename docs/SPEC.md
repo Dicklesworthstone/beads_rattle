@@ -468,10 +468,12 @@ spec in AnTT has none of them, and only the goldens test them.
     makes its database from the file (`--no-db`, or no database), as `ready` and `blocked` do, which are `br`'s with `--no-db`
     here. Beside a database another read fails only where it loads its merged configuration: `list` and `search` as text,
     `stats` but not with `--json`, `show`, `comments`, `dep`, `graph`, `epic status`, `orphans`, `audit` and `label list ID`
-    always, `count`, `stale`, `lint`, `changelog`, `query list` and `label list-all` never. Null, or nothing after the colon,
+    always, `count`, `stale`, `lint`, `changelog`, `query list` and `label list-all` only where they import the file, as after a
+    write with `--no-db`. Null, or nothing after the colon,
     is no value. A later layer's prefix takes the place of an earlier one's under the same key; of two keys `br` takes either,
     by chance. The port refuses where any layer has one that `br` couldn't use.
-    Cases: setup_list_prefix_*, add_setup_prefix_*
+    Cases: setup_list_prefix_*, add_setup_prefix_*, db_query_list_*, db_count_prefixed_*, db_stale_prefixed_*,
+    db_lint_prefixed_*, db_changelog_prefixed_*, db_label_list_all_prefixed_*
   - **S13.1.2** A whole number from 2^64 to 2^128-1 in the YAML, in ten or after `0x`, `0o` or `0b`, as a value, an item or a key
     of any name, fails `br` while it loads the file. A longer one is a fraction, and one with a zero before it a text or a fraction.
     The port refuses each that has 19 signs or more. Cases: setup_list_number_*, add_setup_number_*
@@ -975,7 +977,8 @@ As in S14, the answer is standard output, the status, and the files after the co
   close_status_*, close_created_*, close_template,
   close_pinned, close_full, close_blocked_force, close_blocked_force_*
 - **S16.3** Held open by a child: an issue with a dependency `parent-child` on it that isn't closed, a tombstone or a template (S4.1).
-  Being closed along with its parent doesn't help. A blocker of S4 for epics (`child-open`) doesn't count here.
+  Being closed along with its parent doesn't help. A blocker of S4 for epics (`child-open`) doesn't count here. The reason says
+  `N/M open children`: M the children that aren't templates, closed or not, and N those that hold it open (`get_epic_counts`).
   Cases: close_parent, close_parent_*, close_link_parent_child, close_link_parent_child_*
 - **S16.4** Held open by a dotted child: an issue that is `open` or `in_progress` and no template, whose id is the closed one's, a dot,
   and more without another dot. One that is closed along doesn't count.

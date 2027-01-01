@@ -1,5 +1,23 @@
 # State of the port of beads_rattle
 
+01-01 15:4x. **`close` counts no template among a parent's children (bdr-ps9.2.26), and `query list` refuses where its import
+refuses (bdr-ps9.2.5).** A close that closes some and skips a parent said "1/2 open children" where `br` says "1/1": the core's
+`parent_child_total` counted a template child, closed or not, which `br`'s `get_epic_counts` leaves out (`is_template = 0`). The
+spec and the code now leave it out, as `parent_child_open` did (S16.3). Found by `merge_check.py` seed 51001, pair 79. `query
+list` after a write with `--no-db` beside an unusable `issue_prefix` now ends with the import's CONFIG_ERROR, as `br`'s does
+(`standing_of`, S13.1.1, which said "never" for six reads that refuse where they import). 34 new cases in `cases.py`:
+`close_parent_of_open_*` (4) and `db_{query_list,count,stale,lint,changelog,label_list_all}_prefixed*` (30). Their goldens are
+captured on Linux (three equal runs each), not committed yet: they are in the working tree with another session's. Without the
+two fixes the port differs in 6 of them; with them in none.
+
+```
+eefd3d8 + the two fixes
+  build   bazel build //... exit 0 (Elapsed time: 544.604s), on the build host, on a copy of the tree with exactly these hunks
+  conform macOS, the committed cases: {"verdict": "FAIL", "cases": 26721, "pass": 26652, "fail": 58, "refused_as_agreed": 11}
+          the same 58 as eefd3d8 (macOS help, tty and setting cases)
+  new     the 34 on macOS, br 0.7.6 twice and the port: 34 equal (eefd3d8: 6 differ); on Linux the goldens give the same 6
+```
+
 01-01 15:0x. **An update whose labels end as they began stores `br`'s events and export mark again (bdr-ps9.2.25).** On macOS,
 `merge_check.py` seed 31001 (2,000 pairs, on 261bc30) found `update a-5 --add-label a --remove-label a [--force] --allow-stale` in
 2 pairs: tables `events`, `jsonl_unimported_source`, `sqlite_sequence`. The file comes out the same, and the shell, which decided by
