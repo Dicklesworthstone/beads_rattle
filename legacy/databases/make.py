@@ -217,6 +217,15 @@ The same three, where a column has nothing in which `br` always writes something
     blank_size, blank_texts   no `original_size` in a-1, or none of nine texts in a-1 and a-2
 And two issues whose rows don't have the hash of their content, as `sync --merge` leaves those that it takes from the file:
     unhashed, unhashed_one   both of them, or a-1 alone
+And two issues, and a row of a-404, which isn't there, in a table of what belongs to issues:
+    lost_links, lost_labels, lost_comments, lost_events, lost_marks, lost_hashes, lost_blocked, lost_children, lost_close, lost_history, lost_gate
+                        in the one table: `dirty_issues` are the marks
+    lost_many           in labels, events, close_metadata and gate_results
+And what shows only where several things come together:
+    asked         five saved queries, a closed a-3, a deleted a-2 and a-3, and two open issues
+    passers       two issues, and three that the file doesn't have, to which a line may link: an open and a closed ephemeral one, and a wisp by its id
+    outside       a-1 and a-2 with a label, and the second waits for two issues of other projects, with a change of its own that isn't exported;
+                  a-3 is deleted
 And a tracker whose issues are all gone, in a database of another schema, which `br` can't make anew without the file:
     emptied_0, emptied_12, emptied_13, emptied_18, emptied_20   no row in the tables of issues and of what belongs to them
     emptied_links, emptied_labels, emptied_marks, emptied_events   the same with schema 12, but for one row in the table of that name
@@ -273,6 +282,17 @@ CHANGES = {
 }
 WAITS = "update blocked_issues_cache set blocked_by = '[\"a-3:open\"]' where issue_id = 'a-2'"
 OLDER = "delete from metadata where key in ('jsonl_row_hashes', 'jsonl_row_receipt_version', 'jsonl_unimported_source')"
+LOST = {"links": "insert into dependencies (issue_id, depends_on_id, type, created_at, created_by) values ('a-404', 'a-1', 'blocks', '2026-01-02T03:04:05+00:00', 'x')",
+        "labels": "insert into labels (issue_id, label) values ('a-404', 'x')",
+        "comments": "insert into comments (issue_id, author, text, created_at) values ('a-404', 'x', 'y', '2026-01-02T03:04:05+00:00')",
+        "events": "insert into events (issue_id, event_type, actor, created_at) values ('a-404', 'created', 'x', '2026-01-02T03:04:05+00:00')",
+        "marks": "insert into dirty_issues (issue_id, marked_at) values ('a-404', '2026-01-02T03:04:05+00:00')",
+        "hashes": "insert into export_hashes (issue_id, content_hash, exported_at) values ('a-404', 'abc', '2026-01-02T03:04:05+00:00')",
+        "blocked": "insert into blocked_issues_cache (issue_id, blocked_by, blocked_at) values ('a-404', '[]', '2026-01-02 03:04:05')",
+        "children": "insert into child_counters (parent_id, last_child) values ('a-404', 3)",
+        "close": "insert into close_metadata (issue_id, recorded_at) values ('a-404', '2026-01-02 03:04:05')",
+        "history": "insert into gate_result_history (issue_id, from_status, to_status, status_revision, gate, provider) values ('a-404', 'open', 'closed', 1, 'g', 'p')",
+        "gate": "insert into gate_results (issue_id, gate, provider) values ('a-404', 'g', 'p')"}
 CHANGES_OF_RICH = {
     "rich_title": ("update issues set title = 'DB' where id = 'a-2'",),
     "rich_label": ("insert into labels values ('a-2', 'n')",),
@@ -573,6 +593,10 @@ TOGETHER = ("insert into dependencies (issue_id, depends_on_id, type, created_at
 MORE = {"alone_word": (ADDED.format(0), DUE), "alone_related": (ADDED.format(0), *TOGETHER), "passing_word": (ADDED.format(1), DUE),
         "passing_related": (ADDED.format(1), *TOGETHER), "passing_waiting": (ADDED.format(1), DUE, WAITS.format("a-9", 10)),
         "passing_due": (ADDED.format(1), DUE, *TOGETHER, *CHANGES["flush_needed"])}
+PASSERS = ("insert into issues (id, title, status, created_at, updated_at, closed_at, original_size, ephemeral) values "
+           "('a-9', 'A-9', 'open', '2026-01-08T09:10:11+00:00', '2026-01-08T09:10:11+00:00', null, 0, 1), "
+           "('a-8', 'A-8', 'closed', '2026-01-08T09:10:11+00:00', '2026-01-08T09:10:11+00:00', '2026-01-08T09:10:11+00:00', 0, 1), "
+           "('a-wisp-1', 'W', 'open', '2026-01-08T09:10:11+00:00', '2026-01-08T09:10:11+00:00', null, 0, 0)",)
 BLANK = {"size": "update issues set original_size = null where id = 'a-1'",
          "texts": "update issues set owner = null, created_by = null, close_reason = null, closed_by_session = null, source_system = null, deleted_by = null, "
                   "delete_reason = null, original_type = null, sender = null where id in ('a-1', 'a-2')"}
@@ -717,6 +741,19 @@ def main():
         clean(place)
         br_in(place, "close", "a-1")
 
+    def asked(place):
+        clean(place)
+        for name, *filters in (("open", "--status", "open"), ("gone", "--status", "tombstone"), ("both", "--status", "open", "--status", "tombstone"),
+                               ("all", "--all"), ("any",)):
+            br_in(place, "query", "save", name, *filters)
+        br_in(place, "close", "a-3")
+        br_in(place, "delete", "a-2", "a-3", "--force")
+
+    def outside(place):
+        clean(place)
+        br_in(place, "delete", "a-3", "--force")
+        br_in(place, "--no-auto-flush", "label", "add", "a-2", "x")
+
     def policed(*args):
         def steps(place):
             clean(place)
@@ -856,7 +893,16 @@ def main():
              "upper": (line("A-1", T) + line("A-2", T, id="a-2"), changed(clean, ("update issues set id = 'A-9' where id = 'a-2'",)), ""),
              "passing": (line("A-1", T) + line("A-2", T, id="a-2"), changed(clean, ("update issues set ephemeral = 1 where id = 'a-2'",)), ""),
              "passing_by_id": (line("A-1", T) + line("A-2", T, id="a-2"), changed(clean, ("update issues set id = 'a-wisp-2' where id = 'a-2'",)), ""),
+             "asked": (line("A-1", T, labels=["l"]) + line("A-2", T, id="a-2", labels=["l"]) + line("A-3", T, id="a-3") + line("A-4", T, id="a-4", issue_type="bug"),
+                       asked, ""),
+             "passers": (line("A-1", T) + line("A-2", T, id="a-2"), changed(clean, PASSERS), ""),
+             "outside": (line("A-1", T, labels=["l"])
+                         + line("A-2", T, id="a-2", labels=["l"], dependencies=[link("a-2", "external:p:x", "blocks"), link("a-2", "external:p:y:z", "waits-for")])
+                         + line("A-3", T, id="a-3"), outside, ""),
              "twins": (line("A-1", T, comments=[said(1), said(2)]), clean, ""),
+             **{f"lost_{name}": (line("A-1", T) + line("A-2", T, id="a-2", dependencies=[link("a-2", "a-1", "blocks")]), changed(clean, orders), "")
+                for name, orders in {**{name: (order,) for name, order in LOST.items()},
+                                     "many": tuple(LOST[name] for name in ("labels", "events", "close", "gate"))}.items()},
              "elsewhere": (line("A-1", T, dependencies=[link("a-1", "external:x:y", "blocks")]), clean, ""),
              "hashed": (HASHED, clean, ""), "hashed_otherwise": (HASHED, changed(clean, ("update issues set content_hash = 'x'",)), ""),
              "paired": (line("A-1", T) + line("A-2", T, id="a-2", dependencies=[

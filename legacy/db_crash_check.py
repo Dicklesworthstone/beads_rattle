@@ -8,9 +8,10 @@ Linux the steps are CALLS, each call counted by itself, and one that was never h
 on in one tracker, and the port in another that was treated the same. SQLite has to find the database whole, its issues have to be the
 old ones or the new ones, the first list has to have every issue, a `create` has to work, the list after it has to have the new issue
 too, and the program's `doctor` has to find nothing wrong. Without a kill both doctors have to find nothing wrong right after the
-command. A `sync` runs once more right after the kill, and has to end with the change that was made here and with the peer's: a merge that
-writes the file before the database takes the old rows for changes then, and undoes the peer's. Prints each step that fails, and a JSON
-line last. The status is 1 if a step failed.
+command. A merge or a reconcile runs once more right after the kill, and has to end with the change that was made here and with the peer's:
+a merge that writes the file before the database takes the old rows for changes then, and undoes the peer's. Where `br` refuses it once for
+a commit that the WAL's index didn't tell it of (ONCE), it is asked again, and the JSON line says how often. Prints each step that fails, and
+that line last. The status is 1 if a step failed.
 
 Each tracker is made in its place: br's engine knows a database by its device and inode, so doctor calls every copy a foreign one.
 On Linux strace kills. On macOS STOPPER does, the library of macos/stop_at.c. This shows a killed program, not a power cut: what a
@@ -35,6 +36,7 @@ COMMANDS = (  # a number stands for the id of the issue with that number
     ("delete", 3, "--force"),
     ("sync", "--merge"),
     ("sync", "--reconcile"),
+    ("sync", "--import-only", "--force"),  # which puts a new file in the database's place
 )
 OURS, THEIRS = "Changed here", "Changed by a peer"  # what a `sync` finds: the first in the database alone, the second in the file alone
 CALLS = "rename,renameat,renameat2,unlink,unlinkat,write,pwrite64,writev,ftruncate,fsync,fdatasync"
@@ -45,10 +47,25 @@ JOBS = max(4, min(24, (os.cpu_count() or 8) // 3))
 br, port, work = (os.path.abspath(word) for word in sys.argv[1:4])
 stopper = os.path.abspath(sys.argv[4]) if len(sys.argv) > 4 else None
 work = pathlib.Path(work)
+# `init` takes the lock of the nearest tracker above its folder, and leaves its waiters' folder there
+if above := [str(up) for up in work.resolve().parents if (up / ".beads").exists() or (up / "_beads").exists()]:
+    sys.exit(f"error: WORK must not be below a folder with a tracker, and this one is below {above[0]}")
 work.mkdir()
 (work / "home").mkdir()
 ENV = {"PATH": os.environ["PATH"], "HOME": str(work / "home"), "NO_COLOR": "1", "USER": "somebody"}
 PROGRAMS = (("br", br), ("port", port))
+
+
+# What `br` says where the kill came after the frames of a commit were in the WAL, and before the WAL's index said so, a moment that
+# SQLite's own writes have, too: it plans by the index, then its engine finds the frames, and it changes nothing. The next run has them
+# from the beginning. Only this is asked twice, and counted.
+ONCE = ("Database changed after sync merge planning", "database or JSONL changed between plan and apply")
+TWICE = []
+
+
+def is_joining(command):
+    """Whether the command has to bring together what changed here and what a peer changed"""
+    return command[0] == "sync" and "--import-only" not in command
 
 
 def run(program, folder, *words, before=(), more=None):
@@ -107,7 +124,7 @@ def make(folder, command):
     status, out, err = run(br, folder, "create", "--file", str(page))
     if status != 0:
         sys.exit(f"br create --file ends with {status}: {(out + err).strip()[:300]}")
-    is_sync = command[0] == "sync"
+    is_sync = is_joining(command)
     if is_sync:
         done_by_br(folder, "sync", "--merge", "--force-db")  # which makes the base that a merge compares with
     lease = next(one for one in (folder / ".beads").glob(".br-db-openers-*.lock") if "transition" not in one.name)
@@ -159,19 +176,26 @@ def killed(command, folder, call, count):
     return status, (said[-1].replace(str(folder), "") if said else "")
 
 
-def health(name, folder):
+def health(name, folder, command):
     program, wrong = dict(PROGRAMS)[name], []
     if (folder / ".beads/beads.base.jsonl").exists():  # doctor warns of one that is older than the file, as it is after each later write
         status, out, err = run(program, folder, "sync", "--merge")
         wrong += [f"{name} sync --merge at last ends with {status}: {(out + err).strip()[:300]}"] if status != 0 else []
     status, out, err = run(program, folder, "doctor")
-    said = " ".join(line for line in (out + err).splitlines() if not line.startswith("OK"))
+    lines = [line for line in (out + err).splitlines() if not line.startswith("OK")]
+    if "--force" in command and command[0] == "sync":  # it keeps the old database, and doctor warns of that, also after `br`'s own
+        lines = [line for line in lines if line.strip() and not line.startswith(("br doctor", "HEALTH", "ENGINE", "WARN db.recovery_artifacts:"))]
+        status = status if lines or status > 1 else 0
+    said = " ".join(lines)
     return wrong + ([f"{name} doctor ends with {status}: {said[-300:]}"] if status != 0 else [])
 
 
 def again(program, folder, command):
     """What the same `sync` leaves out when it runs once more: it has to end with both changes, whatever the kill left it"""
     status, out, err = run(program, folder, *command)
+    if status != 0 and program == br and any(said in out + err for said in ONCE):
+        TWICE.append(folder.name)
+        status, out, err = run(program, folder, *command)
     if status != 0:
         return [f"{' '.join(command)} again ends with {status}: {(out + err).strip()[:300]}"]
     places = {"the database": {title for title, _ in rows(folder, ".again")[1]}}
@@ -189,7 +213,7 @@ def after(name, folder, command, old, new):
         wrong.append(f"SQLite: {whole[:2]}")
     if found not in (old, new):
         wrong.append(f"the database has neither the old issues nor the new ones: {found}")
-    if command[0] == "sync":
+    if is_joining(command):
         wrong += again(program, folder, command)
     titles, why = listed(program, folder)
     # What the command itself doesn't rename or delete
@@ -204,7 +228,7 @@ def after(name, folder, command, old, new):
     whole, _ = rows(folder, ".later")
     if whole != ["ok"]:
         wrong.append(f"SQLite after the create: {whole[:2]}")
-    return wrong + health(name, folder)
+    return wrong + health(name, folder, command)
 
 
 def play_whole(at_command):
@@ -220,9 +244,9 @@ def play_whole(at_command):
         if status != 0:
             wrong.append(f"without a kill it ends with {status}: {(out + err).strip()[:300]}")
         _, new = rows(folder, ".after")
-        if command[0] == "sync":
+        if is_joining(command):
             wrong += [f"without a kill, {one}" for one in again(dict(PROGRAMS)[name], folder, command)]
-        wrong += [f"without a kill, {one}" for one in health(name, folder)]
+        wrong += [f"without a kill, {one}" for one in health(name, folder, command)]
     return old, new, wrong, sorted(calls)
 
 
@@ -266,5 +290,5 @@ with concurrent.futures.ThreadPoolExecutor(JOBS) as STOPS, concurrent.futures.Th
         print(f"{' '.join(str(word) for word in command_)}: killed {sum(kills_of.values())} times ({each}), {len(wrong_ones)} wrong")
         for problem in wrong_ones:
             print("  " + problem)
-print(json.dumps({"commands": len(COMMANDS), "kills": killings, "wrong": failed}))
+print(json.dumps({"commands": len(COMMANDS), "kills": killings, "wrong": failed, "br_asked_twice": len(TWICE)}))
 sys.exit(1 if failed else 0)

@@ -48,6 +48,9 @@ COMMANDS = (  # a number stands for the id of the issue with that number
 )
 
 br, port, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), pathlib.Path(sys.argv[3]).resolve()
+# `init` takes the lock of the nearest tracker above its folder, and leaves its waiters' folder there
+if above := [str(up) for up in work.parents if (up / ".beads").exists() or (up / "_beads").exists()]:
+    sys.exit(f"error: WORK must not be below a folder with a tracker, and this one is below {above[0]}")
 work.mkdir()
 
 

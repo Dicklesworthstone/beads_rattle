@@ -13,10 +13,13 @@ shows in no answer, until a later command loses something by it.
 What isn't compared: what merge_check.held leaves out; and of a `delete` of more than one issue the order of its events, since br takes the
 issues in an order that differs from run to run (a HashSet; DISC-052 for its answer). Even the number of these events depends on it: where
 that differs, br does the `delete` again, up to 40 times, on a copy of what it had, and one of these has to be equal in all; then the run
-ends, and counts apart.
+ends, and counts apart. And where br failed to make a missing database from the file, and a difference shows, both are asked again with the
+machine's clock: what it says of names that it has given twice at one time is the still clock's doing. That counts apart, too.
 
 A run ends early where the port refuses what br does (counted apart, and named). A difference ends it too, and its folder stays in WORK, a
 new one, best in a file system in memory. NUMBERs do those runs alone, say each step, and keep the port's tracker from before the last one in `before`.
+
+With WIDE=1 the steps have rarer options and commands too, some with --no-db, and the file changes in more ways. A seed gives other runs then.
 
 JOBS runs at a time (16). The last line is JSON. Exit status 1 if something differs, or the port refuses.
 """
@@ -42,6 +45,8 @@ store_check = merge_check.store_check
 
 NOW = 1790000000
 STEPS = int(os.environ.get("STEPS", "8"))
+WIDE = os.environ.get("WIDE") == "1"
+RARE_KINDS = ["conditional-blocks", "waits-for", "relates-to", "duplicates", "supersedes", "caused-by", "replies-to"]
 KINDS = ["blocks", "blocks", "related", "parent-child", "discovered-from"]
 POLICY = """workflow:
   statuses: [open, in_progress, blocked, deferred, closed]
@@ -109,8 +114,33 @@ def command(rng, ids, labels):
         (1, lambda: ["query", "save", rng.choice("mn"), "--status", "open"]),
         (6, lambda: [one() if word is None else word for word in rng.choice(READS)]),
     ]
+    if WIDE:
+        task, who = "- [ ] one\n- [x] two", ["--agent-name", "n", "--harness", "h", "--model", "m"]
+        fields += [["--acceptance-criteria", rng.choice([task, "", text()])], ["--add-acceptance", text()], ["--check-acceptance", "1"],
+                   ["--uncheck-acceptance", "1"], ["--prerequisites", rng.choice(["", text()])], ["--transition-comment", text()], ["--session", "s"],
+                   ["--agent-context", '{"goal":"g"}'], ["--source-repo", "elsewhere"], ["--force"], ["--estimate", "0"], who]
+        made += [["--acceptance-criteria", task], ["--prerequisites", text()], ["--agent-context", '{"goal":"g"}'], ["--owner", "bob"],
+                 ["--due", "2026-12-01"], ["--labels", "l1,new"], ["--deps", f"{rng.choice(RARE_KINDS)}:{one()},{one()}"], ["--dry-run"], who]
+        ways += [
+            (4, lambda: ["update", *some(), *sum(rng.sample(fields[-12:], rng.choice([1, 1, 2])), [])]),
+            (2, lambda: ["label", rng.choice(["add", "remove"]), *some(), *sum((["--label", it] for it in rng.sample(labels, 2)), [])]),
+            (2, lambda: ["dep", "add", one(), rng.choice([one(), "external:other:cap"]), "--type", rng.choice(RARE_KINDS)]),
+            (1, lambda: ["capacity", rng.choice(["revoke", "renew"]), one(), *rng.choice([["--status", "blocked"], ["--group", "busy"]]), "--provider", "operator"]),
+            (1, lambda: ["query", rng.choice(["delete", "run"]), rng.choice("mn")]),
+            (2, lambda: ["close", one(), *rng.choice([["--suggest-next"], ["--transition-comment", text()], who,
+                                                      ["--bypass-policy", "--bypass-reason", "why"]])]),
+            (1, lambda: [rng.choice(["defer", "reopen"]), *some(), "--transition-comment", text()]),
+            (1, lambda: ["epic", "close-eligible", *rng.choice([["--dry-run"], ["--transition-comment", text()]])]),
+            (1, lambda: ["gate", "report", one(), "--gate", "tests", "--provider", "ci", "--status", "pass", "--to", "closed", "--note", text()]),
+            (1, lambda: ["config", *rng.choice([["set", "default_priority", "1"], ["set", "default_type", "bug"], ["delete", "default_priority"]])]),
+            (2, lambda: ["sync", "--import-only", *rng.choice([["--orphans", "allow"], ["--orphans", "skip"], ["--orphans", "strict"], ["--skip-invalid-records"]])]),
+            (1, lambda: ["sync", "--flush-only", *rng.choice([["--manifest"], ["--error-policy", "best-effort"], ["--error-policy", "partial"]])]),
+            (1, lambda: ["comments", "add", one(), "--author", "eve", "--message", text()]),
+        ]
     words = rng.choices([way for _, way in ways], [weight for weight, _ in ways])[0]()
-    if words[0] != "sync":
+    if WIDE and words[0] not in ("sync", "config") and rng.random() < 0.06:
+        words += ["--no-db"]
+    elif words[0] != "sync":
         words += rng.choice([[], [], [], [], ["--no-auto-flush"], ["--no-auto-flush"], ["--no-auto-flush"], ["--no-auto-import"], ["--allow-stale"]])
     return words + ["--actor", rng.choice(["ann", "bob"])] * (rng.random() < 0.3) + ["--json"]
 
@@ -122,6 +152,20 @@ def by_others(rng, text, now):
     rows = [json.loads(line) for line in text.splitlines()]
     late = f"2026-09-{rng.choice([21, 22])}T15:00:00Z"
     for _ in range(rng.choice([1, 1, 2])):
+        if WIDE and rows and rng.random() < 0.5:
+            row, other = rng.choice(rows), rng.choice(rows)
+            link = {"issue_id": row["id"], "depends_on_id": other["id"], "type": rng.choice([*KINDS, *RARE_KINDS]), "created_at": late, "created_by": "c",
+                    "metadata": "{}", "thread_id": ""}
+            row.update(rng.choice([
+                {"labels": rng.sample(["l1", "l2", "l3", "theirs"], 2), "updated_at": late}, {"labels": []},
+                {"dependencies": [*(row.get("dependencies") or []), link], "updated_at": late}, {"dependencies": [], "updated_at": late},
+                {"status": "tombstone", "deleted_at": late, "deleted_by": "c", "delete_reason": "gone", "original_type": "task", "updated_at": late},
+                {"status": "closed", "closed_at": late, "close_reason": "theirs", "updated_at": late}, {"status": "in_progress", "assignee": "c", "updated_at": late},
+                {"external_ref": f"r-{rng.randint(1, 3)}", "updated_at": late}, {"comments": [], "updated_at": late}, {"title": "same moment"},
+                {"priority": rng.randint(0, 4), "updated_at": late}, {"acceptance_criteria": "- [ ] one", "updated_at": late},
+                {"comments": [dict(said, text="other words") for said in row.get("comments") or []], "updated_at": late},
+                {"created_at": late, "updated_at": late}]))
+            continue
         what = rng.random()
         if not rows or what < 0.3:
             rows.append({"id": f"a-new{rng.randint(1, 9)}", "title": "theirs", "status": "open", "priority": 2, "issue_type": "task",
@@ -144,6 +188,16 @@ def by_others(rng, text, now):
     for row in rows:
         known.setdefault(row["id"], row)
     return merge_check.written(sorted(known.values(), key=lambda row: row["id"]))
+
+
+def broken(rng, own):
+    """A line that is no issue, or not one that `br` takes; in one of ten it is one, of the issue OWN, which has a line already."""
+    row = {"id": "a-bad", "title": "theirs", "created_at": "2026-09-21T15:00:00Z", "updated_at": "2026-09-21T15:00:00Z"}
+    return rng.choice([
+        b"{bad json", b'{"id":', b"[]", b"7", b"null", b'{"id":"a-bad"}', *(json.dumps({**row, **more}).encode() for more in (
+            {"title": ""}, {"id": ""}, {"id": "A 4"}, {"priority": 9}, {"priority": "high"}, {"title": "", "priority": 9, "estimated_minutes": -1},
+            {"status": "closed", "closed_at": "2020-01-01T00:00:00Z"}, {"updated_at": "2020-01-01T00:00:00Z"}, {"updated_at": "yesterday"}, {"id": own},
+            {"labels": ["not ok"]}, {"dependencies": [{"issue_id": "a-bad", "depends_on_id": "a-bad", "type": "blocks", "created_at": "2026-09-21T15:00:00Z"}]}))]) + b"\n"
 
 
 def written_at(path):
@@ -209,6 +263,9 @@ def main():
     count, seed = (int(word) for word in (*sys.argv[5:7], *("100", "1")[len(sys.argv[5:7]):]))
     alone = [int(word) for word in sys.argv[7:]]
     work = pathlib.Path(work)
+    # `init` takes the lock of the nearest tracker above its folder, and leaves its waiters' folder there
+    if above := [str(up) for up in work.resolve().parents if (up / ".beads").exists() or (up / "_beads").exists()]:
+        sys.exit(f"error: WORK must not be below a folder with a tracker, and this one is below {above[0]}")
     work.mkdir()
     (work / "home").mkdir()
     env = {"HOME": str(work / "home"), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "TZ": "UTC", "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
@@ -218,6 +275,8 @@ def main():
         """The status and the answer, as in any other folder. `sync --reconcile` says when the file was written, which is another time in each
         folder: it stands as `<own>` where it is that of the folder's file."""
         before, own = ([br], env | {loader: clock, "FIXED_CLOCK": now}) if who == "br" else ([port, "--now", now], env)
+        if now is None:  # with the machine's clock
+            before, own = [br if who == "br" else port], env
         done = subprocess.run([*before, *words], cwd=folder, env=own, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
         said = done.stdout
         if "--reconcile" in words and (folder / ".beads/issues.jsonl").exists():
@@ -244,6 +303,17 @@ def main():
             if (answer[:2], texts_of(own), held(own, in_any_order)) == found:
                 return True
         return False
+
+    def is_the_clocks(place, words):
+        """Whether both agree when they are asked again with a clock that goes on. Where br can't make a missing database from the file, it tries
+        twice in one process, and names what it keeps of each try by the time: under a clock that stands still it refuses the second name."""
+        ends = []
+        for who in ("br", "port"):
+            own = place / f"running-{who}" / "t"
+            shutil.rmtree(own.parent, ignore_errors=True)
+            shutil.copytree(place / "unmade" / "t", own)
+            ends.append((run(who, own, words, None)[:2], texts_of(own), held(own)))
+        return ends[0] == ends[1] and ends[0][0][0] != 0  # an answer that isn't an error has the time in it
 
     def one_run(number):
         rng, counts, said = random.Random(f"{seed}/{number}"), collections.Counter(), []
@@ -282,6 +352,12 @@ def main():
                 for folder in folders.values():
                     (folder / ".beads/issues.jsonl").write_text(text, encoding="utf-8")
             words = command(rng, ids, labels)
+            if "--skip-invalid-records" in words and (first / ".beads/issues.jsonl").exists():
+                # Its answer names a folder, so no case holds what br says of a line that it leaves out
+                own = random.Random(f"{seed}/{number}/{step}")
+                text = (first / ".beads/issues.jsonl").read_bytes() + b"".join(broken(own, ids[0]) for _ in range(own.randint(0, 3)))
+                for folder in folders.values():
+                    (folder / ".beads/issues.jsonl").write_bytes(text)
             if words[0] == "sync" and ("--force" in words or "--rebuild" in words):
                 # br names the copy that it keeps of the old database by the time, and refuses a second one of that name
                 later += 1
@@ -291,6 +367,10 @@ def main():
             if words[0] == "delete":
                 shutil.rmtree(place / "again", ignore_errors=True)
                 shutil.copytree(first, place / "again" / "t")
+            is_unmade = not (first / ".beads/beads.db").exists()
+            if is_unmade:
+                shutil.rmtree(place / "unmade", ignore_errors=True)
+                shutil.copytree(first, place / "unmade" / "t")
             theirs = run("br", first, words, now)
             if words[0] == "delete" and last_event(first) > last:
                 in_any_order.append((last, last_event(first)))
@@ -307,9 +387,13 @@ def main():
                 left, wrong = held(folders[name], in_any_order), []
                 if alone and ours[2] != theirs[2]:
                     print(f"    {name} (by {who}) says on stderr: {ours[2][:400].decode('utf-8', 'replace').strip()}", flush=True)
+                is_over_twice = is_unmade and any((first / ".beads/.br_recovery").glob("*.rebuild-failed*"))
                 if who == "port" and ours[0] == 7 and theirs[0] != 7 and left == was:
-                    counts[f"{name}: the port refuses"] += 1
-                    said.append(f"{shown}: {name}: REFUSED, br says {theirs[0]}: {ours[2][:150].decode('utf-8', 'replace').strip()}")
+                    if is_over_twice and is_the_clocks(place, words):
+                        counts[f"{name}: equal with a clock that goes on"] += 1
+                    else:
+                        counts[f"{name}: the port refuses"] += 1
+                        said.append(f"{shown}: {name}: REFUSED, br says {theirs[0]}: {ours[2][:150].decode('utf-8', 'replace').strip()}")
                     is_over = True
                     continue
                 if ours[:2] != theirs[:2]:
@@ -321,6 +405,9 @@ def main():
                     wrong.append("tables " + ", ".join(apart))
                 if wrong and words[0] == "delete" and is_brs_too(place, words, now, in_any_order, (ours[:2], own_texts, left)):
                     counts[f"{name}: equal to another run of br"] += 1
+                    is_over = True
+                elif wrong and is_over_twice and is_the_clocks(place, words):
+                    counts[f"{name}: equal with a clock that goes on"] += 1
                     is_over = True
                 elif wrong:
                     if alone:
