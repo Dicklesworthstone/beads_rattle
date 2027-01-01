@@ -33,6 +33,48 @@ Three things that the new way of writing got wrong at first, or that came to lig
 `legacy/db_beside_check.py` is new, and has plain SQLite beside the port. It and its like now refuse a place to work in that lies below somebody's tracker: `init` takes
 the lock of the tracker above its folder, and many at once leave a folder for those who wait there. `legacy/db_crash_check.py` also kills a forced import.
 
+### `br` behind a write of the port, while somebody reads (2027-01-01)
+
+`mixed_check.py` ran for the first time since the port writes into the file itself: 32 processes, half `br`, 500 commands each. No write was lost, but after 38 minutes two things in the
+database named the same page, and nobody could write any more. Two faults, both in `shell/src/`, and both need somebody who reads, so that what the port wrote stays in the log:
+
+- **A page that two things name.** The port left a page out of the log when its bytes stayed what they were, also one that it had just taken from the list of free ones. `br` takes such a
+  page for a hole. It happens where a large value moves onto its own old copy: with 1,500 issues at 24 of 190 writes, and a few of those then broke at `br`'s next write, the same ones each
+  time. Each page that is taken from the list is in the log now, as from SQLite.
+- **`br` refused to go on**, with 2 or 6 and "database is busy (recovery in progress)", until somebody else had looked at the database. The port had left the index of the log without a mark
+  for readers. This one came up at nearly every such write.
+
+`legacy/db_beside_check.py` has a part for both: 343 findings in 320 rounds before, none now, and none in 160 with `br` in the port's place.
+
+### Commands beside a damaged index, and a table that says something else than the links (2027-01-01)
+
+Each of 55 indexes was damaged in up to three ways, and 23 forms of writes and 141 of reads asked beside each of them, `br` and the port (S56.8, S56.9, S118.22, 212 cases and 15 more).
+
+- **Labels were lost**: beside an index of `labels` that lacks an entry, every write of any command deleted the labels that the index didn't show.
+- **Writes** go on beside a damaged index that they don't have to change, as `br`'s do. Before, 723 of 1,265 pairs were refused, now 16. The six cases that were refused as
+  agreed for it (DISC-115) answer.
+- **Reads** ask only the indexes by which `br` finds something, and refuse where such a one is damaged. In 16 cases `br` leaves something out there without a word, and the port says that the
+  database is damaged (bdr-ps9.1.25).
+- **A command with nothing to store** answers beside a broken certificate of the log. `undefer` recovers and fails as `br`'s does.
+- **`ready`, `blocked`, `stats`, `close`** and others believe the table `blocked_issues_cache` where it says something else than the links do.
+
+### What random commands found after every case had passed (2027-01-01)
+
+`legacy/db_steps_check.py` runs several random commands one after another in one tracker, now with every command and option that `random_cases.py` knows. Each find got a small grid of
+states and commands around it, and 372 cases (S118.19 to S118.21, S78.5, S59.1). 365 of them pass. Seven fail, and are in bdr-ps9.1.24.
+
+- **`query run` was refused in every tracker in which an issue had ever been deleted**, and `list --format csv` and `search` beside a tombstone gave it a closing date that it doesn't have.
+- **A full disk was hidden.** The port writes `issues.jsonl` and then the database. Where the database had no room the command ended with 0, and the change's event was lost: 32 of 152 runs. Now the
+  file gets back what it had, the command says what `br` says, and `legacy/db_full_check.py` looks: 0 of 152.
+- **Links to ephemeral issues** were dropped by the next write and by `sync --reconcile`. `blocked --json` cut `external:p:y:z` short.
+- **`label add` with several issues** lost the labels that it had stored before the one that was refused, and a refused `query delete` didn't make the missing database.
+- **An import that `br` takes back** was stored: where a line says the same as an issue of the database under another id, `br` takes the line for that issue, and two links of a third line can
+  become one by that. `br` then finds that what it stored isn't what the file says, and ends with 6. Found by `merge_check.py` on random pairs (S118.23, 90 cases).
+- **`sync --merge`** stored a deleted issue again, where only its comments had changed.
+- **`sync --import-only --skip-invalid-records`** threw away lines that `br` keeps, had words of its own, and didn't always say that an export is due. Which lines stay is decided in the shell now. It
+  is tested with 444 questions, and no longer proved.
+- Smaller: the order of the issues that a refused claim names, the event of a title that is the same, the hash after an import before a write, a mark that `delete --hard` left.
+
 ### Rows that are left of issues that are gone (2026-12-31)
 
 A tracker can have labels, events, gate results or marks of an issue that it no longer has, after a change with plain SQL or by an older `br`. 244 new cases and 12 new kinds
