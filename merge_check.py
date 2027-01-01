@@ -200,7 +200,8 @@ def main():
     home = os.path.join(work, "home")
     os.mkdir(home)
     env = {"HOME": home, "PATH": "/usr/bin:/bin", "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
-    fixed = env | {"LD_PRELOAD": clock, "FIXED_CLOCK": NOW}
+    preload = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"  # macos/fixed_clock.c on macOS
+    fixed = env | {preload: clock, "FIXED_CLOCK": NOW}
 
     def pair(number):
         """What to count for one pair, what differs in it, and whether the port could have answered more."""
