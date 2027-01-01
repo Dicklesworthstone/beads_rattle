@@ -79,3 +79,11 @@ Rebased cleanly from `join-21` onto `join-32`, resolving all 7 conflict points i
 - `dbafter setupr_flush_`: `{"cases": 21, "equal": 20, "differ": 1, "by_place": [["the answer", 1]]}` (20/20 DB-writing cases equal; sole diff is `setupr_flush_db_sync_read_stale` exit-7 error text) (exit 0)
 - `random 1000 7`: `{"verdict": "PASS", "cases": 1000, "seed": 7, "statuses": {"0": 858, "7": 107, "1": 35}, "asked": {}, "differing": [], "refused": 0, "refused_cases": [], "stderr": false}` (exit 0)
 - `random 1000 42`: `{"verdict": "PASS", "cases": 1000, "seed": 42, "statuses": {"7": 108, "0": 866, "1": 26}, "asked": {}, "differing": [], "refused": 0, "refused_cases": [], "stderr": false}` (exit 0)
+
+## S72.6: a closed folder (12-31)
+
+`br` against the port in a `.beads` of mode 555, twelve commands beside each set of missing side files of the database, with the same and with a newer `issues.jsonl` (216 pairs, by status). What still
+differs, without a case, is rare and always the same way round: `br` fails and the port answers.
+
+- Without `beads.db-wal-cert` (and `br`'s own log line says that it had begun to write): each write, and a read that first takes in a newer file, end with 2.
+- `list` and `stats` without `beads.db-shm`, or without `beads.db-wal` beside a newer file; `stats` without `beads.db-wal`; `list` beside a newer file without one of the two files of the engine's record.

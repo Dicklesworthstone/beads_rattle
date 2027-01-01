@@ -287,3 +287,78 @@ for _kind in ("version_0_index_none", "version_0_index_open", "version_0_index_n
 for _kind in ("word", "blob", "no_day", "link_word", "comment_word", "event_word", "defer_word"):
     case(f"keptrow_odd_dates_{_kind}_rebuild", stored(f"odd_dates_{_kind}", None), ["@bundle", *_S98_ANEW["rebuild"]])
     case(f"keptrow_odd_dates_{_kind}_import_force", stored(f"odd_dates_{_kind}", None), ["@bundle", *_S98_ANEW["import_force"]])
+
+# S118.16: a row of an issue that isn't there, in each table of what belongs to issues: what an import says of it once it is stored, and what it leaves
+_S98_LOST = BYTES[DATABASES["lost_gate"]["issues.jsonl"]].decode()
+_S98_LOST_LATER = "".join(json.dumps(_row | ({"title": "Later", "updated_at": PAST} if _row["id"] == "a-2" else {}), separators=(",", ":")) + "\n" for _row in map(json.loads, _S98_LOST.splitlines()))
+_S98_LOST_FEW = {"list": ["list"], "update": ["update", "a-2", "--priority", "1"], "import": ["sync", "--import-only"], "reconcile": ["sync", "--reconcile"]}
+_S98_LOST_MORE = {
+    "list_json": ["list", "--json"], "show": ["show", "a-1"], "ready": ["--no-color", "ready"], "count": ["count", "--json"], "stats": ["stats", "--json", "--no-activity"], "gates": ["gate", "status", "a-1"],
+    "query": ["query", "list"], "log": ["audit", "log", "a-1"], "create": ["create", "New", "--json"], "comment": ["comments", "add", "a-1", "more"], "label": ["label", "add", "a-1", "x", "--json"],
+    "close": ["close", "a-1"], "delete": ["delete", "a-2", "--force"], "link": ["dep", "remove", "a-2", "a-1"], "epics": ["epic", "close-eligible"], "import_json": ["sync", "--import-only", "--json"],
+    "import_rename": ["sync", "--import-only", "--rename-prefix"], "import_force": ["sync", "--import-only", "--force"], "rebuild": ["sync", "--import-only", "--rebuild"], "merge": ["sync", "--merge"],
+    "flush": ["sync", "--flush-only"], "status": ["sync", "--status"], "config_set": ["config", "set", "x=y"], "unimported": ["list", "--no-auto-import"], "no_db": ["list", "--no-db"]}
+for _kind in ("links", "labels", "comments", "events", "marks", "hashes", "blocked", "children", "close", "history", "gate", "many"):
+    for _name, _words in _S98_LOST_FEW.items():
+        case(f"keptrow_lost_{_kind}_{_name}", stored(f"lost_{_kind}", None), ["@bundle", *_words])
+        case(f"keptrow_lost_{_kind}_later_{_name}", stored(f"lost_{_kind}", _S98_LOST_LATER), ["@bundle", *_words])
+    if _kind in ("close", "history", "gate", "many"):
+        for _name, _words in _S98_LOST_MORE.items():
+            case(f"keptrow_lost_{_kind}_later_{_name}", stored(f"lost_{_kind}", _S98_LOST_LATER), ["@bundle", *_words])
+# S118.17: the mark of a change of an issue that isn't there, which an export of all issues leaves, and one of the changed issues takes away
+_S98_MARKED = {"no_file": bundle(**{_path: _data for _path, _data in DATABASES["lost_marks"].items() if _path != "issues.jsonl"}), "own": stored("lost_marks", None), "later": stored("lost_marks", _S98_LOST_LATER)}
+for _name, _words in {"update": ["update", "a-1", "--priority", "1"], "delete_hard": ["delete", "a-2", "--hard", "--force"], "unexported": ["label", "add", "a-1", "x", "--no-auto-flush"], "flush": ["sync", "--flush-only"],
+                      "flush_json": ["sync", "--flush-only", "--json"], "flush_force": ["sync", "--flush-only", "--force"], "flush_manifest": ["sync", "--flush-only", "--manifest", "--json"]}.items():
+    for _beside, _files in _S98_MARKED.items():
+        case(f"keptrow_marked_{_beside}_{_name}", _files, ["@bundle", *_words])
+# S118.18: a date that `br` can't read: a merge and an export say it, the export also where it would refuse the file. An import with
+# `--skip-invalid-records` can't be a case, nor can an export that ends at a link: `br` leaves a file there that has the number of its process in
+# its name
+for _kind in ("odd_dates_word", "odd_dates_comment_word", "odd_waiting_word", "odd_waiting_related", "odd_waiting_all", "odd_passing_waiting", "odd_gone_end"):
+    for _name, _words in {"merge": ["sync", "--merge"], "flush": ["sync", "--flush-only"]}.items():
+        if (_kind, _name) != ("odd_waiting_related", "flush"):
+            case(f"keptrow_undated_{_kind[4:]}_{_name}", stored(_kind, None), ["@bundle", *_words])
+        case(f"keptrow_undated_{_kind[4:]}_new_{_name}", stored(_kind, BYTES[DATABASES[_kind]["issues.jsonl"]].decode() + jsonl(issue("b-7"))), ["@bundle", *_words])
+
+# S118.19: a newer line, or one more, whose link leads to an issue that the database alone has and no export writes, to none, or to another project
+_S98_TO = {"passing": "a-9", "passing_closed": "a-8", "wisp": "a-wisp-1", "gone": "a-404", "outside": "external:p:x", "capital": "External:p:x"}
+_S98_AFTER_LINK = {
+    "list": ["list", "--json"], "import": ["sync", "--import-only", "--json"], "reconcile": ["sync", "--reconcile"], "other": ["update", "a-1", "--title", "New", "--json"],
+    "own": ["label", "add", "a-2", "x", "--json"], "blocked": ["--json", "blocked"], "show": ["show", "a-2", "--json"]}
+for _to, _target in _S98_TO.items():
+    for _type in ("blocks", "related", "parent-child"):
+        _file = jsonl(issue("a-1", title="A-1"), issue("a-2", title="A-2", updated_at=PAST, dependencies=[dep("a-2", _target, _type)]))
+        for _name, _words in _S98_AFTER_LINK.items():
+            case(f"keptrow_toward_{_to}_{_type.replace('-', '_')}_{_name}", stored("passers", _file), ["@bundle", *_words])
+    _file = jsonl(issue("a-1", title="A-1"), issue("a-2", title="A-2"), issue("a-3", title="A-3", dependencies=[dep("a-3", _target)]))
+    for _name, _words in {"list": ["list", "--json"], "import": ["sync", "--import-only", "--json"], "reconcile": ["sync", "--reconcile"], "import_force": ["sync", "--import-only", "--force"]}.items():
+        case(f"keptrow_toward_{_to}_new_{_name}", stored("passers", _file), ["@bundle", *_words])
+    for _name, _words in {"add": ["dep", "add", "a-2", _target], "add_json": ["dep", "add", "a-2", _target, "--json"], "remove": ["dep", "remove", "a-2", _target]}.items():
+        case(f"keptrow_toward_{_to}_{_name}", stored("passers", None), ["@bundle", *_words])
+# S118.20: what waits for other projects, read from rows where a change isn't exported yet, and where nothing waits
+for _name, _words in {
+        "blocked": ["blocked", "--json"], "blocked_text": ["--no-color", "blocked"], "ready": ["--no-color", "--json", "ready"], "list": ["list", "--json"], "show": ["show", "a-2", "--json"], "deps": ["dep", "list", "a-2", "--json"],
+        "close": ["close", "a-2"], "start": ["update", "a-2", "--status", "in_progress"], "flush": ["sync", "--flush-only", "--json"], "other": ["update", "a-1", "--priority", "1", "--json"]}.items():
+    case(f"keptrow_outside_{_name}", stored("outside", None), ["@bundle", "--no-color", *_words] if _words[0] == "blocked" else ["@bundle", *_words])
+# and the order of the blockers that a refusal names, where one id begins as another does
+_S98_MANY = ("a-1.1", "a-1.10", "a-1.2", "a-1", "a-1-b")
+_file = jsonl(*(issue(_id) for _id in _S98_MANY), issue("a-9", dependencies=[dep("a-9", _id) for _id in _S98_MANY]),
+              issue("a-8", dependencies=[dep("a-8", "a-1.1", "waits-for"), dep("a-8", "a-1.10", "conditional-blocks"), dep("a-8", "a-1.1", "related")]))
+for _name, _words in {
+        "start": ["update", "a-9", "--status", "in_progress"], "claim": ["update", "a-9", "--claim"], "close": ["close", "a-9"], "start_eight": ["update", "a-8", "--status", "in_progress"], "close_eight": ["close", "a-8"],
+        "both": ["update", "a-9", "a-8", "--status", "in_progress"]}.items():
+    for _form, _more in (("", []), ("_json", ["--json"]), ("_no_db", ["--no-db"])):
+        case(f"keptrow_many_{_name}{_form}", bundle(**{"issues.jsonl": _file}), ["@bundle", *_words, *_more])
+for _form, _more in (("", []), ("_json", ["--json"])):
+    case(f"keptrow_many_blocked{_form}", bundle(**{"issues.jsonl": _file}), ["@bundle", "--no-color", "blocked", *_more])
+# S118.21: a command of several steps that is refused at a later one: what it stored before stays. a-3 is deleted
+for _name, _words in {
+        "remove": ["label", "remove", "a-1", "a-3", "l"], "remove_last": ["label", "remove", "a-3", "a-1", "l"], "remove_two": ["label", "remove", "a-1", "a-2", "a-3", "l"], "add": ["label", "add", "a-1", "a-3", "y"],
+        "add_two": ["label", "add", "a-1", "a-2", "a-3", "y"]}.items():
+    for _form, _more in (("", []), ("_json", ["--json"]), ("_unflushed", ["--no-auto-flush"]), ("_no_db", ["--no-db"])):
+        case(f"keptrow_partly_{_name}{_form}", stored("outside", None), ["@bundle", *_words, *_more])
+# and one that is refused has made the database that wasn't there; a title is an event also where it is the same, at the same moment
+for _form, _more in (("", []), ("_json", ["--json"]), ("_unimported", ["--no-auto-import"])):
+    case(f"keptrow_unmade_query_delete{_form}", bundle(**{"issues.jsonl": ONE}), ["@bundle", "query", "delete", "nope", *_more])
+for _form, _more in (("", []), ("_json", ["--json"]), ("_unflushed", ["--no-auto-flush"])):
+    case(f"keptrow_same_title{_form}", bundle(**{"issues.jsonl": jsonl(issue("a-1", updated_at="2026-09-21T14:13:20Z"))}), ["@bundle", "update", "a-1", "--title", "A-1", *_more])

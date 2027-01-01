@@ -286,3 +286,25 @@ case("aftermerge_merge_del_ext_agent_ctx_fj", _S57_PRE_DEL_AGENT_CTX, ["@bundle"
 case("aftermerge_merge_del_ext_miss_actor_fj", _S57_PRE_DEL_MISS, ["@bundle", "sync", "--merge", "--force-jsonl", "--actor", "bob", "--json"])
 case("aftermerge_merge_del_ext_text", _S57_PRE_DEL_ONE, ["@bundle", "sync", "--merge", "--force-jsonl"])
 case("aftermerge_merge_del_ext_q", _S57_PRE_DEL_ONE, ["@bundle", "sync", "--merge", "--force-jsonl", "-q"])
+
+# ---- S78.5: what prints the deleted issues themselves, from rows without a `closed_at`: saved queries, CSV, `search`, and beside a policy's own statuses
+_S57_RULED = {"policy.yaml": "workflow:\n  statuses: [open, in_progress, blocked, deferred, closed]\n"}
+_S57_FORMS = {"json": ["--json"], "text": [], "csv": ["--format", "csv"], "toon": ["--format", "toon"], "long": ["--long"], "tree": ["--tree"], "limit": ["--json", "--limit", "1"],
+              "asked_gone": ["--json", "--status", "tombstone"], "unimported": ["--json", "--no-auto-import"], "q": ["-q"]}
+for _beside, _more in (("", {}), ("_ruled", _S57_RULED)):
+    _files = stored("asked", None, **_more)
+    for _query in ("open", "gone", "both", "all", "any", "none"):
+        for _form, _words in _S57_FORMS.items():
+            if not _beside and (_query in ("gone", "all") or _form in ("json", "csv")) or _beside and _form in ("json", "csv") and _query in ("gone", "all", "open"):
+                case(f"aftermerge_asked{_beside}_{_query}_{_form}", _files, ["@bundle", "query", "run", _query, *_words])
+    for _name, _words in {
+            "list_csv": ["list", "--format", "csv", "--status", "tombstone"], "list_csv_all": ["list", "--all", "--format", "csv"],
+            "list_csv_fields": ["list", "--format", "csv", "--status", "tombstone", "--fields", "id,status,closed_at,updated_at"], "list_json": ["list", "--status", "tombstone", "--json"],
+            "list_text": ["list", "--status", "tombstone"], "list_toon": ["list", "--status", "tombstone", "--format", "toon"], "search_json": ["search", "A-", "--status", "tombstone", "--json"],
+            "search_text": ["search", "A-", "--status", "tombstone"], "search_csv": ["search", "A-", "--status", "tombstone", "--format", "csv"],
+            "search_toon": ["search", "A-", "--status", "tombstone", "--format", "toon"], "show": ["show", "a-2", "a-3", "--json"]}.items():
+        case(f"aftermerge_asked{_beside}_{_name}", _files, ["@bundle", *_words])
+# and the same of the file alone, whose lines have the date of their last change there
+for _name, _words in {"list_csv": ["list", "--format", "csv", "--status", "tombstone"], "list_json": ["list", "--status", "tombstone", "--json"], "search_json": ["search", "A-", "--status", "tombstone", "--json"],
+                      "query": ["query", "run", "gone", "--json"]}.items():
+    case(f"aftermerge_asked_no_db_{_name}", stored("asked", None), ["@bundle", *_words, "--no-db"])

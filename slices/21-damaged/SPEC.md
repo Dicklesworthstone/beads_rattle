@@ -22,8 +22,9 @@ Updates to S13.7.4, S13.7.5.1, S13.7.6, and S15.6 where `br` tolerates damaged p
   from it; a write with `--no-db` inspects the pending merge in it, and goes on. A snapshot of an older schema (below 19 in the
   main file's header) it doesn't read, and its engine refuses the live database, whose index only a writable open makes: `sync
   --status` fails as busy (recovery in progress), and the write with `--no-db` with that fault in its refusal of the inspection. The admission of the engine's namespace refuses the snapshot where both `beads.db-fsqlite-ns-gate` and
-  `beads.db-fsqlite-ns-use` are there (`unable to open database file`, `damaged_shm_gone_status_json`); where either is missing, as
-  beside a tracker of an older `br`, the read answers. Another open (`list` without those options) refuses as before, because WAL
+  `beads.db-fsqlite-ns-use` are there and the record in them names another file, as in a tracker that was copied (`unable to open
+  database file`, `damaged_shm_gone_status_json`; S119.8). Where it names this file, or either is missing, as beside a tracker of an
+  older `br`, the read answers. Another open (`list` without those options) refuses as before, because WAL
   frames may hold uncheckpointed changes (S13.7.5).
   Cases: damaged_unindexed_*
 - **S40.9** The checks of the private snapshot (updating S40.8: a WAL of 32 bytes or more, without frames too, and no `-shm`).

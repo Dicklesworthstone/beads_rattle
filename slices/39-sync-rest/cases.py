@@ -90,6 +90,28 @@ case("syncr_skip_nodb_mark", bundle(**{"issues.jsonl": ONE + "=======\n"}), ["@b
 case("syncr_skip_nodb_bad_mark", bundle(**{"issues.jsonl": "{bad\n=======\n"}), ["@bundle", *_S39_SKIP, "--no-db"])
 case("syncr_skip_symlink", stored("clean", "link:other", **{"other": _S39_BAD_ONE}), ["@bundle", *_S39_SKIP])
 case("syncr_skip_flag_two_err", _S39_NO_BEADS, ["@bundle", *_S39_SKIP, "--force", "--rebuild"])
+# Which lines `br` leaves out, and that it doesn't look at links and comments there. What it says of each can't be a case: the answer names the folder,
+# which is another in each run; `legacy/db_steps_check.py` compares it. Nor can a file be one of which no line is left out, or every one: `br` leaves a
+# file behind that has the number of its process in its name
+_S39_GOOD = jsonl(issue("a-1", title="Later", updated_at=PAST), issue("a-2"))
+_S39_SAID = {
+    "cut": _S39_GOOD + '{"id":', "list": _S39_GOOD + '[]\n["a-7"]\n', "values": _S39_GOOD + '7\nnull\ntrue\n"x"\n', "empty_title": _S39_GOOD + jsonl(issue("a-4", title="")),
+    "empty_id": _S39_GOOD + jsonl(issue("")), "odd_id": _S39_GOOD + jsonl(issue("A 4")), "no_title": _S39_GOOD + '{"id":"a-4"}\n', "twice": _S39_GOOD + jsonl(issue("a-2")),
+    "twice_first_bad": jsonl(issue("a-2", title="")) + _S39_GOOD, "priority": _S39_GOOD + jsonl(issue("a-4", priority=9)), "priority_word": _S39_GOOD + jsonl(issue("a-4", priority="high")),
+    "two_things": _S39_GOOD + jsonl(issue("a-4", title="", priority=9, estimated_minutes=-1)), "closed_early": _S39_GOOD + jsonl(issue("a-4", status="closed", closed_at="2020-01-01T00:00:00Z")),
+    "changed_early": _S39_GOOD + jsonl(issue("a-4", updated_at="2020-01-01T00:00:00Z")) + "{bad\n", "date": _S39_GOOD + jsonl(issue("a-4", updated_at="yesterday")),
+    "crlf": _S39_GOOD.replace("\n", "\r\n") + "{bad\r\n", "blank_lines": "\n" + _S39_GOOD + " \n{bad\n\n", "label": _S39_GOOD + jsonl(issue("a-4", labels=["ok", "not ok"])) + "{bad\n",
+    "itself": _S39_GOOD + jsonl(issue("a-4", dependencies=[dep("a-4", "a-4")])) + "{bad\n", "another": _S39_GOOD + jsonl(issue("a-4", dependencies=[dep("a-2", "a-1")])) + "{bad\n",
+    "metadata": _S39_GOOD + jsonl(issue("a-4", dependencies=[dep("a-4", "a-1", metadata="{")])) + "{bad\n", "nobody": _S39_GOOD + jsonl(issue("a-4", dependencies=[dep("a-4", "a-404")])) + "{bad\n",
+    "capital": _S39_GOOD + jsonl(issue("a-4", dependencies=[dep("a-4", "External:p:x")])) + "{bad\n", "silent": _S39_GOOD + jsonl(issue("a-4", comments=[comment("a-4", text=" ")])) + "{bad\n",
+    "eleven": _S39_GOOD + "{bad\n" * 11, "nothing_new": ONE + "{bad\n", "mark_behind": _S39_GOOD + "{bad\n<<<<<<< HEAD\n",
+    "no_text": "hex:" + (_S39_GOOD.encode() + b'{"id":"a-5","title":"\xff\xfe"}\n').hex()}
+for _state, _text in _S39_SAID.items():
+    for _kind in ("clean", "dirty"):
+        case(f"syncr_skip_left_{_state}_{_kind}_q", stored(_kind, _text), ["@bundle", *_S39_SKIP, "-q"])
+    if _state in ("itself", "another", "metadata", "capital", "silent", "mark_behind", "no_text"):
+        case(f"syncr_skip_left_{_state}", stored("clean", _text), ["@bundle", *_S39_SKIP])
+        case(f"syncr_skip_left_{_state}_json", stored("clean", _text), ["@bundle", *_S39_SKIP, "--json"])
 
 # ---- S59.2: `sync --reconcile-additive`
 _S39_ADD = ["sync", "--reconcile-additive"]

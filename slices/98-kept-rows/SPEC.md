@@ -87,3 +87,24 @@ beside the goldens.
   `sync --flush-only` takes nothing in: beside a changed file with nothing to export it ends with 7, "Refusing a no-op flush because the JSONL changed since its last certified sync", or, if the
   file has an issue that the database lacks, "Refusing to export stale database that would lose issues". `sync --reconcile` doesn't read the row to which a link leads.
   Cases: keptrow_taken_*
+
+- **S118.16** Once an import is stored, `br` looks for rows of an issue that isn't there, in this order: `dependencies.issue_id`, `labels.issue_id`, `comments.issue_id`, `events.issue_id`, `dirty_issues.issue_id`,
+  `export_hashes.issue_id`, `blocked_issues_cache.issue_id`, `child_counters.parent_id`, `close_metadata.issue_id`, `gate_result_history.issue_id`, `gate_results.issue_id`. At the first one it ends with 4 and
+  "Validation failed: jsonl import: orphaned rows in TABLE.COLUMN" (JSON: `VALIDATION_FAILED`). The import stays stored all the same, and the command itself does nothing. So the next command works.
+  - An import of a changed file, at a command's start or by `sync --import-only`, also with `--rename-prefix`, takes away such rows of the first eight tables before it looks. So only the last three stop it. Where the
+    file is as it was, nothing is imported, and nothing looked at.
+  - `sync --reconcile` takes none away and looks at all eleven, with a file that is as it was, too. Where it stores a line it makes `blocked_issues_cache` and `child_counters` anew first.
+  - `sync --import-only --force` and `--rebuild`, `--merge`, `--flush-only` and `--status`, `config set`, and a command with `--no-auto-import` or `--no-db` don't look.
+  Cases: keptrow_lost_*
+
+- **S118.17** A row of `dirty_issues` whose issue isn't there is taken away by the export of a write that gives the file only what changed. An export of all issues doesn't: `br` writes the file, and for `sync --flush-only`
+  `beads.base.jsonl`, and then finds that the row is left. The database keeps its marks and what it knew of the old file.
+  - `sync --flush-only`, also with `--force` or `--manifest`, ends with 6 and "flush JSONL export finalization committed, but database authority changed before it could be witnessed; reconcile committed state before
+    retrying: Sync conflict: Full-export finalization left dirty rows after exact reconciliation".
+  - A write that exports everything, as where there is no file or after `delete --hard`, ends with 0 and warns that its export failed, with the same reason.
+  - A write that exports nothing leaves the row.
+  Cases: keptrow_marked_*
+
+- **S118.18** `sync --merge` ends with 7 and the words of S117.5 at a date that `br` can't read, and has the locks of both files by then. `sync --flush-only` beside a changed file ends so, too, if something waits for the
+  export: `br` makes the whole export to compare it with the file, before it refuses the file (S118.17). There it doesn't read the row of an issue that passes and waits. If nothing waits, it refuses the file as in S118.15.
+  Cases: keptrow_undated_*

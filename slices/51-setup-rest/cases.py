@@ -373,3 +373,23 @@ case("setupr_db_symlink_write", json.dumps({".beads": "x", "real/.beads/issues.j
      ["@bundle", "--db", "alt/.beads/beads.db", "comments", "add", "b-1", "hi", "--json"])
 case("setupr_db_symlink_doctor", json.dumps({".beads": "x", "real/.beads/issues.jsonl": _S51_ALT_ISSUES, "real/.beads/config.yaml": _S51_ALT_CFG, "alt/.beads": "link:../real/.beads"}),
      ["@bundle", "--db", "alt/.beads/beads.db", "--no-db", "doctor", "--json"])
+
+# ---- S72.6: writes in a `.beads` that takes no new file, whose own files can be written: as `br` left it, beside a changed file, without the log
+_S51_LEFT = {path: "" for path in (".write.lock", ".br-db-write-<path-hash>.lock", ".br-jsonl-write-<path-hash>.lock", ".sync.lock",
+                                   ".br-db-openers-<path-hash>.lock", ".br-db-openers-<path-hash>.transition.lock")}
+_S51_CLOSED_FOLDER = {
+    "used": stored("clean", ONE, root={".beads/": "mode:555"}, **_S51_LEFT),
+    "newer": stored("clean", _S51_NEWER_ONE, root={".beads/": "mode:555"}, **_S51_LEFT),
+    "unlogged": bundle(root={".beads/": "mode:555"}, **{"issues.jsonl": ONE}, **_S51_LEFT,
+                       **{path: data for path, data in DATABASES["clean"].items() if path not in ("beads.db-wal", "beads.db-shm")}),
+}
+for _state, _text in _S51_CLOSED_FOLDER.items():
+    for _name, _words in {
+            "update": ["update", "a-1", "--title", "Updated"], "update_json": ["update", "a-1", "--title", "Updated", "--json"], "close": ["close", "a-1", "--json"],
+            "create": ["create", "New one", "--json"], "comment": ["comments", "add", "a-1", "hi"], "label": ["label", "add", "a-1", "urgent"],
+            "delete": ["delete", "a-1", "--force", "--json"], "nodb": ["update", "a-1", "--title", "Updated", "--no-db"],
+            "nodb_json": ["create", "New one", "--no-db", "--json"], "noflush": ["update", "a-1", "--title", "Updated", "--no-auto-flush"],
+            "flush": ["sync", "--flush-only"], "flush_force": ["sync", "--flush-only", "--force"], "flush_force_json": ["sync", "--flush-only", "--force", "--json"],
+            "import": ["sync", "--import-only"], "audit": ["audit", "log", "a-1"], "config": ["config", "set", "issue_prefix=q"],
+            "config_json": ["config", "set", "issue_prefix=q", "--json"], "list": ["list", "--json"]}.items():
+        case(f"setupr_closed_{_state}_{_name}", _text, ["@bundle", *_words])

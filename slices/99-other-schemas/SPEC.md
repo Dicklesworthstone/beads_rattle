@@ -48,4 +48,23 @@ what each command does where it can't, and beside a database of a schema that it
   - it is empty or a text: "Refusing writable database open because committed WAL frames exist without a stable readable main-database header", with 6. `doctor --repair-indexes` does nothing for an empty one, with 0, and ends
     with S119.7's FAULT and 2 for a text. `doctor --repair` makes the database anew from the file, says what it couldn't keep, and ends with 2; its answer names a folder of its own in each run, and so it has no case.
   `doctor` names all of this and ends with 1. For a text SQLite's own shell says "Error: in prepare, file is not a database (26)".
+  The cases' databases are copies, and the engine's own record (`beads.db-fsqlite-ns-use`) names the file that they were copied from. That alone makes `br` refuse the private copy of a whole database: beside a record that fits, a read answers
+  from the log (S40.8).
   Cases: otherschema_log_*
+
+- **S119.9** `sync --import-only` with `--rename-prefix` or `--skip-invalid-records`, and `sync --migrate-source-repo-path`, also with `--apply`, where the database is missing but its log is there, or is a text as in S119.7. `br` doesn't refuse
+  for what the old one may have held, as no recovery could honour these options: it moves what is left of the old database to `.beads/.br_recovery/NAME.STAMP.bak`, makes a new database, and goes on with that.
+  - If the command then fails, the old files come back to their places. Where there was no database, it ends with its own error, such as 5, "Issue cannot depend on itself: zz-1". Where there was a text, `br` opens that again, which fails: 2, "sync
+    command failed after deferred database recovery (ERROR); original database restore from '…/.br_recovery' also failed: Restored the original database family at '…' but failed to reopen it: FAULT".
+  - Without `issues.jsonl` there is nothing to import, and FAULT of S119.7 is the answer, with 2.
+  - With `--force` or `--rebuild` the command makes a second copy of the database that it replaces (S119.6). Under the clock of the cases, which stands still, its name is taken: 6.
+  - Where a log lies beside an empty file, a text or a whole database, nothing is moved: S119.8 holds with all of these options.
+  Cases: otherschema_lost_text_*, otherschema_lost_long_*, otherschema_lost_gone_*, otherschema_lost_empty_*, otherschema_lost_both_*
+
+- **S119.10** Which forms of `sync` ask at the start whether a log without an index could be lost: `--flush-only`, `--import-only`, `--merge`, `--reconcile` and `--status` do. `--reconcile-additive` and `--migrate-source-repo-path` don't:
+  - `--reconcile-additive` reads a private copy. Without a database that it can read it ends with 7, and names the database by a hash alone: "Could not inspect reviewed database <database-authority sha256=…>: No such file or directory (os error 2)",
+    "Additive reconciliation requires an existing current-schema database at …". With `--apply` it writes, and ends with 6 beside a log.
+  - `--migrate-source-repo-path` opens the database to write, also without `--apply`. Beside a file and a database that say different things of an issue at the same time it ends with 6, "Issue a-1 has equal timestamps but divergent DB/JSONL payloads;
+    resolve it before source_repo_path migration".
+  - `--reconcile --dry-run` only reads. It warns that a pending merge can't be ruled out, and then fails as a read does (S119.7, S119.8), or answers from the log of a whole database whose record fits.
+  Cases: otherschema_lost_*_additive, otherschema_lost_*_additive_apply, otherschema_lost_*_paths, otherschema_lost_*_paths_apply, otherschema_lost_*_plan, otherschema_lost_whole_*, otherschema_lost_plain_*

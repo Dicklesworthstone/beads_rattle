@@ -4,8 +4,7 @@ HEAD = """
 from Prim.Native.Nat use ℕ
 from Rattle.beads_rattle.specs.Dates use date, or_no_date
 from Rattle.beads_rattle.specs.SyncRest use
-    flush_manifest_answer, merge_full_answer, merge_one, salvage_backup_meta, salvage_lines
-from Rattle.beads_rattle.types use syncrest-SalvageOut as SalvageOut
+    flush_manifest_answer, merge_full_answer, merge_one, salvage_backup_meta
 from RattleGenerated.Prelude use Err, None, Ok, Result, Some
 from std.Bool use Bool, false, true
 from std.List use List, [], ◌∷◌
@@ -15,10 +14,6 @@ from text.TextBytes use bytes
 abbrev is_refused : {A : Type 0} → Result A ℕ → Bool
 is_refused (Ok _) = false
 is_refused (Err _) = true
-
-abbrev kept_of : Result SalvageOut ℕ → List ℕ
-kept_of (Ok s) = s.kept
-kept_of (Err _) = []
 """
 
 
@@ -75,26 +70,13 @@ def equation(name, arguments, text, case, is_agreed_refusal):
     out_bytes, _, files_json = unpack(case["out"]).partition(NEXT)
     left = {p: content for p, _, content in json.loads(files_json)} if files_json else {}
 
-    # S59.1: salvage_lines and salvage_backup_meta
+    # S59.1: what stands beside the copy of the file. Which lines are kept is the shell's to say (`salvaged_from`)
     if name.startswith("syncr_skip_"):
-        files = _bundle_files(text)
-        raw_jsonl = files.get("issues.jsonl")
-        if name in ("syncr_skip_mark", "syncr_skip_mark_json", "syncr_skip_bad_and_mark"):
-            return f"salvage_lines {listed(raw_jsonl)} ≡ Err 1"
-        if name in (
-            "syncr_skip_bad_text", "syncr_skip_bad_q", "syncr_skip_multi_bad_q",
-            "syncr_skip_dup_id_q", "syncr_skip_empty_title_q", "syncr_skip_empty_id_q",
-            "syncr_skip_blank_q", "syncr_skip_dirty_text", "syncr_skip_dirty_q",
-            "syncr_skip_new_q", "syncr_skip_update_q", "syncr_skip_rich_extra_q",
-            "syncr_skip_alone_q", "syncr_skip_bad_then_dupref_q", "syncr_skip_bad_then_dupref_json",
-        ):
-            recovered = left[".beads/issues.jsonl"].encode("utf-8")
-            meta_key = ".beads/.br_history/issues.pre-salvage.20260921_141320_000000000.jsonl.meta.json"
-            if name == "syncr_skip_bad_text" and meta_key in left:
-                raw_sha = hashlib.sha256(raw_jsonl).hexdigest().encode("ascii")
-                return f"salvage_backup_meta {listed(raw_sha)} ≡ {listed(left[meta_key].encode('utf-8'))}"
-            return f"kept_of (salvage_lines {listed(raw_jsonl)}) ≡ {listed(recovered)}"
-        return None
+        meta_key = ".beads/.br_history/issues.pre-salvage.20260921_141320_000000000.jsonl.meta.json"
+        if meta_key not in left:
+            return None
+        raw_sha = hashlib.sha256(_bundle_files(text).get("issues.jsonl")).hexdigest().encode("ascii")
+        return f"salvage_backup_meta {listed(raw_sha)} ≡ {listed(left[meta_key].encode('utf-8'))}"
 
     # S59.3: flush_manifest_answer (bad policy error check)
     if name in ("syncr_man_bad_policy", "syncr_man_bad_policy_json", "syncr_man_two_err_policy_link"):

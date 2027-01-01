@@ -35,7 +35,6 @@ step. So there is a whole database at each moment. The names and the contents of
 
 ## What still differs
 
-- `sync --import-only --rename-prefix` beside a missing database or a text in its place refuses where `br` moves the old files to `.br_recovery` and imports (bdr-ps9.2.18). `br` does so with the other options that no
-  recovery could honour, too.
+- `sync --migrate-source-repo-path` beside a database of an older schema refuses, and points to `doctor migrate-schema heal`. `br` upgrades the database in its place first. Until 12-31 the port emptied it.
 - `doctor --repair --dry-run` beside a text without `issues.jsonl` names five local repairs before it says that there is no file to rebuild from; `br` names none (bdr-ps9.2.18).
 - `br`'s repair counts more files that it kept than the port's: the copies that its engine makes as it compacts, and the log that a write of the port doesn't leave (DISC-018).
