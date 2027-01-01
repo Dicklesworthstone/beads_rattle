@@ -29,6 +29,7 @@ unsafe extern "C" {
     safe fn geteuid() -> u32;
     fn faccessat(fd: c_int, path: *const c_char, mode: c_int, flag: c_int) -> c_int;
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
 }
 
 /// `TIOCGWINSZ`, from <sys/ttycom.h>, which asks a terminal for its size.
@@ -119,6 +120,47 @@ pub struct Ran {
 pub fn ran(program: &str, words: &[String]) -> Option<Ran> {
     let done = Command::new(program).args(words).stdin(Stdio::null()).output().ok()?;
     Some(Ran { code: done.status.code(), out: done.stdout, err: done.stderr })
+}
+
+/// What `range_lock` asks for: to give the range back, to have it with others, or to have it alone.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Range {
+    Free,
+    Share,
+    Own,
+}
+
+/// `F_OFD_SETLK`, from <sys/fcntl.h>, and its `struct flock`.
+const F_OFD_SETLK: c_int = 90;
+
+#[repr(C)]
+struct Flock {
+    start: i64,
+    length: i64,
+    process: c_int,
+    kind: i16,
+    whence: i16,
+}
+
+/// Asks for a lock on LENGTH bytes of FILE from START on, and waits for nobody. `Some(false)` where another one has it, and `None`
+/// where there are no such locks. SQLite's locks are of this kind, but belong to a process, which loses them as it closes any of its
+/// handles of the file. These belong to FILE alone, until it is closed, and the two kinds see each other.
+pub fn range_lock(file: &File, how: Range, start: u32, length: u32) -> Option<bool> {
+    let kind = match how {
+        Range::Share => 1,
+        Range::Free => 2,
+        Range::Own => 3,
+    };
+    let ask = Flock { start: i64::from(start), length: i64::from(length), process: 0, kind, whence: 0 };
+    // SAFETY: the descriptor is open as long as `file` is borrowed, and the call reads one `struct flock`.
+    if unsafe { fcntl(file.as_raw_fd(), F_OFD_SETLK, &raw const ask) } == 0 {
+        return Some(true);
+    }
+    match Error::last_os_error().raw_os_error() {
+        // `EAGAIN`, or `EACCES`
+        Some(35 | 13) => Some(false),
+        _ => None,
+    }
 }
 
 /// Whether this process can't make files in the folder at `path`. Linux asks for a file without a name (`O_TMPFILE`), which macOS
