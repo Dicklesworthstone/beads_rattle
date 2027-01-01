@@ -251,6 +251,11 @@ fn fail(text: &str, status: u8) -> u8 {
         }
     }
     if text.contains(".beads/beads.db") {
+        // The save has met an index that can't be read, and changed nothing. Now the write is one that meets its damage (S13.7.9)
+        if !sqlwrite::has_saved() && !routed::has_changed() && store::takes_met() {
+            begin_anew();
+            return status;
+        }
         // Where the system kept the database from being written, as on a full disk, `br` says what it said
         if let Some(why) = write::unstored_why() {
             return brerror::report(&brerror::database(format!("I/O error: {why}").as_bytes()), *host::taken(&SAYS_JSON), false);
@@ -600,6 +605,7 @@ pub fn begins_anew() -> bool {
     }
     host::taken(&DUE).clear();
     store::forget_first();
+    events::forget();
     routed::forget();
     if let Some(here) = host::taken(&BEGAN).as_ref() {
         setting::leave_for(here);
@@ -970,7 +976,7 @@ fn startup_in(line: &mut Line, warns: bool, mends: bool, heals: bool, observes: 
     // Where br's read-only open can't read the version (a catalog it can't parse, a WAL without its index, ...), the startup goes
     // on, and its inspection warns as the port's read then does (sync_status_db_version_0_index_column, _aged_unindexed_big)
     let is_version_read = |name: &str| match target.jsonl_path.to_str() {
-        Some(jsonl) => doctordb::classify_read_failure(name, jsonl, false, false, true).0.is_none(),
+        Some(jsonl) => doctordb::opening_warning(name, jsonl, true).is_none(),
         None => false,
     };
     // and then reads it so: `overrides.no_db = Some(true)` (`main.rs` 218-230). 12-27, store_check on a real tracker on schema 0,
@@ -1752,6 +1758,21 @@ pub(crate) fn err_json_mode(it: &Asked) -> bool {
     it.err_json
 }
 
+/// Whether one of IDS, the words of a command that are still to be resolved, may name the issue of ROW, a row of `labels`. Each that `br`
+/// resolves to it is part of its id, but for the prefix. No word is the issue touched last, whichever that is.
+fn may_be_of(ids: &[Vec<u8>], row: &store::Row) -> bool {
+    let Some(id) = store::text_of(&row.values, 0) else {
+        return true;
+    };
+    let id = beads_rattle::text::lowered(id);
+    ids.is_empty()
+        || ids.iter().any(|word| {
+            let word = beads_rattle::text::lowered(word);
+            let part = word.rsplit(|byte| *byte == b'-').next().unwrap_or(b"");
+            part.is_empty() || id.windows(part.len()).any(|some| some == part)
+        })
+}
+
 /// A pre-open refusal for a write command: either a port-only message or a `br` error.
 #[derive(Drop)]
 pub(crate) enum Wrong {
@@ -1845,8 +1866,21 @@ fn opened_from_inner(it: &mut Asked, start: &Path, wrong: Option<Wrong>, emit_he
     );
     // br's recovery after a write that its database refuses, where it succeeds (S13.7.9): the database's family moves to
     // `.br_recovery`, and the write goes on as beside no database, which it makes from the file (doctordb::move_damaged_family)
-    let recovers = matches!(it.command, Some(Command::Create) | Some(Command::Update) | Some(Command::Close));
-    if first.is_none() && met && recovers && !it.no_db && wrong.is_none() && doctordb::move_damaged_family(db_name_owned.as_str(), jpath.as_str(), it.now) {
+    let recovers = match it.command {
+        Some(Command::Create) => Some("create"),
+        Some(Command::Update) => Some("update"),
+        Some(Command::Close) => Some("close"),
+        _ => None,
+    };
+    // Not where it can't read what waits for an export
+    let unread = match recovers {
+        Some(label) if first.is_none() && met && !it.no_db => conflict::unread_marks_err(db_name_owned.as_str(), label, None),
+        _ => None,
+    };
+    if let Some(err) = unread {
+        return Err(brerror::report(&err, err_json_mode(it), false));
+    }
+    if first.is_none() && met && recovers.is_some() && !it.no_db && wrong.is_none() && doctordb::move_damaged_family(db_name_owned.as_str(), jpath.as_str(), it.now) {
         if let Some(again) = write::workspace_locked(wait) {
             first = write::locked_for_at(again, wait, it.no_db, it.no_import, false, false, write_use, jpath.as_str());
         }
@@ -1858,11 +1892,20 @@ fn opened_from_inner(it: &mut Asked, start: &Path, wrong: Option<Wrong>, emit_he
         // none where br's write fails before it meets the damage (MET)
         let recovery = if !met {
             None
-        } else if it.command == Some(Command::Add) {
-            Some(("comment add", first_id.as_deref()))
         } else {
-            it.recovery.map(|(label, names)| (label, if names { first_id.as_deref() } else { None }))
+            match it.command {
+                Some(Command::Add) => Some(("comment add", first_id.as_deref())),
+                Some(Command::Reopen) => Some(("reopen", None)),
+                Some(Command::Link) => Some(("dep add", first_id.as_deref())),
+                Some(Command::Unlink) => Some(("dep remove", first_id.as_deref())),
+                _ => it.recovery.map(|(label, names)| (label, if names { first_id.as_deref() } else { None })),
+            }
         };
+        if let Some((label, id)) = recovery.filter(|(label, _)| *label != "comment add" && !it.no_db) {
+            if let Some(err) = conflict::unread_marks_err(db_name_owned.as_str(), label, id) {
+                return Err(brerror::report(&err, err_json_mode(it), false));
+            }
+        }
         return Err(doctordb::report_write_failure_rec(
             LOCKED,
             db_name_owned.as_str(),
@@ -1958,8 +2001,9 @@ fn opened_from_inner(it: &mut Asked, start: &Path, wrong: Option<Wrong>, emit_he
     let mut ahead_text: Option<Vec<u8>> = None;
     let mut was_imported = false;
     if let Some(state) = &mut locks.state {
+        let mut told: Option<store::Told> = None;
         if has_disk {
-            store::compare(state, &disk);
+            told = store::compare_told(state, &disk, write_use);
             if !it.no_db && !state.is_empty_db && !state.is_replaced && store::merge::is_importing(state, it.no_import) {
                 was_imported = true;
                 note_due(db_name_owned.as_str(), Path::new(jpath.as_str()));
@@ -1995,7 +2039,7 @@ fn opened_from_inner(it: &mut Asked, start: &Path, wrong: Option<Wrong>, emit_he
         let is_alone = has_disk
             && (is_creation || !is_nameless)
             && store::merge::is_as_alone(state, &disk, asked, is_held, it.no_import);
-        let is_ahead = !has_disk || store::is_ahead(state, &disk, write_use, it.no_import);
+        let is_ahead = !has_disk || store::is_ahead_of(state, &disk, write_use, it.no_import, told);
         let is_waits_cmd = it.command == Some(Command::Update) || is_closing;
         let is_planned = dbread::needs_write_plan(state, &disk, has_disk, it.no_import, is_ahead, is_alone, is_waits_cmd, is_creation);
         let is_purging = it.is_purging && !it.no_db && !state.is_empty_db;
@@ -2019,6 +2063,27 @@ fn opened_from_inner(it: &mut Asked, start: &Path, wrong: Option<Wrong>, emit_he
             } else {
                 return Err(doctordb::report_write_failure(AHEAD, db_name_owned.as_str(), jpath.as_str(), it.no_db, false, it.err_json));
             }
+        }
+    }
+    // Labels that a damaged index hides stay where they are (`State.unseen`). Where a command changes labels of such an issue, `br` finds
+    // some of them there by another index, and misses others
+    let names_labels = !it.change.labels_in.is_empty()
+        || !it.change.labels_out.is_empty()
+        || it.change.labels_set.is_some()
+        || it.recovery.is_some_and(|(label, _)| label.starts_with("label "));
+    if names_labels && !it.no_db && locks.state.as_ref().is_some_and(|state| state.unseen.iter().any(|row| may_be_of(&it.ids, row))) {
+        return Err(fail(UNSURE, 7));
+    }
+    // What is to be taken out `br` looks for by an index, and where it can't read that one it finds nothing, and changes nothing. The port
+    // says what is wrong
+    let finding: &[&str] = match it.command {
+        Some(Command::Unlink) => &["sqlite_autoindex_dependencies_1", "idx_dependencies_issue"],
+        _ if it.recovery.is_some_and(|(label, _)| label == "label remove") => &["idx_labels_issue"],
+        _ => &[],
+    };
+    if !it.no_db && locks.state.as_ref().is_some_and(|state| state.spoiled.iter().any(|one| finding.contains(one))) {
+        if let Some(said) = store::index_err(db_name_owned.as_str(), finding) {
+            return Err(brerror::report(&brerror::database(said.as_bytes()), err_json_mode(it), false));
         }
     }
     let Ok(actor) = write::layer_actor(bytes_of(&it.actor)) else {
@@ -2940,6 +3005,9 @@ pub(crate) fn say_flush_failed(it: &Asked, jsonl: &str, err: Option<brerror::BrE
 /// A database that should be there now, and isn't.
 const UNMADE: &str = "error: could not write .beads/beads.db\n";
 
+/// The index by which an export finds the hash that it noted of an issue.
+const HASHES_INDEX: &str = "sqlite_autoindex_export_hashes_1";
+
 /// The database couldn't take a change. IS_PUBLISHED: the issues' file has it already. Then the file gets back what it had, and the change
 /// goes into the database alone, with the warning of an export that failed: `br`, which writes the database first, leaves the same.
 #[unconfined]
@@ -2947,6 +3015,14 @@ const UNMADE: &str = "error: could not write .beads/beads.db\n";
 fn stored_alone(it: &Asked, opened: &Opened, made: &[u8], id: &[u8], is_published: bool) -> Result<(), u8> {
     if !is_published {
         return Err(fail(UNMADE, 7));
+    }
+    // Beside an index of `export_hashes` that can't be read `br` writes the file, and then can't note that it did
+    if store::has_met(HASHES_INDEX) {
+        let err = setup::database_name().and_then(|name| store::index_err(name.as_str(), &[HASHES_INDEX]));
+        write::settled();
+        commit_deferred_db(it, opened, made, id)?;
+        say_flush_failed(it, opened.jsonl.as_str(), err.map(|said| brerror::database(said.as_bytes())));
+        return Ok(());
     }
     let why = write::unstored_why();
     if !write::put_back() {
@@ -3172,12 +3248,18 @@ pub(crate) fn finished_db(
         None => true,
     };
     let said_again = if is_unchanged { written_now(it, opened, &opened.text) } else { Vec::new() };
-    events::tell_same(it, opened, &said_again);
+    if is_unchanged {
+        events::tell_same(it, opened, &said_again);
+    }
     // A hash that the row lacks is made, though the file has it all already
     let is_hash_due = opened.plan.is_none() && lacks_hash(opened, &said_again);
-    // New ephemeral issues are a write as any other, which leaves the text as it is. So is what an `update` says again
-    let is_same_text =
-        opened.wisps.is_some() || is_hash_due || !said_again.is_empty() && (it.no_flush || events::says_title(it));
+    // New ephemeral issues are a write as any other, which leaves the text as it is. So is what an `update` says again, and a label that
+    // it gives and takes back
+    let is_relabelled = is_unchanged && it.command == Some(Command::Update) && !events::relabelled().is_empty();
+    let is_same_text = opened.wisps.is_some()
+        || is_hash_due
+        || is_relabelled
+        || !said_again.is_empty() && (it.no_flush || events::says_title(it));
     let as_it_was = if file.is_none() && is_same_text { Some(opened.text.clone()) } else { None };
     let file = match &as_it_was {
         Some(text) => Some(text.as_slice()),
@@ -5606,6 +5688,9 @@ where
             let touched = beads_rattle::edge_misc::resolve_in_text(id, &opened.text).unwrap_or_else(|| id.clone());
             let mut written_file = written.file;
             if let Some(state) = &opened.locks.state {
+                if state.hidden_ids.contains(&lowered(&touched)) {
+                    written_file = damaged_rest::preserve_updated_at(&written_file, &opened.text, &touched);
+                }
                 if let Some(seek) = &state.issues_seek {
                     match seek.seek_id(&touched) {
                         Some(damaged_rest::TableSeek::Corrupt) => {
@@ -5865,7 +5950,7 @@ where
     // `in_progress`)
     let to_status = if it.change.claim { Some(b"in_progress".to_vec()) } else { it.change.status.as_deref().map(setup::br_status) };
     // after every id resolves (`update.rs` 700-725): an id that isn't there is `br`'s answer first, which the core gives below
-    let states = setup::states_by_id(&opened.text);
+    let states = setup::states_by_id(&opened.text, &resolved_ids);
     let all_found = resolved_ids.iter().all(|id| states.contains_key(id));
     if let (Some(to), Ok(pol), true) = (to_status, setup::load_policy(), all_found) {
         let kind = it.change.texts.iter().find(|n| is_same(&n.key, b"issue_type")).map(|n| n.text.clone());
@@ -6050,7 +6135,9 @@ where
                     events::tell_doubt();
                 }
                 if opened.locks.state.is_none() && opened.plan.is_none() {
-                    let _ = dbmade::persist_new_db(&it, &opened, Some(made.as_slice()), b"", None, false);
+                    if !dbmade::persist_new_db(&it, &opened, Some(made.as_slice()), b"", None, false) {
+                        return fail(UNMADE, 7);
+                    }
                 } else if let Err(code) = commit_partial(&it, &opened, made, b"") {
                     return code;
                 }
@@ -6067,7 +6154,9 @@ where
                     }
                 }
                 if let Some(ref f) = best_label_file {
-                    let _ = dbmade::persist_new_db(&it, &opened, Some(f.as_slice()), b"", None, false);
+                    if !dbmade::persist_new_db(&it, &opened, Some(f.as_slice()), b"", None, false) {
+                        return fail(UNMADE, 7);
+                    }
                 }
                 for named in it.change.texts.iter() {
                     if is_same(&named.key, b"due_at") {
@@ -6625,7 +6714,9 @@ where
                             closed_alone(&it, &opened.clock, is_new, gates, &resolved_ids, moving, effective).ok().and_then(|made| made.file)
                         };
                         if is_new {
-                            let _ = dbmade::persist_new_db(&it, &opened, bytes_of(&made), &done.last_id, None, false);
+                            if !dbmade::persist_new_db(&it, &opened, bytes_of(&made), &done.last_id, None, false) {
+                                return fail(UNMADE, 7);
+                            }
                         } else if let Some(made) = made {
                             if let Err(code) = commit_partial(&it, &opened, &made, &done.last_id) {
                                 return code;
@@ -7060,7 +7151,7 @@ where
     if let Ok(pol) = setup::load_policy() {
         let ids = meant_ids(&opened, &it.ids, &opened.text);
         // only a closed issue reaches storage: reopen passes over the others, a tombstone too (reopen.rs 251-271)
-        let states = setup::states_by_id(&opened.text);
+        let states = setup::states_by_id(&opened.text, &ids);
         let ids: Vec<Vec<u8>> =
             ids.into_iter().filter(|id| states.get(id).map_or(true, |(from, _)| is_same(from, b"closed"))).collect();
         // S101: then for each issue its required fields and gates, with "Reopened: REASON" as the transition comment (reopen.rs 284)
@@ -8108,7 +8199,8 @@ pub(crate) fn query_source(it: &Asked, allow_unclosed_tomb: bool, list_only: boo
         return Err(query_shut(it, SHUT, name.as_str(), &target, is_fixed));
     }
     // a fixed read, as `br`'s read-only open, reads a private snapshot of a WAL without its index (12-27, `ready` beside one)
-    let Some(mut state) = store::facts_fixed(name.as_str(), store::Use::Read, is_fixed) else {
+    let how = if list_only { store::Use::Scan } else { store::Use::Read };
+    let Some(mut state) = store::facts_fixed(name.as_str(), how, is_fixed) else {
         let shown_path = target.jsonl_path.to_string_lossy().into_owned();
         return Err(doctordb::report_read_failure_ex(
             UNSURE,
@@ -8136,9 +8228,22 @@ pub(crate) fn query_source(it: &Asked, allow_unclosed_tomb: bool, list_only: boo
     let no_import = no_import || is_loose;
     let mut no_import = no_import;
     let mut importing = false;
+    let mut is_made_anew = false;
     if let Some(bytes) = file.as_deref() {
         store::compare(&mut state, bytes);
         importing = store::merge::is_importing(&state, no_import);
+        // A key that is twice in `config` has br make the database anew from the file, as for the other reads (`dbpath::source_named_for`),
+        // and its saved queries are gone with it (S34.8)
+        if importing && state.has_dup_config {
+            if is_loose || write::is_fixed(name.as_str()) || write::is_unrenewable_at(name.as_str(), &target.jsonl_path) {
+                return Err(query_shut(it, UNSURE, name.as_str(), &target, is_fixed));
+            }
+            if !store::are_tombstones_in(&state, bytes) {
+                return Err(query_shut(it, UNSURE, name.as_str(), &target, is_fixed));
+            }
+            state.is_replaced = true;
+            is_made_anew = true;
+        }
         if importing && write::is_shut_to_an_import(name.as_str()) {
             return Err(query_shut(it, SHUT, name.as_str(), &target, is_fixed));
         }
@@ -8158,13 +8263,14 @@ pub(crate) fn query_source(it: &Asked, allow_unclosed_tomb: bool, list_only: boo
     if !state.is_replaced && state.has_bad_prefix && importing && !setup::has_configured_prefix() {
         return Err(query_shut(it, SET_UP_OTHERWISE, name.as_str(), &target, is_fixed));
     }
-    let Some(rows) = store::saved_queries(&state) else {
+    let saved = if is_made_anew { Some(Vec::new()) } else { store::saved_queries(&state) };
+    let Some(rows) = saved else {
         return Err(query_shut(it, UNSURE, name.as_str(), &target, is_fixed));
     };
     if list_only && !importing && !state.is_aged && !state.is_replaced && state.olds.is_none() {
         return Ok((Vec::new(), rows));
     }
-    match store::merge::source_with_waits(&state, file.as_deref(), store::Use::Read, no_import, false, allow_unclosed_tomb) {
+    match store::merge::source_with_waits(&state, file.as_deref(), how, no_import, false, allow_unclosed_tomb, None) {
         Some((Source::File(_), _, _, _)) => Ok((file.unwrap_or(Vec::new()), rows)),
         Some((Source::Rows(text, _), _, _, _)) => Ok((text, rows)),
         None => {
@@ -8457,7 +8563,10 @@ where
     }
     let in_folder = it.path.is_none();
     let how = match command {
-        Command::Ready | Command::Blocked => store::Use::Ready,
+        Command::Ready if !it.filter.labels.is_empty() => store::Use::ReadyOf,
+        Command::Ready => store::Use::Ready,
+        Command::Blocked if !it.filter.labels.is_empty() => store::Use::BlockedOf,
+        Command::Blocked => store::Use::Blocked,
         Command::Show => store::Use::Show,
         Command::List => {
             if it.filter.states.is_empty() && it.filter.kinds.is_empty() && it.filter.labels.is_empty() && it.limit.unwrap_or(0) == 0 {
@@ -8687,7 +8796,7 @@ where
                     );
                 }
             }
-            if damaged.show_labels_broken_ids.contains(&resolved) {
+            if damaged.show_unsure_ids.contains(&resolved) {
                 return doctordb::report_read_failure(
                     UNSURE,
                     active_db_name.as_str(),

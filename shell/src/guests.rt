@@ -14,12 +14,16 @@
 //! So is an issue with a link to one that the database hasn't, as a merge or a rebuild stores it: only an import takes such a link
 //! out. The word is in the link then.
 
+use crate::dbread::{held_by, parse_wait_refs};
 use crate::sqlwrite::is_wisp_row;
-use crate::store::{merge, rows_of, text_of, State, Use, Value, ISSUE_ID, ISSUE_STATUS};
+use crate::store::{merge, rows_of, text_of, State, Use, Value, Wait, ISSUE_ID, ISSUE_STATUS};
 use crate::write::trimmed;
 use beads_rattle::answer::{push_always, push_name, push_quoted};
+use beads_rattle::changing::is_external;
 use beads_rattle::dates::is_earlier;
-use beads_rattle::issues::{bonds_of, deps_in, is_terminal};
+use beads_rattle::fields::text_or;
+use beads_rattle::graph::local_blockers;
+use beads_rattle::issues::{bonds_of, deps_in, is_terminal, kept};
 use beads_rattle::record::parts_of_line;
 use beads_rattle::text::{contains, is_external_exact, is_same};
 use std::collections::{HashMap, HashSet};
@@ -143,6 +147,215 @@ pub(crate) fn with_lost(line: &[u8], id: &[u8], targets: &[Vec<u8>]) -> Vec<u8> 
         out.extend_from_slice(&rest);
     }
     out
+}
+
+/// The kinds of a link that holds an issue up until the other ends (S4.1.2).
+const HOLDING: [&str; 3] = ["blocks", "conditional-blocks", "waits-for"];
+
+/// What `as_waiting` does to the line of one issue.
+#[derive(Drop)]
+struct Turns {
+    /// The targets of its links that hold it up no more.
+    freed: Vec<Vec<u8>>,
+    /// The targets of its links that hold it up now, whatever became of the other end.
+    kept: Vec<Vec<u8>>,
+    /// The targets of new links, and whether the other end holds nobody up by itself.
+    more: Vec<(Vec<u8>, bool)>,
+}
+
+/// How the line of the issue ID writes a link to TARGET, up to there.
+#[unconfined]
+#[partial]
+fn link_to(id: &[u8], target: &[u8]) -> Vec<u8> {
+    let mut link: Vec<u8> = vec![123];
+    push_name(&mut link, b"issue_id");
+    push_quoted(&mut link, id);
+    push_always(&mut link, b"depends_on_id", target);
+    link
+}
+
+/// `line` of the issue ID, with each link to TARGET that may hold it up turned into one that does so whatever TARGET is (IS_KEPT), or
+/// into one that never does: of a kind that means nothing to the core, which counts it as before.
+#[unconfined]
+#[partial]
+fn turned(line: &[u8], id: &[u8], target: &[u8], is_kept: bool) -> Vec<u8> {
+    let link = link_to(id, target);
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = line;
+    while let Some(at) = rest.windows(link.len()).position(|part| part == link.as_slice()) {
+        let end = at.saturating_add(link.len());
+        out.extend_from_slice(rest.get(..end).unwrap_or(&[]));
+        rest = rest.get(end..).unwrap_or(&[]);
+        let behind = rest.strip_prefix(ROW).unwrap_or(rest);
+        for kind in HOLDING.iter() {
+            let mut said: Vec<u8> = Vec::new();
+            push_always(&mut said, b"type", kind.as_bytes());
+            let Some(left) = behind.strip_prefix(said.as_slice()) else {
+                continue;
+            };
+            if is_kept {
+                out.extend_from_slice(ROW);
+                out.extend_from_slice(&said);
+            } else {
+                push_always(&mut out, b"type", &[b"no-".as_slice(), kind.as_bytes()].concat());
+            }
+            rest = left;
+            break;
+        }
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
+/// `line` of the issue ID, with one more link to TARGET, which holds it up: by itself, or whatever TARGET is (IS_LOST).
+#[unconfined]
+#[partial]
+fn with_link(line: &[u8], id: &[u8], target: &[u8], is_lost: bool) -> Vec<u8> {
+    let mut link = link_to(id, target);
+    if is_lost {
+        link.extend_from_slice(ROW);
+    }
+    push_always(&mut link, b"type", b"blocks");
+    push_always(&mut link, b"created_at", b"2000-01-01T00:00:00Z");
+    push_always(&mut link, b"created_by", b"");
+    push_always(&mut link, b"metadata", b"{}");
+    push_always(&mut link, b"thread_id", b"");
+    link.push(125);
+    let open: &[u8] = b",\"dependencies\":[";
+    let Some(at) = line.windows(open.len()).position(|part| part == open) else {
+        link.push(93);
+        return with(&[open, link.as_slice()].concat(), line);
+    };
+    let end = at.saturating_add(open.len());
+    let mut out = line.get(..end).unwrap_or(&[]).to_vec();
+    out.extend_from_slice(&link);
+    out.push(44);
+    out.extend_from_slice(line.get(end..).unwrap_or(&[]));
+    out
+}
+
+/// S118.22: `text`, the database's rows a line each, with links that hold up just whom WAITS does, `br`'s own table of who waits for
+/// whom. The core works that out from the links, and `br` believes its table. A link that holds somebody up of whom the table says
+/// nothing is turned into one that never does; one that the table tells of, and whose other end holds nobody up, gets the word that the core
+/// has to keep it (S2.15); and where there is none, one comes in. What comes out is measured by the core's own `local_blockers`.
+///
+/// `None` where that isn't what the table says, as where a parent or a child decides, which other answers show; where a claim,
+/// whose links `coordination status` counts, would have one more; and where `blocked` would say what the core can't: that an issue
+/// waits for none, or another word for one that isn't there. A list of the table that can't be read makes `br blocked` work it out
+/// from the links, as the core does.
+#[unconfined]
+#[partial]
+pub(crate) fn as_waiting(text: &[u8], waits: &[Wait], how: Use) -> Option<Vec<u8>> {
+    let mut told: HashMap<Vec<u8>, Option<Vec<Vec<u8>>>> = HashMap::new();
+    for one in waits.iter() {
+        told.insert(one.id.clone(), parse_wait_refs(&one.why));
+    }
+    let mut text = text.to_vec();
+    let names_waits = how == Use::Blocked || how == Use::BlockedOf;
+    for _ in 0..6 {
+        let issues = kept(beads_rattle::fast::read(&text).ok()?);
+        let ids: HashSet<&[u8]> = issues.iter().map(|one| one.id.as_slice()).collect();
+        if how == Use::Claims && !told.keys().all(|id| ids.contains(id.as_slice())) {
+            return None;
+        }
+        let holding: HashSet<&[u8]> =
+            issues.iter().filter(|one| !one.template && !is_terminal(&one.status)).map(|one| one.id.as_slice()).collect();
+        let mut turns: HashMap<Vec<u8>, Turns> = HashMap::new();
+        // Who waits with a parent or for a child: that may come by itself with the links of the others, which go first
+        let mut family: HashMap<Vec<u8>, Turns> = HashMap::new();
+        let mut is_stuck = false;
+        for (issue, reasons) in issues.iter().zip(local_blockers(&issues)) {
+            if how != Use::Claims && is_terminal(&issue.status) {
+                continue;
+            }
+            let held = held_by(&reasons);
+            let mut own: Vec<Vec<u8>> = Vec::new();
+            for edge in issue.edges.iter() {
+                if !edge.parent && !is_external(&edge.target) {
+                    own.push(edge.target.clone());
+                }
+            }
+            let mut turn = Turns { freed: Vec::new(), kept: Vec::new(), more: Vec::new() };
+            let mut with_family = Turns { freed: Vec::new(), kept: Vec::new(), more: Vec::new() };
+            match told.get(&issue.id) {
+                None if held.is_empty() => continue,
+                None => turn.freed = own,
+                Some(None) if names_waits => return Some(text),
+                Some(Some(refs)) if names_waits => {
+                    let wanted = held_by(refs);
+                    if wanted.is_empty() {
+                        return None;
+                    }
+                    if refs.iter().zip(wanted.iter()).any(|(one, id)| !ids.contains(id.as_slice()) && !one.ends_with(b":unknown")) {
+                        return None;
+                    }
+                    if wanted == held {
+                        continue;
+                    }
+                    for (one, id) in refs.iter().zip(wanted.iter()) {
+                        if held.contains(id) {
+                            continue;
+                        }
+                        if own.contains(id) {
+                            turn.kept.push(id.clone());
+                        } else if one.ends_with(b":parent-blocked") || one.ends_with(b":child-open") {
+                            with_family.more.push((id.clone(), !holding.contains(id.as_slice())));
+                        } else {
+                            turn.more.push((id.clone(), !holding.contains(id.as_slice())));
+                        }
+                    }
+                    turn.freed = own.into_iter().filter(|id| !wanted.contains(id)).collect();
+                }
+                Some(_) if !held.is_empty() => continue,
+                Some(_) => match own.first() {
+                    Some(id) => turn.kept.push(id.clone()),
+                    None => {
+                        let may_be_claim = is_same(&issue.status, b"in_progress") || !trimmed(&issue.assignee).is_empty();
+                        if how == Use::Claims && may_be_claim && !is_terminal(&issue.status) {
+                            return None;
+                        }
+                        turn.more.push((b"?".to_vec(), true));
+                    }
+                },
+            }
+            let is_still = turn.freed.is_empty() && turn.kept.is_empty() && turn.more.is_empty();
+            if is_still && with_family.more.is_empty() {
+                is_stuck = true;
+            } else if is_still {
+                family.insert(issue.id.clone(), with_family);
+            } else {
+                turns.insert(issue.id.clone(), turn);
+            }
+        }
+        if turns.is_empty() {
+            turns = family;
+        }
+        if turns.is_empty() {
+            return if is_stuck { None } else { Some(text) };
+        }
+        let mut out: Vec<u8> = Vec::new();
+        for line in text.split(|byte| *byte == 10) {
+            if line.is_empty() {
+                continue;
+            }
+            let id = text_or(b"", b"id", &parts_of_line(line)).to_vec();
+            let mut line = line.to_vec();
+            if let Some(turn) = turns.get(&id) {
+                for target in turn.freed.iter() {
+                    line = turned(&line, &id, target, false);
+                }
+                for target in turn.kept.iter() {
+                    line = turned(&line, &id, target, true);
+                }
+                for (target, is_lost) in turn.more.iter() {
+                    line = with_link(&line, &id, target, *is_lost);
+                }
+            }
+            push_row(&mut out, &line);
+        }
+        text = out;
+    }
+    None
 }
 
 /// Whether a command works with ephemeral issues.

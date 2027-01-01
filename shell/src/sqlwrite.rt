@@ -31,6 +31,7 @@ use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Mutex;
+use std::thread;
 
 const PAGE_SIZE: usize = 4096;
 const USABLE: usize = 4096;
@@ -417,12 +418,15 @@ const UNSETTLED: usize = 0x8000_0000;
 /// The page in which SQLite's locks lie. It holds nothing.
 const LOCK_PAGE: usize = 262_145;
 
-/// For a new file, or for the one of BEFORE, whose trees have ROOTS.
-fn pager_new<'a>(before: Option<&'a store::Present>, roots: &HashSet<usize>) -> Pager<'a> {
+/// For a new file, or for the one of BEFORE, whose trees have ROOTS, and in which the pages LEFT stay as they are.
+fn pager_new<'a>(before: Option<&'a store::Present>, roots: &HashSet<usize>, left: &HashSet<usize>) -> Pager<'a> {
     let mut p = Pager { pages: vec![vec![0u8; PAGE_SIZE]], numbers: vec![1], links: Vec::new(), known: HashMap::new(), behind: None };
     if let Some(before) = before {
         for number in 2..before.pages.count.saturating_add(1) {
-            if let Some(bytes) = store::page(&before.pages, number).filter(|_| !roots.contains(&number) && number != LOCK_PAGE) {
+            if roots.contains(&number) || left.contains(&number) || number == LOCK_PAGE {
+                continue;
+            }
+            if let Some(bytes) = store::page(&before.pages, number) {
                 p.known.insert(bytes, number);
             }
         }
@@ -754,14 +758,14 @@ fn write_index_from_leaves(p: &mut Pager<'_>, mut child_pages: Vec<usize>, mut s
     }
 }
 
+/// The tree of an index with the entries RECORDS, each as `encode_record` makes it, in their order.
 #[partial]
-fn write_index_btree(p: &mut Pager<'_>, entries: &[Vec<Value>]) -> usize {
+fn write_index_btree(p: &mut Pager<'_>, records: &[Vec<u8>]) -> usize {
     let mut cells: Vec<Vec<u8>> = Vec::new();
-    for vals in entries.iter() {
-        let rec = encode_record(vals);
+    for rec in records.iter() {
         let mut cell = Vec::new();
         push_varint(&mut cell, rec.len() as u64);
-        let stored = cell_payload(p, &rec, true);
+        let stored = cell_payload(p, rec, true);
         cell.extend_from_slice(&stored);
         cells.push(cell);
     }
@@ -858,12 +862,12 @@ const MOST_FREE: usize = 1016;
 
 /// The pages as a change of BEFORE. Those without a number get the free ones, the lowest first, and then what is behind the last. What is
 /// left is free, also at the end: no write of SQLite or `br` makes a database shorter, and `br`'s engine may not expect one that does.
-/// `None` where a page names one that isn't there.
+/// But the pages LEFT are neither given nor free. `None` where a page names one that isn't there.
 #[partial]
-fn pager_settle(p: &mut Pager<'_>, before: &store::Present, cookie: u32) -> Option<Change> {
+fn pager_settle(p: &mut Pager<'_>, before: &store::Present, left: &HashSet<usize>, cookie: u32) -> Option<Change> {
     let last = before.pages.count;
     let mut is_used = vec![false; last.saturating_add(1)];
-    for &number in p.numbers.iter() {
+    for &number in p.numbers.iter().chain(left.iter()) {
         if let Some(slot) = is_used.get_mut(number) {
             *slot = true;
         }
@@ -923,8 +927,16 @@ fn pager_settle(p: &mut Pager<'_>, before: &store::Present, cookie: u32) -> Opti
     let first = p.pages.first_mut()?;
     copy_into(first, 0, head);
     put_header(first, 2, store::four(head, 24)?.wrapping_add(1), u32::try_from(count).ok()?, free, cookie);
+    // A page that was on the list and is used now goes into the log even if its bytes are what they were, as from SQLite: a `br` that had
+    // the database open before takes one without a frame for a hole, and puts it back on the list (01-01: a page that two things named)
+    let listed: HashSet<usize> = store::free_list(&before.pages).unwrap_or_default().into_iter().collect();
     let mut pages: Vec<(usize, Vec<u8>)> = Vec::new();
-    for (own, page) in settled.into_iter().zip(std::mem::take(&mut p.pages)).chain(lists) {
+    for (own, page) in settled.into_iter().zip(std::mem::take(&mut p.pages)) {
+        if listed.contains(&own) || store::page(&before.pages, own) != Some(page.as_slice()) {
+            pages.push((own, page));
+        }
+    }
+    for (own, page) in lists.into_iter() {
         if store::page(&before.pages, own) != Some(page.as_slice()) {
             pages.push((own, page));
         }
@@ -948,6 +960,10 @@ pub struct Database {
     /// Which reading gave these rows, if they are those of the database that is there, whose file a save then keeps (`inplace.rt`).
     /// One that is made anew gets a new file.
     kept: Option<u64>,
+    /// The indexes of `br`'s that weren't their tables' in that reading (`State.spoiled`). A new file has each whole.
+    spoiled: Vec<&'static str>,
+    /// The rows of `labels` that the command didn't see (`State.unseen`).
+    unseen: Vec<Row>,
 }
 
 /// Whether `br` has a table of this name.
@@ -1419,7 +1435,15 @@ pub fn db_empty() -> Database {
             tables.insert(m.name.to_string(), Vec::new());
         }
     }
-    let mut db = Database { tables, added: Vec::new(), guests: Vec::new(), odd: Vec::new(), kept: None };
+    let mut db = Database {
+        tables,
+        added: Vec::new(),
+        guests: Vec::new(),
+        odd: Vec::new(),
+        kept: None,
+        spoiled: Vec::new(),
+        unseen: Vec::new(),
+    };
     db_stamp_witness(&mut db, SCHEMA_COOKIE);
     db
 }
@@ -1449,6 +1473,8 @@ pub fn db_from_state(state: &State) -> Database {
     db.guests = store::guests_of(state).to_vec();
     db.odd = store::odd_of(state).to_vec();
     db.kept = if is_kept_by(state) { Some(state.reading) } else { None };
+    db.spoiled = state.spoiled.clone();
+    db.unseen = state.unseen.clone();
     db
 }
 
@@ -1622,7 +1648,7 @@ pub fn db_next_autoincrement(db: &Database, table: &str) -> u64 {
 
 /// DB as a new file.
 pub fn db_to_bytes(db: &mut Database) -> Vec<u8> {
-    let (mut pager, _) = laid_out(db, None);
+    let (mut pager, _) = laid_out(db, None, &Left { entries: HashMap::new(), pages: HashSet::new() });
     pager_finish(&mut pager)
 }
 
@@ -1644,9 +1670,241 @@ fn is_schema_of(db: &Database, before: &store::Present) -> bool {
         })
 }
 
-/// The pages of DB, as a new file or for the one of BEFORE, and the number that SQLite counts up with each change of the schema. Others
-/// who have the database open read the schema again where that changes, and only there.
-fn laid_out<'a>(db: &mut Database, before: Option<&'a store::Present>) -> (Pager<'a>, u32) {
+/// ROWS as the table NAME gets them, in their order, each with its own number where that is above the one before, as SQLite leaves gaps
+/// behind deleted rows.
+fn numbered(name: &str, rows: &[Row]) -> Vec<Row> {
+    let mut order: Vec<(u64, usize)> = Vec::new();
+    for row in rows.iter() {
+        order.push((row.number, order.len()));
+    }
+    if matches!(name, "comments" | "events" | "gate_result_history" | "capacity_exemption_history") {
+        order.sort_unstable();
+    }
+    let mut out: Vec<Row> = Vec::new();
+    let mut prev = 0u64;
+    for &(_, at) in order.iter() {
+        let Some(row) = rows.get(at) else {
+            continue;
+        };
+        let mut row = row.clone();
+        if row.number <= prev {
+            row.number = prev.saturating_add(1);
+        }
+        prev = row.number;
+        out.push(row);
+    }
+    out
+}
+
+/// What orders the entry of an index among the others.
+fn order_of(entry: &[Value]) -> Vec<u8> {
+    let mut key: Vec<u8> = Vec::new();
+    for value in entry.iter() {
+        push_key(&mut key, Some(value));
+    }
+    key
+}
+
+/// What an index with the columns COLS has of ROW: those, and the row's number.
+fn entry_of(row: &Row, cols: &[usize]) -> Vec<Value> {
+    let mut entry: Vec<Value> = Vec::with_capacity(cols.len().saturating_add(1));
+    for &col in cols.iter() {
+        entry.push(if col == NUMBER { Value::Number(row.number) } else { row.values.get(col).cloned().unwrap_or(Value::Null) });
+    }
+    entry.push(Value::Number(row.number));
+    entry
+}
+
+/// The entries of an index as its pages get them (`encode_record`), otherwise as `index_entries` has them.
+fn index_records(rows: &[Row], cols: &[usize], takes: store::Takes) -> Vec<Vec<u8>> {
+    let first = cols.first().copied().unwrap_or(0);
+    let mut order: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for row in rows.iter() {
+        if is_taken(takes, &row.values, first) {
+            let entry = entry_of(row, cols);
+            order.push((order_of(&entry), encode_record(&entry)));
+        }
+    }
+    // Each key ends with the number of its row, so no two are the same
+    order.sort_unstable();
+    order.into_iter().map(|(_, record)| record).collect()
+}
+
+/// The entries of each of INDEXES in the database with the rows TABLES, as its pages get them, and none of one that stays as it is
+/// (LEFT). Beside 10,000 issues those of all 55 took an eighth of an `update` (bdr-ps9.4.1), and each needs nothing but the rows of its
+/// table, so up to `threads` share them.
+fn all_records(
+    indexes: &[(&'static str, &'static str, &'static [usize], store::Takes)],
+    tables: &HashMap<String, Vec<Row>>,
+    left: &Left,
+    threads: usize,
+) -> Vec<Option<Vec<Vec<u8>>>> {
+    if threads < 2 || indexes.len() < 2 {
+        let mut out: Vec<Option<Vec<Vec<u8>>>> = Vec::new();
+        for &(name, table, cols, takes) in indexes.iter() {
+            out.push(match left.entries.get(name) {
+                Some(None) => None,
+                Some(Some(entries)) => Some(entries.iter().map(|entry| encode_record(entry)).collect()),
+                None => Some(index_records(tables.get(table).map(|rows| rows.as_slice()).unwrap_or(&[]), cols, takes)),
+            });
+        }
+        return out;
+    }
+    let half = indexes.len() / 2;
+    let (front, back) = (indexes.get(..half).unwrap_or(&[]), indexes.get(half..).unwrap_or(&[]));
+    let (mut out, mut others) =
+        thread::join(move || all_records(front, tables, left, threads / 2), move || all_records(back, tables, left, threads / 2));
+    out.append(&mut others);
+    out
+}
+
+/// The entries of an index with the columns COLS of ROWS, those that it TAKES, in their order, each behind its key.
+fn index_entries(rows: &[Row], cols: &[usize], takes: store::Takes) -> Vec<(Vec<u8>, Vec<Value>)> {
+    let first = cols.first().copied().unwrap_or(0);
+    let mut entries: Vec<Vec<Value>> = Vec::new();
+    let mut order: Vec<(Vec<u8>, usize)> = Vec::new();
+    for row in rows.iter() {
+        if !is_taken(takes, &row.values, first) {
+            continue;
+        }
+        let entry = entry_of(row, cols);
+        order.push((order_of(&entry), entries.len()));
+        entries.push(entry);
+    }
+    order.sort_unstable();
+    order.into_iter().filter_map(|(key, at)| entries.get(at).cloned().map(|entry| (key, entry))).collect()
+}
+
+/// What a save does with the indexes that weren't their tables' when the command read them (`Database.spoiled`).
+#[derive(Drop)]
+struct Left {
+    /// Those that the write changes, each with its entries, and those that stay as they are, each with none.
+    entries: HashMap<&'static str, Option<Vec<Vec<Value>>>>,
+    /// The pages that stay as they are.
+    pages: HashSet<usize>,
+}
+
+/// The rows that an index TAKES, each with its number and its bytes.
+fn taken_rows(rows: &[Row], cols: &[usize], takes: store::Takes) -> Vec<(u64, Vec<u8>)> {
+    let first = cols.first().copied().unwrap_or(0);
+    rows.iter().filter(|row| is_taken(takes, &row.values, first)).map(|row| (row.number, encode_record(&row.values))).collect()
+}
+
+/// The indexes by which `br` finds the links and labels that it takes out.
+const FINDING: [&str; 5] = [
+    "sqlite_autoindex_dependencies_1", "idx_dependencies_issue", "idx_dependencies_depends_on", "sqlite_autoindex_labels_1",
+    "idx_labels_issue",
+];
+
+/// `Left` for a save of DB in the file of BEFORE. As `br`'s engine does it, a write changes in an index only the entries of the rows that
+/// it changes: in one with a condition, of each such row that the index takes, also where its entry stays the same. `Err` with the name of
+/// the index that the write would have to change and that can't be read, or that lacks what `br` looks for, or with none where the pages
+/// can't be told apart.
+fn left_of(db: &Database, before: &store::Present) -> Result<Left, Option<&'static str>> {
+    let mut left = Left { entries: HashMap::new(), pages: HashSet::new() };
+    if db.spoiled.is_empty() {
+        return Ok(left);
+    }
+    let mut still: Vec<&'static str> = Vec::new();
+    for &(name, table, cols, takes) in INDEXES.iter() {
+        if !db.spoiled.contains(&name) {
+            continue;
+        }
+        let was_rows = before.rows(table).ok_or(None)?;
+        let now_rows = numbered(table, db_rows(db, table));
+        let (was, now) = (index_entries(&was_rows, cols, takes), index_entries(&now_rows, cols, takes));
+        let is_same = was.len() == now.len() && was.iter().zip(now.iter()).all(|(one, other)| one.0 == other.0);
+        // An index with a condition gets the entry of each row that changes again, and so does that of the rows which `br` replaces whole
+        let puts_again = takes != store::Takes::All || name == "sqlite_autoindex_export_hashes_1";
+        let stood: HashSet<(u64, Vec<u8>)> = if puts_again { taken_rows(&was_rows, cols, takes).into_iter().collect() } else { HashSet::new() };
+        let stands = if puts_again { taken_rows(&now_rows, cols, takes) } else { Vec::new() };
+        let is_touched = !is_same || stands.len() != stood.len() || stands.iter().any(|row| !stood.contains(row));
+        let again: HashSet<u64> = stands.into_iter().filter(|row| !stood.contains(row)).map(|row| row.0).collect();
+        let found = before.entries(name);
+        if found.is_none() && is_touched {
+            return Err(Some(name));
+        }
+        let Some(found) = found.filter(|_| is_touched) else {
+            still.push(name);
+            left.entries.insert(name, None);
+            continue;
+        };
+        let was: HashSet<Vec<u8>> = was.into_iter().map(|(key, _)| key).collect();
+        let is_now: HashSet<Vec<u8>> = now.iter().map(|(key, _)| key.clone()).collect();
+        // A row that goes, and that `br` doesn't find since the index hasn't it: its answer and what it leaves are others
+        if FINDING.contains(&name) {
+            let found_keys: HashSet<Vec<u8>> = found.iter().map(|entry| order_of(&entry.values)).collect();
+            if was.iter().any(|key| !is_now.contains(key) && !found_keys.contains(key)) {
+                return Err(Some(name));
+            }
+        }
+        let mut all: Vec<Vec<Value>> = Vec::new();
+        let mut order: Vec<(Vec<u8>, usize)> = Vec::new();
+        for entry in found.into_iter() {
+            let key = order_of(&entry.values);
+            if is_now.contains(&key) || !was.contains(&key) {
+                order.push((key, all.len()));
+                all.push(entry.values);
+            }
+        }
+        let has: HashSet<Vec<u8>> = order.iter().map(|(key, _)| key.clone()).collect();
+        for (key, entry) in now.into_iter() {
+            let is_again = matches!(entry.last(), Some(Value::Number(number)) if again.contains(number));
+            if !has.contains(&key) && (is_again || !was.contains(&key)) {
+                order.push((key, all.len()));
+                all.push(entry);
+            }
+        }
+        order.sort_unstable();
+        left.entries.insert(name, Some(order.iter().filter_map(|(_, at)| all.get(*at).cloned()).collect()));
+    }
+    left.pages = before.apart(&still).ok_or(None)?;
+    Ok(left)
+}
+
+/// `br` can't make the table of blocked issues anew beside an index of it that can't be read. Then the old rows stay, and it notes that
+/// they are out of date.
+fn leave_blocked(db: &mut Database, before: &store::Present) {
+    let table = "blocked_issues_cache";
+    let is_shut = |name: &str| db.spoiled.iter().any(|one| *one == name) && before.entries(name).is_none();
+    if !is_shut("sqlite_autoindex_blocked_issues_cache_1") && !is_shut("idx_blocked_cache_blocked_at") {
+        return;
+    }
+    let Some(rows) = before.rows(table) else {
+        return;
+    };
+    if taken_rows(&rows, &[], store::Takes::All) != taken_rows(&numbered(table, db_rows(db, table)), &[], store::Takes::All) {
+        db_set_rows(db, table, rows);
+        db_set_metadata(db, b"blocked_cache_state", b"stale");
+    }
+}
+
+/// The labels that the command didn't see stay where they are, as long as there are their issues, and a new one doesn't take their numbers.
+fn leave_unseen(db: &mut Database) {
+    if db.unseen.is_empty() {
+        return;
+    }
+    let ids: HashSet<Vec<u8>> = db_rows(db, "issues").iter().filter_map(|row| text_of(&row.values, store::ISSUE_ID)).map(|id| id.to_vec()).collect();
+    let unseen: Vec<Row> = db.unseen.iter().filter(|row| text_of(&row.values, 0).is_some_and(|id| ids.contains(id))).cloned().collect();
+    let pair = |row: &Row| (text_of(&row.values, 0).unwrap_or(b"").to_vec(), text_of(&row.values, 1).unwrap_or(b"").to_vec());
+    let places: HashMap<u64, (Vec<u8>, Vec<u8>)> = unseen.iter().map(|row| (row.number, pair(row))).collect();
+    // What an earlier save of this command has put back is there already
+    let mut rows: Vec<Row> = db_rows(db, "labels").iter().filter(|row| places.get(&row.number) != Some(&pair(row))).cloned().collect();
+    let mut top = rows.iter().chain(unseen.iter()).map(|row| row.number).max().unwrap_or(0);
+    for row in rows.iter_mut() {
+        if places.contains_key(&row.number) {
+            top = top.saturating_add(1);
+            row.number = top;
+        }
+    }
+    rows.extend(unseen);
+    rows.sort_by_key(|row| row.number);
+    db_set_rows(db, "labels", rows);
+}
+
+/// The pages of DB, as a new file or for the one of BEFORE, in which LEFT stays, and the number that SQLite counts up with each change of
+/// the schema. Others who have the database open read the schema again where that changes, and only there.
+fn laid_out<'a>(db: &mut Database, before: Option<&'a store::Present>, left: &Left) -> (Pager<'a>, u32) {
     let cookie = match before {
         None => SCHEMA_COOKIE,
         Some(before) => {
@@ -1663,7 +1921,7 @@ fn laid_out<'a>(db: &mut Database, before: Option<&'a store::Present>) -> (Pager
     };
     // Where the tree of this name is in the file that is there
     let root_of = |name: &[u8]| catalog.iter().find(|row| text_of(&row.values, 1) == Some(name)).and_then(root_in);
-    let mut pager = pager_new(before, &catalog.iter().filter_map(root_in).collect());
+    let mut pager = pager_new(before, &catalog.iter().filter_map(root_in).collect(), &left.pages);
     let mut roots: HashMap<String, usize> = HashMap::new();
     let mut norm_tables: HashMap<String, Vec<Row>> = HashMap::new();
 
@@ -1671,90 +1929,27 @@ fn laid_out<'a>(db: &mut Database, before: Option<&'a store::Present>) -> (Pager
         if m.kind != "table" {
             continue;
         }
-        let raw_rows = db_rows(db, m.name).to_vec();
-        let preserve_rowid = m.name == "comments"
-            || m.name == "events"
-            || m.name == "gate_result_history"
-            || m.name == "capacity_exemption_history";
-        let mut rows: Vec<Row> = Vec::new();
-        if preserve_rowid {
-            let mut order: Vec<(u64, usize)> = Vec::new();
-            let mut idx = 0usize;
-            for r in raw_rows.iter() {
-                order.push((r.number, idx));
-                idx = idx.wrapping_add(1);
-            }
-            order.sort_unstable();
-            let mut prev = 0u64;
-            for &(_, i) in order.iter() {
-                if let Some(orig) = raw_rows.get(i) {
-                    let mut r = orig.clone();
-                    if r.number <= prev {
-                        r.number = prev.saturating_add(1);
-                    }
-                    prev = r.number;
-                    rows.push(r);
-                }
-            }
-        } else {
-            // In their order, each with its own number where that is above the one before, as SQLite leaves gaps behind deleted rows
-            let mut prev = 0u64;
-            for orig in raw_rows.iter() {
-                let mut r = orig.clone();
-                if r.number <= prev {
-                    r.number = prev.saturating_add(1);
-                }
-                prev = r.number;
-                rows.push(r);
-            }
-        }
+        let rows = numbered(m.name, db_rows(db, m.name));
         let end = write_table_btree(&mut pager, &rows, false);
         roots.insert(m.name.to_string(), pager_root(&mut pager, end, root_of(m.name.as_bytes())));
         norm_tables.insert(m.name.to_string(), rows);
     }
 
-    for &(idx_name, tbl_name, cols, takes) in INDEXES.iter() {
-        let empty_rows: Vec<Row> = Vec::new();
-        let trows = norm_tables.get(tbl_name).unwrap_or(&empty_rows);
-        let mut all_vals: Vec<Vec<Value>> = Vec::new();
-        let mut order: Vec<(Vec<u8>, usize)> = Vec::new();
-        for row in trows.iter() {
-            let first_col = cols.first().copied().unwrap_or(0);
-            if !is_taken(takes, &row.values, first_col) {
-                continue;
-            }
-            let mut sort_key = Vec::new();
-            let mut vals: Vec<Value> = Vec::new();
-            for &col in cols.iter() {
-                let v = if col == NUMBER {
-                    Value::Number(row.number)
-                } else {
-                    row.values.get(col).cloned().unwrap_or(Value::Null)
-                };
-                push_key(&mut sort_key, Some(&v));
-                vals.push(v);
-            }
-            let rv = Value::Number(row.number);
-            push_key(&mut sort_key, Some(&rv));
-            vals.push(rv);
-            let pos = all_vals.len();
-            all_vals.push(vals);
-            order.push((sort_key, pos));
-        }
-        order.sort_unstable();
-        let mut entries: Vec<Vec<Value>> = Vec::new();
-        for (_, pos) in order.iter() {
-            if let Some(vals) = all_vals.get(*pos) {
-                entries.push(vals.clone());
-            }
-        }
-        let end = write_index_btree(&mut pager, &entries);
+    // Beside a few rows the threads would take longer than what they do
+    let threads = if norm_tables.get("issues").is_some_and(|rows| rows.len() >= 200) { 16 } else { 1 };
+    for (&(idx_name, _, _, _), records) in INDEXES.iter().zip(all_records(&INDEXES, &norm_tables, left, threads)) {
+        let Some(records) = records else {
+            roots.insert(idx_name.to_string(), root_of(idx_name.as_bytes()).unwrap_or(0));
+            continue;
+        };
+        let end = write_index_btree(&mut pager, &records);
         roots.insert(idx_name.to_string(), pager_root(&mut pager, end, root_of(idx_name.as_bytes())));
     }
     let mut added_roots: Vec<usize> = Vec::new();
     for index in db.added.iter() {
         let entries = added_entries(index, norm_tables.get(index.table).map(|rows| rows.as_slice()).unwrap_or(&[]));
-        let end = write_index_btree(&mut pager, &entries);
+        let records: Vec<Vec<u8>> = entries.iter().map(|entry| encode_record(entry)).collect();
+        let end = write_index_btree(&mut pager, &records);
         added_roots.push(pager_root(&mut pager, end, root_of(&index.name)));
     }
 
@@ -1796,8 +1991,8 @@ fn laid_out<'a>(db: &mut Database, before: Option<&'a store::Present>) -> (Pager
             None => 0,
             Some((false, rows)) => write_table_btree(&mut pager, rows, false),
             Some((true, rows)) => {
-                let entries: Vec<Vec<Value>> = rows.iter().map(|row| row.values.clone()).collect();
-                write_index_btree(&mut pager, &entries)
+                let records: Vec<Vec<u8>> = rows.iter().map(|row| encode_record(&row.values)).collect();
+                write_index_btree(&mut pager, &records)
             }
         };
         let root = if end == 0 { 0 } else { pager_root(&mut pager, end, text_of(&guest.values, 1).and_then(root_of)) };
@@ -1813,11 +2008,18 @@ fn laid_out<'a>(db: &mut Database, before: Option<&'a store::Present>) -> (Pager
 }
 
 /// What DB changes in the file of BEFORE, in which each date that the command hasn't changed has the form again that it was stored in.
-/// `None` where the pages can't be laid out in that file.
-fn change_of(db: &mut Database, before: &store::Present) -> Option<Change> {
+/// `Err` where the pages can't be laid out in that file, with the name of the index that is in the way, if one is (`left_of`).
+fn change_of(db: &mut Database, before: &store::Present) -> Result<Change, Option<&'static str>> {
+    leave_blocked(db, before);
+    leave_unseen(db);
     let read = put_stored_forms(db);
-    let (mut pager, cookie) = laid_out(db, Some(before));
-    let change = pager_settle(&mut pager, before, cookie);
+    let change = match left_of(db, before) {
+        Ok(left) => {
+            let (mut pager, cookie) = laid_out(db, Some(before), &left);
+            pager_settle(&mut pager, before, &left.pages, cookie).ok_or(None)
+        }
+        Err(met) => Err(met),
+    };
     put_read_forms(db, read);
     change
 }
@@ -1857,13 +2059,25 @@ pub fn db_save_path(db: &mut Database, target: &Path) -> bool {
     if let Some(reading) = db.kept {
         match inplace::takes(target, MOST_WAITED, reading) {
             inplace::Taken::Ours => {
+                if store::is_doubtful() {
+                    store::note_met(store::CERTIFICATE);
+                    return false;
+                }
                 let Some(before) = store::present(target, false) else {
                     return false;
                 };
-                return change_of(db, &before).is_some_and(|change| {
-                    *crate::host::taken(&SAVED) = true;
-                    inplace::commit(target, &before, &change)
-                });
+                return match change_of(db, &before) {
+                    Ok(change) => {
+                        *crate::host::taken(&SAVED) = true;
+                        inplace::commit(target, &before, &change)
+                    }
+                    Err(met) => {
+                        if let Some(name) = met {
+                            store::note_met(name);
+                        }
+                        false
+                    }
+                };
             }
             // What this command has read isn't there any more
             inplace::Taken::Moved | inplace::Taken::Busy => return false,
@@ -2204,6 +2418,8 @@ pub fn set_row_hashes_from_jsonl(db: &mut Database, jsonl: &[u8]) {
 
 /// Populates `issues`, `labels`, `dependencies`, `comments`, `close_metadata`, `blocked_issues_cache`,
 /// `child_counters`, `export_hashes`, `sqlite_sequence`, and sync `metadata` from `jsonl` bytes.
+#[unconfined]
+#[partial]
 pub fn populate_from_jsonl(
     db: &mut Database,
     jsonl: &[u8],
@@ -2215,6 +2431,8 @@ pub fn populate_from_jsonl(
 }
 
 /// `changed` has the issues that the command itself changed, whose rows the file's lines are newer than.
+#[unconfined]
+#[partial]
 fn populate_from_jsonl_opts(
     db: &mut Database,
     jsonl: &[u8],
@@ -2366,6 +2584,24 @@ pub(crate) fn rebuild_blocked(db: &mut Database, now_db: &[u8]) {
     db_set_rows(db, "blocked_issues_cache", rows);
 }
 
+/// The fields of each of LINES, and the hash of its content. Beside a large file that takes a while, so up to `threads` share it.
+fn hashed_parts(lines: &[&[u8]], threads: usize) -> Vec<(Vec<Part>, Vec<u8>)> {
+    if threads < 2 || lines.len() < 200 {
+        let mut out: Vec<(Vec<Part>, Vec<u8>)> = Vec::new();
+        for line in lines.iter() {
+            let parts = parts_of_line(line);
+            let hash = content_hash_of_parts(&parts);
+            out.push((parts, hash));
+        }
+        return out;
+    }
+    let half = lines.len() / 2;
+    let (front, back) = (lines.get(..half).unwrap_or(&[]), lines.get(half..).unwrap_or(&[]));
+    let (mut out, mut others) = thread::join(move || hashed_parts(front, threads / 2), move || hashed_parts(back, threads / 2));
+    out.append(&mut others);
+    out
+}
+
 /// What a database had of an issue before it is made from the file again.
 #[derive(Drop)]
 struct Stood {
@@ -2391,6 +2627,8 @@ impl Stood {
 /// `br`'s import gives a closed issue or a tombstone without `closed_at` its `updated_at` (`sync/mod.rs` 14746, slice 50), but
 /// `sync --merge` makes the tombstone of an accepted deletion by an UPDATE of its row that leaves `closed_at` as it was
 /// (`apply_sync_merge_atomically`, `storage/sqlite.rs` 21758; slice 57, S78.4): NULL for an issue that was open.
+#[unconfined]
+#[partial]
 pub fn populate_from_jsonl_keeping(
     db: &mut Database,
     jsonl: &[u8],
@@ -2449,6 +2687,15 @@ pub fn populate_from_jsonl_keeping(
     let mut row_hashes: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
 
     let (mut rest, mut line_no, mut before) = (jsonl, 1usize, 0usize);
+    let mut lines: Vec<&[u8]> = Vec::new();
+    for it in all.iter() {
+        while line_no < it.line {
+            rest = after_line(rest);
+            line_no = line_no.wrapping_add(1);
+        }
+        lines.push(first_line(rest));
+    }
+    let bare: Vec<&[u8]> = lines.iter().map(|line| write::trimmed(line)).collect();
     let mut max_comment = 0u64;
     let mut issue_rowid = 1u64;
     let mut label_rowid = 1u64;
@@ -2456,15 +2703,8 @@ pub fn populate_from_jsonl_keeping(
     let mut close_rowid = 1u64;
     let mut hash_rowid = 1u64;
 
-    for it in all.iter() {
-        while line_no < it.line {
-            rest = after_line(rest);
-            line_no = line_no.wrapping_add(1);
-        }
-        let raw_line = first_line(rest);
-        row_hashes.push((it.id.clone(), write::sha256(write::trimmed(raw_line))));
-
-        let parts = parts_of_line(raw_line);
+    for ((it, known), (parts, own_hash)) in all.iter().zip(write::known_lines(&bare)).zip(hashed_parts(&lines, 32)) {
+        row_hashes.push((it.id.clone(), known.sum));
         // A write stores its own date also where the creation has a later one, by another machine's clock. An import takes the
         // later of the two, also over a row with the line's own date, which `sync --merge` leaves (steps check, seed 1 run 72)
         let own_date = crate::dbread::own_updated(&parts);
@@ -2476,7 +2716,7 @@ pub fn populate_from_jsonl_keeping(
         // `update --status done` keeps the word in the database and in the file, where only an import reads it as `closed` (S2.6)
         let said = beads_rattle::edgetext::uni_lower(text_in(b"status", &parts));
         let status = if is_written && !said.is_empty() { said.clone() } else { own_status(&parts) };
-        let chash = content_hash_with(&parts, &status);
+        let chash = if is_same(&status, &own_status(&parts)) { own_hash } else { content_hash_with(&parts, &status) };
         let kind = kind_of(&parts);
         let repo = {
             let r = text_in(b"source_repo", &parts);
@@ -3145,6 +3385,9 @@ fn source_paths_in(jsonl: &[u8]) -> HashMap<Vec<u8>, Vec<u8>> {
     let mut map: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
     // Line by line: the core's reader refuses the whole file for one line's wrong link, which ends no import of another line
     for line in jsonl.split(|byte| *byte == 10) {
+        if !write::may_have(b"source_repo_path", line) {
+            continue;
+        }
         let parts = parts_of_line(line);
         if let (Value::Text(id), Value::Text(path)) = (given_text_val(b"id", &parts), given_text_val(b"source_repo_path", &parts)) {
             map.insert(id, path);

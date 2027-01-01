@@ -16,6 +16,7 @@ use beads_rattle::json::parts_of;
 use beads_rattle::record::parts_of_line;
 use beads_rattle::text::{is_blank, is_same, natural, white_at};
 use beads_rattle::{Date, Standing};
+use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
@@ -468,6 +469,96 @@ fn digit_byte(value: u64, which: u32) -> u8 {
     }
 }
 
+/// The whole texts that this process has hashed, with their sums, the newest last.
+static SUMS: Mutex<Vec<(Vec<u8>, Vec<u8>)>> = Mutex::new(Vec::new());
+
+/// `sha256` of a whole file. A write asks for that of the file before it and of the one after it several times each.
+#[unconfined]
+#[partial]
+pub(crate) fn sum_of(text: &[u8]) -> Vec<u8> {
+    let mut sums = crate::host::taken(&SUMS);
+    if let Some((_, sum)) = sums.iter().find(|(own, _)| own.as_slice() == text) {
+        return sum.clone();
+    }
+    let sum = sha256(text);
+    if sums.len() > 3 {
+        sums.clear();
+    }
+    sums.push((text.to_vec(), sum.clone()));
+    sum
+}
+
+// ---- Lines of `issues.jsonl`, without a look at the whole of each
+
+/// What a write asks of each line of the file, and of the rows as lines.
+#[derive(Clone, Drop)]
+pub(crate) struct Known {
+    /// None for a line that can't be read, or that has no id. An empty id is one for `br`.
+    pub(crate) id: Option<Vec<u8>>,
+    /// Its `sha256`.
+    pub(crate) sum: Vec<u8>,
+}
+
+/// The lines that this process has looked at. A write asks for those of the file before it and after it and for those of the rows, which
+/// differ in few lines: each is read and hashed once.
+static KNOWN: Mutex<Option<HashMap<Vec<u8>, Known>>> = Mutex::new(None);
+
+/// What is known of each of LINES, in their order.
+#[unconfined]
+#[partial]
+pub(crate) fn known_lines(lines: &[&[u8]]) -> Vec<Known> {
+    let mut held = crate::host::taken(&KNOWN);
+    let mut known = held.take().unwrap_or_default();
+    let mut unread: Vec<&[u8]> = Vec::new();
+    for line in lines.iter() {
+        if !known.contains_key(*line) {
+            unread.push(*line);
+        }
+    }
+    for (line, one) in unread.iter().zip(looked_at(&unread, 32)) {
+        known.insert(line.to_vec(), one);
+    }
+    let mut out: Vec<Known> = Vec::new();
+    for line in lines.iter() {
+        if let Some(one) = known.get(*line) {
+            out.push(one.clone());
+        }
+    }
+    *held = Some(known);
+    out
+}
+
+/// Each of LINES read and hashed. Beside a large file that takes a while, so up to `threads` share it.
+fn looked_at(lines: &[&[u8]], threads: usize) -> Vec<Known> {
+    if threads < 2 || lines.len() < 200 {
+        let mut out: Vec<Known> = Vec::new();
+        for line in lines.iter() {
+            let parts = parts_of_line(line);
+            let id = if beads_rattle::fields::has(b"id", &parts) { Some(text_in(b"id", &parts).to_vec()) } else { None };
+            out.push(Known { id, sum: sha256(line) });
+        }
+        return out;
+    }
+    let half = lines.len() / 2;
+    let (front, back) = (lines.get(..half).unwrap_or(&[]), lines.get(half..).unwrap_or(&[]));
+    let (mut out, mut others) = thread::join(move || looked_at(front, threads / 2), move || looked_at(back, threads / 2));
+    out.append(&mut others);
+    out
+}
+
+/// The id of LINE, where that is the first thing it says, as in each line that `br` writes. `None` says nothing: then only the whole line
+/// tells. Nor does it say that the rest of the line can be read.
+pub(crate) fn first_id(line: &[u8]) -> Option<&[u8]> {
+    let rest = line.strip_prefix(b"{\"id\":\"")?;
+    let end = rest.iter().position(|byte| *byte == 34 || *byte == 92)?;
+    if rest.get(end) == Some(&34) { rest.get(..end) } else { None }
+}
+
+/// Whether LINE may have a field NAME. Only a letter written as `\u…` hides one from a search for its name.
+pub(crate) fn may_have(name: &[u8], line: &[u8]) -> bool {
+    beads_rattle::text::contains(name, line) || (line.contains(&92) && beads_rattle::text::contains(b"\\u", line))
+}
+
 // ---- Dates
 
 /// Year, month and day of a day counted from 1970 (H. Hinnant's `civil_from_days`).
@@ -834,16 +925,18 @@ pub fn back_up_at(at: Moment, old: &[u8], jsonl: &str) -> bool {
     if setup::is_link(hist.as_str()) {
         return false;
     }
+    let mut is_new_folder = true;
     if let Ok(info) = fs::symlink_metadata(hist.as_str()) {
         if !info.is_dir() || is_folder_shut(hist.as_str()) {
             return false;
         }
+        is_new_folder = false;
     }
     if setup::is_link(hist.as_str()) || noted(fs::create_dir_all(hist.as_str())).is_none() {
         return false;
     }
     let (is_rel, target_str, stem) = backup_target_for(jsonl);
-    let sha = sha256(old);
+    let sha = sum_of(old);
     let now = nanos_of(at);
     if !is_needed(old, &sha, now, &copies_for(stem.as_bytes(), is_rel, target_str.as_bytes())) {
         return true;
@@ -869,8 +962,12 @@ pub fn back_up_at(at: Moment, old: &[u8], jsonl: &str) -> bool {
         return false;
     }
     rotate_for(now, stem.as_bytes(), is_rel, target_str.as_bytes());
+    *crate::host::taken(&COPIED) = Some((hist, name, is_new_folder));
     true
 }
+
+/// The folder of the history and the name of the copy that the command made last, and whether it made the folder, too.
+static COPIED: Mutex<Option<(String, String, bool)>> = Mutex::new(None);
 
 #[unconfined]
 #[partial]
@@ -1868,7 +1965,7 @@ fn locked_once(
             } else {
                 how
             };
-            let found = if wal == Opened::Shut { None } else { facts(name, how_actual) };
+            let found = if wal == Opened::Shut { None } else { store::facts_over(name, how_actual) };
             let Some(found) = found else {
                 let is_opened = wal != Opened::Shut && is_of_one_format(name) && !is_opener_shut(name, false);
                 if is_flush && is_opened && facts(name, Use::FlushMeta).is_some() && facts(name, Use::Schema).is_some() {
@@ -1904,23 +2001,31 @@ fn locked_once(
         Some(state) => state.late || state.is_unsure_of_changes,
         None => false,
     };
-    if is_old && !no_db && !is_late {
-        is_late = wal == Opened::Settled && is_uncertified(name);
-    }
+    // Such a certificate stops the first write, be it the import's. A command that has nothing to store doesn't meet it
+    let is_doubtful = is_old && !no_db && !is_late && wal == Opened::Settled && is_uncertified(name);
+    store::note_doubtful(is_doubtful);
     if let Some(state) = &mut state {
-        if is_late || state.has_bad_add_import_idx || state.has_bad_dep_idx || state.auto_flush_fail {
+        if is_late || is_doubtful || state.has_bad_add_import_idx || state.has_bad_dep_idx || state.auto_flush_fail || state.is_over {
             let bytes = if is_no_file(file_path) { Vec::new() } else { fs::read(file_path).unwrap_or(Vec::new()) };
             compare(state, &bytes);
             if is_importing(state, no_import) {
                 if is_late
+                    || is_doubtful
                     || state.has_bad_add_import_idx
                     || state.auto_flush_fail
+                    || state.is_over
                     || (state.has_bad_dep_idx && (store::has_links(state) || file_has_links(&bytes)))
                 {
                     return None;
                 }
             }
         }
+    }
+    if is_doubtful {
+        // `q` always has something to store, and takes no other lock before it meets the certificate
+        is_late = opens_first
+            || store::has_met(store::CERTIFICATE)
+            || !state.as_ref().is_some_and(|state| crate::sqlwrite::is_kept_by(state));
     }
     // `br` compares the file with a database of an older schema, or rebuilds one with duplicate config keys, from it (S13.3.9, S39).
     let is_renewed = match &state {
@@ -2373,20 +2478,34 @@ pub(crate) fn replace_kept(text: &[u8], file_path: &str) -> bool {
     true
 }
 
-/// Gives the issues' file back what it had before `replace_kept`. False where that isn't known, or can't be done.
+/// Gives the issues' file back what it had before `replace_kept`, and takes the command's copy of that out of the history again, which
+/// `br` makes only as it exports. False where that isn't known, or can't be done.
 #[unconfined]
 #[partial]
 pub(crate) fn put_back() -> bool {
     let Some((second, own)) = crate::host::taken(&STOOD).take() else {
         return false;
     };
-    if second.is_empty() { fs::remove_file(own.as_str()).is_ok() } else { fs::rename(second.as_str(), own.as_str()).is_ok() }
+    let is_back =
+        if second.is_empty() { fs::remove_file(own.as_str()).is_ok() } else { fs::rename(second.as_str(), own.as_str()).is_ok() };
+    if is_back {
+        if let Some((hist, name, is_new_folder)) = crate::host::taken(&COPIED).take() {
+            let _ = fs::remove_file(format!("{hist}/{name}.meta.json").as_str());
+            let _ = fs::remove_file(format!("{hist}/{name}").as_str());
+            if is_new_folder {
+                // It goes only if it is empty
+                let _ = fs::remove_dir(hist.as_str());
+            }
+        }
+    }
+    is_back
 }
 
 /// The database has the change, too: the file of before is needed no more.
 #[unconfined]
 #[partial]
 pub(crate) fn settled() {
+    *crate::host::taken(&COPIED) = None;
     if let Some((second, _)) = crate::host::taken(&STOOD).take() {
         if !second.is_empty() {
             let _ = fs::remove_file(second.as_str());
