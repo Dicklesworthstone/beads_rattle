@@ -42,7 +42,7 @@ beside the database that only `br` writes, DISC-022). `store_check.py` and `corp
 | S17 `create` | `create::issues_create`; `shell/src/lib.rt` for SHA-256 and the prefix, `shell/src/write.rt` | `ensures result ≡ twin.issues_create …` for the answer and the new file, with the ten hashes given. 837 goldens, each with the files it left | proved (core), tested (shell, and with it the hash) |
 | S18 `dep add`, `dep remove` | `dep::dep_add`, `dep::dep_remove`; `shell/src/write.rt` | `ensures result ≡ twin.dep_add …`, `twin.dep_remove …` for the answer and the new file. 1,031 goldens, each with the files it left | proved (core), tested (shell) |
 | S19 `reopen` | `reopen::issues_reopen`; `shell/src/write.rt` | `ensures result ≡ twin.issues_reopen …` for the answer and the new file. 380 goldens, each with the files it left | proved (core), tested (shell) |
-| DISC-022, DISC-115 | | 11 goldens that `br` answers and the port refuses, by name in `differences.tsv`, with status 7: 5 of DISC-022, 6 of DISC-115 (conform's "refused as agreed" at join-152) | excluded |
+| DISC-022 | | 5 goldens that `br` answers and the port refuses, by name in `differences.tsv`, with status 7 (conform's "refused as agreed"). The 6 of DISC-115 are answered since 01-01 (S56.8) | excluded |
 
 What `br` does is behind "proved" only as far as the goldens and the comparisons below say it. The proofs speak of the spec.
 
@@ -160,6 +160,34 @@ A write waits for the others at `.write.lock`: alone half of them 5 s, beside th
 limit of 30 s, for both programs; the port's slowest took 42 s. `br`'s reads take as long beside the port as alone at the median;
 the port's take 1.2 to 4.2 times as long as `br`'s. Times depend on the host's load, so only the columns of this one run compare
 with each other.
+
+**The same since the port writes into the file itself (2027-01-01).** The first run of it, on build n174, broke the database after 38
+minutes (bdr-ps9.2.29, CHANGELOG). With the fix, build n191 (tested; its sources are proved), seed 1, started together with 32 of `br`
+alone: of 16,000 commands no write lost, doubled or left by a command that failed, `integrity_check` ok. `doctor` has one entry more
+than before, `base_jsonl`, and the run of `br` alone leaves it, too, so the check's verdict is FAIL for both until it gets that run as
+`ALONE_JSON`. `DATABASE_LOCKED` after 30 s ended 4 of `br`'s 5,157 writes and 5 of the port's 5,091, none of `br` alone. `br` alone took
+1,727 s, the mixed run 3,580 s, the second half of it with the host to itself:
+
+```
+command          br alone               br beside the port     the port beside br
+list             0.054   0.11   7.7     0.050   0.29  19.4     0.071   0.12  15.4
+ready            0.075   0.14   9.0     0.073   6.47  27.4     0.146   0.22  18.6
+blocked          0.048   0.11   7.8     0.045   5.62  18.1     0.149   0.24  18.5
+show             0.035   0.10   7.6     0.033   0.40  17.8     0.074   0.14  15.5
+search           0.076   0.13   7.1     0.077   0.23  27.6     0.146   0.23  17.7
+count            0.034   0.09   7.0     0.031   0.37  27.1     0.125   0.20  14.6
+comments         0.031   0.09   7.1     0.029   2.96  20.1     0.128   7.38  17.9
+create           5.38    6.71   9.2    10.87   15.43  32.6    11.20   15.94  30.2
+update           5.39    6.66   9.2    11.08   15.95  30.8    11.29   16.03  30.0
+comments add     5.40    6.71   9.3    11.29   16.00  31.4    11.13   15.81  30.0
+label add        5.39    6.65   9.1    11.09   15.73  31.9    10.99   15.84  28.2
+close            5.39    6.82   7.6    11.50   15.86  25.3    11.14   15.99  20.4
+reopen           5.39    6.58   8.6    10.97   16.03  30.3    11.45   15.95  26.6
+sync             5.31    6.60   7.4    10.73   15.21  22.3    11.15   15.82  16.3
+```
+
+A write still waits twice as long beside the port as among `br` alone, since the port's own writes hold the lock for longer (below, and
+bdr-ps9.4.1). One in twenty now waits 16 s, where it was the limit of 30 s before.
 
 ## Review rounds
 

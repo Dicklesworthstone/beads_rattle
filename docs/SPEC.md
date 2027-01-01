@@ -447,6 +447,10 @@ read the file writes. The answer is standard output, the status, and the files a
     openers (`shell/src/lease.rt`) and the two locks of `br`'s engine (DISC-306). What the WAL holds goes into the old file first, then
     the WAL and what belongs to it go, then the new file comes, and then its WAL and index. The engine's record of the database's
     identity gets the new file's inode, without which `br doctor` calls it foreign.
+  - **S12.14.6** A page that a write takes from the list of free ones is in the WAL, also if its bytes stay what they were. `br`'s engine
+    takes a page that is no longer on the list and not in the WAL for a hole, and gives it away a second time.
+  - **S12.14.7** The WAL's index has a mark that the next reader can use, also where no frame counts. A `br` that has only opened the
+    database makes none of its own, and without one it ends with "database is busy (recovery in progress)" once there are frames.
 
   So at each moment either the old database or the new one is there, whole. No case shows this, since a case runs one program at a time:
   `legacy/db_beside_check.py` has plain SQLite beside the port, and `legacy/db_crash_check.py` kills the port before each step, also in
@@ -772,15 +776,15 @@ spec in AnTT has none of them, and only the goldens test them.
     writes in (each write adds an event and marks its issue dirty; `label add` writes labels and `comments add` comments). Not where
     it fails before it writes, with the write's own error: a malformed page of a table (its reads find it first, add_db_page_events),
     a file newer than the database (its import comes first, add_db_*_later_write), a malformed index of `dirty_issues` without
-    `--no-auto-import` (it looks for changes that wait first, add_db_page_dirty_index). An index that the write doesn't read it writes
-    past, and answers; the port refuses there (DISC-115). The recovery: it moves the files of the database into `.br_recovery`, each as
+    `--no-auto-import` (it looks for changes that wait first, add_db_page_dirty_index). An index that the write neither reads nor has
+    to change stays as it is, and the write answers (S56.8). The recovery: it moves the files of the database into `.br_recovery`, each as
     `NAME.STAMP.bak`, and makes the database again from the file. For `create`, `update` and `close` the write then goes on as beside
-    a database made from the file (S60), with the answer and the file of one. For `comments add`, `label add` and `defer` the new
+    a database made from the file (S60), with the answer and the file of one. For `comments add`, `label add`, `defer` and `undefer` the new
     database stays as its WAL has it, beside no SHM, the files stay moved, and the write fails with status 7 (`CONFIG_ERROR`): "automatic
-    database recovery failed after `comment add`, `label add` or `defer` write", for the issue of the first two, and the write's own
+    database recovery failed after `comment add`, `label add`, `defer` or `undefer` write", for the issue of the first two, and the write's own
     error after it. The next command finds a WAL with frames beside no SHM, and refuses (S13.7.5.1). `q` refuses with the write's own
-    error. A busy database is no damage. Where nothing is to be changed, as by `reopen` of an open issue, `br` writes nothing and answers,
-    and the port refuses (DISC-115). Cases: dmgw_*
+    error. A busy database is no damage. Where nothing is to be changed, as by `reopen` of an open issue, it writes nothing and answers
+    (S56.8). Cases: dmgw_*
 
 ## S14. `update`, the second command that writes
 
