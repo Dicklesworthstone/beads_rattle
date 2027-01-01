@@ -3,12 +3,14 @@
 //! would read. `br` takes a checkpoint only while it is alone, and lets nobody in until that is done.
 //!
 //! The port reads the database, its WAL and the index in one go, and then needs them no more: so it shares the lease for as long as
-//! that takes (`reading`), and not while its answer waits in a pipe. A write puts another file in the database's place
-//! (`sqlwrite::put_in_place`), which nobody may see half done: it has the lease alone from its locks on, until the process ends
-//! (`alone`). No other process has a file open then that is about to go, and what a peer wrote is not lost with it.
+//! that takes (`reading`), and not while its answer waits in a pipe. A write goes into the database's own file, under SQLite's locks
+//! (`inplace.rt`), and asks for the lease alone only for its checkpoint, as `br` does. Where the database is made anew, another file
+//! takes its place (`sqlwrite::put_in_place`), which nobody may see half done: then the write has the lease alone from its locks on,
+//! until the process ends (`alone`). No other process has a file open then that is about to go, and what a peer wrote is not lost with it.
 
 use crate::doctordb::sidecar_path;
 use crate::host;
+use crate::write::left_of;
 use beads_rattle::text::is_same;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
@@ -18,7 +20,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long `br` waits for a process that has the lease alone, in milliseconds (`OPENER_LEASE_WAIT_MS`).
 const MOST_WAITED: u64 = 5_000;
@@ -46,7 +48,7 @@ fn path_of(db: &Path) -> Option<PathBuf> {
 /// `None` where `br` takes no lease either: a link is there, a folder, or a file that this process may not write to.
 #[unconfined]
 #[partial]
-fn opened(path: &Path, makes: bool) -> Option<File> {
+pub(crate) fn opened(path: &Path, makes: bool) -> Option<File> {
     if crate::store::is_no_file_path(path) {
         return None;
     }
@@ -62,7 +64,7 @@ fn has_alone(path: &Path) -> bool {
 #[unconfined]
 #[partial]
 fn share(path: &Path, file: &File) -> Result<(), String> {
-    let mut waited = 0u64;
+    let begun = Instant::now();
     loop {
         match file.try_lock_shared() {
             Ok(()) => return Ok(()),
@@ -71,14 +73,13 @@ fn share(path: &Path, file: &File) -> Result<(), String> {
                 return Err(format!("Database opener admission failed at {}: {error}", path.display()));
             }
         }
-        if MOST_WAITED <= waited {
+        if left_of(begun, MOST_WAITED) == 0 {
             return Err(format!(
                 "Database opener admission timed out after {MOST_WAITED}ms at {}; a peer is performing exclusive maintenance",
                 path.display()
             ));
         }
         thread::sleep(Duration::from_millis(PAUSE));
-        waited = waited.saturating_add(PAUSE);
     }
 }
 
@@ -137,13 +138,12 @@ pub(crate) fn alone(db: &Path, wait: u64) -> bool {
     if has_alone(&path) {
         return true;
     }
-    let mut waited = 0u64;
+    let begun = Instant::now();
     while !is_taken(&path) {
-        if wait <= waited {
+        if left_of(begun, wait) == 0 {
             return false;
         }
         thread::sleep(Duration::from_millis(PAUSE));
-        waited = waited.saturating_add(PAUSE);
     }
     host::taken(&ALONE).push(path.as_os_str().as_bytes().to_vec());
     true
@@ -351,13 +351,12 @@ pub(crate) fn namespace(db: &Path, wait: u64) -> Option<Namespace> {
         let Some(file) = file else {
             continue;
         };
-        let mut waited = 0u64;
+        let begun = Instant::now();
         while file.try_lock().is_err() {
-            if wait <= waited {
+            if left_of(begun, wait) == 0 {
                 return None;
             }
             thread::sleep(Duration::from_millis(PAUSE));
-            waited = waited.saturating_add(PAUSE);
         }
     }
     Some(Namespace { _gate: gate, _users: users })
@@ -410,8 +409,8 @@ pub(crate) fn name_first(db: &Path) {
     }
 }
 
-/// `alone` for a write that has changed nothing yet. Where others have the database open for longer than that, this ends the
-/// program: `br` would go on and add to the WAL, and the port, which puts a whole file in the database's place, must not (DISC-306).
+/// `alone` for a write that has changed nothing yet, and is going to put a new file in the database's place. Where others have the
+/// database open for longer than that, this ends the program (DISC-306).
 #[unconfined]
 #[partial]
 pub(crate) fn alone_or_end(db: &Path, wait: u64) {
@@ -419,7 +418,7 @@ pub(crate) fn alone_or_end(db: &Path, wait: u64) {
         return;
     }
     let said = format!(
-        "error: another process has had the database open for {wait} ms. The port replaces the database's file, so it waits until \
+        "error: another process has had the database open for {wait} ms. This command makes the database anew, so it waits until \
          nobody reads it, and has changed nothing. Try again, or wait longer with --lock-timeout.\n"
     );
     let _ = io::stderr().write_all(said.as_bytes());

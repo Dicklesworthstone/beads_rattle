@@ -7,6 +7,8 @@
 mod host;
 // The lease that `br` shares while it has a database open
 mod lease;
+// How a write goes into the database's own file, beside others who have it open
+mod inplace;
 // The history in the database: what each write did
 mod events;
 // The limits of `workflow.capacity`
@@ -230,6 +232,11 @@ fn fail(text: &str, status: u8) -> u8 {
     if is_to_repeat() {
         return status;
     }
+    // Somebody else may have written between two looks at the database, which then don't fit together
+    if (text == AHEAD || text == UNSURE || text == LOCKED || text == SHUT) && !write::was_held() && may_look_again() {
+        begin_anew();
+        return status;
+    }
     if text == AHEAD || text == UNSURE {
         if let Some(refused) = say_import_err() {
             return refused;
@@ -241,6 +248,12 @@ fn fail(text: &str, status: u8) -> u8 {
         }
         if let Some(refused) = say_import_err() {
             return refused;
+        }
+    }
+    if text.contains(".beads/beads.db") {
+        // Where the system kept the database from being written, as on a full disk, `br` says what it said
+        if let Some(why) = write::unstored_why() {
+            return brerror::report(&brerror::database(format!("I/O error: {why}").as_bytes()), *host::taken(&SAYS_JSON), false);
         }
     }
     let _ = io::stderr().write_all(text.as_bytes());
@@ -537,6 +550,45 @@ pub(crate) fn is_to_repeat() -> bool {
     *host::taken(&AGAIN)
 }
 
+/// Has the command begin anew once it has come to its end. It has changed nothing yet, and says nothing from now on.
+#[unconfined]
+#[partial]
+pub(crate) fn begin_anew() {
+    *host::taken(&AGAIN) = true;
+}
+
+/// How often the command may still begin anew because others write.
+static TURNS: Mutex<u32> = Mutex::new(50);
+
+/// Whether the command may begin anew since somebody has written into a database that it has looked at: as long as it has changed nothing.
+#[unconfined]
+#[partial]
+fn may_look_again() -> bool {
+    let left = *host::taken(&TURNS);
+    if left == 0 || sqlwrite::has_saved() || routed::has_changed() || !store::was_moved() {
+        return false;
+    }
+    *host::taken(&TURNS) = left.saturating_sub(1);
+    true
+}
+
+/// What the command has read from standard input. One that begins anew finds nothing more there.
+static GIVEN: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+/// What standard input says, or its first MOST bytes.
+#[unconfined]
+#[partial]
+pub(crate) fn given_input(most: u64) -> io::Result<Vec<u8>> {
+    let kept = host::taken(&GIVEN).clone();
+    if let Some(bytes) = kept {
+        return Ok(bytes);
+    }
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(&mut io::Read::take(io::stdin(), most), &mut bytes)?;
+    *host::taken(&GIVEN) = Some(bytes.clone());
+    Ok(bytes)
+}
+
 /// Whether the command has to begin anew. Then everything is as it was before the command. A read looks at the tracker without a
 /// lock, and takes the writers' locks once it finds that others changed the file: what it has read until then may be out of date
 /// where it had to wait for them (`reopen_and_reprobe_fast_open_auto_import_under_authority`).
@@ -547,6 +599,7 @@ pub fn begins_anew() -> bool {
         return false;
     }
     host::taken(&DUE).clear();
+    store::forget_first();
     routed::forget();
     if let Some(here) = host::taken(&BEGAN).as_ref() {
         setting::leave_for(here);
@@ -604,10 +657,11 @@ fn mark_of(path: &str) -> Option<(u64, i64, i64, u64)> {
 }
 
 /// Notes that the database `name` lacks what others did to the file at `jsonl`, which a read takes into its answer (`note_due`). `br`
-/// takes the writers' locks before that, which a read goes without until then, and then tries for `.sync.lock`.
+/// takes the writers' locks before that, which a read goes without until then, and then tries for `.sync.lock`. `state` is what the
+/// database says, and `disk` what the file does.
 #[unconfined]
 #[partial]
-pub(crate) fn import_due(name: &str, jsonl: &Path) -> Import {
+pub(crate) fn import_due(name: &str, jsonl: &Path, state: &store::State, disk: &[u8]) -> Import {
     let db = store::db_file(name);
     let wal = format!("{db}-wal");
     let file = jsonl.to_string_lossy();
@@ -617,8 +671,9 @@ pub(crate) fn import_due(name: &str, jsonl: &Path) -> Import {
     if !write::takes_family(name, wait) {
         return Import::Stopped;
     }
-    if marks() != before {
-        *host::taken(&AGAIN) = true;
+    // A write reads the database again once it has its locks, so one that can't begin anew goes on
+    if marks() != before && !routed::has_changed() {
+        begin_anew();
         return Import::Stopped;
     }
     if write::sync_lock() == write::SyncLock::Held && !*host::taken(&ITSELF) {
@@ -629,6 +684,10 @@ pub(crate) fn import_due(name: &str, jsonl: &Path) -> Import {
         return Import::Stopped;
     }
     note_due(name, jsonl);
+    if let Some(err) = orphaned_after(name, state, disk) {
+        write::note_held(err);
+        return Import::Stopped;
+    }
     Import::Due
 }
 
@@ -1911,6 +1970,11 @@ fn opened_from_inner(it: &mut Asked, start: &Path, wrong: Option<Wrong>, emit_he
                     None => fail(LOCKED, 7),
                 });
             }
+            if was_imported {
+                if let Some(err) = orphaned_after(db_name_owned.as_str(), state, &disk) {
+                    return Err(brerror::report(&err, it.err_json, false));
+                }
+            }
         }
         let mut ids: Vec<&[u8]> = Vec::new();
         for id in it.ids.iter() {
@@ -2074,6 +2138,9 @@ fn commit_deferred_db(it: &Asked, opened: &Opened, target_jsonl: &[u8], id: &[u8
     let is_idle = events::is_labels_alone(it) || it.command == Some(Command::Update) && events::says_no_other(it);
     let own: &[u8] = if is_idle { b"" } else { id };
     let mut dirty_ids = dbwrite::dirty_ids_between(&opened.text, &with_new, own, &opened.clock);
+    if events::is_purge_alone() {
+        dirty_ids.clear();
+    }
     for one in written_now(it, opened, &with_new).into_iter() {
         if !dirty_ids.contains(&one) {
             dirty_ids.push(one);
@@ -2479,7 +2546,7 @@ fn store_lacking(name: &str, jsonl: &str, wait: u64) -> Option<()> {
         return None;
     }
     let workspace = write::workspace_locked(wait)?;
-    if !lease::alone(Path::new(store::db_file(name).as_str()), wait) {
+    if !inplace::is_had(Path::new(store::db_file(name).as_str()), wait) {
         return None;
     }
     let locks = write::locked_at(workspace, wait, false, true, false, false, jsonl)?;
@@ -2517,8 +2584,9 @@ pub(crate) fn store_import(jsonl: &str, wait: u64, at: write::Moment) -> Option<
         return None;
     }
     let workspace = write::workspace_locked(wait)?;
-    // Else the locks would end the program with a message where others have the database open
-    if !lease::alone(Path::new(store::db_file(name.as_str()).as_str()), wait) {
+    // Else the locks would wait for somebody else who writes, or end the program with a message where a new file is needed and others have
+    // the database open
+    if !inplace::is_had(Path::new(store::db_file(name.as_str()).as_str()), wait) {
         return None;
     }
     let mut locks = write::locked_at(workspace, wait, false, false, false, false, jsonl)?;
@@ -2576,16 +2644,45 @@ fn import_err(name: &str, disk: &[u8]) -> Option<brerror::BrError> {
 #[unconfined]
 #[partial]
 fn import_tried(name: &str, disk: &[u8]) -> Option<Result<(), brerror::BrError>> {
+    Some(imported_ids(name, disk)?.map(|_| ()))
+}
+
+/// `import_tried`, with the ids of the issues that there are after it.
+#[unconfined]
+#[partial]
+fn imported_ids(name: &str, disk: &[u8]) -> Option<Result<std::collections::HashSet<Vec<u8>>, brerror::BrError>> {
     let state = state_behind(name, disk)?;
     let mut db = sqlwrite::db_from_state(&state);
     // Nothing is stored, and no error says the time
     let at = write::now(None);
     let now_db = write::stamp_of(at)?;
     match syncrest::apply_direct_db_import(&mut db, disk, &now_db, at.seconds, None, setup::retention_days(), false, false, None, false) {
-        Ok(_) => Some(Ok(())),
+        Ok(_) => Some(Ok(sqlwrite::ids_in(&db))),
         Err(Wrong::Br(err)) => Some(Err(err)),
         Err(Wrong::Raw(_)) => None,
     }
+}
+
+/// What `br` says once it has stored the import of the file's text `disk` that a command begins with, where `state`, the database `name`
+/// before it, has a row of an issue that isn't there after it either. The import stays, and the next command finds nothing to import.
+#[unconfined]
+#[partial]
+pub(crate) fn orphaned_after(name: &str, state: &store::State, disk: &[u8]) -> Option<brerror::BrError> {
+    let issues = store::rows_of(b"issues", store::tables_of(state))?;
+    sqlwrite::orphaned_err(state, &sqlwrite::ids_among(issues), &sqlwrite::CLEARED)?;
+    let ids = imported_ids(name, disk)?.ok()?;
+    sqlwrite::orphaned_err(state, &ids, &sqlwrite::CLEARED)
+}
+
+/// `orphaned_after` for the import that is due in the tracker that the command has entered, if one is.
+#[unconfined]
+#[partial]
+pub(crate) fn orphaned_at_start() -> Option<brerror::BrError> {
+    let entered = host::taken(&ENTERED).clone();
+    let (name, jsonl) = entered?;
+    let disk = fs::read(&jsonl).ok()?;
+    let state = state_behind(name.as_str(), &disk)?;
+    orphaned_after(name.as_str(), &state, &disk)
 }
 
 /// `import_err` for BYTES, if they are what the file of the tracker that the command has entered says.
@@ -2673,8 +2770,9 @@ pub(crate) fn opened_first(no_db: bool) -> Option<u8> {
         note_due(name.as_str(), &jsonl);
         return None;
     }
-    state_behind(name.as_str(), &disk?)?;
-    match import_due(name.as_str(), &jsonl) {
+    let disk = disk?;
+    let state = state_behind(name.as_str(), &disk)?;
+    match import_due(name.as_str(), &jsonl, &state, &disk) {
         Import::Due => {
             let refused = say_import_err();
             if refused.is_some() {
@@ -2829,6 +2927,33 @@ pub(crate) fn say_flush_failed(it: &Asked, jsonl: &str, err: Option<brerror::BrE
             let _ = io::stderr().write_all(b"Warning: Auto-flush failed; changes remain in database\n");
         }
     }
+}
+
+/// A database that should be there now, and isn't.
+const UNMADE: &str = "error: could not write .beads/beads.db\n";
+
+/// The database couldn't take a change. IS_PUBLISHED: the issues' file has it already. Then the file gets back what it had, and the change
+/// goes into the database alone, with the warning of an export that failed: `br`, which writes the database first, leaves the same.
+#[unconfined]
+#[partial]
+fn stored_alone(it: &Asked, opened: &Opened, made: &[u8], id: &[u8], is_published: bool) -> Result<(), u8> {
+    if !is_published {
+        return Err(fail(UNMADE, 7));
+    }
+    let why = write::unstored_why();
+    if !write::put_back() {
+        // The next command imports it from there
+        let said = "Warning: .beads/beads.db couldn't be written. The change is in the issues' file, and its history is lost\n";
+        let _ = io::stderr().write_all(said.as_bytes());
+        return Ok(());
+    }
+    commit_deferred_db(it, opened, made, id)?;
+    let err = match why {
+        Some(why) => Some(brerror::io_error(why.as_bytes())),
+        None => None,
+    };
+    say_flush_failed(it, opened.jsonl.as_str(), err);
+    Ok(())
 }
 
 /// How long an export waits for the lock of the file that it writes, whatever `--lock-timeout` says (`DEFAULT_WRITE_LOCK_TIMEOUT_MS`).
@@ -3039,11 +3164,12 @@ pub(crate) fn finished_db(
         None => true,
     };
     let said_again = if is_unchanged { written_now(it, opened, &opened.text) } else { Vec::new() };
-    events::tell_same(it, &said_again);
+    events::tell_same(it, opened, &said_again);
     // A hash that the row lacks is made, though the file has it all already
     let is_hash_due = opened.plan.is_none() && lacks_hash(opened, &said_again);
     // New ephemeral issues are a write as any other, which leaves the text as it is. So is what an `update` says again
-    let is_same_text = opened.wisps.is_some() || is_hash_due || it.no_flush && !said_again.is_empty();
+    let is_same_text =
+        opened.wisps.is_some() || is_hash_due || !said_again.is_empty() && (it.no_flush || events::says_title(it));
     let as_it_was = if file.is_none() && is_same_text { Some(opened.text.clone()) } else { None };
     let file = match &as_it_was {
         Some(text) => Some(text.as_slice()),
@@ -3121,7 +3247,7 @@ pub(crate) fn finished_db(
             Some(plan) => dbread::basis_in(plan),
             None => dbread::no_basis(),
         };
-        let (plan_has_disk, plan_null_orig, shifted_file, parted, needs_lock, outcome) = {
+        let (plan_has_disk, is_whole, plan_null_orig, shifted_file, parted, needs_lock, outcome) = {
             let Some(plan) = &opened.plan else {
                 return fail(AHEAD, 7);
             };
@@ -3143,7 +3269,8 @@ pub(crate) fn finished_db(
             // (keptrow_passing_own_create_declined: beside a file that wasn't imported nothing else has made the lock's file)
             let has_new_wisp = opened.wisps.as_ref().is_some_and(|wisps| !wisps.ids.is_empty());
             let needs_lock = needs_lock || plan.has_disk && has_new_wisp && matches!(outcome, dbread::FlushOutcome::NoChange);
-            (plan.has_disk, !plan.null_orig_size.is_empty(), shifted_file, parted, needs_lock, outcome)
+            let is_whole = plan.needs_flush || !plan.has_disk;
+            (plan.has_disk, is_whole, !plan.null_orig_size.is_empty(), shifted_file, parted, needs_lock, outcome)
         };
         let mut deferred_db_wrote = false;
         let mut flushed_disk: Option<Vec<u8>> = None;
@@ -3171,7 +3298,7 @@ pub(crate) fn finished_db(
                     };
                 let write_ok = lock_ok
                     && (!plan_has_disk || write::back_up_at(opened.at, &opened.disk, opened.jsonl.as_str()))
-                    && write::replace_at(&new_bytes, opened.jsonl.as_str());
+                    && if it.no_db { write::replace_at(&new_bytes, opened.jsonl.as_str()) } else { write::replace_kept(&new_bytes, opened.jsonl.as_str()) };
                 if !write_ok {
                     if !it.no_db {
                         let target_jsonl = shifted_file.as_deref().unwrap_or(&opened.text);
@@ -3187,10 +3314,22 @@ pub(crate) fn finished_db(
                         if let Some(hist_err) = doctordb::diagnose_history_dir_err() {
                             return brerror::report(&hist_err, it.err_json, false);
                         }
-                        return fail("error: the history or the new file can't be written, and nothing is changed\n", 7);
+                        return write::unwritten("error: the history or the new file can't be written, and nothing is changed\n", it.err_json);
                     }
                 } else {
-                    flushed_disk = Some(new_bytes);
+                    let state = opened.locks.state.as_ref().filter(|_| is_whole && !it.no_db);
+                    if let Some(left) = state.and_then(|state| sqlwrite::marks_left_err(state)) {
+                        // The new file stands, and the database keeps what it knew of the old one
+                        write::settled();
+                        let target_jsonl = shifted_file.as_deref().unwrap_or(&opened.text);
+                        if let Err(code) = commit_deferred_db(it, opened, target_jsonl, written) {
+                            return code;
+                        }
+                        say_flush_failed(it, opened.jsonl.as_str(), Some(left));
+                        deferred_db_wrote = true;
+                    } else {
+                        flushed_disk = Some(new_bytes);
+                    }
                 }
             }
             dbread::FlushOutcome::BackupOnly(guard) => {
@@ -3294,7 +3433,7 @@ pub(crate) fn finished_db(
                     });
                     // The comments this write made (numbered above all the database had counted) have br's
                     // `CURRENT_TIMESTAMP` form, and those of an issue the auto-import stored again the import's form
-                    let _ = sqlwrite::apply_flushed_source_paths_ordered_ex(
+                    let is_stored = sqlwrite::apply_flushed_source_paths_ordered_ex(
                         opened.locks.state.as_ref(),
                         kept_db.as_slice(),
                         disk_after,
@@ -3310,6 +3449,12 @@ pub(crate) fn finished_db(
                         &carried,
                         marks,
                     );
+                    if !is_stored {
+                        let target_jsonl = shifted_file.as_deref().unwrap_or(&opened.text);
+                        if let Err(code) = stored_alone(it, opened, target_jsonl, written, flushed_disk.is_some()) {
+                            return code;
+                        }
+                    }
                 }
             }
         }
@@ -3321,7 +3466,9 @@ pub(crate) fn finished_db(
                 return doctordb::report_write_failure(LOCKED, db_name.as_str(), opened.jsonl.as_str(), it.no_db, false, it.err_json);
             }
             let is_backed = !opened.had_file || write::back_up_at(opened.at, &opened.disk, opened.jsonl.as_str());
-            let _ = dbmade::persist_new_db(it, opened, None, id, extra, false);
+            if !dbmade::persist_new_db(it, opened, None, id, extra, false) {
+                return fail(UNMADE, 7);
+            }
             // br backs up, and then its guard refuses the export: the write warns with the guard's error
             let err = match extra {
                 Some(dbmade::Extra::Delete { deleted, .. }) if is_backed => dbmade::delete_loss_err(deleted, &opened.disk),
@@ -3336,14 +3483,15 @@ pub(crate) fn finished_db(
             let mut write_ok = lock_ok;
             if lock_ok && !unchanged_on_disk {
                 let backed = if opened.had_file { write::back_up_at(opened.at, &opened.disk, opened.jsonl.as_str()) } else { true };
-                write_ok = backed && write::replace_at(&parted.file, opened.jsonl.as_str());
+                write_ok = backed
+                    && if it.no_db { write::replace_at(&parted.file, opened.jsonl.as_str()) } else { write::replace_kept(&parted.file, opened.jsonl.as_str()) };
             }
             let mut deferred_db_wrote = false;
             if !write_ok {
                 if !it.no_db {
                     if is_fresh_db {
                         if !dbmade::persist_new_db(it, opened, Some(file), id, extra, false) {
-                            return fail("error: could not write deferred mutation to .beads/beads.db\n", 7);
+                            return fail(UNMADE, 7);
                         }
                     } else if let Err(code) = commit_deferred_db(it, opened, file, id) {
                         return code;
@@ -3357,19 +3505,23 @@ pub(crate) fn finished_db(
                     if let Some(hist_err) = doctordb::diagnose_history_dir_err() {
                         return brerror::report(&hist_err, it.err_json, false);
                     }
-                    return fail("error: the history or the new file can't be written, and nothing is changed\n", 7);
+                    return write::unwritten("error: the history or the new file can't be written, and nothing is changed\n", it.err_json);
                 }
             }
             if !deferred_db_wrote && !it.no_db {
                 if is_fresh_db {
-                    let _ = dbmade::persist_new_db(it, opened, Some(file), id, extra, true);
+                    if !dbmade::persist_new_db(it, opened, Some(file), id, extra, true) {
+                        // `br` makes the database before it changes the file
+                        let _ = write::put_back();
+                        return fail(UNMADE, 7);
+                    }
                 } else if let Some(now_db) = write::stamp_of(opened.at) {
                     let with_new = with_wisps(opened, file);
                     let (target_ids, path_update) = source_path_mutation(it, &opened.text, &with_new, id);
                     // Every write that changed the file, as above (slice 89), also beside an empty, older or replaced database,
                     // which br makes new from the file first
                     let live_reopen_sync = !unchanged_on_disk && opened.locks.state.is_some();
-                    if path_update.is_some() || live_reopen_sync || parted.is_changed || is_hash_due {
+                    if path_update.is_some() || live_reopen_sync || parted.is_changed || is_same_text {
                         let cfg_prefix = bootstrap_prefix_for(opened.locks.state.as_ref(), given_prefix(it, opened), file);
                         let dep_order = created_dep_order(it, &with_new);
                         let (basis, plan) = basis_of(it, opened);
@@ -3381,7 +3533,7 @@ pub(crate) fn finished_db(
                             Some(state) => with_db_only(state, &opened.text, &opened.disk, &whole, it.no_import),
                             None => (whole, Vec::new()),
                         };
-                        let _ = sqlwrite::apply_flushed_source_paths_ordered_ex(
+                        let is_stored = sqlwrite::apply_flushed_source_paths_ordered_ex(
                             opened.locks.state.as_ref(),
                             &db_jsonl,
                             &parted.file,
@@ -3397,6 +3549,11 @@ pub(crate) fn finished_db(
                             &carried,
                             marks,
                         );
+                        if !is_stored {
+                            if let Err(code) = stored_alone(it, opened, file, id, !unchanged_on_disk) {
+                                return code;
+                            }
+                        }
                     }
                 }
             }
@@ -3408,8 +3565,11 @@ pub(crate) fn finished_db(
             flushed = write::takes_file_at(&mut opened.locks, EXPORT_WAIT, opened.jsonl.as_str())
                 && write::replace_at(b"", opened.jsonl.as_str());
         }
-        let _ = dbmade::persist_new_db(it, opened, None, id, extra, flushed);
+        if !dbmade::persist_new_db(it, opened, None, id, extra, flushed) {
+            return fail(UNMADE, 7);
+        }
     }
+    write::settled();
     if routed::is_on() {
         // What was touched last is noted in the tracker here, and several trackers answer together
         let is_handed = routed::gathers();
@@ -5077,9 +5237,8 @@ fn resolve_cli_file_path(start: &Path, raw: &str, long_flag: &str, short_flag: O
 #[partial]
 fn read_comment_file(it: &Asked, opened: &Opened, start: &Path, path: &str) -> Result<Vec<u8>, u8> {
     let raw_bytes = if path == "-" {
-        let mut bytes = Vec::new();
-        match io::Read::read_to_end(&mut io::stdin(), &mut bytes) {
-            Ok(_) => bytes,
+        match given_input(u64::MAX) {
+            Ok(bytes) => bytes,
             Err(e) => return Err(report_opened(it, opened, &brerror::io_error(format!("{e}").as_bytes()))),
         }
     } else {
@@ -5154,14 +5313,13 @@ fn check_write_issues_seek(
 #[partial]
 fn read_update_desc_file(start: &Path, path: &str) -> Result<Vec<u8>, Wrong> {
     if path == "-" {
-        let mut bytes = Vec::new();
-        match io::Read::read_to_end(&mut io::stdin(), &mut bytes) {
-            Ok(_) => {}
+        let bytes = match given_input(u64::MAX) {
+            Ok(bytes) => bytes,
             Err(e) => {
                 let msg = format!("failed to read description from stdin: {e}");
                 return Err(Wrong::Br(brerror::validation(b"description_file", msg.as_bytes())));
             }
-        }
+        };
         if std::str::from_utf8(&bytes).is_err() {
             return Err(Wrong::Br(brerror::validation(
                 b"description_file",
@@ -5189,14 +5347,13 @@ fn read_update_desc_file(start: &Path, path: &str) -> Result<Vec<u8>, Wrong> {
 #[partial]
 fn read_create_desc_file(it: &Asked, opened: &Opened, start: &Path, path: &str) -> Result<Vec<u8>, u8> {
     if path == "-" {
-        let mut bytes = Vec::new();
-        match io::Read::read_to_end(&mut io::stdin(), &mut bytes) {
-            Ok(_) => {}
+        let bytes = match given_input(u64::MAX) {
+            Ok(bytes) => bytes,
             Err(e) => {
                 let msg = format!("failed to read description from stdin: {e}");
                 return Err(report_opened(it, opened, &brerror::validation(b"description_file", msg.as_bytes())));
             }
-        }
+        };
         if std::str::from_utf8(&bytes).is_err() {
             return Err(report_opened(
                 it,
@@ -6436,7 +6593,7 @@ where
                                     let db_name = setup::database_name().unwrap_or_else(|| "beads.db".to_string());
                                     return doctordb::report_write_failure(LOCKED, db_name.as_str(), opened.jsonl.as_str(), it.no_db, false, it.err_json);
                                 } else {
-                                    return fail("error: the history or the new file can't be written, and nothing is changed\n", 7);
+                                    return write::unwritten("error: the history or the new file can't be written, and nothing is changed\n", it.err_json);
                                 }
                             }
                         }
@@ -7967,7 +8124,7 @@ pub(crate) fn query_source(it: &Asked, allow_unclosed_tomb: bool, list_only: boo
             return Err(query_shut(it, SHUT, name.as_str(), &target, is_fixed));
         }
         if importing {
-            match import_due(name.as_str(), &target.jsonl_path) {
+            match import_due(name.as_str(), &target.jsonl_path, &state, bytes) {
                 Import::Due => {}
                 Import::PassedOver => {
                     no_import = true;
@@ -8621,18 +8778,7 @@ where
         }
         Command::List => {
             if !pol.statuses.is_empty() {
-                let mut asks_tomb = false;
-                for st in it.filter.states.iter() {
-                    if lowered(st) == b"tombstone" {
-                        asks_tomb = true;
-                    }
-                }
-                if has_unclosed_tomb && asks_tomb {
-                    return fail(UNSURE, 7);
-                }
                 beads_rattle::setup_more::list_with_statuses(it.limit.unwrap_or(0), &it.filter, &pol.statuses, &text)
-            } else if has_unclosed_tomb {
-                dbread::list_all_rows(it.limit.unwrap_or(0), &it.filter, &text)
             } else {
                 list(it.limit.unwrap_or(0), &it.filter, &text)
             }

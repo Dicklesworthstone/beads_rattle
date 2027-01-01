@@ -16,8 +16,8 @@ use beads_rattle::record::parts_of_line;
 use beads_rattle::sync::has_mark;
 use beads_rattle::syncrest::{
     bump_microsecond, flush_manifest_answer, import_salvage_json, import_salvage_text, manifest_json,
-    merge_full_answer, merge_one, migrate_answer, reconcile_json, salvage_backup_meta, salvage_lines,
-    witness_json, witness_text, IdCollisionRec, MergeEntry, WitnessChunk,
+    merge_full_answer, merge_one, migrate_answer, reconcile_json, salvage_backup_meta, witness_json,
+    witness_text, IdCollisionRec, MergeEntry, WitnessChunk,
 };
 use beads_rattle::text::{is_same, lowered, starts};
 use beads_rattle::{Date, Named, Part, Token};
@@ -214,6 +214,46 @@ pub(crate) fn format_date_field(d: &Date) -> Vec<u8> {
 
 // ---- S59.1: `sync --import-only --skip-invalid-records`
 
+/// A file without the lines that are no issues.
+#[derive(Drop)]
+struct Salvaged {
+    /// The other lines, byte for byte, and the blank ones.
+    kept: Vec<u8>,
+    /// How many of them have an issue.
+    valid: u64,
+    /// The number of each line that is gone, and what is wrong with it.
+    rejected: Vec<Named>,
+}
+
+/// What `br` keeps of TEXT (`salvage_invalid_jsonl_records_under_authority`). It looks at an issue's own fields alone: whether its links
+/// and comments can be stored, the import says.
+#[unconfined]
+#[partial]
+fn salvaged_from(text: &[u8]) -> Salvaged {
+    let mut out = Salvaged { kept: Vec::new(), valid: 0, rejected: Vec::new() };
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut number = 0u64;
+    for line in text.split_inclusive(|byte| *byte == 10) {
+        number = number.saturating_add(1);
+        match jsonlerr::record_in(line) {
+            None => out.kept.extend_from_slice(line),
+            Some(Ok(id)) if !seen.contains(&id) => {
+                seen.insert(id);
+                out.kept.extend_from_slice(line);
+                out.valid = out.valid.saturating_add(1);
+            }
+            Some(said) => {
+                let wrong = match said {
+                    Ok(id) => format!("Duplicate issue id '{id}'"),
+                    Err(wrong) => wrong,
+                };
+                out.rejected.push(Named { key: number.to_string().into_bytes(), text: wrong.into_bytes() });
+            }
+        }
+    }
+    out
+}
+
 #[unconfined]
 #[partial]
 pub fn run_import_skip_invalid(
@@ -328,21 +368,30 @@ pub fn run_import_skip_invalid(
     let Some(now_db) = write::stamp_of(at) else {
         return fail("error: the clock doesn't give a date\n", 7);
     };
-    let salvaged = match salvage_lines(&text) {
-        Ok(s) => s,
-        Err(1) => return jsonlerr::report_jsonl_err_mode(err_json, setup::issues_file().as_str(), &text, false, 1),
-        Err(_) => return fail("error: refusing JSONL salvage because no valid issue records would remain\n", 7),
-    };
+    // It looks for the marks of a merge first, in a file that is a text
+    match jsonlerr::scan_conflict_markers(&text) {
+        Ok(marks) if marks.is_empty() => {}
+        Ok(_) => return jsonlerr::report_jsonl_err_mode(err_json, setup::issues_file().as_str(), &text, false, 1),
+        Err(err) => return brerror::report(&err, err_json, false),
+    }
+    let salvaged = salvaged_from(&text);
     let did_salvage = !salvaged.rejected.is_empty();
+    if did_salvage && salvaged.valid == 0 {
+        let err = brerror::config(b"Refusing JSONL salvage because no valid issue records would remain");
+        return brerror::report(&err, err_json, false);
+    }
     let mut orig_sha = Vec::new();
     let mut rec_sha = Vec::new();
     let mut backup_abs = Vec::new();
     let work_text: Vec<u8> = if did_salvage {
+        if let Err(status) = write::db_taken_late(locks.state.as_ref(), wait, err_json) {
+            return status;
+        }
         let Some((osha, bpath)) = write_salvage_backup(at, &text) else {
             return fail("error: failed to write pre-salvage backup\n", 7);
         };
         if !write::replace(&salvaged.kept) {
-            return fail("error: failed to replace .beads/issues.jsonl with salvaged records\n", 7);
+            return write::unwritten("error: failed to replace .beads/issues.jsonl with salvaged records\n", err_json);
         }
         orig_sha = osha;
         rec_sha = write::sha256(&salvaged.kept);
@@ -369,9 +418,12 @@ pub fn run_import_skip_invalid(
             }
         }
     }
+    if let Err(status) = write::db_taken_late(locks.state.as_ref(), wait, err_json) {
+        return status;
+    }
 
-    // Validate full recovered JSONL (including duplicate external_ref across records!).
-    if reconcile_seeds(&work_text).is_err() || beads_rattle::fast::read(&work_text).is_err() {
+    // What is left is imported as any other file: `br` looks at the links of a line only as it stores it, and two lines may have one reference
+    if reconcile_seeds(&planned_text(&work_text)).is_err() || parse_rich_jsonl_list(&work_text, true, true, false, true).is_none() {
         return jsonlerr::report_jsonl_err_mode(err_json, setup::issues_file().as_str(), &work_text, false, 1);
     }
     let cfg_prefix = match write::prefix(locks.state.as_ref()) {
@@ -411,13 +463,23 @@ pub fn run_import_skip_invalid(
         Err(wrong) => return report_import_wrong(wrong, err_json),
     };
     let (created, updated, skipped, tomb_skipped) = (imp.created, imp.updated, imp.skipped, imp.tombstone_skipped);
-    let db_export = imp.db_only;
+    // All that an export would write, but for what the file says just so (`count_exportable_issues`, `export_hashes_recorded`)
+    let mut exportable = 0u64;
+    for row in sqlwrite::db_rows(&db, "issues").iter() {
+        if sqlwrite::is_row_exportable(&row.values, at.seconds, None) == Some(true) {
+            exportable = exportable.saturating_add(1);
+        }
+    }
+    let db_export = exportable.saturating_sub(imp.export_hashes_recorded);
     let needs_flush = did_salvage && db_export > 0;
     if needs_flush {
         sqlwrite::db_set_metadata(&mut db, b"needs_flush", b"true");
     }
     if !sqlwrite::db_save(&mut db, "beads.db") {
         return fail("error: failed to write .beads/beads.db\n", 7);
+    }
+    if let Some(err) = stored_import_err(locks.state.as_ref(), &db) {
+        return brerror::report(&err, err_json, false);
     }
     if did_salvage {
         if use_json {
@@ -867,6 +929,10 @@ pub(crate) fn reconcile_into(
     }
     // `br` makes these two anew only where it stored a line
     let is_changed = imported.created > 0 || imported.updated > 0;
+    let passed: &[&str] = if is_changed { &["blocked_issues_cache", "child_counters"] } else { &[] };
+    if let Some(err) = state.and_then(|state| sqlwrite::orphaned_err(state, &sqlwrite::ids_in(&db), passed)) {
+        return Err(crate::Wrong::Br(err));
+    }
     let rows = |name: &str| if is_changed { sqlwrite::db_rows(&db, name).len() as u64 } else { 0 };
     Ok(Reconciled {
         recorded: imported.export_hashes_recorded,
@@ -1782,6 +1848,7 @@ pub(crate) fn planned_text(text: &[u8]) -> Vec<u8> {
     let Ok(mut issues) = parse_merge_side(text, jpath.as_str()) else {
         return text.to_vec();
     };
+    // A link that says `External:` is refused here. `br`'s reconcile stores it, and the port could then read no more of that file
     let mut out: Vec<u8> = Vec::new();
     for line in text.split(|byte| *byte == 10) {
         let Some(mut issue) = jsonlerr::partial_id(write::trimmed(line)).and_then(|id| issues.remove(id.as_bytes())) else {
@@ -2913,6 +2980,16 @@ pub(crate) fn report_import_wrong(wrong: crate::Wrong, err_json: bool) -> u8 {
     }
 }
 
+/// What `br` says of an import that it has stored, as `db`, in the database of `state`: it then looks for rows of issues that aren't there,
+/// and packs the database last.
+#[unconfined]
+#[partial]
+pub(crate) fn stored_import_err(state: Option<&store::State>, db: &sqlwrite::Database) -> Option<brerror::BrError> {
+    state
+        .and_then(|state| sqlwrite::orphaned_err(state, &sqlwrite::ids_in(db), &sqlwrite::CLEARED))
+        .or_else(|| write::unpacked_err(store::db_file(setup::db_here().as_str()).as_str()))
+}
+
 #[unconfined]
 #[partial]
 pub(crate) fn apply_direct_db_import(
@@ -3304,7 +3381,10 @@ pub(crate) fn apply_direct_db_import(
         }
     }
 
-    // Count dangling dependencies on Created/Updated rows (non-external targets absent from final_map)
+    // Count dangling dependencies on Created/Updated rows. What `sync --reconcile` takes for one is SQL's to say: not a link to an ephemeral
+    // issue of the database, which no line has, nor one to another project, in small letters or capitals (`NOT LIKE 'external:%'`)
+    let passing: HashSet<Vec<u8>> =
+        extras.eph_issues.iter().filter_map(|row| store::text_of(&row.values, store::ISSUE_ID).map(|id| id.to_vec())).collect();
     let mut orphan_deps_cleaned = 0u64;
     for (_, deps) in applied_incoming_deps.iter() {
         let mut seen_dep_keys: HashSet<(Vec<u8>, Vec<u8>, Vec<u8>)> = HashSet::new();
@@ -3313,9 +3393,8 @@ pub(crate) fn apply_direct_db_import(
             if !seen_dep_keys.insert(dk) {
                 continue;
             }
-            let target_ok = final_map.contains_key(&d.depends_on_id)
-                || starts(b"external:", &d.depends_on_id);
-            if !target_ok {
+            let is_elsewhere = starts(b"external:", &lowered(&d.depends_on_id));
+            if !(final_map.contains_key(&d.depends_on_id) || is_elsewhere || passing.contains(&d.depends_on_id)) {
                 orphan_deps_cleaned = orphan_deps_cleaned.saturating_add(1);
             }
         }
@@ -3332,22 +3411,37 @@ pub(crate) fn apply_direct_db_import(
         // An import takes away every link to an issue that isn't there, and `sync --reconcile` those of the issues that it stores
         // (`delete_orphan_dependencies_for_issues_in_tx`)
         let mut changed = crate::events::no_change();
+        // Nor does `sync --reconcile` touch the rows of an issue that isn't there
+        let mut lost = Vec::new();
+        let blocked = sqlwrite::db_rows(db, "blocked_issues_cache").to_vec();
         if is_reconcile {
             changed.hanging = sqlwrite::hanging_in(db);
             changed.hanging.retain(|(from, _)| !replaced.contains(from));
+            changed.staying = passing;
+            lost = sqlwrite::lost_in(db);
         }
-        let _ = sqlwrite::populate_from_jsonl_keeping(db, &merged_jsonl, now_db, cfg_prefix, false, &[], false, &changed);
+        sqlwrite::forget_order(db, &replaced);
+        if !sqlwrite::populate_from_jsonl_keeping(db, &merged_jsonl, now_db, cfg_prefix, false, &[], false, &changed) {
+            return Err(crate::Wrong::Raw(UNSURE));
+        }
         restore_db_extras(db, &extras, true);
+        if is_reconcile {
+            sqlwrite::db_set_rows(db, "dirty_issues", extras.dirty.clone());
+        } else {
+            sqlwrite::clear_orphaned_events(db);
+        }
         if !extras.eph_issues.is_empty() {
             // The ephemeral ones block others, and are children, as any issue
             sqlwrite::rebuild_blocked(db, now_db);
             sqlwrite::recount_children(db);
         }
-        // `sync --reconcile` counts the children only where it stored a line (`run_reconcile_apply_tx`)
+        // `sync --reconcile` counts the children, and says what blocks what, only where it stored a line (`run_reconcile_apply_tx`)
         if is_reconcile && replaced.is_empty() {
             sqlwrite::db_set_rows(db, "child_counters", counted);
+            sqlwrite::db_set_rows(db, "blocked_issues_cache", blocked);
         }
         numbering.count(db);
+        sqlwrite::put_lost_back(db, lost);
         // The issues that no line replaces are as they were, in what no line says too, as an assignee that is an empty text
         let mut before: HashMap<Vec<u8>, Vec<store::Value>> = HashMap::new();
         for r in old_issues.into_iter() {
@@ -4214,6 +4308,13 @@ fn comment_key(c: &MergeComment) -> (Vec<u8>, u64, u32, Vec<u8>, Vec<u8>) {
     (c.issue_id.clone(), c.created_at.at, c.created_at.nanos, c.author.clone(), c.text.clone())
 }
 
+/// Whether the two say the same comments with the same numbers, in the same order.
+#[unconfined]
+#[partial]
+fn has_same_comments(one: &[MergeComment], other: &[MergeComment]) -> bool {
+    one.len() == other.len() && one.iter().zip(other.iter()).all(|(a, b)| a.id == b.id && comment_key(a) == comment_key(b))
+}
+
 #[unconfined]
 #[partial]
 fn union_comments_if_diverged(left: &RichIssue, right: &RichIssue) -> Option<Vec<MergeComment>> {
@@ -4436,8 +4537,12 @@ fn render_merge_conflicts_panel(color_on: bool, width: u64, conflicts: &[(Vec<u8
 fn newer_schema_err(asked_now: Option<write::Moment>) -> Option<brerror::BrError> {
     let (name, jsonl) = (setup::db_here(), setup::issues_file());
     let (_, version) = store::effective_schema_version(name.as_str(), false, false)?;
+    // `write_failure_err` takes the reason why a lock couldn't be had, and the caller has to say that one
+    if version <= 19 || write::was_held() {
+        return None;
+    }
     let err = doctordb::write_failure_err(name.as_str(), jsonl.as_str(), false, false, asked_now, None)?;
-    if version <= 19 || err.code.as_slice() != b"SCHEMA_MISMATCH" {
+    if err.code.as_slice() != b"SCHEMA_MISMATCH" {
         return None;
     }
     let said = format!("Database schema version {version} is newer than this br binary supports (19); refusing to modify or downgrade it");
@@ -4486,6 +4591,8 @@ pub fn run_merge_full(
         return doctordb::report_sync_setup_err(SET_UP_OTHERWISE, no_db, setup::issues_file().as_str(), err_json);
     }
     let Some(mut locks) = write::locked(workspace, wait, no_db, true, false, false) else {
+        // The looks below read the database again, and forget which date stopped this one
+        let unread = if no_db { None } else { doctordb::date_err(setup::db_here().as_str()) };
         let asked = if force_db {
             Some("force-db")
         } else if force_jsonl {
@@ -4499,6 +4606,13 @@ pub fn run_merge_full(
             return status;
         }
         if let (false, Some(err)) = (no_db, newer_schema_err(asked_now)) {
+            return brerror::report(&err, err_json, false);
+        }
+        if let Some(err) = unread {
+            // `br` has the locks of both files before it reads a row
+            if !take_jsonl_family_lock(setup::issues_file().as_str(), wait) || !write::take_base_lock(wait) {
+                return crate::locked_out(err_json);
+            }
             return brerror::report(&err, err_json, false);
         }
         return doctordb::report_write_failure(LOCKED, setup::db_here().as_str(), setup::issues_file().as_str(), no_db, false, err_json);
@@ -4963,10 +5077,14 @@ pub fn run_merge_full(
         // there: it stays deleted, with its own date (`three_way_merge`)
         let mut union_rev: Option<Date> = None;
         let mut is_united = false;
+        // Whether that says something else than the issue here did. `br` stores no other anew: one that is deleted here, and whose
+        // comments the file lacks, stays as it is (`changed_kept`; db_steps_check, seed 12314, run 35)
+        let mut is_revised = false;
         if let (Some(l), Some(r)) = (&mut l_opt, &mut r_opt) {
             let local_tomb = is_same(&l.status, b"tombstone") && !is_same(&r.status, b"tombstone");
             if let Some(u_cmts) = union_comments_if_diverged(l, r) {
                 is_united = true;
+                is_revised = !local_tomb || !has_same_comments(&l.comments, &u_cmts);
                 if !local_tomb {
                     let newer = if is_earlier(&l.updated_at, &r.updated_at) {
                         r.updated_at.clone()
@@ -4998,9 +5116,9 @@ pub fn run_merge_full(
         let is_stored = match out.kind {
             1 => true,
             2 => is_living(&l_opt),
-            _ => out.note.is_some() && is_living(&l_opt),
+            _ => is_revised || out.note.is_some() && is_living(&l_opt),
         };
-        if is_stored || is_united {
+        if is_stored {
             stored_anew.insert(id.clone());
         }
         match out.kind {
@@ -5360,7 +5478,7 @@ fn put_settled(db: sqlwrite::Database, extras: SavedDbExtras, settled: Settled, 
     };
     if let Some(old_right) = file_opt {
         if !write::back_up(at, old_right) {
-            return Err(fail("error: could not back up .beads/issues.jsonl\n", 7));
+            return Err(write::unwritten("error: could not back up .beads/issues.jsonl\n", err_json));
         }
     }
     // The database gets the merge before the file does, as in `br`, and says that the file lacks it. If this process ends here, the next
@@ -5387,7 +5505,7 @@ fn put_settled(db: sqlwrite::Database, extras: SavedDbExtras, settled: Settled, 
         }
     }
     if !write::replace(&final_exp.file) || !write::write_base(&final_exp.file, wait) {
-        return Err(fail("error: could not write merged JSONL or base snapshot\n", 7));
+        return Err(write::unwritten("error: could not write merged JSONL or base snapshot\n", err_json));
     }
     if !no_db {
         sqlwrite::note_flushed(&mut db, &final_exp.file, now_db);

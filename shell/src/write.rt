@@ -4,6 +4,7 @@
 //! src/util/mod.rs and src/cli/commands/comments.rs.
 
 use crate::brerror::{self, BrError};
+use crate::inplace;
 use crate::setup;
 use crate::store;
 use crate::store::merge::is_importing;
@@ -809,7 +810,7 @@ fn new_copy(at: Moment, stem: &str) -> Option<(String, File)> {
                 Ok(file) => return Some((name, file)),
                 Err(error) => {
                     if error.kind() != io::ErrorKind::AlreadyExists {
-                        return None;
+                        return noted(Err(error));
                     }
                 }
             }
@@ -838,7 +839,7 @@ pub fn back_up_at(at: Moment, old: &[u8], jsonl: &str) -> bool {
             return false;
         }
     }
-    if setup::is_link(hist.as_str()) || fs::create_dir_all(hist.as_str()).is_err() {
+    if setup::is_link(hist.as_str()) || noted(fs::create_dir_all(hist.as_str())).is_none() {
         return false;
     }
     let (is_rel, target_str, stem) = backup_target_for(jsonl);
@@ -850,7 +851,7 @@ pub fn back_up_at(at: Moment, old: &[u8], jsonl: &str) -> bool {
     let Some((name, mut file)) = new_copy(at, stem.as_str()) else {
         return false;
     };
-    let copied = file.write_all(old).is_ok() && file.sync_all().is_ok();
+    let copied = noted(file.write_all(old)).is_some() && noted(file.sync_all()).is_some();
     drop(file);
     let kind_str = if is_rel { "relative" } else { "absolute" };
     let mut sidecar = format!("{{\"target\":{{\"kind\":\"{kind_str}\",\"path\":").into_bytes();
@@ -858,12 +859,12 @@ pub fn back_up_at(at: Moment, old: &[u8], jsonl: &str) -> bool {
     sidecar.extend_from_slice(b"},\"protected\":false,\"raw_sha256\":\"");
     sidecar.extend_from_slice(&sha);
     sidecar.extend_from_slice(b"\"}");
-    let noted = copied
-        && match OpenOptions::new().write(true).create_new(true).open(format!("{hist}/{name}.meta.json").as_str()) {
-            Ok(mut meta) => meta.write_all(&sidecar).is_ok() && meta.sync_all().is_ok(),
-            Err(_) => false,
+    let is_whole = copied
+        && match noted(OpenOptions::new().write(true).create_new(true).open(format!("{hist}/{name}.meta.json").as_str())) {
+            Some(mut meta) => noted(meta.write_all(&sidecar)).is_some() && noted(meta.sync_all()).is_some(),
+            None => false,
         };
-    if !noted {
+    if !is_whole {
         let _ = fs::remove_file(format!("{hist}/{name}").as_str());
         return false;
     }
@@ -1034,6 +1035,63 @@ static KEPT: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
 /// `br`'s error for a lock that another process held for longer than this one waits, until a command says it (`held_err`).
 static HELD: Mutex<Option<BrError>> = Mutex::new(None);
+
+/// What the system said of the last file that couldn't be written (`unwritten_err`).
+static FAULT: Mutex<Option<String>> = Mutex::new(None);
+
+/// What is in RESULT, or `None` once its error is noted for `unwritten_err`.
+#[unconfined]
+#[partial]
+fn noted<T>(result: io::Result<T>) -> Option<T> {
+    match result {
+        Ok(found) => Some(found),
+        Err(err) => {
+            *crate::host::taken(&FAULT) = Some(err.to_string());
+            None
+        }
+    }
+}
+
+/// `br`'s error for the last file of this command that couldn't be written, if the system said why.
+#[unconfined]
+#[partial]
+pub(crate) fn unwritten_err() -> Option<BrError> {
+    let said = crate::host::taken(&FAULT).take()?;
+    Some(brerror::io_error(said.as_bytes()))
+}
+
+/// Ends a command that couldn't write a file, with `br`'s error, or with SAID and 7 where the system had no part in it.
+#[unconfined]
+#[partial]
+pub(crate) fn unwritten(said: &str, is_json: bool) -> u8 {
+    match unwritten_err() {
+        Some(err) => brerror::report(&err, is_json, false),
+        None => crate::fail(said, 7),
+    }
+}
+
+/// What the system said as the database couldn't be written, until a command says it (`unstored_why`).
+static UNSTORED: Mutex<Option<String>> = Mutex::new(None);
+
+/// `noted`, for a write into the database or the files beside it.
+#[unconfined]
+#[partial]
+pub(crate) fn noted_store<T>(result: io::Result<T>) -> Option<T> {
+    match result {
+        Ok(found) => Some(found),
+        Err(err) => {
+            *crate::host::taken(&UNSTORED) = Some(err.to_string());
+            None
+        }
+    }
+}
+
+/// What the system said as the database couldn't be written, if it was the system's doing.
+#[unconfined]
+#[partial]
+pub(crate) fn unstored_why() -> Option<String> {
+    crate::host::taken(&UNSTORED).take()
+}
 
 /// How long `br` sleeps between two tries, in milliseconds (`WRITE_LOCK_POLL_INTERVAL`).
 const POLL: u64 = 25;
@@ -1729,9 +1787,46 @@ pub fn locked_workspace_and_db(workspace: File, wait: u64) -> Option<Locks> {
     locked_for_at_inner(workspace, wait, true, true, false, true, Use::Write, default_jsonl_path().as_str(), false, false, &mut met)
 }
 
+/// The locks, and what the database says under them. Somebody else may write into it with plain SQLite meanwhile, which knows none of
+/// these locks, so that the files that are looked at one after the other don't fit together. Where that may be why the database can't be
+/// used, it is looked at again once it stands still.
 #[unconfined]
 #[partial]
 fn locked_for_at_inner(
+    workspace: File,
+    wait: u64,
+    no_db: bool,
+    no_import: bool,
+    is_flush: bool,
+    is_wrong: bool,
+    how: Use,
+    file_path: &str,
+    check_tmpdir: bool,
+    opens_first: bool,
+    met: &mut bool,
+) -> Option<Locks> {
+    let path = db_file(setup::database_name().unwrap_or_else(|| "beads.db".to_string()).as_str());
+    let (again, before) = (workspace.try_clone(), store::commit_now(path.as_str()));
+    let found = locked_once(workspace, wait, no_db, no_import, is_flush, is_wrong, how, file_path, check_tmpdir, opens_first, met);
+    if no_db || found.is_some() || was_held() || crate::is_to_repeat() || before == store::commit_now(path.as_str()) {
+        return found;
+    }
+    match inplace::takes(Path::new(path.as_str()), inplace::patience(wait), 0) {
+        inplace::Taken::Ours | inplace::Taken::Moved => {
+            *met = false;
+            locked_once(again.ok()?, wait, no_db, no_import, is_flush, is_wrong, how, file_path, check_tmpdir, opens_first, met)
+        }
+        inplace::Taken::Busy => {
+            note_held(brerror::database(b"database is busy"));
+            None
+        }
+        inplace::Taken::Not => None,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn locked_once(
     workspace: File,
     wait: u64,
     no_db: bool,
@@ -1855,11 +1950,98 @@ fn locked_for_at_inner(
     if is_renewed && (is_opener_shut(name, true) || is_unmakeable(name, has_file)) {
         return None;
     }
-    // The last thing before the write: it may put another file in the database's place
-    if !no_db {
-        crate::lease::alone_or_end(Path::new(db_file(name).as_str()), wait);
+    if !no_db && state.as_ref().is_some_and(|state| crate::sqlwrite::is_kept_by(state)) {
+        if let Some(err) = unopened_err(db_file(name).as_str()) {
+            note_held(err);
+            return None;
+        }
+    }
+    // The last thing before the write. An export or an import may have nothing to do, and asks for SQLite's lock once it does
+    // (`db_taken_late`)
+    let is_put_off = (is_flush || how == Use::SyncImport) && state.as_ref().is_some_and(|state| crate::sqlwrite::is_kept_by(state));
+    if !no_db && !is_put_off {
+        match db_taken(state.as_ref(), wait) {
+            // Where it isn't a lock to write into the file, another file is going to be in the database's place
+            inplace::Taken::Ours | inplace::Taken::Not => {}
+            // What was read until now is out of date, and nothing has changed yet
+            inplace::Taken::Moved if crate::routed::has_changed() => {
+                return locked_once(
+                    workspace, wait, no_db, no_import, is_flush, is_wrong, how, file_path, check_tmpdir, opens_first, met,
+                );
+            }
+            inplace::Taken::Moved => {
+                crate::begin_anew();
+                return None;
+            }
+            inplace::Taken::Busy => {
+                note_held(brerror::database(b"database is busy"));
+                return None;
+            }
+        }
     }
     Some(Locks { workspace, database, file, state })
+}
+
+/// What `br` says of the database at DB where it can't open it to write: it has no log, or the log no index, and its folder takes no new
+/// file.
+#[unconfined]
+#[partial]
+pub(crate) fn unopened_err(db: &str) -> Option<BrError> {
+    let is_gone = |end: &str| fs::symlink_metadata(format!("{db}{end}")).is_err();
+    if !Path::new(db).parent().is_some_and(|folder| is_folder_shut_path(folder)) {
+        return None;
+    }
+    if is_gone("-wal") {
+        return Some(brerror::database(b"I/O error: Permission denied (os error 13)"));
+    }
+    if is_gone("-shm") { Some(brerror::io_error(b"Permission denied (os error 13)")) } else { None }
+}
+
+/// How an import ends that has changed the database at DB, in a folder that takes no new file. `br` then writes the log back, for which it
+/// needs the log's certificate and its head, and packs the database into a new file (`VACUUM`). The change stays.
+#[unconfined]
+#[partial]
+pub(crate) fn unpacked_err(db: &str) -> Option<BrError> {
+    if !Path::new(db).parent().is_some_and(|folder| is_folder_shut_path(folder)) {
+        return None;
+    }
+    if ["-wal-cert", "-wal-cert-head"].iter().any(|end| fs::symlink_metadata(format!("{db}{end}")).is_err()) {
+        return Some(brerror::database(b"I/O error: Permission denied (os error 13)"));
+    }
+    Some(brerror::io_error(b"Permission denied (os error 13)"))
+}
+
+/// SQLite's lock on the database, for a write that goes out from STATE. Where the write makes the database anew, `Not`, once nobody has
+/// the old one open, and the command ends here if that takes too long.
+#[unconfined]
+#[partial]
+fn db_taken(state: Option<&State>, wait: u64) -> inplace::Taken {
+    let path = db_file(setup::database_name().unwrap_or_else(|| "beads.db".to_string()).as_str());
+    let path = Path::new(path.as_str());
+    let taken = match state.filter(|state| crate::sqlwrite::is_kept_by(state)) {
+        Some(state) => inplace::takes(path, inplace::patience(wait), state.reading),
+        None => inplace::Taken::Not,
+    };
+    if matches!(taken, inplace::Taken::Not) {
+        crate::lease::alone_or_end(path, wait);
+    }
+    taken
+}
+
+/// SQLite's lock for `sync --flush-only` and `--import-only`, which have only looked until now, beside whoever writes, and have found
+/// something to do. With `Err` the command ends: it can't have the lock, or begins anew since what it read from the database as STATE is
+/// out of date.
+#[unconfined]
+#[partial]
+pub(crate) fn db_taken_late(state: Option<&State>, wait: u64, err_json: bool) -> Result<(), u8> {
+    match db_taken(state, wait) {
+        inplace::Taken::Ours | inplace::Taken::Not => Ok(()),
+        inplace::Taken::Moved => {
+            crate::begin_anew();
+            Err(7)
+        }
+        inplace::Taken::Busy => Err(brerror::report(&brerror::database(b"database is busy"), err_json, false)),
+    }
 }
 
 #[unconfined]
@@ -2139,12 +2321,14 @@ pub fn last_id(actor: Option<&[u8]>) -> Option<Vec<u8>> {
 #[unconfined]
 #[partial]
 fn put_in_place(text: &[u8], new: &str, old: &str) -> bool {
-    let Ok(mut file) = OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(new) else {
+    let Some(mut file) = noted(OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(new)) else {
         return false;
     };
-    let written = file.set_permissions(Permissions::from_mode(0o600)).is_ok() && file.write_all(text).is_ok() && file.sync_all().is_ok();
+    let written = noted(file.set_permissions(Permissions::from_mode(0o600))).is_some()
+        && noted(file.write_all(text)).is_some()
+        && noted(file.sync_all()).is_some();
     drop(file);
-    written && fs::rename(new, old).is_ok()
+    written && noted(fs::rename(new, old)).is_some()
 }
 
 #[unconfined]
@@ -2156,6 +2340,58 @@ pub fn replace_at(text: &[u8], file_path: &str) -> bool {
     }
     let tmp = new_file_for(file_path);
     put_in_place(text, tmp.as_str(), file_path)
+}
+
+/// The issues' file as it was before `replace_kept`: the second name that it has since, empty where there was no file, and its own.
+static STOOD: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+/// `replace_at`, which `put_back` can undo until `settled`. `br` writes the database first, and a file that it can't write then waits for the
+/// next export. Here the file comes first: where the database can't take the change, on a full disk say, the file mustn't have it alone,
+/// since the next command would import it, and its event would be nowhere.
+#[unconfined]
+#[partial]
+pub(crate) fn replace_kept(text: &[u8], file_path: &str) -> bool {
+    let second = format!("{}_old", new_file_for(file_path));
+    // One that a killed program left
+    let _ = fs::remove_file(second.as_str());
+    let kept = if fs::symlink_metadata(file_path).is_err() {
+        Some(String::new())
+    } else if fs::hard_link(file_path, second.as_str()).is_ok() {
+        Some(second.clone())
+    } else {
+        None
+    };
+    let is_replaced = replace_at(text, file_path);
+    if !is_replaced {
+        let _ = fs::remove_file(second.as_str());
+        return false;
+    }
+    *crate::host::taken(&STOOD) = match kept {
+        Some(kept) => Some((kept, file_path.to_string())),
+        None => None,
+    };
+    true
+}
+
+/// Gives the issues' file back what it had before `replace_kept`. False where that isn't known, or can't be done.
+#[unconfined]
+#[partial]
+pub(crate) fn put_back() -> bool {
+    let Some((second, own)) = crate::host::taken(&STOOD).take() else {
+        return false;
+    };
+    if second.is_empty() { fs::remove_file(own.as_str()).is_ok() } else { fs::rename(second.as_str(), own.as_str()).is_ok() }
+}
+
+/// The database has the change, too: the file of before is needed no more.
+#[unconfined]
+#[partial]
+pub(crate) fn settled() {
+    if let Some((second, _)) = crate::host::taken(&STOOD).take() {
+        if !second.is_empty() {
+            let _ = fs::remove_file(second.as_str());
+        }
+    }
 }
 
 #[unconfined]

@@ -332,6 +332,7 @@ fn is_cert_open(path: &str) -> bool {
 #[partial]
 pub fn opened(name: &str, no_db: bool, is_flush: bool, how: Use) -> Opened {
     let main = db_file(name);
+    note_first(main.as_str());
     let Some(_shared) = lease::reading(Path::new(main.as_str())) else {
         return Opened::Shut;
     };
@@ -825,8 +826,45 @@ fn header_of(index: Option<&[u8]>) -> Option<&[u8]> {
     index?.get(..48)
 }
 
+/// What tells the last commit into the database at PATH from the ones before: the header of its WAL's index. `None` where it has none.
+#[unconfined]
+#[partial]
+pub(crate) fn commit_now(path: &str) -> Option<Vec<u8>> {
+    let mut file = lease::opened(Path::new(format!("{path}-shm").as_str()), false)?;
+    let mut head = vec![0u8; 48];
+    file.read_exact(&mut head).ok()?;
+    Some(head)
+}
+
+/// The databases that the command has looked at, each with the last commit as it did so first.
+static FIRST: Mutex<Vec<(String, Option<Vec<u8>>)>> = Mutex::new(Vec::new());
+
+/// Notes the last commit into the database at PATH, unless the command has looked at it before.
+#[unconfined]
+#[partial]
+fn note_first(path: &str) {
+    let mut first = host::taken(&FIRST);
+    if !first.iter().any(|(one, _)| one.as_str() == path) {
+        first.push((path.to_string(), commit_now(path)));
+    }
+}
+
+/// Whether somebody has written into one of the databases since the command first looked at it. What it has read may not fit together then.
+#[unconfined]
+#[partial]
+pub(crate) fn was_moved() -> bool {
+    host::taken(&FIRST).iter().any(|(path, commit)| commit_now(path) != *commit)
+}
+
+/// For a command that begins anew.
+#[unconfined]
+#[partial]
+pub(crate) fn forget_first() {
+    host::taken(&FIRST).clear();
+}
+
 /// Whether this header of an index is this WAL's, by the size of a page, the order of bytes and the salts.
-fn is_header_of(one: &[u8], wal: &[u8]) -> bool {
+pub(crate) fn is_header_of(one: &[u8], wal: &[u8]) -> bool {
     let (in_wal, in_index) = (four(wal, 8).map_or(0, |size| size as usize), two(&[byte(one, 15), byte(one, 14)], 0).unwrap_or(0));
     let is_as_large = in_wal == if in_index == 1 { 65536 } else { in_index };
     is_as_large && byte(one, 13) == byte(wal, 3) & 1 && one.get(32..40) == wal.get(16..24)
@@ -966,6 +1004,36 @@ fn private_wal_frames(wal: &[u8], size: usize, big: bool, mut sum: (u32, u32)) -
         return None;
     }
     Some(ReadFrames { frames: Frames { places, count: after, size }, ignored_wal: false, private_wal: true })
+}
+
+/// The frames that the WAL itself has, up to the last whole commit, as SQLite counts them where it makes the index anew. What is behind
+/// them belongs to a write that never came to its end. `None` where its header isn't one.
+fn frames_in(wal: &[u8]) -> Option<Frames> {
+    let (magic, size) = (four(wal, 0)?, four(wal, 8)? as usize);
+    let big = magic == 0x377f0683;
+    let mut sum = (four(wal, 24)?, four(wal, 28)?);
+    let is_one = (big || magic == 0x377f0682) && four(wal, 4)? == 3007000 && checksum(wal.get(..24)?, big, (0, 0)) == Some(sum);
+    if !is_one || size < 512 || size > 65536 || size & size.wrapping_sub(1) != 0 {
+        return None;
+    }
+    let mut places: Vec<(usize, usize)> = Vec::new();
+    let (mut whole, mut count) = (0usize, 0usize);
+    for frame in wal.get(HEADER..)?.chunks_exact(size.saturating_add(24)) {
+        let number = four(frame, 0)? as usize;
+        let after = four(frame, 4)? as usize;
+        sum = checksum(frame.get(..8)?, big, sum)?;
+        sum = checksum(frame.get(24..)?, big, sum)?;
+        if number == 0 || frame.get(8..16)? != wal.get(16..24)? || (four(frame, 16)?, four(frame, 20)?) != sum {
+            break;
+        }
+        let at = HEADER.saturating_add(places.len().saturating_mul(size.saturating_add(24)));
+        places.push((number, at.saturating_add(24)));
+        if after != 0 {
+            (whole, count) = (places.len(), after);
+        }
+    }
+    places.truncate(whole);
+    Some(Frames { places, count, size })
 }
 
 fn frames(index: Option<&[u8]>, wal: &[u8], no_db: bool) -> Option<Frames> {
@@ -1424,6 +1492,8 @@ pub(crate) const COMMENT_DATE: usize = 4;
 /// order, and `counter` the greatest number that the table of comments ever gave (`sqlite_sequence`), or 0.
 #[derive(Clone, Drop)]
 pub struct State {
+    /// Which reading of a database in this process gave it, counted from 1 (`note_read`).
+    pub(crate) reading: u64,
     /// That it holds what the file doesn't: a row of `dirty_issues`, or `needs_flush`. Then `br` imports no file.
     pub is_newer: bool,
     pub hash: Option<Vec<u8>>,
@@ -1842,7 +1912,7 @@ pub(crate) fn four(text: &[u8], at: usize) -> Option<u32> {
 }
 
 /// A number of four bytes in the WAL's order: big-endian, or little-endian.
-fn word(text: &[u8], at: usize, big: bool) -> Option<u32> {
+pub(crate) fn word(text: &[u8], at: usize, big: bool) -> Option<u32> {
     if big {
         return four(text, at);
     }
@@ -1874,7 +1944,7 @@ pub(crate) fn varint(text: &[u8], at: usize) -> Option<(u64, usize)> {
 }
 
 /// The WAL's checksum of `data`, which has a multiple of 8 bytes, from `first` on.
-fn checksum(data: &[u8], big: bool, first: (u32, u32)) -> Option<(u32, u32)> {
+pub(crate) fn checksum(data: &[u8], big: bool, first: (u32, u32)) -> Option<(u32, u32)> {
     let (mut s0, mut s1) = first;
     if data.len() % 8 != 0 {
         return None;
@@ -3106,6 +3176,7 @@ fn with_columns(layout: &Option<Layout>, rows: Vec<Row>) -> Option<Vec<Row>> {
 /// The facts that need no row of the tables.
 fn little(hash: Option<Vec<u8>>, merging: bool, late: bool, is_replaced: bool, is_aged: bool) -> State {
     State {
+        reading: 0,
         is_newer: false,
         hash,
         is_unseen: true,
@@ -4210,7 +4281,7 @@ fn state_of(main: &[u8], wal: &[u8], index: Option<&[u8]>, how: Use, is_fixed: b
         };
     }
     Some(State {
-        is_newer, hash, is_unseen: true, is_stale: imports, is_strange, merging, late, is_unsure_of_changes, is_aged: false,
+        reading: 0, is_newer, hash, is_unseen: true, is_stale: imports, is_strange, merging, late, is_unsure_of_changes, is_aged: false,
         is_replaced: false, has_dup_config: is_twice, has_bad_prefix: is_unusable, is_empty_db: false, is_unchecked,
         is_lacking: wants_none, is_remade_shm: false, is_below_13_unexported: false, has_odd_bypass, held, waits, said, counter, lines,
         is_receipted, tables, olds: None, dirty_count, has_labels, has_links, has_comments, has_bad_add_import_idx,
@@ -4825,16 +4896,14 @@ pub fn facts_fixed(name: &str, how: Use, is_fixed: bool) -> Option<State> {
 #[partial]
 pub fn facts_lent(name: &str, how: Use, is_fixed: bool) -> Option<(State, u64)> {
     let Family { main, wal, index } = family_now(name)?;
-    let mut serial = 0u64;
     if let Some(known) = host::taken(&LAST_FACTS).as_mut() {
         if known.how == how && known.is_fixed == is_fixed && known.main == main && known.wal == wal && known.index == index {
             if let Some(state) = known.state.take() {
                 return Some((state, known.serial));
             }
         }
-        serial = known.serial.wrapping_add(1);
     }
-    let state = state_of(&main, &wal, index.as_deref(), how, is_fixed)?;
+    let mut state = state_of(&main, &wal, index.as_deref(), how, is_fixed)?;
     if state.is_lacking {
         crate::note_lacking(name);
     }
@@ -4842,8 +4911,20 @@ pub fn facts_lent(name: &str, how: Use, is_fixed: bool) -> Option<(State, u64)> 
         return None;
     }
     moments::note_odd(&state);
-    *host::taken(&LAST_FACTS) = Some(Facts { main, wal, index, how, is_fixed, serial, state: None });
+    let serial = note_read(name, Family { main, wal, index }, how, is_fixed);
+    state.reading = serial;
     Some((state, serial))
+}
+
+/// Keeps what was read last, and gives the number of that reading.
+#[unconfined]
+#[partial]
+fn note_read(name: &str, family: Family, how: Use, is_fixed: bool) -> u64 {
+    let mut last = host::taken(&LAST_FACTS);
+    let serial = last.as_ref().map_or(1, |known| known.serial.saturating_add(1));
+    let Family { main, wal, index } = family;
+    *last = Some(Facts { path: db_file(name), main, wal, index, how, is_fixed, serial, state: None });
+    serial
 }
 
 /// Keeps a state that `facts_lent` gave for the next to ask of the same facts, where they are still the last ones. Only for a
@@ -4865,6 +4946,8 @@ static LAST_FACTS: Mutex<Option<Facts>> = Mutex::new(None);
 
 #[derive(Drop)]
 struct Facts {
+    /// Of the database, as `db_file` gives it.
+    path: String,
     main: Vec<u8>,
     wal: Vec<u8>,
     index: Option<Vec<u8>>,
@@ -4890,6 +4973,7 @@ fn family_now(name: &str) -> Option<Family> {
         return None;
     }
     let side = format!("{path}-shm");
+    note_first(path.as_str());
     let _shared = lease::reading(Path::new(path.as_str()))?;
     // Another process may change the files while they are read, and the port holds no read mark in the index, as SQLite's readers
     // do. A write that commits meanwhile changes the index's header: then they are read again, as SQLite's reader tries again where
@@ -4948,7 +5032,7 @@ pub(crate) struct Looked {
 pub(crate) fn looked_at(name: &str, is_for_write: bool) -> Option<Looked> {
     let family = family_now(name)?;
     let index = family.index.as_deref();
-    let state = if is_for_write { state_of(&family.main, &family.wal, index, Use::Write, false).filter(|one| !moments::is_hindered(one)) } else { None };
+    let mut state = if is_for_write { state_of(&family.main, &family.wal, index, Use::Write, false).filter(|one| !moments::is_hindered(one)) } else { None };
     let (pages, mut used) = pages_of(&family.main, &family.wal, index, true)?;
     let catalog = whole(&pages, 1, false, &mut used)?;
     let mut tables: Vec<Table> = Vec::new();
@@ -4978,6 +5062,9 @@ pub(crate) fn looked_at(name: &str, is_for_write: bool) -> Option<Looked> {
             }
         }
         tables.push(Table { name: name.to_vec(), rows });
+    }
+    if let Some(state) = &mut state {
+        state.reading = note_read(name, family, Use::Write, false);
     }
     Some(Looked { tables, catalog, fault, state })
 }
@@ -5089,6 +5176,70 @@ pub(crate) fn merged(main: &Path) -> Option<Vec<u8>> {
         return None;
     }
     Some(pages(&text, &wal, &read.frames)?.image)
+}
+
+/// A database at one moment, for a write into its own file (`inplace.rt`).
+#[derive(Drop)]
+pub(crate) struct Present {
+    pub(crate) pages: Pages,
+    /// The rows of `sqlite_master`: type, name, tbl_name, rootpage, sql.
+    pub(crate) catalog: Vec<Row>,
+    pub(crate) wal: Vec<u8>,
+    /// The page of each frame of the WAL that counts, in their order.
+    pub(crate) frames: Vec<usize>,
+    /// The number of the first reading that is true of it: the last one, if nobody has written since, and else the next (`note_read`).
+    pub(crate) since: u64,
+}
+
+/// The database at DB as it is now. Nobody may write meanwhile: the caller has SQLite's lock for that. IS_FIRST: nobody else has the WAL's
+/// index open. `None` where its files don't fit together.
+#[unconfined]
+#[partial]
+pub(crate) fn present(db: &Path, is_first: bool) -> Option<Present> {
+    let name = db.to_str()?;
+    let main = contents(name)??;
+    let wal = contents(format!("{name}-wal").as_str())?.unwrap_or_default();
+    // One that was only begun says nothing
+    let index = contents(format!("{name}-shm").as_str())?.filter(|bytes| INDEX <= bytes.len());
+    let said = frames_for(index.as_deref(), &wal, false, false, false);
+    // The index isn't synced. If the machine stopped, the one on the disk may be from before commits that are in the WAL, and that whoever
+    // made them was told of. So nobody trusts one that he is the first to open (12-31: such a commit of plain SQLite was lost)
+    let found = if is_first { frames_in(&wal) } else { None };
+    let is_more = found.as_ref().is_some_and(|frames| said.as_ref().is_none_or(|read| read.frames.places.len() != frames.places.len()));
+    let read = match (found, said) {
+        (Some(frames), _) => ReadFrames { frames, ignored_wal: false, private_wal: false },
+        (None, Some(read)) => read,
+        (None, None) => frames_for(index.as_deref(), &wal, false, true, true)?,
+    };
+    let pages = pages(&main, &wal, &read.frames)?;
+    let mut used: Vec<bool> = Vec::new();
+    while used.len() <= pages.count {
+        used.push(false);
+    }
+    let catalog = whole(&pages, 1, false, &mut used)?;
+    let frames = read.frames.places.iter().map(|(number, _)| *number).collect();
+    let since = first_true_of(name, &main, &wal, index.as_deref(), is_more);
+    // A WAL whose header isn't one counts for nothing
+    Some(Present { pages, catalog, wal: if read.ignored_wal { Vec::new() } else { wal }, frames, since })
+}
+
+/// The number of the first reading that is true of the database at PATH with these files. Each commit into a WAL changes the header of its
+/// index. Without one, as in a database that has no WAL, all bytes are compared. A command may read a database more than once, as for the
+/// settings in it: so it isn't enough that the last reading is true, if what is to be written comes from one before. IS_MORE: the WAL has
+/// other commits than its index says, which no reading has seen.
+#[unconfined]
+#[partial]
+fn first_true_of(path: &str, main: &[u8], wal: &[u8], index: Option<&[u8]>, is_more: bool) -> u64 {
+    let last = host::taken(&LAST_FACTS);
+    let Some(known) = last.as_ref() else {
+        return 1;
+    };
+    // The frames of a commit are in the WAL before the index says so. So the same bytes are no proof where the index has changed: the
+    // reading may have left out a commit that was there already (12-31: 1 in 100 of what others wrote meanwhile was lost)
+    let now = header_of(index);
+    let is_said = now.is_some_and(|head| byte(head, 12) == 1);
+    let is_true = now == header_of(known.index.as_deref()) && (is_said || (known.main.as_slice() == main && known.wal.as_slice() == wal));
+    if known.path.as_str() == path && is_true && !is_more { known.serial } else { known.serial.saturating_add(1) }
 }
 
 /// Notes whether the file is the one of the last import or export. To hash a large file takes a while, so it is done once.

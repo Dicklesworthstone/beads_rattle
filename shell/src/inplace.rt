@@ -1,0 +1,622 @@
+//! A write into the database's own file, as `br` and SQLite do it: through the WAL, and under SQLite's own locks.
+//!
+//! Another program may have the database open with plain SQLite, such as its shell or a script, and knows nothing of `br`'s locks and
+//! leases. If a new file took the place of the old one, that program would go on with a file that no longer has a name, and what it
+//! writes would be lost (12-30: each of three trials, and `br` lost none). So the file stays:
+//!
+//! - `takes` gets SQLite's lock of the one that writes, before the command has changed anything. From then on what the command has read
+//!   stays true. If somebody wrote since it was read, the command begins anew.
+//! - `commit` puts the changed pages behind the last frame of the WAL, and has them on the disk. Then the WAL's index says so: that is
+//!   the moment from which others see them. Wherever the machine stops, the database is the old one or the new one.
+//! - If nobody reads just then, and no `br` has the database open, all pages of the WAL go into the file, and the WAL begins anew. Like
+//!   `br`, it leaves a WAL of its header alone and the index of that: `br` can't write beside a WAL without a header while others have
+//!   the database open.
+//!
+//! A database that is made anew is a new file (`sqlwrite::put_in_place`), as `br`'s is.
+
+use crate::doctordb::sidecar_path;
+use crate::host::{self, Range};
+use crate::lease;
+use crate::sqlwrite::{copy_into, push_be32, put_be32, settle_names, Change};
+use crate::store::{self, byte, four, word, Present};
+use crate::write::{left_of, noted_store};
+use std::collections::{BTreeSet, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::mem;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+use std::process;
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// The bytes of the database that SQLite locks: one for a writer that waits for the readers, one for the writer, and 510 for the readers.
+const PENDING: u32 = 0x4000_0000;
+const SHARED: u32 = 0x4000_0002;
+const SHARED_SIZE: u32 = 510;
+const ALL_SIZE: u32 = 512;
+
+/// The bytes of the WAL's index that it locks: for the writer, for a checkpoint, for who makes the index anew, for readers by five marks,
+/// and for all who have the index open.
+const WRITER: u32 = 120;
+const CHECKPOINT: u32 = 121;
+const READERS: u32 = 123;
+const READERS_SIZE: u32 = 5;
+const OPENERS: u32 = 128;
+
+const PAGE: usize = 4096;
+/// The header of the WAL, and that of a frame in it.
+const LOG_HEAD: usize = 32;
+const FRAME_HEAD: usize = 24;
+/// A block of the index: page numbers, and from SLOTS on a table that finds them. The first has 136 bytes in front, and so fewer numbers.
+const BLOCK: usize = 32_768;
+const SLOTS: usize = 16_384;
+const SLOT_COUNT: usize = 8_192;
+const BLOCK_HEAD: usize = 136;
+const FIRST_FRAMES: usize = 4_062;
+const MORE_FRAMES: usize = 4_096;
+
+const PAUSE: u64 = 10;
+
+/// The databases whose lock this process has, by device and inode: a new file at the same path is another one. It has them until it ends,
+/// since their files are never closed. With each, the number of the first reading that was true as it got the lock.
+static OURS: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
+
+/// What came of the wish to write into a database.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Taken {
+    /// It may: nobody else writes until this process ends.
+    Ours,
+    /// It may, but somebody has written since this process read the database.
+    Moved,
+    /// Somebody else writes, and did so for longer than `br` waits.
+    Busy,
+    /// There is no database that could be written into.
+    Not,
+}
+
+/// The number of the first reading of the database at DB that is true, if this process has its lock.
+#[unconfined]
+#[partial]
+fn since(db: &Path) -> Option<u64> {
+    let meta = fs::metadata(db).ok()?;
+    host::taken(&OURS).iter().find(|(device, inode, _)| *device == meta.dev() && *inode == meta.ino()).map(|(_, _, since)| *since)
+}
+
+/// How many milliseconds `br` waits in all for a database that somebody else writes into, where it has WAIT for each of its locks: it
+/// tries sixteen times, and pauses for 13 seconds in all (12-31: 13.4 s with 0, 30 with 1,000, 172 with 10,000, 492 with 30,000).
+pub(crate) fn patience(wait: u64) -> u64 {
+    wait.saturating_mul(16).saturating_add(13_400)
+}
+
+/// Takes the lock of the one that writes into the database at DB, for a command that works with what its reading READING gave, and waits for
+/// the lock for MOST milliseconds.
+#[unconfined]
+#[partial]
+pub(crate) fn takes(db: &Path, most: u64, reading: u64) -> Taken {
+    // By the clock: a pause may take longer than it was asked for, on macOS by a third
+    let begun = Instant::now();
+    loop {
+        if let Some(since) = since(db) {
+            return if since <= reading { Taken::Ours } else { Taken::Moved };
+        }
+        let found = tried(db);
+        if found == Taken::Not || (found == Taken::Busy && left_of(begun, most) == 0) {
+            return found;
+        }
+        if found == Taken::Ours {
+            continue;
+        }
+        thread::sleep(Duration::from_millis(PAUSE));
+    }
+}
+
+/// Whether this process may change the database at DB from now on, for a caller that reads it only then. Where it can't be written into, a
+/// new file takes its place, and nobody else may have it open.
+#[unconfined]
+#[partial]
+pub(crate) fn is_had(db: &Path, most: u64) -> bool {
+    match takes(db, most, 0) {
+        Taken::Ours | Taken::Moved => true,
+        Taken::Busy => false,
+        Taken::Not => lease::alone(db, most),
+    }
+}
+
+/// Whether the database whose file begins with HEAD is one that this writes: in `br`'s pages, without a byte left free in them. Its
+/// schema may have changed in the WAL: `tried` looks at that.
+fn is_writable_here(head: &[u8]) -> bool {
+    head.starts_with(b"SQLite format 3\0")
+        && store::two(head, 16) == Some(PAGE)
+        && byte(head, 20) == 0
+        && byte(head, 18) == byte(head, 19)
+        && (byte(head, 18) == 1 || byte(head, 18) == 2)
+}
+
+/// Tries for the locks once. Where it can't have them all it has none.
+#[unconfined]
+#[partial]
+fn tried(db: &Path) -> Taken {
+    let Some(main) = lease::opened(db, false) else {
+        return Taken::Not;
+    };
+    let mut head = [0u8; 100];
+    if main.read_exact_at(&mut head, 0).is_err() || !is_writable_here(&head) {
+        return Taken::Not;
+    }
+    // Without a WAL nobody reads while somebody writes, and it gets one now, as from `br`. Else others may read on
+    let has_log = byte(&head, 18) == 2;
+    let first = if has_log {
+        match host::range_lock(&main, Range::Share, PENDING, 1) {
+            Some(true) => {
+                let shared = host::range_lock(&main, Range::Share, SHARED, SHARED_SIZE);
+                let _ = host::range_lock(&main, Range::Free, PENDING, 1);
+                shared
+            }
+            refused => refused,
+        }
+    } else {
+        host::range_lock(&main, Range::Own, PENDING, ALL_SIZE)
+    };
+    match first {
+        Some(true) => {}
+        Some(false) => return Taken::Busy,
+        None => return Taken::Not,
+    }
+    // Somebody was stopped in the middle of a write without a WAL, and since the database was read: what stands in the file is half of it,
+    // and only the journal has the rest. SQLite puts it back at its next look (`store::opened` refuses a journal that was there before)
+    if fs::metadata(sidecar_path(db, "-journal")).is_ok_and(|info| info.len() != 0) {
+        return Taken::Busy;
+    }
+    let side = sidecar_path(db, "-shm");
+    let is_new = fs::symlink_metadata(&side).is_err();
+    let Some(index) = beside(db, "-shm") else {
+        return Taken::Not;
+    };
+    // Who opens it as the first one doesn't trust what it says: it may be from before the machine stopped
+    let is_first = host::range_lock(&index, Range::Own, OPENERS, 1) == Some(true);
+    if host::range_lock(&index, Range::Share, OPENERS, 1) != Some(true) || host::range_lock(&index, Range::Own, WRITER, 1) != Some(true) {
+        return Taken::Busy;
+    }
+    let is_for_this = |now: &Present| {
+        four(store::page(&now.pages, 1).unwrap_or(&[]), 60) == Some(store::SCHEMA) && (has_log || now.frames.is_empty())
+    };
+    let Some(now) = store::present(db, is_first).filter(is_for_this) else {
+        // An index of no bytes beside a WAL would stop the next reader
+        if is_new {
+            let _ = fs::remove_file(&side);
+        }
+        return Taken::Not;
+    };
+    // A sound one stays. To make each anew, as SQLite does, would leave a broken one for a moment, beside which `br` refuses the database
+    if !is_index_of(&index, &now) || is_first && !is_table_of(&index, &now) {
+        let others = READERS_SIZE.saturating_add(READERS.saturating_sub(CHECKPOINT));
+        if host::range_lock(&index, Range::Own, CHECKPOINT, others) != Some(true) {
+            return Taken::Busy;
+        }
+        let is_made = made_index(&index, &now).is_some();
+        let _ = host::range_lock(&index, Range::Free, CHECKPOINT, others);
+        if !is_made {
+            return Taken::Not;
+        }
+    }
+    // As from `br`, also where the command then changes nothing
+    if now.frames.is_empty() && now.wal.len() < LOG_HEAD && begun(db, &index, &now).is_none() {
+        return Taken::Not;
+    }
+    if !has_log {
+        let changes = four(&head, 24).unwrap_or(0).wrapping_add(1);
+        copy_into(&mut head, 18, &[2, 2]);
+        put_be32(&mut head, 24, changes);
+        put_be32(&mut head, 92, changes);
+        if main.write_all_at(&head, 0).is_err() || main.sync_all().is_err() {
+            return Taken::Not;
+        }
+        if host::range_lock(&main, Range::Share, SHARED, SHARED_SIZE) != Some(true) {
+            return Taken::Busy;
+        }
+        let _ = host::range_lock(&main, Range::Free, PENDING, SHARED.saturating_sub(PENDING));
+    }
+    let Ok(meta) = main.metadata() else {
+        return Taken::Not;
+    };
+    host::taken(&OURS).push((meta.dev(), meta.ino(), now.since));
+    mem::forget(main);
+    mem::forget(index);
+    Taken::Ours
+}
+
+/// The file beside the database at DB whose name ends with END. Where there is none, one is made, as open as the database. `None` where
+/// something else is there, or it can't be had.
+#[unconfined]
+#[partial]
+fn beside(db: &Path, end: &str) -> Option<File> {
+    let path = sidecar_path(db, end);
+    if store::is_no_file_path(&path) {
+        return None;
+    }
+    let mode = fs::metadata(db).ok()?.permissions().mode() & 0o777;
+    OpenOptions::new().read(true).write(true).create(true).mode(mode).custom_flags(host::NO_FOLLOW).open(&path).ok()
+}
+
+/// Whether INDEX says what the WAL of NOW has.
+#[unconfined]
+#[partial]
+fn is_index_of(index: &File, now: &Present) -> bool {
+    let mut bytes = [0u8; 96];
+    if index.read_exact_at(&mut bytes, 0).is_err() {
+        return false;
+    }
+    let (Some(one), Some(other)) = (bytes.get(..48), bytes.get(48..)) else {
+        return false;
+    };
+    let sum = one.get(..40).and_then(|said| store::checksum(said, false, (0, 0)));
+    one == other
+        && byte(one, 12) == 1
+        && word(one, 0, false) == Some(3_007_000)
+        && sum == word(one, 40, false).zip(word(one, 44, false))
+        && word(one, 16, false).map(|last| last as usize) == Some(now.frames.len())
+        && (now.frames.is_empty() || store::is_header_of(one, &now.wal) && word(one, 24, false).zip(word(one, 28, false)) == sum_of(now))
+}
+
+/// The checksum behind which the next frame comes: that of the last one of NOW that counts, or that of the WAL's header.
+fn sum_of(now: &Present) -> Option<(u32, u32)> {
+    let Some(before) = now.frames.len().checked_sub(1) else {
+        return Some((four(&now.wal, 24).unwrap_or(0), four(&now.wal, 28).unwrap_or(0)));
+    };
+    let at = place_of(before);
+    Some((four(&now.wal, at.saturating_add(16))?, four(&now.wal, at.saturating_add(20))?))
+}
+
+/// Whether the tables of INDEX lead to each frame of NOW that counts, in the way in which SQLite looks for it.
+#[unconfined]
+#[partial]
+fn is_table_of(index: &File, now: &Present) -> bool {
+    let mut left = now.frames.as_slice();
+    let mut number = 0usize;
+    loop {
+        let (head, room) = if number == 0 { (BLOCK_HEAD, FIRST_FRAMES) } else { (0, MORE_FRAMES) };
+        let mut block = vec![0u8; BLOCK];
+        if index.read_exact_at(&mut block, number.saturating_mul(BLOCK) as u64).is_err() {
+            return false;
+        }
+        for (own, &page) in left.iter().take(room).enumerate() {
+            if word(&block, head.saturating_add(own.saturating_mul(4)), false) != u32::try_from(page).ok() {
+                return false;
+            }
+            let mut slot = page.wrapping_mul(383) % SLOT_COUNT;
+            let mut tries = 0usize;
+            loop {
+                let place = SLOTS.saturating_add(slot.saturating_mul(2));
+                let said = usize::from(u16::from_le_bytes([byte(&block, place), byte(&block, place.saturating_add(1))]));
+                if said == own.saturating_add(1) {
+                    break;
+                }
+                if said == 0 || tries == SLOT_COUNT {
+                    return false;
+                }
+                tries = tries.saturating_add(1);
+                slot = slot.saturating_add(1) % SLOT_COUNT;
+            }
+        }
+        if left.len() <= room {
+            return true;
+        }
+        left = left.get(room..).unwrap_or(&[]);
+        number = number.saturating_add(1);
+    }
+}
+
+/// What the header of an index says: how often it changed, how many frames count, how many pages the database has then, the checksum of
+/// the last frame, and of which WAL that is, by its header.
+#[derive(Clone, Copy)]
+struct Told {
+    changes: u32,
+    frames: usize,
+    count: usize,
+    sum: (u32, u32),
+}
+
+/// The header of an index, twice, as it stands there. LOG is the WAL's header, or too short for one where there is none.
+fn index_head(told: Told, log: &[u8]) -> Option<Vec<u8>> {
+    let mut one: Vec<u8> = Vec::new();
+    for number in [3_007_000u32, 0, told.changes] {
+        one.extend_from_slice(&number.to_le_bytes());
+    }
+    // It is made; the order of bytes in the WAL's checksums; and the size of a page
+    match log.get(16..24) {
+        Some(_) => one.extend_from_slice(&[1, byte(log, 3) & 1, 0, 16]),
+        None => one.extend_from_slice(&[1, 0, 0, 0]),
+    }
+    for number in [u32::try_from(told.frames).ok()?, u32::try_from(told.count).ok()?, told.sum.0, told.sum.1] {
+        one.extend_from_slice(&number.to_le_bytes());
+    }
+    one.extend_from_slice(log.get(16..24).unwrap_or(&[0; 8]));
+    let (first, second) = store::checksum(&one, false, (0, 0))?;
+    one.extend_from_slice(&first.to_le_bytes());
+    one.extend_from_slice(&second.to_le_bytes());
+    Some([one.as_slice(), one.as_slice()].concat())
+}
+
+/// What stands behind the two headers where no frame is in the database yet: how many are, a mark for each of five kinds of readers, the
+/// bytes that are locked, and how many a checkpoint tried. LAST is the last frame.
+fn index_marks(last: usize) -> Option<Vec<u8>> {
+    let mut marks: Vec<u8> = vec![0u8; 8];
+    let second = if last == 0 { u32::MAX } else { u32::try_from(last).ok()? };
+    for number in [second, u32::MAX, u32::MAX, u32::MAX] {
+        marks.extend_from_slice(&number.to_le_bytes());
+    }
+    marks.resize(40, 0);
+    Some(marks)
+}
+
+/// Makes INDEX anew for the frames of NOW that count, as SQLite's first opener does. Nobody reads meanwhile. Its header comes last, and
+/// until then the one of before stays: it may be right for fewer frames, and `br` refuses the database beside frames and a blank one.
+#[unconfined]
+#[partial]
+fn made_index(index: &File, now: &Present) -> Option<()> {
+    let count = now.frames.len();
+    let log = now.wal.get(..LOG_HEAD).unwrap_or(&[]);
+    let sum = sum_of(now)?;
+    // Others may have a longer one in their memory, which stays as long as it is
+    if index.metadata().ok()?.len() < BLOCK as u64 {
+        index.set_len(BLOCK as u64).ok()?;
+    }
+    put_frames(index, 0, &now.frames)?;
+    let told = Told { changes: 1, frames: count, count: if count == 0 { 0 } else { now.pages.count }, sum };
+    let mut head = index_head(told, log)?;
+    head.extend_from_slice(&index_marks(count)?);
+    index.write_all_at(&head, 0).ok()
+}
+
+/// Where the frame behind the first COUNT begins.
+fn place_of(count: usize) -> usize {
+    LOG_HEAD.saturating_add(count.saturating_mul(FRAME_HEAD.saturating_add(PAGE)))
+}
+
+/// Notes in the tables of INDEX which pages the frames behind the first BEFORE hold. Until its header says so, they don't count.
+#[unconfined]
+#[partial]
+fn put_frames(index: &File, before: usize, pages: &[usize]) -> Option<()> {
+    let mut done = 0usize;
+    while done == 0 || done < pages.len() {
+        let all = before.saturating_add(done);
+        let (number, start, room) = if all < FIRST_FRAMES {
+            (0usize, 0usize, FIRST_FRAMES)
+        } else {
+            let number = all.saturating_sub(FIRST_FRAMES) / MORE_FRAMES;
+            (number.saturating_add(1), FIRST_FRAMES.saturating_add(number.saturating_mul(MORE_FRAMES)), MORE_FRAMES)
+        };
+        let head = if number == 0 { BLOCK_HEAD } else { 0 };
+        let at = number.saturating_mul(BLOCK) as u64;
+        let kept = all.saturating_sub(start);
+        let mut block = vec![0u8; BLOCK];
+        if kept != 0 {
+            index.read_exact_at(&mut block, at).ok()?;
+        }
+        // What a writer left there that never came to an end goes
+        for one in block.get_mut(head.saturating_add(kept.saturating_mul(4))..SLOTS)?.iter_mut() {
+            *one = 0;
+        }
+        let mut place = SLOTS;
+        while place < BLOCK {
+            if kept < usize::from(u16::from_le_bytes([byte(&block, place), byte(&block, place.saturating_add(1))])) {
+                copy_into(&mut block, place, &[0, 0]);
+            }
+            place = place.saturating_add(2);
+        }
+        for (nth, &page) in pages.iter().skip(done).take(room.saturating_sub(kept)).enumerate() {
+            let own = kept.saturating_add(nth);
+            copy_into(&mut block, head.saturating_add(own.saturating_mul(4)), &u32::try_from(page).ok()?.to_le_bytes());
+            let mut slot = page.wrapping_mul(383) % SLOT_COUNT;
+            loop {
+                let place = SLOTS.saturating_add(slot.saturating_mul(2));
+                if byte(&block, place) == 0 && byte(&block, place.saturating_add(1)) == 0 {
+                    copy_into(&mut block, place, &u16::try_from(own.saturating_add(1)).ok()?.to_le_bytes());
+                    break;
+                }
+                slot = slot.saturating_add(1) % SLOT_COUNT;
+            }
+        }
+        noted_store(index.write_all_at(block.get(head..)?, at.saturating_add(head as u64)))?;
+        done = done.saturating_add(room.saturating_sub(kept));
+    }
+    Some(())
+}
+
+/// A number that no other WAL of this database is likely to have.
+#[unconfined]
+#[partial]
+fn chance() -> u32 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let mut mixed = 0xcbf2_9ce4_8422_2325u64;
+    for part in [u64::from(now.subsec_nanos()), now.as_secs(), u64::from(process::id())] {
+        mixed = (mixed ^ part).wrapping_mul(0x0000_0100_0000_01b3);
+        mixed ^= mixed >> 29;
+    }
+    u32::try_from(mixed & 0xffff_ffff).unwrap_or(0)
+}
+
+/// The header of a WAL that begins anew behind the one whose header is OLD, with other salts, so that none of the frames of before fits.
+#[unconfined]
+#[partial]
+fn next_log(old: &[u8]) -> Option<Vec<u8>> {
+    let mut log: Vec<u8> = Vec::new();
+    let (round, salt) = match (four(old, 12), four(old, 16)) {
+        (Some(round), Some(salt)) => (round.wrapping_add(1), salt.wrapping_add(1)),
+        _ => (0, chance()),
+    };
+    for number in [0x377f_0682u32, 3_007_000, PAGE as u32, round, salt, chance() ^ salt] {
+        push_be32(&mut log, number);
+    }
+    let (first, second) = store::checksum(&log, false, (0, 0))?;
+    push_be32(&mut log, first);
+    push_be32(&mut log, second);
+    Some(log)
+}
+
+/// Writes CHANGE of the database at DB, which was NOW as `takes` had got its lock. False where nothing has changed.
+#[unconfined]
+#[partial]
+pub(crate) fn commit(db: &Path, now: &Present, change: &Change) -> bool {
+    let Some((index, wal, told, log)) = appended(db, now, change) else {
+        return false;
+    };
+    // From here on it is done. Where the rest can't be, whoever comes next finds the pages in the WAL
+    let _ = emptied(db, now, change, &index, &wal, told, &log);
+    for end in ["-journal", "-wal-cert", "-wal-cert-head"] {
+        let _ = fs::remove_file(sidecar_path(db, end));
+    }
+    lease::name_again(db);
+    lease::name_first(db);
+    true
+}
+
+/// Gives the database at DB, which this process has just made as a new file, a WAL and the index of that, as `br`'s has them from the
+/// beginning. Without them nobody can write into it as long as somebody reads (12-31: `br` said that the database is busy). Where they
+/// can't be had, it stays as it is, which is whole, too.
+#[unconfined]
+#[partial]
+pub(crate) fn begins(db: &Path) {
+    if tried(db) != Taken::Ours {
+        return;
+    }
+    // What this process goes on with is what it has just written
+    if let Some((_, _, since)) = host::taken(&OURS).last_mut() {
+        *since = 0;
+    }
+}
+
+/// Gives the database at DB, which is as NOW says and has no frame that counts, a WAL of its header alone with new salts, and says so in
+/// INDEX: gives that header. The marks stay, since somebody may read under one of them. Frames that no longer count go first, and the
+/// index has the new salts before a frame has them: beside a WAL with frames and an index of other salts `br` refuses the database.
+#[unconfined]
+#[partial]
+fn begun(db: &Path, index: &File, now: &Present) -> Option<Vec<u8>> {
+    let is_new = fs::symlink_metadata(sidecar_path(db, "-wal")).is_err();
+    let wal = beside(db, "-wal")?;
+    let mut head = [0u8; 48];
+    index.read_exact_at(&mut head, 0).ok()?;
+    let log = next_log(&now.wal)?;
+    if wal.metadata().ok()?.len() > LOG_HEAD as u64 {
+        noted_store(wal.set_len(LOG_HEAD as u64))?;
+        noted_store(wal.sync_all())?;
+    }
+    noted_store(wal.write_all_at(&log, 0))?;
+    noted_store(wal.sync_all())?;
+    if is_new {
+        settle_names(db);
+    }
+    let changes = word(&head, 8, false)?.wrapping_add(1);
+    let told = Told { changes, frames: 0, count: now.pages.count, sum: (four(&log, 24)?, four(&log, 28)?) };
+    noted_store(index.write_all_at(&index_head(told, &log)?, 0))?;
+    Some(log)
+}
+
+/// The pages of CHANGE behind the last frame of the WAL, on the disk and in the index.
+#[unconfined]
+#[partial]
+fn appended(db: &Path, now: &Present, change: &Change) -> Option<(File, File, Told, Vec<u8>)> {
+    let (index, wal) = (beside(db, "-shm")?, beside(db, "-wal")?);
+    let mut head = [0u8; 48];
+    index.read_exact_at(&mut head, 0).ok()?;
+    let before = now.frames.len();
+    let place = place_of(before);
+    let length = wal.metadata().ok()?.len();
+    let log = if before != 0 || length == LOG_HEAD as u64 && store::is_header_of(&head, &now.wal) {
+        // Nothing may be behind the frames that count: if the power went while others are written over it, some of it could count again
+        if (place as u64) < length {
+            noted_store(wal.set_len(place as u64))?;
+            noted_store(wal.sync_all())?;
+        }
+        now.wal.get(..LOG_HEAD)?.to_vec()
+    } else {
+        let log = begun(db, &index, now)?;
+        index.read_exact_at(&mut head, 0).ok()?;
+        log
+    };
+    let sum = if before == 0 { (four(&log, 24)?, four(&log, 28)?) } else { (word(&head, 24, false)?, word(&head, 28, false)?) };
+    let Some(sum) = put_pages(&wal, place, &log, change, sum).filter(|_| noted_store(wal.sync_data()).is_some()) else {
+        // As on a full disk
+        let _ = wal.set_len(place as u64);
+        return None;
+    };
+    let numbers: Vec<usize> = change.pages.iter().map(|(number, _)| *number).collect();
+    put_frames(&index, before, &numbers)?;
+    let told = Told {
+        changes: word(&head, 8, false)?.wrapping_add(1),
+        frames: before.saturating_add(numbers.len()),
+        count: change.count,
+        sum,
+    };
+    noted_store(index.write_all_at(&index_head(told, &log)?, 0))?;
+    Some((index, wal, told, log))
+}
+
+/// Writes the pages of CHANGE as frames from PLACE on, and gives the checksum of the last one, SUM being that of what is before it.
+#[unconfined]
+#[partial]
+fn put_pages(wal: &File, place: usize, log: &[u8], change: &Change, sum: (u32, u32)) -> Option<(u32, u32)> {
+    let is_big = byte(log, 3) & 1 == 1;
+    let salts = log.get(16..24)?;
+    let (mut sum, mut place) = (sum, place);
+    let mut left = change.pages.len();
+    for some in change.pages.chunks(256) {
+        let mut bytes: Vec<u8> = Vec::with_capacity(some.len().saturating_mul(FRAME_HEAD.saturating_add(PAGE)));
+        for (number, page) in some.iter() {
+            left = left.saturating_sub(1);
+            let mut head: Vec<u8> = Vec::new();
+            push_be32(&mut head, u32::try_from(*number).ok()?);
+            // The last one ends the commit, and says how many pages there are
+            push_be32(&mut head, if left == 0 { u32::try_from(change.count).ok()? } else { 0 });
+            sum = store::checksum(&head, is_big, sum)?;
+            sum = store::checksum(page, is_big, sum)?;
+            head.extend_from_slice(salts);
+            push_be32(&mut head, sum.0);
+            push_be32(&mut head, sum.1);
+            bytes.extend_from_slice(&head);
+            bytes.extend_from_slice(page);
+        }
+        noted_store(wal.write_all_at(&bytes, place as u64))?;
+        place = place.saturating_add(bytes.len());
+    }
+    Some(sum)
+}
+
+/// Puts the pages of the WAL into the database, and begins the WAL anew. `None` where that isn't done: somebody reads, a `br` has the
+/// database open, or a file can't be written.
+#[unconfined]
+#[partial]
+fn emptied(db: &Path, now: &Present, change: &Change, index: &File, wal: &File, told: Told, log: &[u8]) -> Option<()> {
+    let is_quiet = host::range_lock(index, Range::Own, CHECKPOINT, 1) == Some(true)
+        && host::range_lock(index, Range::Own, READERS, READERS_SIZE) == Some(true)
+        && lease::alone(db, 0);
+    if !is_quiet {
+        return None;
+    }
+    let main = lease::opened(db, false)?;
+    let changed: HashMap<usize, &[u8]> = change.pages.iter().map(|(number, page)| (*number, page.as_slice())).collect();
+    let numbers: BTreeSet<usize> = now.frames.iter().chain(changed.keys()).copied().filter(|number| *number <= change.count).collect();
+    // Page 1 is the last
+    for number in numbers.iter().rev() {
+        let page = match changed.get(number) {
+            Some(page) => *page,
+            None => store::page(&now.pages, *number)?,
+        };
+        main.write_all_at(page, number.saturating_sub(1).saturating_mul(PAGE) as u64).ok()?;
+    }
+    let size = change.count.saturating_mul(PAGE) as u64;
+    if size < main.metadata().ok()?.len() {
+        main.set_len(size).ok()?;
+    }
+    main.sync_all().ok()?;
+    // First the index says that no frame counts, and then they go. The other way round, who has the database open would look for frames that
+    // are gone. The salts stay as they are: beside frames with others than the index has, `br` refuses the database (12-31, between kills).
+    // The frames are gone from the disk before the next ones come, so that none of them is ever taken for one of those
+    let told = Told { changes: told.changes.wrapping_add(1), frames: 0, sum: (four(log, 24)?, four(log, 28)?), ..told };
+    let mut head = index_head(told, log)?;
+    head.extend_from_slice(&index_marks(0)?);
+    index.write_all_at(&head, 0).ok()?;
+    wal.set_len(LOG_HEAD as u64).ok()?;
+    wal.sync_all().ok()
+}

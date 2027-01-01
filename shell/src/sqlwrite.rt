@@ -3,7 +3,9 @@
 //! Writes standards-compliant SQLite 3 files (4096-byte pages, rollback journal mode 1/1, `user_version = 19`,
 //! `schema_format = 4`, `schema_cookie = 62`, exact 73-row schema-19 `sqlite_master` matching `store::OWN_ROWS`,
 //! all 55 indexes rebuilt deterministically via `store::INDEXES` and `store::is_taken`, then the indexes of others).
-//! A write leaves the old database or the new one, wherever it is stopped (`put_in_place`), and nobody reads meanwhile (`lease.rt`).
+//! That is a database made anew. For one that is there, the same rows are laid out over its pages (`change_of`), and what differs goes
+//! into its own file (`inplace.rt`), as others may have it open. Either way a write leaves the old database or the new one, wherever it
+//! is stopped.
 
 use crate::store::doctor::{blocked_map, Standing};
 use crate::store::{
@@ -12,6 +14,7 @@ use crate::store::{
 };
 use crate::dbread::{Basis, Marks};
 use crate::events::{Changed, Numbered};
+use crate::inplace;
 use crate::write;
 use beads_rattle::answer::{
     push_always, push_behind, push_count, push_listed, push_name, push_number, push_plain, push_quoted,
@@ -27,6 +30,7 @@ use std::fs::{self, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::sync::Mutex;
 
 const PAGE_SIZE: usize = 4096;
 const USABLE: usize = 4096;
@@ -200,7 +204,7 @@ const MASTER_19: [MasterEntry; 73] = [
 
 // ---- Low-level SQLite 3 binary encoding
 
-fn copy_into(dst: &mut [u8], at: usize, src: &[u8]) {
+pub(crate) fn copy_into(dst: &mut [u8], at: usize, src: &[u8]) {
     let mut i = 0usize;
     while i < src.len() {
         if let (Some(slot), Some(&b)) = (dst.get_mut(at.wrapping_add(i)), src.get(i)) {
@@ -219,7 +223,7 @@ fn put_be16(buf: &mut [u8], at: usize, v: u16) {
     }
 }
 
-fn put_be32(buf: &mut [u8], at: usize, v: u32) {
+pub(crate) fn put_be32(buf: &mut [u8], at: usize, v: u32) {
     if let Some(slot) = buf.get_mut(at) {
         *slot = ((v >> 24) & 0xff) as u8;
     }
@@ -234,7 +238,7 @@ fn put_be32(buf: &mut [u8], at: usize, v: u32) {
     }
 }
 
-fn push_be32(out: &mut Vec<u8>, v: u32) {
+pub(crate) fn push_be32(out: &mut Vec<u8>, v: u32) {
     out.push(((v >> 24) & 0xff) as u8);
     out.push(((v >> 16) & 0xff) as u8);
     out.push(((v >> 8) & 0xff) as u8);
@@ -391,26 +395,94 @@ pub(crate) fn encode_record(values: &[Value]) -> Vec<u8> {
 
 // ---- Page allocator and B-tree writer (pure free functions)
 
+/// The pages of a database, as they are made: first what no other page names, then the pages that name it. In a new file each has the
+/// next number. In a file that is there, a page that it has already keeps its number, and so does the root of each tree. So a small
+/// change is a few pages, and others who have the database open find each table where it was.
 #[derive(Drop)]
-struct Pager {
+struct Pager<'a> {
+    /// In the order in which they were made. The first is page 1, which is filled last.
     pages: Vec<Vec<u8>>,
+    /// The number of each. From UNSETTLED on it is none yet: `settled` gives it one, once it is known which are free.
+    numbers: Vec<usize>,
+    /// Where the number of another page stands: in which of `pages`, and at which byte.
+    links: Vec<(usize, usize)>,
+    /// The number of each page of the file that is there, by what it holds: not of the roots, nor of those that are taken.
+    known: HashMap<&'a [u8], usize>,
+    /// The number of the next page behind that file's last one. None for a new file.
+    behind: Option<usize>,
 }
 
-fn pager_new() -> Pager {
-    let mut p = Pager { pages: Vec::new() };
-    let _ = pager_alloc(&mut p); // Reserve page 1
+const UNSETTLED: usize = 0x8000_0000;
+
+/// The page in which SQLite's locks lie. It holds nothing.
+const LOCK_PAGE: usize = 262_145;
+
+/// For a new file, or for the one of BEFORE, whose trees have ROOTS.
+fn pager_new<'a>(before: Option<&'a store::Present>, roots: &HashSet<usize>) -> Pager<'a> {
+    let mut p = Pager { pages: vec![vec![0u8; PAGE_SIZE]], numbers: vec![1], links: Vec::new(), known: HashMap::new(), behind: None };
+    if let Some(before) = before {
+        for number in 2..before.pages.count.saturating_add(1) {
+            if let Some(bytes) = store::page(&before.pages, number).filter(|_| !roots.contains(&number) && number != LOCK_PAGE) {
+                p.known.insert(bytes, number);
+            }
+        }
+        p.behind = Some(before.pages.count.saturating_add(1));
+    }
     p
 }
 
-fn pager_alloc(p: &mut Pager) -> usize {
-    p.pages.push(vec![0u8; PAGE_SIZE]);
-    p.pages.len()
+/// Adds a page, which has the numbers of others at LINKS, and gives its own.
+fn pager_put(p: &mut Pager<'_>, page: Vec<u8>, links: &[usize]) -> usize {
+    if p.behind.is_none() && p.pages.len().saturating_add(1) == LOCK_PAGE {
+        p.pages.push(vec![0u8; PAGE_SIZE]);
+        p.numbers.push(LOCK_PAGE);
+    }
+    let at = p.pages.len();
+    let number = if p.behind.is_none() {
+        at.saturating_add(1)
+    } else {
+        p.known.remove(page.as_slice()).unwrap_or(UNSETTLED.saturating_add(at))
+    };
+    for &link in links.iter() {
+        p.links.push((at, link));
+    }
+    p.pages.push(page);
+    p.numbers.push(number);
+    number
 }
 
-fn pager_set(p: &mut Pager, number: usize, data: Vec<u8>) {
-    if let Some(slot) = p.pages.get_mut(number.wrapping_sub(1)) {
-        *slot = data;
+/// The page that a tree ends with, which is its root: page 1, or one more.
+fn pager_top(p: &mut Pager<'_>, page: Vec<u8>, links: &[usize], on_page_1: bool) -> usize {
+    if !on_page_1 {
+        return pager_put(p, page, links);
     }
+    for &link in links.iter() {
+        p.links.push((0, link));
+    }
+    if let Some(first) = p.pages.first_mut() {
+        *first = page;
+    }
+    1
+}
+
+/// Where a tree begins that was just made and ends with the page NUMBER. In a file that is there, that is WANTED, the place of its root
+/// so far, or for a new one a page behind the last. No page names a root, so its number may change now.
+fn pager_root(p: &mut Pager<'_>, number: usize, wanted: Option<usize>) -> usize {
+    let Some(behind) = p.behind else {
+        return number;
+    };
+    let root = match wanted {
+        Some(root) => root,
+        None => {
+            let free = if behind == LOCK_PAGE { behind.saturating_add(1) } else { behind };
+            p.behind = Some(free.saturating_add(1));
+            free
+        }
+    };
+    if let Some(last) = p.numbers.last_mut() {
+        *last = root;
+    }
+    root
 }
 
 const MOST_INDEX: usize = 985;
@@ -419,7 +491,7 @@ const MOST_TABLE: usize = 4061;
 const OVERFLOW_ROOM: usize = 4092;
 
 #[partial]
-fn cell_payload(p: &mut Pager, payload: &[u8], is_index: bool) -> Vec<u8> {
+fn cell_payload(p: &mut Pager<'_>, payload: &[u8], is_index: bool) -> Vec<u8> {
     let total = payload.len();
     let most = if is_index { MOST_INDEX } else { MOST_TABLE };
     let local = if total <= most {
@@ -442,13 +514,12 @@ fn cell_payload(p: &mut Pager, payload: &[u8], is_index: bool) -> Vec<u8> {
         let mut idx = chunks.len();
         while idx > 0 {
             idx = idx.wrapping_sub(1);
-            let pnum = pager_alloc(p);
             let mut page = vec![0u8; PAGE_SIZE];
             put_be32(&mut page, 0, next_page);
             if let Some(chunk) = chunks.get(idx) {
                 copy_into(&mut page, 4, chunk);
             }
-            pager_set(p, pnum, page);
+            let pnum = pager_put(p, page, &[0]);
             next_page = u32::try_from(pnum).unwrap_or(0);
         }
         push_be32(&mut out, next_page);
@@ -456,9 +527,21 @@ fn cell_payload(p: &mut Pager, payload: &[u8], is_index: bool) -> Vec<u8> {
     out
 }
 
+/// Where the cell CELL of a page of this KIND has the numbers of other pages, if it has them: of the child on its left at its start, and of
+/// the page with the rest of its payload at its end.
 #[partial]
-fn make_btree_page(kind: u8, head: usize, right_child: Option<u32>, cells: &[Vec<u8>]) -> Vec<u8> {
+fn links_in(kind: u8, cell: &[u8]) -> (bool, bool) {
+    let has_child = kind == 0x05 || kind == 0x02;
+    let most = if kind == 0x0d { MOST_TABLE } else { MOST_INDEX };
+    let has_rest = kind != 0x05 && store::varint(cell, if has_child { 4 } else { 0 }).is_some_and(|(size, _)| size > most as u64);
+    (has_child, has_rest)
+}
+
+/// A page of a tree, and where in it the numbers of others stand.
+#[partial]
+fn make_btree_page(kind: u8, head: usize, right_child: Option<u32>, cells: &[Vec<u8>]) -> (Vec<u8>, Vec<usize>) {
     let mut page = vec![0u8; PAGE_SIZE];
+    let mut links: Vec<usize> = Vec::new();
     let is_interior = kind == 0x05 || kind == 0x02;
     let hdr_len = if is_interior { 12usize } else { 8usize };
     let ptr_start = head.saturating_add(hdr_len);
@@ -469,11 +552,19 @@ fn make_btree_page(kind: u8, head: usize, right_child: Option<u32>, cells: &[Vec
     put_be16(&mut page, head.saturating_add(3), u16::try_from(cells.len()).unwrap_or(0));
     if let Some(rc) = right_child {
         put_be32(&mut page, head.saturating_add(8), rc);
+        links.push(head.saturating_add(8));
     }
     let mut content = USABLE;
     let mut i = 0usize;
     for cell in cells.iter() {
+        let (has_child, has_rest) = links_in(kind, cell);
+        if has_rest {
+            links.push(content.saturating_sub(4));
+        }
         content = content.saturating_sub(cell.len());
+        if has_child {
+            links.push(content);
+        }
         copy_into(&mut page, content, cell);
         put_be16(&mut page, ptr_start.saturating_add(i.saturating_mul(2)), u16::try_from(content).unwrap_or(0));
         i = i.wrapping_add(1);
@@ -483,11 +574,11 @@ fn make_btree_page(kind: u8, head: usize, right_child: Option<u32>, cells: &[Vec
     if let Some(slot) = page.get_mut(head.saturating_add(7)) {
         *slot = 0;
     }
-    page
+    (page, links)
 }
 
 #[partial]
-fn write_table_btree(p: &mut Pager, rows: &[Row], on_page_1: bool) -> usize {
+fn write_table_btree(p: &mut Pager<'_>, rows: &[Row], on_page_1: bool) -> usize {
     let mut leaf_cells: Vec<(u64, Vec<u8>)> = Vec::new();
     for row in rows.iter() {
         let rec = encode_record(&row.values);
@@ -508,10 +599,8 @@ fn write_table_btree(p: &mut Pager, rows: &[Row], on_page_1: bool) -> usize {
         for (_, c) in leaf_cells.iter() {
             raw.push(c.clone());
         }
-        let pnum = if on_page_1 { 1usize } else { pager_alloc(p) };
-        let page = make_btree_page(0x0d, if on_page_1 { 100 } else { 0 }, None, &raw);
-        pager_set(p, pnum, page);
-        return pnum;
+        let (page, links) = make_btree_page(0x0d, if on_page_1 { 100 } else { 0 }, None, &raw);
+        return pager_top(p, page, &links, on_page_1);
     }
     let leaf_cap = USABLE.saturating_sub(8);
     let mut children: Vec<(usize, u64)> = Vec::new();
@@ -521,10 +610,8 @@ fn write_table_btree(p: &mut Pager, rows: &[Row], on_page_1: bool) -> usize {
     for (rid, cell) in leaf_cells.iter() {
         let need = cell.len().saturating_add(2);
         if !cur_cells.is_empty() && cur_used.saturating_add(need) > leaf_cap {
-            let pnum = pager_alloc(p);
-            let page = make_btree_page(0x0d, 0, None, &cur_cells);
-            pager_set(p, pnum, page);
-            children.push((pnum, last_rowid));
+            let (page, links) = make_btree_page(0x0d, 0, None, &cur_cells);
+            children.push((pager_put(p, page, &links), last_rowid));
             cur_cells.clear();
             cur_used = 0;
         }
@@ -533,10 +620,8 @@ fn write_table_btree(p: &mut Pager, rows: &[Row], on_page_1: bool) -> usize {
         last_rowid = *rid;
     }
     if !cur_cells.is_empty() {
-        let pnum = pager_alloc(p);
-        let page = make_btree_page(0x0d, 0, None, &cur_cells);
-        pager_set(p, pnum, page);
-        children.push((pnum, last_rowid));
+        let (page, links) = make_btree_page(0x0d, 0, None, &cur_cells);
+        children.push((pager_put(p, page, &links), last_rowid));
     }
     let inner_cap_root = USABLE.saturating_sub(if on_page_1 { 112 } else { 12 });
     let inner_cap = USABLE.saturating_sub(12);
@@ -564,10 +649,8 @@ fn write_table_btree(p: &mut Pager, rows: &[Row], on_page_1: bool) -> usize {
                 }
             }
             let right_p = match children.last() { Some(&(cp, _)) => u32::try_from(cp).unwrap_or(0), None => 0 };
-            let pnum = if on_page_1 { 1usize } else { pager_alloc(p) };
-            let page = make_btree_page(0x05, if on_page_1 { 100 } else { 0 }, Some(right_p), &icells);
-            pager_set(p, pnum, page);
-            return pnum;
+            let (page, links) = make_btree_page(0x05, if on_page_1 { 100 } else { 0 }, Some(right_p), &icells);
+            return pager_top(p, page, &links, on_page_1);
         }
         let mut next_level: Vec<(usize, u64)> = Vec::new();
         let mut idx = 0usize;
@@ -595,10 +678,8 @@ fn write_table_btree(p: &mut Pager, rows: &[Row], on_page_1: bool) -> usize {
                 group_end = group_end.wrapping_sub(1);
             }
             let (right_p, max_rid) = children.get(group_end).copied().unwrap_or((0, 0));
-            let pnum = pager_alloc(p);
-            let page = make_btree_page(0x05, 0, Some(u32::try_from(right_p).unwrap_or(0)), &icells);
-            pager_set(p, pnum, page);
-            next_level.push((pnum, max_rid));
+            let (page, links) = make_btree_page(0x05, 0, Some(u32::try_from(right_p).unwrap_or(0)), &icells);
+            next_level.push((pager_put(p, page, &links), max_rid));
             idx = group_end.saturating_add(1);
         }
         children = next_level;
@@ -606,7 +687,7 @@ fn write_table_btree(p: &mut Pager, rows: &[Row], on_page_1: bool) -> usize {
 }
 
 #[partial]
-fn write_index_from_leaves(p: &mut Pager, mut child_pages: Vec<usize>, mut seps: Vec<Vec<u8>>) -> usize {
+fn write_index_from_leaves(p: &mut Pager<'_>, mut child_pages: Vec<usize>, mut seps: Vec<Vec<u8>>) -> usize {
     let inner_cap = USABLE.saturating_sub(12);
     loop {
         if child_pages.len() <= 1 {
@@ -627,10 +708,8 @@ fn write_index_from_leaves(p: &mut Pager, mut child_pages: Vec<usize>, mut seps:
                 i = i.wrapping_add(1);
             }
             let right_p = u32::try_from(child_pages.last().copied().unwrap_or(0)).unwrap_or(0);
-            let pnum = pager_alloc(p);
-            let page = make_btree_page(0x02, 0, Some(right_p), &icells);
-            pager_set(p, pnum, page);
-            return pnum;
+            let (page, links) = make_btree_page(0x02, 0, Some(right_p), &icells);
+            return pager_put(p, page, &links);
         }
         let mut next_pages: Vec<usize> = Vec::new();
         let mut next_seps: Vec<Vec<u8>> = Vec::new();
@@ -660,18 +739,14 @@ fn write_index_from_leaves(p: &mut Pager, mut child_pages: Vec<usize>, mut seps:
                     pos = pos.wrapping_sub(1);
                 }
                 let right_p = u32::try_from(child_pages.get(pos).copied().unwrap_or(0)).unwrap_or(0);
-                let pnum = pager_alloc(p);
-                let page = make_btree_page(0x02, 0, Some(right_p), &icells);
-                pager_set(p, pnum, page);
-                next_pages.push(pnum);
+                let (page, links) = make_btree_page(0x02, 0, Some(right_p), &icells);
+                next_pages.push(pager_put(p, page, &links));
                 next_seps.push(seps.get(pos).cloned().unwrap_or(Vec::new()));
                 pos = pos.wrapping_add(1);
             } else {
                 let right_p = u32::try_from(child_pages.get(pos).copied().unwrap_or(0)).unwrap_or(0);
-                let pnum = pager_alloc(p);
-                let page = make_btree_page(0x02, 0, Some(right_p), &icells);
-                pager_set(p, pnum, page);
-                next_pages.push(pnum);
+                let (page, links) = make_btree_page(0x02, 0, Some(right_p), &icells);
+                next_pages.push(pager_put(p, page, &links));
             }
         }
         child_pages = next_pages;
@@ -680,7 +755,7 @@ fn write_index_from_leaves(p: &mut Pager, mut child_pages: Vec<usize>, mut seps:
 }
 
 #[partial]
-fn write_index_btree(p: &mut Pager, entries: &[Vec<Value>]) -> usize {
+fn write_index_btree(p: &mut Pager<'_>, entries: &[Vec<Value>]) -> usize {
     let mut cells: Vec<Vec<u8>> = Vec::new();
     for vals in entries.iter() {
         let rec = encode_record(vals);
@@ -696,10 +771,8 @@ fn write_index_btree(p: &mut Pager, entries: &[Vec<Value>]) -> usize {
         total_need = total_need.saturating_add(c.len().saturating_add(2));
     }
     if total_need <= leaf_cap {
-        let pnum = pager_alloc(p);
-        let page = make_btree_page(0x0a, 0, None, &cells);
-        pager_set(p, pnum, page);
-        return pnum;
+        let (page, links) = make_btree_page(0x0a, 0, None, &cells);
+        return pager_put(p, page, &links);
     }
     let mut child_pages: Vec<usize> = Vec::new();
     let mut seps: Vec<Vec<u8>> = Vec::new();
@@ -720,61 +793,144 @@ fn write_index_btree(p: &mut Pager, entries: &[Vec<Value>]) -> usize {
         if pos < cells.len() {
             if pos.saturating_add(1) == cells.len() && cur.len() > 1 {
                 let sep = cur.pop().unwrap_or(Vec::new());
-                let pnum = pager_alloc(p);
-                let page = make_btree_page(0x0a, 0, None, &cur);
-                pager_set(p, pnum, page);
-                child_pages.push(pnum);
+                let (page, links) = make_btree_page(0x0a, 0, None, &cur);
+                child_pages.push(pager_put(p, page, &links));
                 seps.push(sep);
             } else {
-                let pnum = pager_alloc(p);
-                let page = make_btree_page(0x0a, 0, None, &cur);
-                pager_set(p, pnum, page);
-                child_pages.push(pnum);
+                let (page, links) = make_btree_page(0x0a, 0, None, &cur);
+                child_pages.push(pager_put(p, page, &links));
                 seps.push(cells.get(pos).cloned().unwrap_or(Vec::new()));
                 pos = pos.wrapping_add(1);
             }
         } else {
-            let pnum = pager_alloc(p);
-            let page = make_btree_page(0x0a, 0, None, &cur);
-            pager_set(p, pnum, page);
-            child_pages.push(pnum);
+            let (page, links) = make_btree_page(0x0a, 0, None, &cur);
+            child_pages.push(pager_put(p, page, &links));
         }
     }
     write_index_from_leaves(p, child_pages, seps)
 }
 
+/// Fills the header of the database in page 1: MODE 1 is a rollback journal, and 2 a WAL. CHANGES counts the writes, COUNT the pages, and
+/// FREE the free ones, whose list begins at the first number.
+fn put_header(first: &mut [u8], mode: u8, changes: u32, count: u32, free: (u32, u32), cookie: u32) {
+    copy_into(first, 0, b"SQLite format 3\0");
+    put_be16(first, 16, 4096u16);
+    copy_into(first, 18, &[mode, mode, 0, 64, 32, 32]);
+    put_be32(first, 24, changes);
+    put_be32(first, 28, count);
+    put_be32(first, 32, free.0);
+    put_be32(first, 36, free.1);
+    put_be32(first, 40, cookie);
+    put_be32(first, 44, 4);
+    put_be32(first, 52, 0);
+    put_be32(first, 56, 1);
+    put_be32(first, 60, SCHEMA);
+    put_be32(first, 64, 0);
+    put_be32(first, 92, changes);
+    put_be32(first, 96, SQLITE_VERSION);
+}
+
+/// The pages as a new file.
 #[partial]
-fn pager_finish(mut p: Pager) -> Vec<u8> {
+fn pager_finish(p: &mut Pager<'_>) -> Vec<u8> {
     let count = u32::try_from(p.pages.len()).unwrap_or(0);
-    if let Some(p1) = p.pages.get_mut(0) {
-        copy_into(p1, 0, b"SQLite format 3\0");
-        put_be16(p1, 16, 4096u16);
-        if let Some(s) = p1.get_mut(18) { *s = 1; }
-        if let Some(s) = p1.get_mut(19) { *s = 1; }
-        if let Some(s) = p1.get_mut(20) { *s = 0; }
-        if let Some(s) = p1.get_mut(21) { *s = 64; }
-        if let Some(s) = p1.get_mut(22) { *s = 32; }
-        if let Some(s) = p1.get_mut(23) { *s = 32; }
-        put_be32(p1, 24, 1);
-        put_be32(p1, 28, count);
-        put_be32(p1, 32, 0);
-        put_be32(p1, 36, 0);
-        put_be32(p1, 40, SCHEMA_COOKIE);
-        put_be32(p1, 44, 4);
-        put_be32(p1, 48, 0);
-        put_be32(p1, 52, 0);
-        put_be32(p1, 56, 1);
-        put_be32(p1, 60, SCHEMA);
-        put_be32(p1, 64, 0);
-        put_be32(p1, 68, 0);
-        put_be32(p1, 92, 1);
-        put_be32(p1, 96, SQLITE_VERSION);
+    if let Some(first) = p.pages.first_mut() {
+        put_header(first, 1, 1, count, (0, 0), SCHEMA_COOKIE);
     }
     let mut out = Vec::new();
     for page in p.pages.iter() {
         out.extend_from_slice(page);
     }
     out
+}
+
+/// What a write changes in the file of a database that is there (`inplace.rt`).
+#[derive(Drop)]
+pub(crate) struct Change {
+    /// The pages that aren't as they were, each with its number, in their order.
+    pub(crate) pages: Vec<(usize, Vec<u8>)>,
+    /// How many pages the database has then.
+    pub(crate) count: usize,
+}
+
+/// How many free pages a page of their list names. It could be six more, which SQLite leaves alone for the sake of old versions.
+const MOST_FREE: usize = 1016;
+
+/// The pages as a change of BEFORE. Those without a number get the free ones, the lowest first, and then what is behind the last. What is
+/// left is free, also at the end: no write of SQLite or `br` makes a database shorter, and `br`'s engine may not expect one that does.
+/// `None` where a page names one that isn't there.
+#[partial]
+fn pager_settle(p: &mut Pager<'_>, before: &store::Present, cookie: u32) -> Option<Change> {
+    let last = before.pages.count;
+    let mut is_used = vec![false; last.saturating_add(1)];
+    for &number in p.numbers.iter() {
+        if let Some(slot) = is_used.get_mut(number) {
+            *slot = true;
+        }
+    }
+    let mut free: Vec<usize> = Vec::new();
+    for number in 2..last.saturating_add(1) {
+        if number != LOCK_PAGE && is_used.get(number) == Some(&false) {
+            free.push(number);
+        }
+    }
+    let mut given = 0usize;
+    let mut next = p.behind?;
+    let mut count = last;
+    let mut settled: Vec<usize> = Vec::new();
+    for &number in p.numbers.iter() {
+        let own = if number < UNSETTLED {
+            number
+        } else if let Some(&one) = free.get(given) {
+            given = given.saturating_add(1);
+            one
+        } else {
+            let one = if next == LOCK_PAGE { next.saturating_add(1) } else { next };
+            next = one.saturating_add(1);
+            one
+        };
+        count = count.max(own);
+        settled.push(own);
+    }
+    for &(at, link) in p.links.iter() {
+        let page = p.pages.get_mut(at)?;
+        let named = store::four(page, link)? as usize;
+        if UNSETTLED <= named {
+            let own = *settled.get(named.saturating_sub(UNSETTLED))?;
+            put_be32(page, link, u32::try_from(own).ok()?);
+        }
+    }
+    // The list of the free ones: pages that name others, each with the number of the next such page, and how many it names
+    let left: Vec<usize> = free.iter().skip(given).copied().collect();
+    let mut lists: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut at = 0usize;
+    while let Some(&own) = left.get(at) {
+        let behind = at.saturating_add(1).saturating_add(MOST_FREE);
+        let names = left.get(at.saturating_add(1)..behind.min(left.len()))?;
+        let mut page = vec![0u8; PAGE_SIZE];
+        put_be32(&mut page, 0, u32::try_from(left.get(behind).copied().unwrap_or(0)).ok()?);
+        put_be32(&mut page, 4, u32::try_from(names.len()).ok()?);
+        let mut place = 8usize;
+        for &name in names.iter() {
+            put_be32(&mut page, place, u32::try_from(name).ok()?);
+            place = place.saturating_add(4);
+        }
+        lists.push((own, page));
+        at = behind;
+    }
+    let head = store::page(&before.pages, 1)?.get(..100)?;
+    let free = (u32::try_from(left.first().copied().unwrap_or(0)).ok()?, u32::try_from(left.len()).ok()?);
+    let first = p.pages.first_mut()?;
+    copy_into(first, 0, head);
+    put_header(first, 2, store::four(head, 24)?.wrapping_add(1), u32::try_from(count).ok()?, free, cookie);
+    let mut pages: Vec<(usize, Vec<u8>)> = Vec::new();
+    for (own, page) in settled.into_iter().zip(std::mem::take(&mut p.pages)).chain(lists) {
+        if store::page(&before.pages, own) != Some(page.as_slice()) {
+            pages.push((own, page));
+        }
+    }
+    pages.sort_by_key(|(own, _)| *own);
+    Some(Change { pages, count })
 }
 
 // ---- High-level in-memory SQLite 3 schema-19 database
@@ -789,6 +945,9 @@ pub struct Database {
     guests: Vec<Guest>,
     /// The dates that stood in the database in another form than `br` writes: kept and left out as those are, too.
     odd: Vec<store::moments::Odd>,
+    /// Which reading gave these rows, if they are those of the database that is there, whose file a save then keeps (`inplace.rt`).
+    /// One that is made anew gets a new file.
+    kept: Option<u64>,
 }
 
 /// Whether `br` has a table of this name.
@@ -1260,8 +1419,8 @@ pub fn db_empty() -> Database {
             tables.insert(m.name.to_string(), Vec::new());
         }
     }
-    let mut db = Database { tables, added: Vec::new(), guests: Vec::new(), odd: Vec::new() };
-    db_stamp_witness(&mut db);
+    let mut db = Database { tables, added: Vec::new(), guests: Vec::new(), odd: Vec::new(), kept: None };
+    db_stamp_witness(&mut db, SCHEMA_COOKIE);
     db
 }
 
@@ -1280,7 +1439,7 @@ pub(crate) fn db_of_tables(tables: &[store::Table]) -> Database {
             db.tables.insert(name.to_string(), t.rows.clone());
         }
     }
-    db_stamp_witness(&mut db);
+    db_stamp_witness(&mut db, SCHEMA_COOKIE);
     db
 }
 
@@ -1289,7 +1448,13 @@ pub fn db_from_state(state: &State) -> Database {
     db.added = store::added_of(state).to_vec();
     db.guests = store::guests_of(state).to_vec();
     db.odd = store::odd_of(state).to_vec();
+    db.kept = if is_kept_by(state) { Some(state.reading) } else { None };
     db
+}
+
+/// Whether a write keeps the file of the database of STATE. One of an older schema, or one that can't be used, gets a new file.
+pub(crate) fn is_kept_by(state: &State) -> bool {
+    !state.is_empty_db && state.olds.is_none() && !store::is_replaced(state)
 }
 
 /// Leaves behind what `br` can't read of the deleted issues in DB, which a forced import is about to replace (`moments::forget_unread`).
@@ -1357,8 +1522,8 @@ pub fn db_delete_metadata(db: &mut Database, key: &[u8]) {
     db_set_rows(db, "metadata", kept_rows);
 }
 
-pub fn db_stamp_witness(db: &mut Database) {
-    let val = format!("{WITNESS}{SCHEMA_COOKIE}");
+fn db_stamp_witness(db: &mut Database, cookie: u32) {
+    let val = format!("{WITNESS}{cookie}");
     db_set_metadata(db, b"runtime_schema_witness_v1", val.as_bytes());
 }
 
@@ -1455,9 +1620,50 @@ pub fn db_next_autoincrement(db: &Database, table: &str) -> u64 {
     max_id.saturating_add(1)
 }
 
+/// DB as a new file.
 pub fn db_to_bytes(db: &mut Database) -> Vec<u8> {
-    db_stamp_witness(db);
-    let mut pager = pager_new();
+    let (mut pager, _) = laid_out(db, None);
+    pager_finish(&mut pager)
+}
+
+/// Whether `sqlite_master` says of BEFORE just what it would say of DB, but for the places of the trees.
+fn is_schema_of(db: &Database, before: &store::Present) -> bool {
+    let is_there = |kind: &[u8], name: &[u8], table: &[u8], text: Option<&[u8]>| {
+        before.catalog.iter().any(|row| {
+            let is_named = text_of(&row.values, 0) == Some(kind) && text_of(&row.values, 1) == Some(name) && text_of(&row.values, 2) == Some(table);
+            is_named && text_of(&row.values, 4) == text
+        })
+    };
+    let count = MASTER_19.len().saturating_add(db.added.len()).saturating_add(db.guests.len());
+    count == before.catalog.len()
+        && MASTER_19.iter().all(|one| is_there(one.kind.as_bytes(), one.name.as_bytes(), one.tbl.as_bytes(), one.sql.map(|text| text.as_bytes())))
+        && db.added.iter().all(|one| is_there(b"index", &one.name, one.table.as_bytes(), Some(one.text.as_slice())))
+        && db.guests.iter().all(|one| {
+            let word = |at: usize| text_of(&one.values, at).unwrap_or(b"");
+            is_there(word(0), word(1), word(2), text_of(&one.values, 4))
+        })
+}
+
+/// The pages of DB, as a new file or for the one of BEFORE, and the number that SQLite counts up with each change of the schema. Others
+/// who have the database open read the schema again where that changes, and only there.
+fn laid_out<'a>(db: &mut Database, before: Option<&'a store::Present>) -> (Pager<'a>, u32) {
+    let cookie = match before {
+        None => SCHEMA_COOKIE,
+        Some(before) => {
+            let so_far = store::page(&before.pages, 1).and_then(|first| store::four(first, 40)).unwrap_or(0);
+            if is_schema_of(db, before) { so_far } else { so_far.wrapping_add(1) }
+        }
+    };
+    db_stamp_witness(db, cookie);
+    let is_as_before = before.is_some_and(|before| is_schema_of(db, before));
+    let catalog: &[Row] = before.map_or(&[], |before| before.catalog.as_slice());
+    let root_in = |row: &Row| match row.values.get(3) {
+        Some(Value::Number(root)) if *root != 0 => usize::try_from(*root).ok(),
+        _ => None,
+    };
+    // Where the tree of this name is in the file that is there
+    let root_of = |name: &[u8]| catalog.iter().find(|row| text_of(&row.values, 1) == Some(name)).and_then(root_in);
+    let mut pager = pager_new(before, &catalog.iter().filter_map(root_in).collect());
     let mut roots: HashMap<String, usize> = HashMap::new();
     let mut norm_tables: HashMap<String, Vec<Row>> = HashMap::new();
 
@@ -1502,8 +1708,8 @@ pub fn db_to_bytes(db: &mut Database) -> Vec<u8> {
                 rows.push(r);
             }
         }
-        let root = write_table_btree(&mut pager, &rows, false);
-        roots.insert(m.name.to_string(), root);
+        let end = write_table_btree(&mut pager, &rows, false);
+        roots.insert(m.name.to_string(), pager_root(&mut pager, end, root_of(m.name.as_bytes())));
         norm_tables.insert(m.name.to_string(), rows);
     }
 
@@ -1542,13 +1748,14 @@ pub fn db_to_bytes(db: &mut Database) -> Vec<u8> {
                 entries.push(vals.clone());
             }
         }
-        let root = write_index_btree(&mut pager, &entries);
-        roots.insert(idx_name.to_string(), root);
+        let end = write_index_btree(&mut pager, &entries);
+        roots.insert(idx_name.to_string(), pager_root(&mut pager, end, root_of(idx_name.as_bytes())));
     }
     let mut added_roots: Vec<usize> = Vec::new();
     for index in db.added.iter() {
         let entries = added_entries(index, norm_tables.get(index.table).map(|rows| rows.as_slice()).unwrap_or(&[]));
-        added_roots.push(write_index_btree(&mut pager, &entries));
+        let end = write_index_btree(&mut pager, &entries);
+        added_roots.push(pager_root(&mut pager, end, root_of(&index.name)));
     }
 
     let mut master_rows: Vec<Row> = Vec::new();
@@ -1585,7 +1792,7 @@ pub fn db_to_bytes(db: &mut Database) -> Vec<u8> {
         rowid = rowid.saturating_add(1);
     }
     for guest in db.guests.iter() {
-        let root = match &guest.tree {
+        let end = match &guest.tree {
             None => 0,
             Some((false, rows)) => write_table_btree(&mut pager, rows, false),
             Some((true, rows)) => {
@@ -1593,6 +1800,7 @@ pub fn db_to_bytes(db: &mut Database) -> Vec<u8> {
                 write_index_btree(&mut pager, &entries)
             }
         };
+        let root = if end == 0 { 0 } else { pager_root(&mut pager, end, text_of(&guest.values, 1).and_then(root_of)) };
         let mut values = guest.values.clone();
         if let Some(place) = values.get_mut(3) {
             *place = Value::Number(root as u64);
@@ -1600,8 +1808,18 @@ pub fn db_to_bytes(db: &mut Database) -> Vec<u8> {
         master_rows.push(Row { number: rowid, values });
         rowid = rowid.saturating_add(1);
     }
-    let _ = write_table_btree(&mut pager, &master_rows, true);
-    pager_finish(pager)
+    let _ = write_table_btree(&mut pager, if is_as_before { catalog } else { &master_rows }, true);
+    (pager, cookie)
+}
+
+/// What DB changes in the file of BEFORE, in which each date that the command hasn't changed has the form again that it was stored in.
+/// `None` where the pages can't be laid out in that file.
+fn change_of(db: &mut Database, before: &store::Present) -> Option<Change> {
+    let read = put_stored_forms(db);
+    let (mut pager, cookie) = laid_out(db, Some(before));
+    let change = pager_settle(&mut pager, before, cookie);
+    put_read_forms(db, read);
+    change
 }
 
 /// The mode of the database that a save writes at `target`. One of this schema, or an empty one, `br` writes in its pages, and
@@ -1636,6 +1854,22 @@ pub fn db_save_path(db: &mut Database, target: &Path) -> bool {
         return false;
     }
     crate::events::put_into(db);
+    if let Some(reading) = db.kept {
+        match inplace::takes(target, MOST_WAITED, reading) {
+            inplace::Taken::Ours => {
+                let Some(before) = store::present(target, false) else {
+                    return false;
+                };
+                return change_of(db, &before).is_some_and(|change| {
+                    *crate::host::taken(&SAVED) = true;
+                    inplace::commit(target, &before, &change)
+                });
+            }
+            // What this command has read isn't there any more
+            inplace::Taken::Moved | inplace::Taken::Busy => return false,
+            inplace::Taken::Not => {}
+        }
+    }
     let bytes = bytes_as_stored(db);
     put_in_place(&bytes, target)
 }
@@ -1643,10 +1877,18 @@ pub fn db_save_path(db: &mut Database, target: &Path) -> bool {
 /// `db_to_bytes`, but each date that stood in the database in another form than `br` writes has that form again, if the command hasn't
 /// changed it.
 fn bytes_as_stored(db: &mut Database) -> Vec<u8> {
-    if db.odd.is_empty() {
-        return db_to_bytes(db);
-    }
+    let read = put_stored_forms(db);
+    let bytes = db_to_bytes(db);
+    put_read_forms(db, read);
+    bytes
+}
+
+/// Gives the dates in DB the forms that they had in the database, and hands back the rows with the others.
+fn put_stored_forms(db: &mut Database) -> Vec<(&'static str, Vec<Row>)> {
     let mut read: Vec<(&'static str, Vec<Row>)> = Vec::new();
+    if db.odd.is_empty() {
+        return read;
+    }
     for &name in store::moments::DATED.iter() {
         let rows = db_rows(db, name).to_vec();
         let mut stored = rows.clone();
@@ -1654,23 +1896,25 @@ fn bytes_as_stored(db: &mut Database) -> Vec<u8> {
         db_set_rows(db, name, stored);
         read.push((name, rows));
     }
-    let bytes = db_to_bytes(db);
+    read
+}
+
+fn put_read_forms(db: &mut Database, read: Vec<(&'static str, Vec<Row>)>) {
     for (name, rows) in read.into_iter() {
         db_set_rows(db, name, rows);
     }
-    bytes
 }
 
 /// Writes a file next to a database, and has it on the disk before anything else is done.
 #[unconfined]
 #[partial]
 fn is_written(path: &str, bytes: &[u8], mode: u32) -> bool {
-    let Ok(mut file) = OpenOptions::new().create(true).write(true).truncate(true).mode(mode).open(path) else {
+    let Some(mut file) = write::noted_store(OpenOptions::new().create(true).write(true).truncate(true).mode(mode).open(path)) else {
         return false;
     };
-    let is_whole = file.set_permissions(Permissions::from_mode(mode)).is_ok()
-        && file.write_all(bytes).is_ok()
-        && file.sync_all().is_ok();
+    let is_whole = write::noted_store(file.set_permissions(Permissions::from_mode(mode))).is_some()
+        && write::noted_store(file.write_all(bytes)).is_some()
+        && write::noted_store(file.sync_all()).is_some();
     drop(file);
     if !is_whole {
         let _ = fs::remove_file(path);
@@ -1678,10 +1922,19 @@ fn is_written(path: &str, bytes: &[u8], mode: u32) -> bool {
     is_whole
 }
 
+/// Whether this process has begun to change a database.
+static SAVED: Mutex<bool> = Mutex::new(false);
+
+#[unconfined]
+#[partial]
+pub(crate) fn has_saved() -> bool {
+    *crate::host::taken(&SAVED)
+}
+
 /// Has the names of the folder of `target` on the disk, in the order in which they changed. Some file systems can't, and lose none.
 #[unconfined]
 #[partial]
-fn settle_names(target: &Path) {
+pub(crate) fn settle_names(target: &Path) {
     let folder = match target.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -1705,6 +1958,7 @@ fn put_in_place(bytes: &[u8], target: &Path) -> bool {
     let Some(held) = crate::lease::namespace(target, MOST_WAITED) else {
         return false;
     };
+    *crate::host::taken(&SAVED) = true;
     let name = target.to_string_lossy().into_owned();
     let mode = kept_mode(target);
     // Both files are written before the first change: a full disk changes nothing.
@@ -1741,6 +1995,7 @@ fn put_in_place(bytes: &[u8], target: &Path) -> bool {
     settle_names(target);
     crate::lease::name_file(target, &held);
     crate::lease::name_first(target);
+    inplace::begins(target);
     true
 }
 
@@ -2013,6 +2268,44 @@ fn numbered_in(db: &Database, stood: &[u8]) -> HashMap<Vec<u8>, Vec<Numbered>> {
     found
 }
 
+/// The lines of `text` that are of an issue in `ids`, by what they begin with.
+#[partial]
+fn lines_among<'t>(ids: &HashSet<Vec<u8>>, text: &'t [u8]) -> HashMap<&'t [u8], &'t [u8]> {
+    let mut found: HashMap<&'t [u8], &'t [u8]> = HashMap::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let line = write::trimmed(first_line(rest));
+        rest = after_line(rest);
+        let Some(after) = line.strip_prefix(b"{\"id\":\"") else {
+            continue;
+        };
+        let Some(id) = after.iter().position(|byte| *byte == b'"').and_then(|end| after.get(..end)) else {
+            continue;
+        };
+        if ids.contains(id) {
+            found.insert(id, line);
+        }
+    }
+    found
+}
+
+/// Those of `ids` whose line in `text`, the text after a write, was there before it, in `stood`, the database's own, or in `file`: the write
+/// names them and changes nothing in them. Their line can have the write's own date all the same (steps check, seed 12319 run 161).
+#[partial]
+fn as_before(ids: &HashSet<Vec<u8>>, stood: &[u8], file: &[u8], text: &[u8]) -> HashSet<Vec<u8>> {
+    let mut found = HashSet::new();
+    if ids.is_empty() {
+        return found;
+    }
+    let (here, there) = (lines_among(ids, stood), lines_among(ids, file));
+    for (id, line) in lines_among(ids, text).iter() {
+        if here.get(*id) == Some(line) || there.get(*id) == Some(line) {
+            found.insert(id.to_vec());
+        }
+    }
+    found
+}
+
 /// The counter of comments goes on from the highest number that the import before the write gave, also where the write then deletes that
 /// comment's issue for good.
 #[partial]
@@ -2177,7 +2470,9 @@ pub fn populate_from_jsonl_keeping(
         let own_date = crate::dbread::own_updated(&parts);
         // A write names issues too that it leaves as they are, such as the target of `dep add` or what `close` can't close: their
         // lines don't have its date (merge_check, seed 9709, pairs 65, 98 and 203)
-        let is_written = changed.touched.contains(&it.id) && is_same(&rfc3339_to_db(&own_date.shown), now_db);
+        let is_written = changed.touched.contains(&it.id)
+            && is_same(&rfc3339_to_db(&own_date.shown), now_db)
+            && !changed.as_before.contains(&it.id);
         // `update --status done` keeps the word in the database and in the file, where only an import reads it as `closed` (S2.6)
         let said = beads_rattle::edgetext::uni_lower(text_in(b"status", &parts));
         let status = if is_written && !said.is_empty() { said.clone() } else { own_status(&parts) };
@@ -2206,8 +2501,9 @@ pub fn populate_from_jsonl_keeping(
         }
         // What a line made from a row says stands as it is (S2.15)
         let is_row = beads_rattle::issues::is_row(&parts);
-        // The hash that the row had, unless the content is another one by now, or `br` has said a field and so stored it anew
-        let is_hashed = changed.is_hashing && changed.touched.contains(&it.id);
+        // The hash that the row had, unless the content is another one by now, or `br` has said a field and so stored it anew, or an import
+        // just before the write has taken the line
+        let is_hashed = changed.is_hashing && changed.touched.contains(&it.id) || changed.imported.contains(&it.id);
         let stored_hash = match stood.get(&it.id) {
             Some(was) if is_as_said || (is_kept && !is_hashed && was.is_of(&chash, rows_before)) => was.hash.clone(),
             _ => Value::Text(chash.clone()),
@@ -2285,7 +2581,7 @@ pub fn populate_from_jsonl_keeping(
         ];
         // A write of `br` names only the columns that it changes. So nothing stays nothing in a row, as older programs left it there, where
         // the line has no text for it either; an import writes all of them (S118.10)
-        let row_before = stood.get(&it.id).filter(|_| is_kept).and_then(|was| rows_before.get(was.place));
+        let row_before = stood.get(&it.id).filter(|_| is_kept && !changed.imported.contains(&it.id)).and_then(|was| rows_before.get(was.place));
         if let Some(row) = row_before {
             for (new, old) in vals.iter_mut().zip(row.values.iter()) {
                 if matches!((&*new, old), (Value::Text(text), Value::Null) if text.is_empty()) {
@@ -3124,14 +3420,97 @@ fn collect_child_counters(db: &Database) -> HashMap<Vec<u8>, u64> {
 }
 
 /// The ids of the issues that `db` has.
-fn ids_in(db: &Database) -> HashSet<Vec<u8>> {
+pub(crate) fn ids_in(db: &Database) -> HashSet<Vec<u8>> {
+    ids_among(db_rows(db, "issues"))
+}
+
+/// The ids of the issues whose rows are `issues`.
+pub(crate) fn ids_among(issues: &[Row]) -> HashSet<Vec<u8>> {
     let mut ids: HashSet<Vec<u8>> = HashSet::new();
-    for r in db_rows(db, "issues").iter() {
+    for r in issues.iter() {
         if let Some(id) = text_of(&r.values, 0) {
             ids.insert(id.to_vec());
         }
     }
     ids
+}
+
+/// Where `br` looks for the id of an issue that isn't there once it has stored an import, in its order (`find_post_import_fk_violation`).
+const REFERRING: [(&str, &str, usize); 11] = [
+    ("dependencies", "issue_id", 0),
+    ("labels", "issue_id", 0),
+    ("comments", "issue_id", 1),
+    ("events", "issue_id", 1),
+    ("dirty_issues", "issue_id", 0),
+    ("export_hashes", "issue_id", 0),
+    ("blocked_issues_cache", "issue_id", 0),
+    ("child_counters", "parent_id", 0),
+    ("close_metadata", "issue_id", 0),
+    ("gate_result_history", "issue_id", 1),
+    ("gate_results", "issue_id", 0),
+];
+
+/// The tables of those in which an import leaves no such row (`cleanup_import_orphans_counting_dependencies_in_tx`; it notes the file's
+/// hashes anew). `sync --reconcile` takes none away.
+pub(crate) const CLEARED: [&str; 8] = [
+    "dependencies",
+    "labels",
+    "comments",
+    "events",
+    "dirty_issues",
+    "export_hashes",
+    "blocked_issues_cache",
+    "child_counters",
+];
+
+/// What `br` says once it has stored an import: the first row that `state`, the database before it, has of an issue that is none of `ids`,
+/// those after it. `passed` are the tables where the import has left none. A database that is made anew has none.
+#[unconfined]
+#[partial]
+pub(crate) fn orphaned_err(state: &State, ids: &HashSet<Vec<u8>>, passed: &[&str]) -> Option<crate::brerror::BrError> {
+    if !is_kept_by(state) {
+        return None;
+    }
+    for (table, column, at) in REFERRING {
+        if passed.contains(&table) {
+            continue;
+        }
+        let rows = store::rows_of(table.as_bytes(), store::tables_of(state)).unwrap_or(&[]);
+        let is_orphaned = rows.iter().any(|row| match text_of(&row.values, at) {
+            Some(id) => !ids.contains(id) && !(table == "dependencies" && lowered(id).starts_with(b"external:")),
+            None => false,
+        });
+        if is_orphaned {
+            let said = format!("orphaned rows in {table}.{column}");
+            return Some(crate::brerror::validation(b"jsonl import", said.as_bytes()));
+        }
+    }
+    None
+}
+
+/// What `br` says where `state` has the mark of a change of an issue that isn't there. An export of all issues leaves that mark, and `br`, which
+/// has written the file by then, notes nothing of it (`finalize_export_under_authority`).
+#[unconfined]
+#[partial]
+pub(crate) fn marks_left_err(state: &State) -> Option<crate::brerror::BrError> {
+    if !is_kept_by(state) {
+        return None;
+    }
+    let ids = ids_among(store::rows_of(b"issues", store::tables_of(state)).unwrap_or(&[]));
+    let marks = store::rows_of(b"dirty_issues", store::tables_of(state)).unwrap_or(&[]);
+    if marks.iter().any(|row| text_of(&row.values, 0).is_some_and(|id| !ids.contains(id))) {
+        return Some(crate::brerror::sync_conflict(b"Full-export finalization left dirty rows after exact reconciliation"));
+    }
+    None
+}
+
+/// Takes the events out whose issue `db` hasn't, as an import does.
+#[partial]
+pub(crate) fn clear_orphaned_events(db: &mut Database) {
+    let ids = ids_in(db);
+    let mut events = db_rows(db, "events").to_vec();
+    events.retain(|row| text_of(&row.values, 1).is_none_or(|id| ids.contains(id)));
+    db_set_rows(db, "events", events);
 }
 
 /// The issue that `id` names as the one above it, and its own number there.
@@ -3170,7 +3549,7 @@ pub(crate) fn hanging_in(db: &Database) -> HashSet<(Vec<u8>, Vec<u8>)> {
 
 /// The labels, links and comments of `db` whose issue it hasn't. As with links to such an issue, only an import takes them away.
 #[partial]
-fn lost_in(db: &Database) -> Vec<(&'static str, Vec<Row>)> {
+pub(crate) fn lost_in(db: &Database) -> Vec<(&'static str, Vec<Row>)> {
     let ids = ids_in(db);
     let mut out: Vec<(&'static str, Vec<Row>)> = Vec::new();
     for (table, column) in [("labels", 0usize), ("dependencies", 0), ("comments", 1)] {
@@ -3184,7 +3563,7 @@ fn lost_in(db: &Database) -> Vec<(&'static str, Vec<Row>)> {
 /// Puts them back, but for a label or a link that the write itself stored.
 #[unconfined]
 #[partial]
-fn put_lost_back(db: &mut Database, lost: Vec<(&'static str, Vec<Row>)>) {
+pub(crate) fn put_lost_back(db: &mut Database, lost: Vec<(&'static str, Vec<Row>)>) {
     let mut lost = lost;
     for (table, rows) in lost.iter_mut() {
         if rows.is_empty() || *table == "comments" {
@@ -3366,12 +3745,14 @@ pub fn apply_deferred_mutation_full_ex(
     // The paths of the file's lines come in with the import, as in a write that exports (merge_check, seed 31337, pairs 198 and 340)
     let old_paths = if made_new { source_paths_in(disk_jsonl) } else { collect_existing_source_paths(&db) };
     let old_all_paths = collect_all_source_paths(&db);
-    let old_null_orig = collect_null_orig_size_ids(&db);
+    let mut old_null_orig = collect_null_orig_size_ids(&db);
+    old_null_orig.retain(|id, _| !basis.rewritten.contains(id));
     let old_blank = blank_assignees(&db);
     let mut old_own_comments = collect_own_comment_dates(&db);
     old_own_comments.retain(|key, _| !basis.resaid.contains(&key.1));
     let (counted, known) = counted_before(&db, made_new || was_imported, &basis.stood);
     let old_hashes = db_rows(&db, "export_hashes").to_vec();
+    let old_ids = ids_in(&db);
     let fresh_hash = was_imported || db_get_metadata(&db, b"jsonl_content_hash").is_none();
     let old_hash = if fresh_hash {
         store::file_hash(disk_jsonl)
@@ -3414,6 +3795,7 @@ pub fn apply_deferred_mutation_full_ex(
     }
     changed.numbered = numbered_in(&db, &basis.stood);
     changed.imported.extend(basis.rewritten.iter().cloned());
+    changed.as_before = as_before(&changed.touched, &basis.stood, disk_jsonl, new_jsonl);
     let old_beside = rows_of_issues(&db, &kept_beside, &changed);
 
     forget_order(&mut db, &basis.rewritten);
@@ -3447,6 +3829,9 @@ pub fn apply_deferred_mutation_full_ex(
     }
     put_back_rows(&mut db, old_beside);
     put_lost_back(&mut db, lost);
+    if was_imported {
+        clear_orphaned_events(&mut db);
+    }
     reblock(&mut db, &wisps, now_db);
     db_set_metadata(&mut db, b"jsonl_content_hash", &old_hash);
     // The base's `old_row_hashes` (fresh from the file on disk when the database had no hash) with slice 69's `else`: a stored hash
@@ -3464,7 +3849,7 @@ pub fn apply_deferred_mutation_full_ex(
     }
     let is_marked = marks.is_some();
     if let Some(marks) = marks {
-        put_marks(&mut db, marks, &old_hashes, &basis.stood, now_db);
+        put_marks(&mut db, marks, &old_hashes, &old_ids, &basis.stood, now_db);
     }
 
     let mut existing_ids: HashMap<Vec<u8>, bool> = HashMap::new();
@@ -3481,7 +3866,9 @@ pub fn apply_deferred_mutation_full_ex(
     for r in old_dirty.iter() {
         if let Some(id) = text_of(&r.values, 0) {
             let key = id.to_vec();
-            if existing_ids.contains_key(&key) && !seen_dirty.contains_key(&key) && !anew.contains(&key) {
+            // One of an issue that wasn't there before either stays, as only an import takes it away
+            let is_astray = !made_new && !was_imported && !old_ids.contains(&key);
+            if (existing_ids.contains_key(&key) || is_astray) && !seen_dirty.contains_key(&key) && !anew.contains(&key) {
                 seen_dirty.insert(key, true);
                 dirty_rows.push(Row { number: rid, values: r.values.clone() });
                 rid = rid.saturating_add(1);
@@ -3640,7 +4027,7 @@ pub(crate) fn put_last(db: &mut Database, table: &str, width: usize, keys: &[Vec
 
 /// Forgets the labels and links of issues that an import wrote again before the command: they come anew, in the file's order. So do all
 /// their dates.
-fn forget_order(db: &mut Database, rewritten: &HashSet<Vec<u8>>) {
+pub(crate) fn forget_order(db: &mut Database, rewritten: &HashSet<Vec<u8>>) {
     if rewritten.is_empty() {
         return;
     }
@@ -3722,11 +4109,18 @@ pub(crate) fn is_wisp_row(values: &[Value]) -> bool {
 
 /// The ephemeral issues of the database that a filling from `jsonl` leaves out, which is all of them unless it takes such lines
 /// (`is_taking`). A write leaves them as they are: a database made from the file alone would lose them, and nothing else has them.
+/// But one that `delete --hard` takes out is none of them: kept until the end, it would hold its parent up in `blocked_issues_cache`
+/// after it is gone, and `br` would refuse to close that (db_steps_check, seed 12311, run 144).
+#[unconfined]
+#[partial]
 fn wisps_beside(db: &Database, jsonl: &[u8], is_taking: bool) -> Vec<Vec<u8>> {
+    let purged = crate::events::purged();
     let mut wisps: Vec<Vec<u8>> = Vec::new();
     for row in db_rows(db, "issues").iter() {
         if let (true, Some(id)) = (is_wisp_row(&row.values), text_of(&row.values, store::ISSUE_ID)) {
-            wisps.push(id.to_vec());
+            if !purged.iter().any(|one| is_same(one, id)) {
+                wisps.push(id.to_vec());
+            }
         }
     }
     if wisps.is_empty() || !is_taking {
@@ -4013,7 +4407,8 @@ pub fn apply_flushed_source_paths_ordered_ex(
         _ => collect_existing_source_paths(&db),
     };
     let old_all_paths = collect_all_source_paths(&db);
-    let old_null_orig = collect_null_orig_size_ids(&db);
+    let mut old_null_orig = collect_null_orig_size_ids(&db);
+    old_null_orig.retain(|id, _| !basis.rewritten.contains(id));
     let old_blank = blank_assignees(&db);
     let mut old_own_comments = collect_own_comment_dates(&db);
     old_own_comments.retain(|key, _| !basis.resaid.contains(&key.1));
@@ -4030,6 +4425,7 @@ pub fn apply_flushed_source_paths_ordered_ex(
     let old_cocc = db_rows(&db, "capacity_occupancy").to_vec();
     let old_cfg = db_rows(&db, "config").to_vec();
     let old_hashes = db_rows(&db, "export_hashes").to_vec();
+    let old_ids = ids_in(&db);
     let old_export = db_get_metadata(&db, b"last_export_time");
     // The database's own issues that no line can carry, as an id that the core doesn't read (`with_db_only`: add_db_upper_new_to_a_9,
     // the database's A-9), stay as their rows are, with their labels, links and comments. So do its ephemeral ones
@@ -4053,6 +4449,7 @@ pub fn apply_flushed_source_paths_ordered_ex(
     }
     changed.numbered = numbered_in(&db, &basis.stood);
     changed.imported.extend(basis.rewritten.iter().cloned());
+    changed.as_before = as_before(&changed.touched, &basis.stood, imported.unwrap_or(b""), db_jsonl);
     let old_carried = rows_of_issues(&db, &kept_beside, &changed);
 
     forget_order(&mut db, &basis.rewritten);
@@ -4086,6 +4483,9 @@ pub fn apply_flushed_source_paths_ordered_ex(
     }
     put_back_rows(&mut db, old_carried);
     put_lost_back(&mut db, lost);
+    if was_apart {
+        clear_orphaned_events(&mut db);
+    }
     reblock(&mut db, &wisps, now_db);
     if !is_same(db_jsonl, disk_jsonl) {
         sync_jsonl_receipt(&mut db, disk_jsonl);
@@ -4097,17 +4497,17 @@ pub fn apply_flushed_source_paths_ordered_ex(
                 None => db_delete_metadata(&mut db, b"last_export_time"),
             }
         }
-        put_marks(&mut db, marks, &old_hashes, &basis.stood, now_db);
+        put_marks(&mut db, marks, &old_hashes, &old_ids, &basis.stood, now_db);
     }
     db_save(&mut db, "beads.db")
 }
 
-/// Notes in the database what it knows of the file (`dbread::Marks`). `old` are the rows of `export_hashes` from before the write, and
-/// `stood` is the text of what the database held then, an import included: an issue that the write changed and didn't export keeps the
-/// hash of what the file has of it.
+/// Notes in the database what it knows of the file (`dbread::Marks`). `old` are the rows of `export_hashes` from before the write, `had` the
+/// ids of the issues that there were then, and `stood` is the text of what the database held then, an import included: an issue that the
+/// write changed and didn't export keeps the hash of what the file has of it.
 #[unconfined]
 #[partial]
-fn put_marks(db: &mut Database, marks: Marks, old: &[Row], stood: &[u8], now_db: &[u8]) {
+fn put_marks(db: &mut Database, marks: Marks, old: &[Row], had: &HashSet<Vec<u8>>, stood: &[u8], now_db: &[u8]) {
     let mut marks = marks;
     if marks.was_imported {
         db_set_metadata(db, b"last_import_time", now_db);
@@ -4181,6 +4581,20 @@ fn put_marks(db: &mut Database, marks: Marks, old: &[Row], stood: &[u8], now_db:
         }
         next.number = (rows.len() as u64).saturating_add(1);
         rows.push(next);
+    }
+    // One of an issue that isn't there, or that never comes into the file, stays too, unless this write deleted the issue or wrote the file
+    // as a whole (`finalize_incremental_auto_flush`)
+    let now = ids_in(db);
+    let noted: HashSet<Vec<u8>> = ids_among(&rows);
+    for row in old.iter() {
+        let Some(id) = text_of(&row.values, 0) else {
+            continue;
+        };
+        if !marks.was_imported && marks.exported.contains(id) && !noted.contains(id) && (now.contains(id) || !had.contains(id)) {
+            let mut left = row.clone();
+            left.number = (rows.len() as u64).saturating_add(1);
+            rows.push(left);
+        }
     }
     db_set_rows(db, "export_hashes", rows);
 }
