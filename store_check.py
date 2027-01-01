@@ -503,15 +503,17 @@ def written(folder, place, br, port, env, clock):
 
     def one(task):
         what, who = task
-        copy = copied(folder, os.path.join(place, f"{who}-{what.replace(' ', '-')}"))
+        base = os.path.join(place, f"{who}-{what.replace(' ', '-')}")
+        # The same name for both: without a prefix in the configuration `create --no-db` makes one of the folder's name (12-31: five trackers)
+        copy = copied(folder, os.path.join(base, "tracker"))
         command, more = ([br], {"LD_PRELOAD": clock, "FIXED_CLOCK": NOW}) if who == "br" else ([port, "--now", NOW], {})
         status, out, errors = run([*command, *ask[what], "--json"], copy, env | more)
         # Beside the copy, which stays only where something is wrong: what was asked, and what came back. It holds the tracker's words, so
         # it isn't printed. 12-27: on one tracker 7 such answers of br differed in each run of the whole check, and in none of three alone
-        with open(copy + ".asked", "wb") as f:
+        with open(base + ".asked", "wb") as f:
             f.write(b" ".join(word.encode() for word in [*ask[what], "--json"]) + f"\nexit {status}\n".encode())
         for end, text in ((".out", out), (".err", errors)):
-            with open(copy + end, "wb") as f:
+            with open(base + end, "wb") as f:
                 f.write(text)
         return (status, anywhere(copy, out), errors), left(copy)
 
@@ -585,12 +587,6 @@ def main():
         if mine[0] is None:
             return f"{name}: UNCLEAR: the port was stopped", True
 
-        def reopened():
-            """Each command has `br` close guards that were open to others, and the next one import. The port's copy has them as they were."""
-            for path, mode in guards(os.path.join(os.path.dirname(place), "ours", ".beads")).items():
-                os.chmod(os.path.join(place, ".beads", os.path.basename(path)), mode)
-
-        reopened()
         theirs = run([br, *words, "--json"], place, env)
         if theirs[0] is None:
             return f"{name}: UNCLEAR: br was stopped", True
@@ -613,8 +609,6 @@ def main():
             reads_file = version < MIGRATED or b"reads issues.jsonl directly instead" in theirs[2]
             if reads_file and imported(place, place + "-imported"):
                 place += "-imported"
-            else:
-                reopened()
             if corpus_check.by_br_query(pathlib.Path(place), [*words, "--json"], br, env, mine[1]):
                 return f"{name}: port answers, as br's own query does by SQLite (DISC-017)", False
         return f"{name}: RULE WRONG: port answers, br differs", True
@@ -658,14 +652,17 @@ def main():
             return counts, wrong
         counts["databases"] += 1
         before = digest(folder)
-        places = {copy: copied(folder, os.path.join(at, copy)) for copy in ("ours", "read", "waits", "show", "cost")}
+        places = {copy: copied(folder, os.path.join(at, copy)) for copy in ("ours", "ours-read", "ours-waits", "ours-show", "read", "waits", "show", "cost")}
         if digest(folder) != before:
             counts["changed meanwhile"] += 1
             return counts, wrong
 
-        # The port's copy has only readers, and SQLite last: on closing it may move the WAL into the database.
+        # Each program has a copy for each kind of question, and answers there one after the other: the first command closes guards that were
+        # open to others and imports nothing, and the next one imports. `ours` has only the rule's reader, SQLite, which may move the WAL into
+        # the database on closing it. (Until 12-31 the port had one copy for all kinds, and `br` got the guards as the port had left them: two
+        # trackers of 130 then looked as if the port's first `list` were wrong, and asked alone both said the same)
         ask = questions(os.path.join(places["ours"], ".beads", "issues.jsonl"))
-        mine = {how: [run([port, *words, "--json"], places["ours"], env) for words in ask[how]] for how in ask}
+        mine = {how: [run([port, *words, "--json"], places["ours-" + how], env) for words in ask[how]] for how in ask}
         first = mine["read"][0]
         if first[0] == 7 and SETUP in first[2]:
             counts["port refuses the setup (DISC-020)"] += 1

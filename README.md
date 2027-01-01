@@ -44,8 +44,8 @@ br 0.7.6  ==  the spec in AnTT  ==  the code in Rattle
        tested on goldens          proved by the compiler
 ```
 
-- **The spec equals `br`**: a script captures what `br` printed for each of 26,130 cases. Each answer that the core decides
-  becomes an equation about the spec, 11,235 of them, which AnTT checks. The others, about the command line, the folder and
+- **The spec equals `br`**: a script captures what `br` printed for each of 32,610 cases. Each answer that the core decides
+  becomes an equation about the spec, 11,364 of them, which AnTT checks. The others, about the command line, the folder and
   `br`'s database, test the program itself.
 - **The code equals the spec**: every function carries `ensures { result ≡ spec … }`, but for one helper whose result is only a
   hint, and `bazel build //...` exits with 0 only if every proof goes through. The core is `#![total]`, so it is also proved to
@@ -364,19 +364,20 @@ rattle-mega-skill:
 
 | Gate | Shows | Last |
 |---|---|---|
-| `check-spec.sh` | The spec type-checks with `antt` alone, and each golden that the core decides holds as an equation | ADMITTED, 11,235 equations from goldens (the lines `= refl` of the Vectors files) |
+| `check-spec.sh` | The spec type-checks with `antt` alone, and each golden that the core decides holds as an equation | ADMITTED, 11,364 equations from goldens (the lines `= refl` of the Vectors files) |
 | `bazel build //...` | Every function meets its contract, ends, and doesn't panic | exit 0 |
 | `plant-bugs.sh` | Each wrong spec, wrong program and wrong shell is caught | 691 wrong specs, planted at once on join-93's spec (12-26): 679 caught. The other 12 no longer changed what decides their case (a definition that nothing calls any more, a reader that their case no longer goes through); aimed again, all are caught. 367 of 367 programs and 987 of 987 shells, each on the code that last changed its part, up to rounds 34 and 35 (12-22). The code has moved since: on 261bc30's (12-31), 47 of 368 wrong programs and 496 of 1,134 wrong shells have no single place for their text (the text of 452 of those shells is nowhere now, since the YAML reader, the store and the writes were rewritten), and wait to be aimed again; they were caught on the code that they were written for. `plant-bugs.sh` takes no list with such an entry, so neither list has run on main since. On the joins' slices since: some of their wrong programs and shells, all caught but one, a wrong shell of S101 (a key that begins with `[` or `{`) that no case reaches yet; the rest not run, or run where a check could read another copy's program, which counts for nothing ([docs/STATE.md](docs/STATE.md)) |
-| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 26,119 equal, 11 refused as agreed, none different, with both programs. Until join-96 6 more differed: `config path` found a user config that a trial had left in the build host's shared oracle home, as `br` does there too; the last run had a home of its own ([docs/STATE.md](docs/STATE.md)). What a refusal leaves is compared, too. An error is compared as an error: what it says is the next gate's |
-| `legacy/errors_gate.py` | What an error says: the status, standard output and standard error of each case that ends in an error of `br`'s, byte for byte, against `br`'s own, captured three times (DISC-001) | 7,784 of `br`'s errors captured, and 68 more that vary between its own runs: the port prints 7,740 of them the same. The gate fails only on the cases that a slice lists as answered: 7,740, all the same. Of the 68 that vary, the port's answer fits the template of `br`'s three runs in 16, which are listed too; the others are not yet compared. Of the other 44, 23 start a program (`upgrade`, `version --check`: DISC-042, DISC-062), 4 take the port's own `--jsonl` (DISC-024), in 6 `br` panics (3 on an environment that isn't UTF-8, DISC-301; 2 on `audit summary --days` past its range and 1 on `list` on a terminal, DISC-302), 1 is a `doctor --repair` that the port refuses (DISC-070), and 10 are policies that the port refuses (DISC-025) |
-| `legacy/errors_gate.py --warnings` | What `br` says on standard error where a command succeeds, with its status: warnings and notes that the other gates never compared | 18,258 cases, captured three times. 3e7f0db's program prints 8 of them otherwise, the `db_*_aged_damaged`, where a reader that a commit of the doctor made read more took away `br`'s warning (bdr-ps9.2.9); the next tree, proved (join-123) and not yet in main, prints them the same. 9 more vary between `br`'s own runs: its `--verbose` log (DISC-305, proposed) |
+| `built-conform.sh` | The built program prints what `br` printed, case by case, and writes the same files | 32,584 equal, 11 refused as agreed, 15 different ([Limitations](#limitations)), with the same sources built by `rustc` (12-31). What a refusal leaves is compared, too. An error is compared as an error: what it says is the next gate's |
+| `legacy/errors_gate.py` | What an error says: the status, standard output and standard error of each case that ends in an error of `br`'s, byte for byte, against `br`'s own, captured three times (DISC-001) | 10,540 of `br`'s errors captured, and 75 more that vary between its own runs: the port prints 10,507 of them the same (12-31). The gate fails only on the cases that a slice lists as answered: 7,887, all the same. Of the 75 that vary, the port's answer fits the template of `br`'s three runs in 23. Of the other 33, 23 start a program (`upgrade`, `version --check`: DISC-042, DISC-062), 4 take the port's own `--jsonl` (DISC-024), and in 6 `br` panics (3 on an environment that isn't UTF-8, DISC-301; 2 on `audit summary --days` past its range and 1 on `list` on a terminal, DISC-302) |
+| `legacy/errors_gate.py --warnings` | What `br` says on standard error where a command succeeds, with its status: warnings and notes that the other gates never compared | 21,975 cases, captured three times: 21,970 the same (12-31). The other 5 are the `ready`, `blocked` and `scheduler` of bdr-ps9.1.18 ([Limitations](#limitations)). 9 more vary between `br`'s own runs: its `--verbose` log (DISC-305, proposed) |
 | `compare_random.py` | Both programs on random files, and on each field with each kind of value | On join-87's `beads.o3`, as on join-72's: 2,500 random reads, 4,000 writes of all kinds, 4,000 `update`s of labels and checklists, 3,000 `dep add`, 1,500 `dep remove` and 1,000 `reopen`: 0 differ, 0 refused. The table of each field with each kind of value, on join-69's: 20,664 reads, 13,776 writes and 20,664 `dep add`, 0 differ, 0 refused |
 | Real trackers | Both programs on the files of private trackers, `br` with a database that has just read the file | 462 real trackers, 38,393 questions in JSON and text: no wrong answer, and no refusal without a number (on the program of 0da6c50) |
 | `aged_check.py` | Both programs on copies of private trackers with the database that `br` had left beside each, of every age, each program on its own copy | On the proved program of 3e7f0db (12-27, join-122): 129 trackers, 9,254 questions in JSON and text, 79 answered otherwise: 77 on one tracker whose state `br`'s first read changes, where the port refuses each ([docs/PARITY.md](docs/PARITY.md)), and 2 searches with `--format`, which the check can't classify. Standard error the same in all. 961 searches where `br`'s engine misses what its own query finds by SQLite, counted apart (DISC-017; the check now also runs `br`'s query on the file's records where `br` warns that it reads the file instead) |
 | `store_check.py` | The reader of `br`'s database, on copies of real ones, against SQLite and `br` | copies of 151 databases: no wrong answer; how many get one is below (on e52763c). Five of them again on 12-27: 3e7f0db's program answers 7 otherwise on one, writes with `--no-db` and `sync --status` beside a WAL that `br` inspects in a private snapshot; the next tree, proved (join-123) and not yet in main, answers all of them as `br` |
 | `merge_check.py` | Reads and writes beside a database and a file that has changed since, on random pairs of the two, against `br` | Since join-69 nine reads and every kind of write on each pair. On join-87's `beads.o3`, as on join-72's, 1,000 pairs (seeds 61 and 62): no answer differs, none that the port could answer is refused, and in 9 pairs only the port refuses, as DISC-022 agrees. The same 500 pairs of seed 61 found 57 wrong answers on join-69's program ([docs/STATE.md](docs/STATE.md)) |
 | `legacy/db_after_check.py` | What each program reads after its own write, `br` against the port, with the database: the cases' state after a write leaves it out (DISC-018). Since the port writes `events`, that table is compared, too | On the program that writes `events` (12-26, after join-96), all 15,713 writes among the cases: 15,601 leave the same, 112 don't: 31 `list --json`, 40 `show`, 22 `config list`'s `_computed.prefix` (DISC-304), 16 `events` (DISC-309, and one database that only the port leaves readable), 2 `query list`, 1 the next read. Before that, without `events`: on join-93's program (join-91's bytes), all 15,702 writes among the cases: 15,602 read the same after, 100 don't. Each of the 100 passes its case, so both programs leave the same files; what differs is the next read beside the database, which only `br` writes (DISC-022): in 42 `br`'s next read refuses and the port's answers, in 5 the other way, 17 `show` other ids, 11 `config list`'s `_computed.prefix` (DISC-304), and 25 other content (labels, counts, a title, `updated_at`, the order of two edges between one pair). On join-87's, of 15,661 writes, 97 didn't: the same but for 4 more and 1 fewer, all of `_computed.prefix`. On join-62's, 15,273 writes, 192 didn't. On join-41's program, 14,450 writes among the cases: 13,719 read the same after, 731 don't; on join-68's, 619 of those 731 read the same, and 112 didn't. Before: on d7725b9's program, 11,764 writes that pass every case: 10,491 read the same after, 1,273 (10.8 %) don't. That is the next work (slices 40 and 41). On d7725b9's successors: the 106 writes of saved queries, all the same; the 229 of slices 22 and 35, 218 the same, and in 11 `br`'s next `list --json` has `source_repo_path` and the port's not, the same gap. Of the 163 of `doctor`'s writes (slice 38), 116 the same, and in 47 the next `config list` or `query list` differs; of the 158 of `sync` (slice 39), 154 the same, and after 4 `sync --merge` the port refuses the next `list --json`. Of the 82 writes among the cases of environment variables and keys (slice 42, on its own tree), 71 the same, and in 11 the next `list --json` lacks `source_repo_path` |
-| `legacy/db_crash_check.py` | The port is killed before each step of a write (on Linux each `write`, `fsync`, `rename` and `unlink`, on macOS each `rename` and `unlink`). Then `br`, or the port, looks at the tracker, writes to it, and runs `doctor` | `update`, `create`, `close` and `delete` beside a database with changes in its WAL alone: 174 kills on Linux and 64 on macOS, none left a database that was neither the old one nor the new one, that SQLite's check found broken, or that either program couldn't go on with. The three wrong orders of `crash-bugs.toml` are caught |
+| `legacy/db_crash_check.py` | The port is killed before each step of a write (on Linux each `write`, `fsync`, `rename` and `unlink`, on macOS each `rename` and `unlink`). Then `br`, or the port, looks at the tracker, writes to it, and runs `doctor` | On Linux, tested and not yet on the proved program (12-31): `update`, `create`, `close`, `delete`, `sync --merge`, `sync --reconcile` and a forced import beside a database with changes in its WAL alone: 658 kills, none left a database that was neither the old one nor the new one, that SQLite's check found broken, or that either program couldn't go on with. 9 times `br`'s next merge or reconcile refused once, for a commit that the WAL's index didn't tell it of, and the second try had both changes. `br` itself, killed 1,940 times, left 88 such findings, as of a WAL that its next command refuses. On macOS 64 kills of the version before 12-31, which wrote a new file each time; not run since. The six wrong orders of `crash-bugs.toml` that this check is for are caught |
+| `legacy/db_beside_check.py` | The port beside programs that open `beads.db` with plain SQLite, which knows nothing of `br`'s locks: one that has it open, holds its write lock, was killed or lost its power, and two that write all the time while `br` and the port do | On Linux, tested and not yet on the proved program (12-31): 4,711 commits of plain SQLite in three rounds of 15 seconds, none lost; 114 single situations, none wrong. Until 12-31 the port put a new file in the database's place with each write, and lost what such a program wrote after that: 606 of 606 in the same check. On macOS 4,385 commits, none lost. Three bugs of `crash-bugs.toml` are for this check, the old way itself among them, and each is caught |
 | `legacy/db_index_check.py` | Whether a write keeps an index that somebody else put into the database, and values that `br` never writes (BLOBs, REALs): twelve forms of index, six commands, `br` against the port | 72 pairs, `br` answers in all: in 42 (seven indexes on plain columns, in five tables) both answer, and leave the same schema and values; in 30 the port refuses and changes nothing (DISC-308) |
 
 What the real trackers hold stays out of this repository. Only counts are recorded. In place, `br` answers from its database,
@@ -403,8 +404,9 @@ shell/                   files, clock and arguments: safety proved, meaning test
 tool/                    the program
 alone/types.antt         stand-ins for the core's types, so that the spec checks with antt alone
 legacy/                  how br is run for goldens: oracle.py, fixed_clock.c, and br's license; oracle_db.py and
-                         db_after_check.py, what each program reads after its own write; db_crash_check.py and
-                         db_index_check.py, what a stopped write leaves, and whether others' indexes stay
+                         db_after_check.py, what each program reads after its own write; db_crash_check.py,
+                         db_beside_check.py and db_index_check.py, what a stopped write leaves, what becomes of the
+                         writes of a program with plain SQLite, and whether others' indexes stay
 macos/                   the program for macOS: build.sh, as_rust.py and host.rs build it, cases.py and fixed_clock.c test it
                          against br's own, and stop_at.c kills it for db_crash_check.py
 legacy/databases/        databases that br made for the cases, and make.py, which has br make them
@@ -464,22 +466,24 @@ ends with status 132 at once, even for `--version`, the processor lacks AVX2 or 
 
 ## Limitations
 
-- Of the 26,130 cases, 11 are refused, each with its number ([Commands](#commands)): 6 writes beside a damaged index of `comments`,
-  which `create`, `update`, `close`, `label add`, `defer` and `q` don't read and `br` writes past (DISC-115), 2 `doctor --fix` where
-  `config.yaml` or `metadata.json` can't be parsed (DISC-069), 2 policies that the port's reader can't read as `br`'s does, a key
-  given twice in `workflow.transitions` and a key that isn't text in `required_fields` (DISC-025), and 1 a database that `br` reads
-  in a way the port can't tell (DISC-022)
+- Of the 32,610 cases, 11 are refused, each with its number: 6 writes beside a damaged index of `comments`, which `create`, `update`,
+  `close`, `label add`, `defer` and `q` don't read and `br` writes past (DISC-115), 4 `ready` and `blocked` beside an issue whose
+  status is another word for closed, whose goldens are of `br --no-db`, and 1 a database that `br` reads in a way the port can't tell
+  (DISC-022)
+- 15 cases fail. 5 are `ready`, `blocked` and `scheduler` beside a database whose own table of who waits says something else than the
+  links (bdr-ps9.1.18). The other 10 are no faults of the port: 6 goldens hold a file that another case had left in the home folder
+  (bdr-ps9.4.3), and 4 are answers of `br --no-db` to a question asked with the database (bdr-ps9.3.1)
 - No program is started: `upgrade`, `doctor --selftest` and `doctor --bundle` start one, so the port refuses them (DISC-062), but
   where `--selftest` can't make its throwaway folder it says `br`'s error (S54.1). Rattle's standard library has no way to start a
   process, and none to speak TLS
 - What a write leaves in `br`'s database is not always what `br` leaves. Of 15,713 writes among the cases, 112 leave a tracker whose
   next reads, or whose history, differ from `br`'s (`legacy/db_after_check.py`): nearly all beside a damaged or odd database, and 22 of
   them `config list`, where `br` itself answers by chance (DISC-304). The cases compare the files, and leave the database out (DISC-018)
-- A write needs the database for itself. Where another process keeps it open for longer than `--lock-timeout`, `br` writes and the
-  port refuses (DISC-306)
-- A status such as `done` or `resolved`, which `br` keeps in its database as it was given, the port reads as `closed`, as `br`'s
-  import does with the file. So after `update X --status done`, `count` and `list` answer otherwise than `br`, and the port's next write
-  to that issue makes it `closed`. That is a bug of the port, not an agreed difference
+- A write that makes the database anew (one of an older schema, one that can't be used, or `sync --import-only --force` and
+  `--rebuild`) needs it for itself. Where another process keeps it open for longer than `--lock-timeout`, `br` writes and the port
+  refuses (DISC-306). Any other write goes into the file under SQLite's locks, as `br`'s does
+- `sync --migrate-source-repo-path` beside a database of an older schema, which `br` upgrades in place: the port refuses, and points to
+  `br doctor migrate-schema heal`. That is work to do, not an agreed difference
 - A read that has to import the file into a damaged database: after `comments add --no-db` beside an `issues` table whose tree is
   out of order, or an odd value in a link, `br`'s next `list` fails, and the port answers ([DISCREPANCIES](docs/DISCREPANCIES.md), the sixth)
 - Where a write finds its database damaged only as it writes (a WAL certificate, or an index of a table that it writes in), beside a
@@ -487,13 +491,10 @@ ends with status 132 at once, even for `--version`, the processor lacks AVX2 or 
   `label add` and `defer` fail with an error of their own (S13.7.9). The port does the same, but for what FrankenSQLite writes to the
   SHM and the certificate, and it refuses a write that changes nothing there and `delete` (DISC-115)
 - No configuration of its own: it reads `config.yaml` and `policy.yaml` as `br` does, or refuses where it can't (DISC-020, DISC-025)
-- The text and status of some errors differ from `br`'s (DISC-001): of 7,784 of `br`'s errors that the errors gate compares, the port
-  prints 7,740 the same (status, output and standard error). Of the other 44, 23 are `upgrade` and `version --check`, which start a
-  program (DISC-042, DISC-062); 4 take the port's own `--jsonl` (DISC-024); in 6 `br` panics (3 on an environment that isn't
-  UTF-8, DISC-301; 2 on `audit summary --days` past its range and 1 on `list` on a terminal, DISC-302), where the port refuses; 1 is a
-  `doctor --repair` that the port refuses (DISC-070); and 10 are policies that the port refuses: in 5 `br`'s serde fails at
-  `gates` or `required_fields` with words that the text alone doesn't decide, 2 write a gate as a flow map, `{require_if: x}`, and
-  3 a key as a flow collection, `[a]: x`, where `br`'s serde says why and the port only that it doesn't follow the policy (DISC-025)
+- The text and status of some errors differ from `br`'s (DISC-001): of 10,540 of `br`'s errors that the errors gate compares, the port
+  prints 10,507 the same (status, output and standard error). Of the other 33, 23 are `upgrade` and `version --check`, which start a
+  program (DISC-042, DISC-062); 4 take the port's own `--jsonl` (DISC-024); and in 6 `br` panics (3 on an environment that isn't
+  UTF-8, DISC-301; 2 on `audit summary --days` past its range and 1 on `list` on a terminal, DISC-302), where the port refuses
 - Only the core's meaning is proved. The shell's safety is proved and its meaning tested. Nothing about time or memory is proved
 - Proved on x86-64-v3 Linux alone. The programs for macOS and the other Linux systems, which `rustc` builds, are tested. None for
   Windows or for a Mac with an Intel processor. Rattle is a research preview, pinned at `3237c149`
@@ -517,10 +518,11 @@ whether either would notice a wrong program.
 ### Can it replace `br`?
 
 Not yet everywhere. It has all 101 of `br`'s commands, and reads the command line as `br` does. Both can work in the same tracker by
-turns: a write keeps the history, waits for `br`'s locks, and leaves a database that `br doctor` finds nothing wrong with. What is
-missing: it refuses 11 of the 26,130 cases ([Limitations](#limitations)), three commands that start a program among them; of 15,713
-writes among the cases 112 leave a tracker that reads otherwise than after `br`'s own write; and a custom status such as `done` is
-read as `closed`. A refusal is safe, since it says so with status 7 and changes nothing; a difference after a write is not.
+turns, and beside a program that has the database open with plain SQLite: a write keeps the history, waits for `br`'s locks and for
+SQLite's, and leaves a database that `br doctor` finds nothing wrong with. What is missing: it refuses 11 of the 32,610 cases and
+fails 15 ([Limitations](#limitations)); on Linux it can't start another program, as `upgrade` does; and of 15,713 writes among the
+cases 112 left a tracker that reads otherwise than after `br`'s own write, when that was last counted (12-26). A refusal is safe, since
+it says so with status 7 and changes nothing; a difference after a write is not.
 
 ### What if `br` changes?
 

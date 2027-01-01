@@ -168,6 +168,12 @@ mean something only beside a run at the same time:
 `python3 -I mixed_check.py BR legacy/fixed_clock.so PORT WORK [PROCS [COUNT [SEED]]]`, 32 processes of 500 commands by default,
 about an hour.
 
+Programs that know nothing of `br`'s locks have `legacy/db_beside_check.py`: plain SQLite has `beads.db` open, writes, is killed or loses
+its power while the port runs. Neither the cases nor `mixed_check.py` have such a program, and until 12-31 the port lost what it wrote.
+Run it after a change of `inplace.rt`, `store.rt`, `sqlwrite.rt`, `lease.rt` or `write.rt`; it takes about two minutes:
+`python3 -I legacy/db_beside_check.py BR PORT WORK [SECONDS [ROUNDS]]`. After the same changes run `legacy/db_crash_check.py`: it finds
+what a killed write leaves that `br` won't open.
+
 The shell's YAML reader (`yaml.rt`) is checked against `br`'s own parser, `serde_norway` 0.9.42, in `legacy/yamlwords`: `assemble.sh`
 makes Rust of the reader, and the program runs both on random YAML and on real `config.yaml` files, and compares the values and the
 errors' words. There may be no difference. Run it after a change of `yaml.rt`. The older `legacy/yamldiff` copies functions of

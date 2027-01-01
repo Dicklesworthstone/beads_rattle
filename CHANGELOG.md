@@ -5,11 +5,54 @@ proved code. A slice is done when all gates pass on it (`docs/STATE.md`).
 
 ## Unreleased
 
-### What a write keeps, and databases of other schemas: slices 98 and 99 (2026-12-30, not finished)
+### Writes beside programs that have the database open (2026-12-31)
 
-Tested, not proved: Rattle hasn't seen these changes, all of which lie in the shell. 1,274 cases more. Five of them fail, `keptrow_odd_shown_template_*`,
-where `br`'s own table of who waits says something else than the links (bdr-ps9.1.18). The clauses are S118 and S119. S118.10, S118.11 and what S117.5 says
-of `sync --reconcile` have no goldens yet.
+Until now each write put a new file in the place of `beads.db`. Another program that had the old one open with plain SQLite, such as its shell or a script, went
+on in a file without a name, and all that it wrote from then on was lost. The port now writes into the file itself, through the WAL and under SQLite's own locks
+(`shell/src/inplace.rt`, S12.14), as `br` does. Only a database that is made anew is still a new file, also with `br`.
+
+What the checks for it found on the way, each a fault that no case could show, since a case runs one program at a time:
+
+- **A commit of another program that came between the port's reading and its lock** was lost, 1 in 100 while two programs wrote all the time. The frames are in the
+  WAL before its index says so, and the port took equal bytes for no change.
+- **A commit that the WAL has and its index doesn't tell of**, as after a power cut, was lost at the port's next write. The first one to open the index counts the
+  frames in the WAL now, as SQLite does.
+- **A write that was killed at the end of its checkpoint**, or while it made the index anew, left files beside which `br` refused the database.
+- **A database that got shorter** while `br` had it open: `br`'s next merge failed with "snapshot conflict". No write makes it shorter now.
+- **A forced import that was killed** before the new database was there left the old one with a second name, in the backup, and `br` refuses such a file. The backup is
+  a copy now.
+
+Three things that the new way of writing got wrong at first, or that came to light beside it:
+
+- **A wait for a lock that nobody needed.** `sync --flush-only`, `--import-only` and a salvage with nothing to do asked for SQLite's write lock, waited 14 seconds beside
+  another writer, and failed. They ask for it once they have something to write (S12.14). Where the lock is somebody else's, `br` and the port say "database is busy".
+- **Waits on macOS took a third longer than `br`'s**, since the port counted its pauses. It goes by the clock now.
+- **A `.beads` that takes no new file** (S72.6, 54 cases). A write works there, as `br`'s does, where it was refused before. Where a file can't be put in place, the
+  port says `br`'s "I/O error: Permission denied (os error 13)" with its status, and no longer words of its own.
+
+`legacy/db_beside_check.py` is new, and has plain SQLite beside the port. It and its like now refuse a place to work in that lies below somebody's tracker: `init` takes
+the lock of the tracker above its folder, and many at once leave a folder for those who wait there. `legacy/db_crash_check.py` also kills a forced import.
+
+### Rows that are left of issues that are gone (2026-12-31)
+
+A tracker can have labels, events, gate results or marks of an issue that it no longer has, after a change with plain SQL or by an older `br`. 244 new cases and 12 new kinds
+of stored database (S118.16 to S118.18) show what `br` makes of them. The port had none of it:
+
+- **After an import** `br` looks for such rows and ends with 4, "orphaned rows in close_metadata.issue_id", say, though the import is stored. The port ended with 0. It looks in the same
+  order now, and takes away the same rows first.
+- **After an export of all issues** that leaves the mark of such an issue `br` ends with 6, or warns. The port cleared the mark and said nothing.
+- **`sync --merge` beside a date that can't be read** said that somebody else held a lock. It names the date now. `sync --flush-only` beside a changed file does, too, before it refuses the file.
+- **`sync --import-only --skip-invalid-records`** with a file that is as it was ended with such a date, which it doesn't need to read.
+- **`delete --hard` of an ephemeral child** left its epic held up in `blocked_issues_cache` by an issue that is gone, and `br` then refused to close the epic (3).
+- **`delete --hard --no-auto-flush`** marked each issue with the status word `done` as changed. Beside such a mark `br` takes no changes of the file in. `legacy/db_steps_check.py` found both with
+  a new seed; no case can show them, since a case is one command and leaves the database's rows out.
+
+Beside 277 kinds of stored database, with a changed file, 1,385 pairs of five commands with `br`: 1,328 the same. Those left are in bdr-ps9.1.10, .1.19, .1.20, .1.22, .2.16 and .2.21.
+
+### What a write keeps, and databases of other schemas: slices 98 and 99 (2026-12-31)
+
+2,312 cases in the two slices, with the clauses S118 and S119. Five of them fail, `keptrow_odd_shown_template_*`, where `br`'s own table of who waits says something else
+than the links (bdr-ps9.1.18). All of these changes lie in the shell, and `bazel build //...` took them on 12-31 with exit 0.
 
 What the port did otherwise than `br` before:
 
