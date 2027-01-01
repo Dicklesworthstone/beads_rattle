@@ -3,7 +3,7 @@
     python3 -I legacy/db_beside_check.py "$BR" bazel-bin/tool/beads.o3 WORK
 
 The cases run one program at a time, and the database that they begin with is nobody else's. But people open `beads.db` with plain SQLite,
-which knows nothing of `br`'s locks. WORK is a new folder, in no tracker. Five parts:
+which knows nothing of `br`'s locks. WORK is a new folder, in no tracker. Six parts:
 
 - quiet: plain SQLite has the database open (and has only opened it, has read, reads just now, or has written what is in the WAL alone)
   while the port runs one of COMMANDS. Then both go on: each has to see what the other wrote, in the same file, and SQLite finds it whole.
@@ -13,6 +13,9 @@ which knows nothing of `br`'s locks. WORK is a new folder, in no tracker. Five p
   and keeps nothing of it, and what SQLite puts back is what was there before.
 - held: plain SQLite has the lock of the one that writes and keeps it, while `br` and the port each run one of BESIDE_HELD. Both end with the
   same status: what has nothing to write answers, and what has waits no longer than `br` does and then changes nothing.
+- after: plain SQLite reads, so that what the port writes stays in the log, and then `br` writes. It has to end well, and the database is
+  whole. Each page that the port takes from the list of free ones is in the log, also if its bytes stay what they were: `br` takes one that
+  isn't for a hole (01-01: after an hour of `mixed_check.py` two things named a page, and nobody could write any more).
 - storm: in each of ROUNDS (3) the port, `br` and two programs with plain SQLite write at once for SECONDS (15), and readers read. Each
   write that ended well is there once, also in `issues.jsonl` if it isn't SQLite's own, and none that failed is. All of the port's
   commands have to end well: nothing is wrong with the tracker. What `br` fails at is only counted.
@@ -25,7 +28,9 @@ import concurrent.futures
 import json
 import os
 import pathlib
+import random
 import sqlite3
+import struct
 import subprocess
 import sys
 import threading
@@ -207,6 +212,73 @@ def held(job):
     return [f"held, {' '.join(words)}: {one}" for one in wrong]
 
 
+def log_of(db):
+    """The free pages as the last commit in the log leaves them, and the pages that the log has."""
+    main, wal = db.read_bytes(), pathlib.Path(f"{db}-wal").read_bytes()
+    pages, logged, some, at = {}, set(), {}, 32
+    while at + 4120 <= len(wal) and wal[at + 8:at + 16] == wal[16:24]:
+        number, count = struct.unpack(">II", wal[at:at + 8])
+        some[number] = wal[at + 24:at + 4120]
+        if count:
+            pages.update(some)
+            logged |= set(some)
+            some = {}
+        at += 4120
+
+    def page(number):
+        return pages.get(number) or main[(number - 1) * 4096:number * 4096]
+
+    trunk, free = struct.unpack(">I", page(1)[32:36])[0], set()
+    while trunk and trunk not in free:
+        free.add(trunk)
+        after, leaves = struct.unpack(">II", page(trunk)[:8])
+        free |= set(struct.unpack(f">{leaves}I", page(trunk)[8:8 + 4 * leaves]))
+        trunk = after
+    return free, logged
+
+
+def after_it(job):
+    """Writes of `br` and the port that empty the log, chosen by SEED, and between them ones of the port that can't, since SQLite reads. Behind
+    each of these `br` writes. Gives what is wrong, and how many there were."""
+    place, br, port, env, seed = job
+    place.mkdir()
+    subprocess.run([br, "init", "--prefix", "zz"], cwd=place, env=env, capture_output=True, check=True)
+    # So many that what `br` keeps of each line of the file (`jsonl_row_hashes`) fills some thirty pages, which move about
+    ids, day = [f"zz-{number:04}" for number in range(1500)], "2026-09-01T00:00:00Z"
+    lines = [{"id": one, "title": one, "status": "open", "priority": 2, "issue_type": "task", "created_at": day, "updated_at": day} for one in ids]
+    (place / ".beads/issues.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+    subprocess.run([br, "sync", "--import-only"], cwd=place, env=env, capture_output=True, check=True)
+    db, rng, wrong = place / ".beads/beads.db", random.Random(seed), []
+
+    def write(path):
+        at, word = rng.choice(ids), f"w{rng.randrange(10 ** 9)}"
+        words = rng.choice((["create", word], ["comments", "add", at, word], ["label", "add", at, word], ["update", at, "--title", word]))
+        ran = subprocess.run([path, *words], cwd=place, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+        if ran.returncode:
+            wrong.append(f"{' '.join(words)} of {'br' if path == br else 'the port'} ended with {ran.returncode}: {ran.stderr[:160]!r}")
+        return " ".join(words)
+
+    for turn in range(20):
+        for _ in range(rng.randrange(1, 4)):
+            write(rng.choice((br, port)))
+        reads = sqlite3.connect(db, isolation_level=None)
+        reads.execute("begin")
+        reads.execute("select count(*) from issues").fetchone()
+        before, _ = log_of(db)
+        words = write(port)
+        after, logged = log_of(db)
+        if bare := before - after - logged:
+            wrong.append(f"{words} of the port takes {len(bare)} free pages that aren't in the log")
+        write(br)
+        reads.close()
+        it = sqlite3.connect(db)
+        said = it.execute("pragma integrity_check").fetchone()[0]
+        it.close()  # beside one that stays open and a log of no bytes `br` says for 35 seconds that the database is busy
+        if said != "ok":
+            return [f"{place.name}, {turn}: {one}" for one in (*wrong, f"integrity_check: {said[:160]}")], turn + 1
+    return [f"{place.name}: {one}" for one in wrong], 20
+
+
 def storm(place, br, port, env, seconds):
     """What is wrong after all have written at once, and the counts."""
     db, ids = tracker(place, br, env, 1)
@@ -301,13 +373,17 @@ def main():
         for part, jobs in ((quiet, still), (behind, after), (torn, halves), (held, shut)):
             for found in pool.map(part, jobs):
                 wrong += found
+        behind_it = 0
+        for found, count in pool.map(after_it, [(work / f"after-{seed}", br, port, env, seed) for seed in range(8)]):
+            wrong += found
+            behind_it += count
     for number in range(rounds):
         found, counts = storm(work / f"storm-{number}", br, port, env, seconds)
         wrong += found
         total = {name: total.get(name, 0) + count for name, count in counts.items()}
     for one in wrong:
         print(one)
-    print(json.dumps({"verdict": "FAIL" if wrong else "PASS", "quiet": len(still), "behind": len(after), "torn": len(halves), "held": len(shut), "storms": rounds, **total, "wrong": len(wrong)}))
+    print(json.dumps({"verdict": "FAIL" if wrong else "PASS", "quiet": len(still), "behind": len(after), "torn": len(halves), "held": len(shut), "after": behind_it, "storms": rounds, **total, "wrong": len(wrong)}))
     sys.exit(1 if wrong else 0)
 
 
