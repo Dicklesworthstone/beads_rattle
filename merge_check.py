@@ -5,11 +5,12 @@
 
 BR and CLOCK as for legacy/oracle.py. For each of COUNT pairs (200) `br` makes a database of a random file, and mostly works in
 it, sometimes without writing to the file. Some get the number of an old schema. Then the file is changed line by line, as by
-somebody else, or is gone. Each question goes to the port and to `br`, on a copy for each, since their import changes the database.
-Where the port answers, `br` has to say the same, and to leave the same rows in every table of the database, but for what `held` leaves
-out; and for a write (`comments add`, and one of each of the WRITERS of random_cases.py) and for `sync --flush-only` also the same files,
-`issues.jsonl` and `beads.base.jsonl`. Where only the port refuses, a pair is counted apart if by the rule of store_check.py the port
-could have answered. NUMBERs run those pairs alone. WORK is a new empty folder, where the pairs that differ or are refused stay.
+somebody else, or is gone; or, in some, `br` writes it first, and it stays as it wrote it (`pairs in step`). Each question goes to
+the port and to `br`, on a copy for each, since their import changes the database. Where the port answers, `br` has to say the
+same, and to leave the same rows in every table of the database, but for what `held` leaves out; and for a write (`comments add`,
+and one of each of the WRITERS of random_cases.py) and for `sync --flush-only` also the same files, `issues.jsonl` and
+`beads.base.jsonl`. Where only the port refuses, a pair is counted apart if by the rule of store_check.py the port could have
+answered. NUMBERs run those pairs alone. WORK is a new empty folder, where the pairs that differ or are refused stay.
 
 JOBS pairs at a time (16). The last line is JSON. Exit status 1 if an answer differs, or if too few were compared.
 """
@@ -214,6 +215,7 @@ def main():
         with open(file, "w", encoding="utf-8") as f:
             f.write(written(lines_of(rng, names)))
         if store_check.run([br, "list", "--json"], place, fixed)[0] != 0:
+            shutil.rmtree(os.path.join(work, str(number)))
             return collections.Counter({"br makes no database of the first file": 1}), [], False, []
         for _ in range(rng.choice([0, 0, 1, 1, 2, 3])):
             store_check.run([br, *act(rng, names)], place, fixed)
@@ -226,8 +228,15 @@ def main():
             db.close()
         with open(file, encoding="utf-8") as f:
             now = [json.loads(line) for line in f]
+        # A share of the pairs starts from a tracker in step, the usual state: `br` has written the file, and nothing waits for an export.
+        # Where the file changed, the import writes the database anyway, so a write that forgot the database showed in 2 of 2,000 pairs
+        # (seed 31001: `update --add-label a --remove-label a`, which lost br's two events in every tracker in step). Chosen by a generator
+        # of its own, so that a seed plays the other pairs as before. The others keep the file as it is, change it, or take it away
+        is_in_step = not is_aged and random.Random(f"{seed}/{number}/in step").random() < 0.15
         how = rng.random()
-        if how < 0.05:
+        if is_in_step:
+            store_check.run([br, "sync", "--flush-only"], place, fixed)
+        elif how < 0.05:
             os.rename(file, os.path.join(work, str(number), "gone.jsonl"))
         elif how < 0.9:
             text = written((only_later if rng.random() < 0.35 else changed)(rng, now, names))
@@ -235,6 +244,7 @@ def main():
                 f.write(text)
         option = rng.choice([[], [], [], [], [], [], ["--no-auto-import"], ["--allow-stale"]])
         counts, differing, refused, refusing = collections.Counter(), [], False, []
+        counts["pairs in step"] += is_in_step
         for i, words in enumerate(questions(rng, names)):
             copy, own = (os.path.join(work, str(number), side, str(i)) for side in ("br", "port"))
             shutil.copytree(place, copy)

@@ -151,7 +151,8 @@ change of `store.rt`, and time `list` on the largest of its copies: the goldens 
 
 What a read answers beside a changed file (`shell/src/store/merge.rt`, S13.3.10) has `merge_check.py`: `br` makes and uses a
 database, the file changes at random, and both programs answer. Real trackers seldom show the import's odd ways, and a case shows
-only what somebody thought of. Run it with a new seed after a change of `merge.rt`:
+only what somebody thought of. Run it with a new seed after a change of `merge.rt`, or of what a write stores (`finished_db` in
+`lib.rt`): its `pairs in step` start from a file that `br` has just written, where no import writes the database for the command.
 `python3 -I merge_check.py BR legacy/fixed_clock.so PORT WORK [COUNT [SEED]]`. `could_answer` has the pairs where the port refuses
 and nothing in the pair says why. It should be empty. Its writes come from
 `random_cases.py`. `store_check.py` has a list of its own, where a new command has to be put in by hand. Both run under a clock

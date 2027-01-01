@@ -1,5 +1,24 @@
 # State of the port of beads_rattle
 
+01-01 15:0x. **An update whose labels end as they began stores `br`'s events and export mark again (bdr-ps9.2.25).** On macOS,
+`merge_check.py` seed 31001 (2,000 pairs, on 261bc30) found `update a-5 --add-label a --remove-label a [--force] --allow-stale` in
+2 pairs: tables `events`, `jsonl_unimported_source`, `sqlite_sequence`. The file comes out the same, and the shell, which decided by
+comparing texts that nothing was to be stored, stored nothing, also in every tracker in step with its database. Now
+`events::relabelled` names the issues that got or lost a label, and the write marks them (`finished_db`, `commit_deferred_db`,
+`dbread::marks_after`); `tell_same` tells their label events too (`--title SAME`). `merge_check.py` starts 15% of its pairs in
+step, by a generator of their own, and removes the folder of a pair whose first file `br` refuses.
+
+```
+d91edc7 + the fix, on macOS. No Rattle build (the build host is full)
+  rustc   macos/build.sh --quick: 0 errors
+  effect_lint.py shell/src shell/src/store: {"found": 0, "notes": 2}; beads_rattle/src: {"found": 0, "notes": 0}
+  br      30 update shapes against br 0.7.6 (in step, beside a changed file, --no-auto-flush, --title SAME): all equal, tables included
+  conform macos/cases.py on the committed cases: {"verdict": "FAIL", "cases": 26721, "pass": 26652, "fail": 58, "refused_as_agreed": 11}
+          d91edc7 alone on the same 58: fail 58, the same list (help, tty and setting cases of macOS): no regression
+  merge   merge_check.py seed 51001, 200 pairs, 21 in step: FAIL, 1 differing pair, the same on d91edc7: `close a-2 a-4` counts a
+          template child in "1/2 open children", where br says 1/1 (bdr-ps9.2.26). Tables after a write: 1,756 equal
+```
+
 12-30 16:1x. **Main builds again (join-155b).** The automatic commits of 12-30 (16105bf to 4a54b68) took files of a change set
 that was still being written, and pushed b209cae, which `rustc` doesn't compile (30 errors in the shell). At 4a54b68 `rustc`
 compiles it, and Rattle refused one function: `unsaid_err` (`shell/src/syncrest.rt`) calls `brerror::validation` without
